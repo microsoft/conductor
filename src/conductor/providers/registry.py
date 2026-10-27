@@ -154,6 +154,7 @@ class ProviderRegistry:
                 idle_timeout_seconds=runtime.idle_timeout_seconds,
                 max_idle_recovery_attempts=runtime.max_idle_recovery_attempts,
                 default_reasoning_effort=runtime.default_reasoning_effort,
+                default_context_tier=runtime.default_context_tier,
                 provider_settings=provider_settings,
                 tool_output=runtime.tool_output,
             )

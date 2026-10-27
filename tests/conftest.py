@@ -99,6 +99,8 @@ def _isolate_event_log_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     the real system temp directory.
     """
     monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.delenv("CONDUCTOR_CHECKPOINT_DIR", raising=False)
+    monkeypatch.delenv("CONDUCTOR_EVENT_LOG_DIR", raising=False)
     for name in ("TMPDIR", "TEMP", "TMP"):
         monkeypatch.setenv(name, str(tmp_path))
 

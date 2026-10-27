@@ -172,6 +172,27 @@ class TestComputeWorkflowHash:
 
 
 class TestGetCheckpointsDir:
+    def test_uses_explicit_directory(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        root = tmp_path / "job" / "checkpoints"
+        monkeypatch.setenv("CONDUCTOR_CHECKPOINT_DIR", str(root))
+        assert CheckpointManager.get_checkpoints_dir() == root
+        assert root.is_dir()
+
+    @pytest.mark.parametrize("value", ["", " \t"])
+    def test_rejects_empty_directory(self, monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+        monkeypatch.setenv("CONDUCTOR_CHECKPOINT_DIR", value)
+        with pytest.raises(ValueError, match="CONDUCTOR_CHECKPOINT_DIR must not be empty"):
+            CheckpointManager.get_checkpoints_dir()
+
+    def test_surfaces_invalid_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root = tmp_path / "not-a-directory"
+        root.write_text("occupied")
+        monkeypatch.setenv("CONDUCTOR_CHECKPOINT_DIR", str(root))
+        with pytest.raises(OSError):
+            CheckpointManager.get_checkpoints_dir()
+
     def test_returns_path_under_tmpdir(self) -> None:
         d = CheckpointManager.get_checkpoints_dir()
         assert d.parts[-2:] == ("conductor", "checkpoints")

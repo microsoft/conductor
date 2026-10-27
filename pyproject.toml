@@ -74,6 +74,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+agency = [
+    "azure-identity>=1.19.0",
+    "azure-core[aio]>=1.29.0",
+]
 claude-agent-sdk = [
     # `strict_mcp_config` (which the provider always sets, so ambient MCP
     # config cannot attach undeclared servers) has existed since 0.1.74, but

@@ -16,6 +16,38 @@ from conductor.run_id import is_valid_run_id
 class TestEventLogSubscriber:
     """Tests for EventLogSubscriber."""
 
+    def test_uses_explicit_directory_and_preserves_resume(self, tmp_path, monkeypatch):
+        root = tmp_path / "job" / "logs"
+        monkeypatch.setenv("CONDUCTOR_EVENT_LOG_DIR", str(root))
+        sub = EventLogSubscriber("test-workflow")
+        assert sub.path.parent == root
+        sub.on_event(WorkflowEvent(type="before", timestamp=time.time(), data={}))
+        path, run_id = sub.path, sub.run_id
+        sub.close()
+
+        monkeypatch.setenv("CONDUCTOR_EVENT_LOG_DIR", str(tmp_path / "different"))
+        resumed = EventLogSubscriber("test-workflow", existing_path=path, existing_run_id=run_id)
+        resumed.on_event(WorkflowEvent(type="after", timestamp=time.time(), data={}))
+        resumed.close()
+        assert resumed.path == path
+        assert [json.loads(line)["type"] for line in path.read_text().splitlines()] == [
+            "before",
+            "after",
+        ]
+
+    @pytest.mark.parametrize("value", ["", " \t"])
+    def test_rejects_empty_directory(self, monkeypatch, value):
+        monkeypatch.setenv("CONDUCTOR_EVENT_LOG_DIR", value)
+        with pytest.raises(ValueError, match="CONDUCTOR_EVENT_LOG_DIR must not be empty"):
+            EventLogSubscriber("test-workflow")
+
+    def test_surfaces_invalid_directory(self, tmp_path, monkeypatch):
+        root = tmp_path / "not-a-directory"
+        root.write_text("occupied")
+        monkeypatch.setenv("CONDUCTOR_EVENT_LOG_DIR", str(root))
+        with pytest.raises(OSError):
+            EventLogSubscriber("test-workflow")
+
     def test_creates_file_in_temp_dir(self, tmp_path, monkeypatch):
         monkeypatch.setenv("TMPDIR", str(tmp_path))
         sub = EventLogSubscriber("test-workflow")

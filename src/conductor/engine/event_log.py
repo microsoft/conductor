@@ -1,7 +1,8 @@
 """JSONL event log subscriber for structured workflow diagnostics.
 
 Subscribes to the ``WorkflowEventEmitter`` and writes every event as a
-JSON line to a file in ``$TMPDIR/conductor/``.  The log file is always
+JSON line to a file in ``CONDUCTOR_EVENT_LOG_DIR`` when set, otherwise
+``$TMPDIR/conductor/``. The log file is always
 created — no CLI flag required — so diagnostic data is available for
 every run.
 
@@ -150,11 +151,15 @@ class EventLogSubscriber:
                 )
             self._run_id = new_run_id()
         ts = time.strftime("%Y%m%d-%H%M%S")
-        self._path = (
-            Path(tempfile.gettempdir())
-            / "conductor"
-            / f"conductor-{workflow_name}-{ts}-{self._run_id}.events.jsonl"
+        configured = os.environ.get("CONDUCTOR_EVENT_LOG_DIR")
+        if configured is not None and not configured.strip():
+            raise ValueError("CONDUCTOR_EVENT_LOG_DIR must not be empty")
+        directory = (
+            Path(configured).expanduser()
+            if configured is not None
+            else Path(tempfile.gettempdir()) / "conductor"
         )
+        self._path = directory / f"conductor-{workflow_name}-{ts}-{self._run_id}.events.jsonl"
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._handle = open(self._path, "w", encoding="utf-8")  # noqa: SIM115
 

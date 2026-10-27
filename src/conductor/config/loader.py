@@ -166,19 +166,26 @@ def resolve_env_vars(value: str, max_depth: int = 10) -> str:
     return result
 
 
-def _resolve_env_vars_recursive(data: Any) -> Any:
+def _resolve_env_vars_recursive(data: Any, *, path: tuple[str, ...] = ()) -> Any:
     """Recursively resolve environment variables in a data structure.
 
     Args:
         data: The data structure (dict, list, or scalar) to process.
+        path: The configuration location, for execution-time environment resolution.
 
     Returns:
         The data structure with all string values having env vars resolved.
     """
+    # Capture destinations are execution-scoped, including checkpoint resume.
+    # Eager expansion also hides empty references in values like ${VAR}/logs.
+    if path == ("workflow", "runtime", "provider", "agency_cli", "log_dir"):
+        return data
     if isinstance(data, dict):
-        return {k: _resolve_env_vars_recursive(v) for k, v in data.items()}
+        return {k: _resolve_env_vars_recursive(v, path=(*path, k)) for k, v in data.items()}
     elif isinstance(data, list):
-        return [_resolve_env_vars_recursive(item) for item in data]
+        return [
+            _resolve_env_vars_recursive(item, path=(*path, str(i))) for i, item in enumerate(data)
+        ]
     elif isinstance(data, FileString):
         return FileString(resolve_env_vars(data), data.source_path)
     elif isinstance(data, str):

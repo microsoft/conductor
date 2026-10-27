@@ -267,7 +267,8 @@ class CheckpointManager:
     """Manages checkpoint file I/O for workflow resume.
 
     All methods are static — the manager carries no instance state.
-    Checkpoint files are written to ``$TMPDIR/conductor/checkpoints/``.
+    Checkpoint files use ``CONDUCTOR_CHECKPOINT_DIR`` when set, otherwise
+    ``$TMPDIR/conductor/checkpoints/``.
     """
 
     CHECKPOINT_VERSION = 1
@@ -277,9 +278,16 @@ class CheckpointManager:
         """Return the checkpoints directory, creating it if needed.
 
         Returns:
-            Path to ``$TMPDIR/conductor/checkpoints/``.
+            Explicit directory or ``$TMPDIR/conductor/checkpoints/``.
         """
-        path = Path(tempfile.gettempdir()) / "conductor" / "checkpoints"
+        configured = os.environ.get("CONDUCTOR_CHECKPOINT_DIR")
+        if configured is not None and not configured.strip():
+            raise ValueError("CONDUCTOR_CHECKPOINT_DIR must not be empty")
+        path = (
+            Path(configured).expanduser()
+            if configured is not None
+            else Path(tempfile.gettempdir()) / "conductor" / "checkpoints"
+        )
         path.mkdir(parents=True, exist_ok=True)
         return path
 

@@ -250,6 +250,41 @@ neither env var. Only `base_url` falls back on its own.
 | `auth_mode` | Rejected | Rejected | Supported |
 | `native_tools` | Rejected | Rejected | Supported |
 
+Agency adapters are opt-in, experimental providers. Their provider-specific
+fields are separate from SDK model routing:
+
+| Field | `agency-cli` | `agency-api` | Other providers |
+|---|---|---|---|
+| `agency_cli` | Optional | Rejected | Rejected |
+| `agency_api` | Rejected | Required | Rejected |
+| Existing routing, runtime, Hermes, ACA and Claude SDK fields | Rejected | Rejected | As documented |
+
+Use `provider: agency-cli` for a local `agency` executable, or structured
+`provider: {name: agency-cli, agency_cli: {...}}` to select its command,
+Agency agent, profile and plugins. CLI calls default to **Autopilot · Allow
+All** (`--autopilot --allow-all`), automatically approving tools, paths and
+URLs within the invocation; use only trusted workflows. Set `autopilot: false`
+and `allow_all: false` under `agency_cli` to select interactive mode and omit
+the approval grant, or `autopilot: null` to omit the mode flag. Exact tool
+availability and Conductor human gates remain enforced. Workflow-defined
+`max_autopilot_continues`, `max_ai_credits` and allowlisted `copilot_args`
+configure optional startup controls; omitted controls add no flags.
+Optional `agency_cli.log_dir: "${CONDUCTOR_EVENT_LOG_DIR}"` retains raw CLI
+stdout/stderr in unique paired agent/UUID binary files, readable during
+execution and retained on every outcome. This field defers environment
+expansion until each execution, including checkpoint resume; missing/empty
+references and invalid/unwritable paths fail before launch. Paths are logged
+without contents or argv. Omit it or use `null` for temporary captures.
+Restrict access and manage retention of potentially sensitive raw logs.
+`agency-api` requires a structured
+`agency_api` block containing an explicit HTTPS endpoint, Entra token scope
+and v2 request template with an ADO repository and branch. Neither changes
+the default provider. See [Agency providers](providers/agency.md) for complete
+examples, authentication, supported controls and cancellation semantics.
+`agency-cli` also forwards the existing `runtime.mcp_servers` definitions
+at session startup using an invocation-scoped file; `agency-api` rejects
+these host MCP definitions.
+
 `native_tools` (`"none"` default / `"claude_code"`) selects which built-in
 Claude Code tools a `claude-agent-sdk` agent receives when it omits `tools:`.
 Under `none` it gets none — no filesystem, shell, web or editing; under
@@ -818,6 +853,13 @@ export ANTHROPIC_API_KEY=sk-ant-...
 ```
 
 ### Logging
+
+Set `CONDUCTOR_CHECKPOINT_DIR` and `CONDUCTOR_EVENT_LOG_DIR` to route new
+checkpoints and JSONL event logs to explicit directories, for example inside
+an isolated job workspace. Missing directories are created. Empty values or
+unusable paths fail explicitly; unset variables preserve the temporary-directory
+defaults. Resume continues appending to the checkpoint's original event-log
+path when it remains writable, even if the environment directory changes.
 
 ```bash
 export CONDUCTOR_LOG_LEVEL=DEBUG  # INFO, DEBUG, WARNING, ERROR

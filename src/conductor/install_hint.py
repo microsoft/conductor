@@ -1,7 +1,6 @@
 """Resolve a working install command for one of Conductor's optional extras.
 
-Conductor ships three optional extras (``tui``, ``aca``,
-``claude-agent-sdk``) and every hint that pointed at one used to hardcode
+Conductor ships optional extras and every hint that pointed at one used to hardcode
 ``pip install 'conductor-cli[<extra>]'``. That command cannot work on the
 documented install path: ``install.sh`` / ``install.ps1`` run ``uv tool
 install`` against a git reference, and a uv tool venv is not pip-managed —
@@ -78,7 +77,7 @@ REPO_GIT_URL: Final = "https://github.com/microsoft/conductor.git"
 _UV_RECEIPT_NAME: Final = "uv-receipt.toml"
 
 #: The extras declared in ``pyproject.toml``'s ``[project.optional-dependencies]``.
-ExtraName = Literal["tui", "aca", "claude-agent-sdk", "telemetry"]
+ExtraName = Literal["tui", "aca", "claude-agent-sdk", "telemetry", "agency"]
 
 # A PEP 508 extra name. Checked at the parse boundary because these values
 # are interpolated into a single-quoted command the user is told to paste,

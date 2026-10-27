@@ -424,6 +424,10 @@ aca = [
     { name = "azure-core", extra = ["aio"] },
     { name = "azure-identity" },
 ]
+agency = [
+    { name = "azure-core", extra = ["aio"] },
+    { name = "azure-identity" },
+]
 claude-agent-sdk = [
     { name = "claude-agent-sdk" },
 ]
@@ -451,7 +455,9 @@ dev = [
 requires-dist = [
     { name = "anthropic", specifier = ">=0.77.0,<1.0.0" },
     { name = "azure-core", extras = ["aio"], marker = "extra == 'aca'", specifier = ">=1.29.0" },
+    { name = "azure-core", extras = ["aio"], marker = "extra == 'agency'", specifier = ">=1.29.0" },
     { name = "azure-identity", marker = "extra == 'aca'", specifier = ">=1.19.0" },
+    { name = "azure-identity", marker = "extra == 'agency'", specifier = ">=1.19.0" },
     { name = "claude-agent-sdk", marker = "extra == 'claude-agent-sdk'", specifier = ">=0.2.82" },
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "genai-prices", specifier = ">=0.1.4" },
@@ -478,7 +484,7 @@ requires-dist = [
     { name = "uvicorn", specifier = ">=0.30.0" },
     { name = "websockets", specifier = ">=12.0" },
 ]
-provides-extras = ["claude-agent-sdk", "aca", "tui", "telemetry"]
+provides-extras = ["agency", "claude-agent-sdk", "aca", "tui", "telemetry"]
 
 [package.metadata.requires-dev]
 dev = [

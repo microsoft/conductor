@@ -1,7 +1,7 @@
 # Providers
 
 The shared contract every agent provider (`copilot`, `claude`, `openai`, `claude-agent-sdk`,
-`hermes`, `aca`) must honor: lifecycle, capability declarations, events, output and usage
+`hermes`, `aca`, `agency-cli`, `agency-api`) must honor: lifecycle, capability declarations, events, output and usage
 accounting, recovery, and how a new provider is registered. Provider-specific deep notes live in
 [providers/copilot.md](providers/copilot.md) and
 [providers/claude-agent-sdk.md](providers/claude-agent-sdk.md).
@@ -121,6 +121,12 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
   goes through `parse_text_fallback`.
 - `claude-agent-sdk` has no in-session loop: it relies on the SDK `output_format` and declares
   `structured_output="prompt_injection"`; the executor backstop is the only validation.
+- The experimental Agency adapters validate inside the provider before returning, but cannot
+  re-prompt a completed one-shot job in-session. They fail malformed output without silently
+  replaying a side-effecting task. See [Agency providers](../providers/agency.md) for the explicit
+  limitations and checkpoint reattachment boundary.
+  Hermetic contract and native workflow-engine coverage lives in
+  `tests/test_providers/test_agency.py`.
 
 ### Plugin component kwargs (#378)
 
@@ -221,6 +227,77 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
   (all providers' signatures) and
   `tests/test_engine/test_validator_integration.py::TestValidatorRunsWithoutMcpServers` (drives the
   real validator, which is fail-open and would otherwise swallow a refusal).
+- `agency-cli` forwards resolved workflow servers through a private per-call
+  `--additional-mcp-config @file`, preserves server filters, and reuses
+  `copilot_tool_allowlist` for exact tool naming. Suppression omits this
+  payload and explicitly disables workflow/per-call server names and built-in
+  MCPs. It does not isolate other ambient Agency configuration; the grader
+  still has an empty availability list. Authored per-call plugin components
+  remain unsupported. Startup, cleanup, concurrency, factory/engine wiring
+  and the real validator are covered in `tests/test_providers/test_agency.py`.
+
+### Agency CLI startup options
+
+- Mode and permission settings come from `runtime.provider.agency_cli` and
+  default to `autopilot: true`, `allow_all: true` for all CLI calls, including
+  shorthand selection, checkpoint restore and synthetic grading. Pass
+  `--autopilot --allow-all` by default; preserve exact tool availability,
+  MCP suppression and workflow gates. `autopilot: false` selects native
+  interactive mode, `null` omits mode selection, and `allow_all: false`
+  omits the approval grant without revoking inherited Agency permissions.
+  Continuation count, AI-credit limit and `copilot_args` add no flags when
+  omitted. Do not apply these CLI defaults to other providers.
+- Forward the prompt after Agency's `--` separator. Agency's own prompt
+  option injects autopilot independently of the workflow. Capture CLI output
+  in private temporary files by default, or exclusive safe-agent/UUID paired
+  binary stdout/stderr files when `agency_cli.log_dir` is configured. Resolve
+  its environment references at execution (also after checkpoint restore),
+  reject missing/empty references or invalid/unwritable destinations, and
+  retain configured captures on every outcome. Log paths, never contents or
+  argv. Wait for process exit, not inherited pipe EOF; close captures on all
+  paths, including timeout and cancellation.
+  Do not relabel callback exceptions as capture failures. Keep failed-cleanup
+  processes tracked so `close()` can retry; both contracts have regressions
+  in `tests/test_providers/test_agency.py`.
+- Use managed `--output-format=json` transport, not `--silent` text output:
+  native autopilot may emit only a confirmed `session.task_complete` summary.
+  Require a terminal `result` with integer `exitCode: 0` and extract only the
+  latest assistant message or successful task-completion summary. Reject
+  incomplete/malformed events, failed completion and output after the result.
+  Split records on LF, not Unicode line separators inside valid JSON strings.
+  Never substitute reasoning, arbitrary tool output or an unconfirmed tool
+  request. Completion-only and protocol refusal regressions live in
+  `tests/test_providers/test_agency.py`.
+- Each CLI execution copies the environment and removes only
+  `AGENCY_SESSION_ID`; Agency otherwise reuses the parent's persisted
+  Copilot conversation. Do not mutate the parent environment, strip policy
+  or credentials, or add optional session flags. The regression
+  `test_cli_does_not_resume_parent_agency_session` pins this boundary.
+- `AgencyCLISettings` validates numeric bounds, the continuation/mode
+  dependency and a positive argument allowlist. The provider revalidates and
+  snapshots settings at construction so programmatic `model_copy` bypasses
+  and later mutation of caller-owned lists cannot introduce unsafe options.
+  Do not allow raw arguments to override managed prompt, model, output, MCP,
+  tool, lifecycle or permission settings.
+
+### Agency API lifecycle
+
+- Preserve returned job IDs as opaque URL-safe strings, including native
+  organization-prefixed IDs. Do not normalize them as UUIDs. Submission and
+  checkpoint restore use the same path-safe validation; polling, logs and
+  cancellation must retain the original ID. Regressions are
+  `test_api_preserves_opaque_job_ids_in_requests_and_checkpoints` and
+  `test_api_refuses_unsafe_job_ids_from_submission_and_checkpoint`.
+- Revalidate and snapshot the request settings before creating auth/client
+  resources. Caller-owned nested dictionaries must not change the execution
+  target after construction. Credential-only connection validation uses
+  the configured request timeout and must not submit a job.
+- Keep a completed job's request mapping until the output callback succeeds.
+  A callback failure must allow reattachment, not duplicate submission;
+  successful delivery permits subsequent fresh workflow iterations.
+- Runtime configuration, callback reattachment, bounded credential
+  acquisition and CLI capture cleanup are covered in
+  `tests/test_providers/test_agency.py`.
 
 ### Shared Pydantic AI runner
 

@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Any
 from conductor.providers.base import AgentOutput, AgentProvider
 
 if TYPE_CHECKING:
+    from conductor.providers.agency_api import AgencyAPIProvider
+    from conductor.providers.agency_cli import AgencyCLIProvider
     from conductor.providers.claude import ClaudeProvider
     from conductor.providers.claude_agent_sdk import ClaudeAgentSdkProvider
     from conductor.providers.copilot import CopilotProvider
@@ -18,6 +20,8 @@ if TYPE_CHECKING:
     from conductor.providers.openai import OpenAIProvider
 
 __all__ = [
+    "AgencyAPIProvider",
+    "AgencyCLIProvider",
     "AgentOutput",
     "AgentProvider",
     "ClaudeAgentSdkProvider",
@@ -29,6 +33,14 @@ __all__ = [
 
 
 def __getattr__(name: str) -> Any:
+    if name == "AgencyAPIProvider":
+        from conductor.providers.agency_api import AgencyAPIProvider
+
+        return AgencyAPIProvider
+    if name == "AgencyCLIProvider":
+        from conductor.providers.agency_cli import AgencyCLIProvider
+
+        return AgencyCLIProvider
     if name == "ClaudeProvider":
         from conductor.providers.claude import ClaudeProvider
 

@@ -321,6 +321,7 @@ class TestConfigPassing:
                     max_tokens=4096,
                     timeout=60.0,
                     default_reasoning_effort="high",
+                    default_context_tier="long_context",
                 ),
             ),
             agents=[AgentDef(name="agent1", prompt="test")],
@@ -345,6 +346,7 @@ class TestConfigPassing:
             idle_timeout_seconds=None,
             max_idle_recovery_attempts=None,
             default_reasoning_effort="high",
+            default_context_tier="long_context",
             provider_settings=config.workflow.runtime.provider,
             tool_output=config.workflow.runtime.tool_output,
         )

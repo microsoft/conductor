@@ -94,7 +94,7 @@ mcp_servers:
 
 The configuration fields are the same as `http`.
 
-> **Provider note:** The Claude and OpenAI providers support only `stdio` servers. The `http` and `sse` types are supported by the Copilot and Claude Agent SDK providers.
+> **Provider note:** The Claude and OpenAI providers support only `stdio` servers. The `http` and `sse` types are supported by the Copilot, Claude Agent SDK and experimental Agency CLI providers. Agency API does not forward host MCP servers. See [Agency providers](providers/agency.md#load-workflow-mcp-servers-at-session-startup) for startup and native configuration boundaries.
 
 ## Direct MCP Steps
 

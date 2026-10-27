@@ -121,6 +121,62 @@ async def create_provider(
     _enforce_temperature(provider_type, temperature)
 
     match provider_type:
+        case "agency-cli" | "agency-api":
+            unsupported = [
+                field
+                for field, value in (
+                    (
+                        "mcp_servers",
+                        (mcp_servers or None) if provider_type == "agency-api" else None,
+                    ),
+                    ("temperature", temperature),
+                    ("max_tokens", max_tokens),
+                    ("max_agent_iterations", max_agent_iterations),
+                    ("idle_timeout_seconds", idle_timeout_seconds),
+                    ("max_idle_recovery_attempts", max_idle_recovery_attempts),
+                    ("default_reasoning_effort", default_reasoning_effort),
+                    ("default_context_tier", default_context_tier),
+                    (
+                        "tool_output",
+                        tool_output if tool_output != ToolOutputConfig() else None,
+                    ),
+                )
+                if value is not None
+            ]
+            if unsupported:
+                raise ProviderError(
+                    f"{provider_type} does not support: {', '.join(unsupported)}",
+                    is_retryable=False,
+                )
+            if provider_settings is not None and provider_settings.name != provider_type:
+                raise ProviderError(
+                    "Agency provider settings must match the selected provider",
+                    is_retryable=False,
+                )
+            if provider_type == "agency-cli":
+                from conductor.providers.agency_cli import AgencyCLIProvider
+
+                provider = AgencyCLIProvider(
+                    provider_settings.agency_cli if provider_settings else None,
+                    mcp_servers=mcp_servers,
+                    default_model=default_model,
+                    timeout=timeout,
+                    max_session_seconds=max_session_seconds,
+                )
+            else:
+                from conductor.providers.agency_api import AgencyAPIProvider
+
+                if provider_settings is None or provider_settings.agency_api is None:
+                    raise ProviderError(
+                        "agency-api requires structured runtime.provider.agency_api settings",
+                        is_retryable=False,
+                    )
+                provider = AgencyAPIProvider(
+                    provider_settings.agency_api,
+                    default_model=default_model,
+                    timeout=timeout,
+                    max_session_seconds=max_session_seconds,
+                )
         case "copilot":
             idle_recovery_overrides: dict[str, Any] = {
                 k: v
@@ -317,16 +373,24 @@ async def create_provider(
             raise ProviderError(
                 f"Unknown provider: {provider_type}",
                 suggestion=(
-                    "Valid providers are: copilot, openai, claude, claude-agent-sdk, hermes, aca"
+                    "Valid providers are: copilot, openai, claude, claude-agent-sdk, hermes, aca, "
+                    "agency-cli, agency-api"
                 ),
             )
 
-    if validate and not await provider.validate_connection():
-        hint = provider.connection_error_hint
-        raise ProviderError(
-            f"Failed to connect to {provider_type} provider" + (f": {hint}" if hint else ""),
-            suggestion="Check your credentials and network connection",
-        )
+    if validate:
+        connected = False
+        try:
+            connected = await provider.validate_connection()
+        finally:
+            if not connected:
+                await provider.close()
+        if not connected:
+            hint = provider.connection_error_hint
+            raise ProviderError(
+                f"Failed to connect to {provider_type} provider" + (f": {hint}" if hint else ""),
+                suggestion="Check your credentials and network connection",
+            )
 
     return provider
 

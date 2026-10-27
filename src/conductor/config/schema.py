@@ -17,6 +17,7 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    JsonValue,
     SecretStr,
     StringConstraints,
     ValidationInfo,
@@ -1118,7 +1119,9 @@ def _validate_skill_entries(entries: list[str]) -> list[str]:
     return entries
 
 
-ProviderName = Literal["copilot", "openai", "claude", "claude-agent-sdk", "hermes", "aca"]
+ProviderName = Literal[
+    "copilot", "openai", "claude", "claude-agent-sdk", "hermes", "aca", "agency-cli", "agency-api"
+]
 """Canonical set of supported agent provider names.
 
 Used by :attr:`AgentDef.provider` and :attr:`ProviderSettings.name` so the
@@ -1832,6 +1835,114 @@ def explicit_auth_mode_setting_sources_error(auth_mode: str, setting_sources: An
     )
 
 
+class AgencyCLISettings(BaseModel):
+    """Local Agency CLI startup, defaulting to autopilot with all permissions."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    command: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] = "agency"
+    agent: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] | None = None
+    profile: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] | None = None
+    log_dir: Annotated[str, StringConstraints(min_length=1, pattern=r"\S")] | None = None
+    plugins: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]] = Field(
+        default_factory=list
+    )
+    autopilot: bool | None = Field(default=True, strict=True)
+    allow_all: bool = Field(default=True, strict=True)
+    max_autopilot_continues: int | None = Field(default=None, ge=0, strict=True)
+    max_ai_credits: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
+    copilot_args: list[
+        Literal[
+            "--no-color",
+            "--disable-client-telemetry",
+            "--log-level=none",
+            "--log-level=error",
+            "--log-level=warning",
+            "--log-level=info",
+            "--log-level=debug",
+            "--log-level=all",
+            "--log-level=default",
+        ]
+    ] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_startup_options(self) -> AgencyCLISettings:
+        if self.max_autopilot_continues is not None and self.autopilot is not True:
+            raise ValueError("max_autopilot_continues requires autopilot: true")
+        names = [arg.partition("=")[0] for arg in self.copilot_args]
+        if len(names) != len(set(names)):
+            raise ValueError("copilot_args must not repeat an option")
+        return self
+
+
+class AgencyAPISettings(BaseModel):
+    """Remote Agency v2 request template, owned by the workflow author."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    endpoint: str
+    token_scope: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    ado_access_token_env: (
+        Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] | None
+    ) = None
+    request: dict[str, JsonValue]
+    poll_interval_seconds: float = Field(default=5.0, gt=0, allow_inf_nan=False)
+    cancellation_timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
+
+    @field_validator("endpoint")
+    @classmethod
+    def validate_endpoint(cls, value: str) -> str:
+        parsed = urlparse(value)
+        if (
+            value != value.strip()
+            or parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+            or any(character.isspace() for character in value)
+            or "\\" in value
+            or parsed.port == 0
+        ):
+            raise ValueError("Agency endpoint must be HTTPS without credentials, query or fragment")
+        return value.rstrip("/")
+
+    @field_validator("request")
+    @classmethod
+    def validate_request(cls, value: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        allowed = {
+            "context",
+            "customAgent",
+            "plugins",
+            "compute",
+            "profile",
+            "additionalOptions",
+            "modelConfiguration",
+            "metadata",
+        }
+        if unknown := set(value) - allowed:
+            raise ValueError(f"Unsupported Agency request fields: {sorted(unknown)}")
+        context = value.get("context")
+        repository = context.get("repository") if isinstance(context, dict) else None
+        if not isinstance(repository, dict) or repository.get("$type") != "ado":
+            raise ValueError("Agency API requires context.repository with $type: ado")
+        for field in ("organization", "project", "repository", "branch"):
+            entry = repository.get(field)
+            if not isinstance(entry, str) or not entry.strip():
+                raise ValueError(f"Agency context.repository.{field} must be a nonempty string")
+        for field in (
+            "compute",
+            "customAgent",
+            "modelConfiguration",
+            "additionalOptions",
+            "metadata",
+        ):
+            if field in value and not isinstance(value[field], dict):
+                raise ValueError(f"Agency request.{field} must be an object")
+        return value
+
+
 class ProviderSettings(BaseModel):
     """Structured provider configuration for ``runtime.provider``.
 
@@ -1859,6 +1970,9 @@ class ProviderSettings(BaseModel):
 
     name: ProviderName = "copilot"
     """SDK provider to use for agent execution."""
+
+    agency_cli: AgencyCLISettings | None = None
+    agency_api: AgencyAPISettings | None = None
 
     type: Literal["openai", "azure", "anthropic"] | None = None
     """Wire-format dialect for the upstream endpoint. Copilot-only.
@@ -2130,6 +2244,14 @@ class ProviderSettings(BaseModel):
 
     @model_validator(mode="after")
     def _check_field_compatibility(self) -> ProviderSettings:
+        for field, expected, value in (
+            ("agency_cli", "agency-cli", self.agency_cli),
+            ("agency_api", "agency-api", self.agency_api),
+        ):
+            if value is not None and self.name != expected:
+                raise ValueError(f"'{field}' is only supported when name='{expected}'")
+        if self.name == "agency-api" and self.agency_api is None:
+            raise ValueError("'agency_api' is required when name='agency-api'")
         copilot_only_fields = {
             "type": self.type,
             "wire_api": self.wire_api,
@@ -2405,6 +2527,8 @@ class ProviderSettings(BaseModel):
             self.has_custom_routing()
             or self.has_external_runtime()
             or self.has_aca_config()
+            or self.agency_cli is not None
+            or self.agency_api is not None
             or self.setting_sources is not None
             or self.auth_mode in ("subscription", "api_key")
             # Only the non-default opt-in, never a bare `== "none"`: the

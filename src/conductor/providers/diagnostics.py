@@ -26,7 +26,9 @@ import contextlib
 import logging
 import os
 import platform
+import shutil
 from dataclasses import dataclass, field
+from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from conductor import __version__
@@ -119,6 +121,16 @@ _CREDENTIAL_SPECS: dict[str, _CredentialSpec] = {
     ),
     "openai": _CredentialSpec(env_vars=("OPENAI_API_KEY",)),
     "hermes": _CredentialSpec(),
+    "agency-cli": _CredentialSpec(
+        optional_auth_note="authenticates via Agency CLI login; availability does not verify login",
+    ),
+    "agency-api": _CredentialSpec(
+        env_vars=("AZURE_CLIENT_ID", "AZURE_TENANT_ID", "AZURE_CLIENT_SECRET"),
+        optional_auth_note=(
+            "uses DefaultAzureCredential (managed identity, developer login or environment); "
+            "requires workflow endpoint, token scope and Agency service onboarding"
+        ),
+    ),
 }
 
 # Update-check opt-out env var (mirrors cli/update.py so diagnostics does not
@@ -498,6 +510,10 @@ def _sdk_available(name: str) -> bool:
             from conductor.providers.hermes import HERMES_SDK_AVAILABLE
 
             return HERMES_SDK_AVAILABLE
+        if name == "agency-cli":
+            return shutil.which("agency") is not None
+        if name == "agency-api":
+            return find_spec("azure.identity.aio") is not None
     except Exception:  # noqa: BLE001 - diagnostics must never raise
         return False
     return False
