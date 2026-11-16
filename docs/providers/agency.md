@@ -406,6 +406,8 @@ settings, temperature, max tokens, iteration bounds,
 idle recovery, reasoning effort, context tiers, settings directories,
 sandbox settings, session keys and Conductor plugins. The API additionally
 refuses workflow MCP servers, host working directories and authored tool allowlists.
+Neither adapter supports retained managed-local workspaces. An explicit
+`managed_workspace` context is refused before subprocess startup or remote submission.
 Skills use Conductor's existing eager prompt injection, not native
 filesystem discovery.
 

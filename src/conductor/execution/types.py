@@ -13,8 +13,11 @@ the original exception for ``raise ... from ...`` chaining.
 
 from __future__ import annotations
 
+from asyncio import Future
+from asyncio.subprocess import Process
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal, Protocol
 
 CommandOutcome = Literal["completed", "command_not_found", "start_failed", "timed_out"]
 """Outcome of a single command execution.
@@ -45,11 +48,165 @@ class BundleRef:
         root: Logical directory of the root workflow relative to ``tree/``
             (e.g. ``main`` or ``registry/name/sha``). Defaults to ``main``
             for existing callers.
+        source_roots: Ephemeral host directory and staged namespace pairs used
+            to translate agent working directories. Never part of a bundle digest.
+        agent_paths: Ephemeral host dependency directory and staged namespace
+            pairs used to verify agent components against the collected closure.
     """
 
     digest: str
     store_path: str
     root: str = "main"
+    source_roots: tuple[tuple[str, str], ...] = ()
+    """Host directory and staged namespace pairs for runtime path translation."""
+    agent_paths: tuple[tuple[str, str], ...] = ()
+    """Host skill/plugin directory and its collected staged namespace."""
+
+
+@dataclass(frozen=True, slots=True)
+class ShutdownResult:
+    """Internal release proof, never a command outcome or checkpoint field.
+
+    Unconfirmed is terminal for this teardown attempt and does not authorize
+    workspace deletion, even if resources finish later.
+    """
+
+    status: Literal["released", "unconfirmed"]
+    reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessProof:
+    """Internal audit snapshot; DONE alone does not prove facade/owner release."""
+
+    scope_id: str
+    invocation_id: str
+    process_incarnation: str
+    kernel_empty: bool
+    streams_drained: bool
+    facade_exited: bool
+    custodian_reaped: bool
+    done: bool
+    events: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessLaunchSpec:
+    """Private launch configuration; never persist or log launch credentials."""
+
+    argv: tuple[str, ...] = field(repr=False)
+    env: Mapping[str, str] = field(repr=False)
+    working_dir: str
+    control_token: str | None = field(default=None, repr=False)
+
+
+class ProcessOwnerRegistry(Protocol):
+    """Internal resource-owner seam, separate from process and command results."""
+
+    def register[T](self, invocation_id: str | None, owner: Future[T]) -> None:
+        """Register the owner before yielding to its first spawn."""
+        ...
+
+    async def observe[T](self, invocation_id: str | None, owner: Future[T]) -> bool:
+        """True permits result(); False means terminal uncertainty, not a join."""
+        ...
+
+    def mutations_allowed(self, invocation_id: str | None) -> bool:
+        """Check before an owner writes checkpoint or terminal state."""
+        ...
+
+    def deadline(self, invocation_id: str | None = None) -> float | None:
+        """Earliest original monotonic deadline, never a new relative budget."""
+        ...
+
+    async def wait_terminal(self, invocation_id: str | None = None) -> ShutdownResult:
+        """Observe terminal proof/failure without starting a teardown episode."""
+        ...
+
+    @property
+    def quarantined(self) -> int:
+        """Count unfinished quarantined owners for this root."""
+        ...
+
+
+class ProcessScopeController(Protocol):
+    """Per-run process custody contract for managed local consumers.
+
+    Implementations transition ACTIVE -> STOPPING -> RELEASED or UNCONFIRMED.
+    Teardown seals registrations before native owner shutdown; API close alone
+    is not release proof. Only kernel-empty, drained streams and joined owners
+    permit a released result.
+    """
+
+    scrub: Callable[[str], str]
+    """Retained run scrubber, available through the final owner diagnostic."""
+
+    @property
+    def owners(self) -> ProcessOwnerRegistry: ...
+
+    @property
+    def proofs(self) -> tuple[ProcessProof, ...]: ...
+
+    def check_admission(self) -> None:
+        """Refuse new work after root seal, without registering or mutating resources."""
+        ...
+
+    def register_launcher(self, invocation_id: str, launch: ProcessLaunchSpec) -> str:
+        """Register a launcher family before any payload may start."""
+        ...
+
+    def register_process(self, invocation_id: str, process: Process) -> str:
+        """Register an owned process before granting permission to execute."""
+        ...
+
+    async def wrap_stdio(self, invocation_id: str, launch: ProcessLaunchSpec) -> ProcessLaunchSpec:
+        """Wrap a stdio launch while preserving its target argv, env and cwd."""
+        ...
+
+    async def spawn_script(
+        self,
+        invocation_id: str,
+        spec: CommandSpec,
+        *,
+        on_dispatch: Callable[[], None] | None = None,
+    ) -> CommandResult:
+        """Execute a script under custody, preserving command outcome semantics."""
+        ...
+
+    def begin_teardown(
+        self, invocation_id: str | None = None, *, deadline: float | None = None
+    ) -> None:
+        """Seal an invocation, or the root when omitted, without killing payloads."""
+        ...
+
+    async def force_stop(self, scope_ids: tuple[str, ...]) -> None:
+        """Request forced cleanup of the selected process scopes."""
+        ...
+
+    async def await_release(self, invocation_id: str | None = None) -> ShutdownResult:
+        """Await bounded proof of release; uncertainty remains terminal."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class ManagedWorkspaceContext:
+    """Explicit per-run runtime handle, never part of serialized run state."""
+
+    root: str
+    incarnation: str
+    process_scopes: ProcessScopeController = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class LocalWorkspaceBinding:
+    """Backend-owned, nonpersistent binding to a managed local workspace."""
+
+    run_id: str
+    incarnation: str
+    workspace_root: str
+    work_root: str
+    bundle: BundleRef
+    runtime_context: ManagedWorkspaceContext = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -130,6 +287,8 @@ class CommandSpec:
             ignores this field.
         name: Optional step identity for realm-side labels/names. Local
             backend ignores this field.
+        attempt_id: Fresh UUID for each dispatch; it does not imply exactly-once
+            execution. The local backend ignores this field.
     """
 
     command: str
@@ -141,6 +300,7 @@ class CommandSpec:
     timeout: float | None = None
     execution: ResolvedExecutionSpec | None = None
     name: str | None = None
+    attempt_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -155,7 +315,7 @@ class StartError:
     rebuild it) and ``str(e)`` otherwise; ``errno`` is ``e.errno``;
     ``filename`` is ``e.filename``.
 
-    The executor reconstructs the original exception for
+    The executor builds a cause from these recorded fields for
     ``raise ... from ...`` chaining with::
 
         cause_type = FileNotFoundError if kind == "file_not_found" else OSError
@@ -165,12 +325,14 @@ class StartError:
             else cause_type(message)
         )
 
-    Reconstructed and original exceptions match on ``type``/``str``/
-    ``errno``/``filename`` (CPython's ``OSError(errno, ...)`` constructor
-    auto-selects the matching built-in subclass, e.g. ``PermissionError``
-    for errno 13). The only residual divergence is the type identity of a
-    custom ``OSError`` subclass, which is accepted: raw exception objects
-    never travel in this contract.
+    The cause's type and text follow this portable projection. CPython's
+    ``OSError(errno, ...)`` constructor selects the matching built-in
+    subclass, e.g. ``PermissionError`` for errno 13. Native ``winerror``,
+    ``filename2`` and custom exception subclass identity are not represented.
+    Consequently, the cause's string need not equal the original exception's
+    string, including its native Windows error prefix. The recorded
+    ``errno``, ``message`` and ``filename`` retain their original values;
+    raw exception objects never travel in this contract.
     """
 
     kind: StartErrorKind
@@ -233,6 +395,26 @@ class WorkspaceLease:
 
 
 @dataclass(frozen=True)
+class WorkspaceIdentity:
+    """Serializable identity of a retained workspace resource.
+
+    This checkable identity is written into checkpoints and is distinct from
+    ``WorkspaceLease``, which is an opaque handle belonging to one process.
+
+    Attributes:
+        backend: Name of the backend that owns the workspace.
+        lease_id: Stable identifier of the workspace lease.
+        incarnation: Token identifying this specific workspace incarnation.
+        location: Optional backend-specific location hint.
+    """
+
+    backend: str
+    lease_id: str
+    incarnation: str
+    location: str | None = None
+
+
+@dataclass(frozen=True)
 class RunSpec:
     """What a backend needs to know to prepare a run's workspace.
 
@@ -241,11 +423,17 @@ class RunSpec:
         workflow_name: Optional workflow name, for realm-side labeling.
         bundle: Optional bundle reference containing the published run bundle
             for containerized execution realms, or ``None``.
+        workspace_persistence: Retention policy for the workspace, or ``None``
+            for legacy ephemeral behavior.
+        local_workspace_root: Absolute managed local root supplied by the engine
+            for actual local consumers only; ``None`` preserves legacy behavior.
     """
 
     run_id: str
     workflow_name: str | None = None
     bundle: BundleRef | None = None
+    workspace_persistence: Literal["durable", "on-failure"] | None = None
+    local_workspace_root: str | None = None
 
 
 @dataclass(frozen=True)
@@ -261,9 +449,78 @@ class RunnerCapabilities:
             caller (a lease may be threaded through).
         snapshots: The backend can snapshot and restore workspaces
             (reserved for a later contract revision).
+        agent: The backend can execute one agent invocation.
+        interrupt: The backend can interrupt an in-flight agent invocation.
+        retained_workspace: The backend can attach to retained workspaces across
+            process lifetimes.
     """
 
     batch: bool
     sessions: bool
     shared_workspace: bool
     snapshots: bool
+    agent: bool = False
+    interrupt: bool = False
+    retained_workspace: bool = False
+
+
+AgentEventSink = Callable[[str, Mapping[str, Any]], None]
+"""Synchronous sink for an agent event name and its structured payload."""
+
+
+@dataclass(frozen=True)
+class AgentSpec:
+    """Resolved, transport-neutral inputs for one agent invocation.
+
+    Fields are additive-only. Backends declare through their capabilities which
+    fields they honor; placement-specific transport details belong in adapters,
+    not in this contract.
+    """
+
+    name: str
+    execution_id: str
+    model_provider: str
+    model: str | None
+    rendered_prompt: str
+    system_prompt: str | None = None
+    output_schema: Mapping[str, Any] | None = None
+    tools: tuple[str, ...] | None = None
+    mcp_servers: Mapping[str, Any] | None = None
+    context: Mapping[str, Any] = field(default_factory=dict)
+    skill_directories: tuple[str, ...] = ()
+    custom_agents: tuple[Mapping[str, Any], ...] = ()
+    env_overlay: Mapping[str, str] | None = field(default=None, repr=False)
+    provider_credentials: Mapping[str, Any] | None = field(default=None, repr=False)
+    tool_output: Mapping[str, Any] | None = None
+    reasoning_effort: str | None = None
+    temperature: float | None = None
+    max_tokens: int | None = None
+    max_agent_iterations: int | None = None
+    max_session_seconds: float | None = None
+    working_dir: str | None = None
+    retry: Mapping[str, Any] | None = None
+    context_tier: str | None = None
+    execution: ResolvedExecutionSpec | None = None
+    declared_tools: tuple[str, ...] | None = None
+    """Declared agent tools before workflow resolution: None if omitted, () if empty."""
+
+
+@dataclass(frozen=True)
+class AgentResult:
+    """Data-shaped result of one agent invocation.
+
+    ``raw_response`` and ``continuation_state`` are opaque, local-only values;
+    neither is part of any serialized contract.
+    """
+
+    content: Mapping[str, Any]
+    model: str | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cache_read_tokens: int | None = None
+    cache_write_tokens: int | None = None
+    last_call_input_tokens: int | None = None
+    session_seconds: float | None = None
+    partial: bool = False
+    raw_response: object | None = field(default=None, repr=False)
+    continuation_state: object | None = None

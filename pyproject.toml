@@ -1,6 +1,6 @@
 [project]
 name = "conductor-cli"
-version = "0.1.42"
+version = "0.1.45"
 description = "A CLI tool for defining and running multi-agent workflows with the GitHub Copilot SDK"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -114,6 +114,7 @@ Changelog = "https://github.com/microsoft/conductor/releases"
 
 [project.scripts]
 conductor = "conductor.cli.app:app"
+conductor-local-scope = "conductor.execution.local_scope_launcher:main"
 
 [build-system]
 requires = ["hatchling"]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -20,18 +21,23 @@ from conductor.config.schema import (
     ForEachDef,
     MCPStepDef,
     OutputField,
+    RestartConfig,
     RouteDef,
     ScriptStepDef,
     StepExecutionConfig,
     WorkflowConfig,
     WorkflowDef,
+    WorkflowDefaults,
     WorkflowStepDef,
+    WorkspaceConfig,
 )
+from conductor.digest import canonical_json_digest
 from conductor.engine.run_manifest import (
     BACKEND_CAPABILITY_PROVIDERS,
     ManifestExecutionSpec,
     ResolvedRunManifest,
     compile_run_manifest,
+    manifest_semantic_digest,
     script_step_backends,
 )
 from conductor.exceptions import ConfigurationError
@@ -50,10 +56,12 @@ class _BatchBackend:
     async def prepare_run(self, run: Any) -> Any:
         raise NotImplementedError
 
-    async def run_command(self, spec: Any, lease: Any, *, diagnostics: Any = None) -> Any:
+    async def run_command(
+        self, spec: Any, lease: Any, *, diagnostics: Any = None, on_dispatch: Any = None
+    ) -> Any:
         raise NotImplementedError
 
-    async def finalize_run(self, lease: Any, outcome: Any) -> None:
+    async def finalize_run(self, lease: Any, outcome: Any, *, retain: bool = False) -> None:
         raise NotImplementedError
 
 
@@ -93,6 +101,115 @@ def _config(*steps: Any, entry_point: str | None = None) -> WorkflowConfig:
         agents=list(steps),
         output={"result": "ok"},
     )
+
+
+@pytest.mark.parametrize("persistence", ["durable", "on-failure", "ephemeral"])
+@pytest.mark.parametrize("inline", [False, True], ids=["top_level", "for_each"])
+@pytest.mark.parametrize("profile_source", ["step", "defaults", "environment"])
+@pytest.mark.parametrize(
+    "case", ["external", "owned", "override", "explicit_override", "mismatch", "script", "remote"]
+)
+def test_local_copilot_runtime_ownership(
+    monkeypatch: pytest.MonkeyPatch,
+    persistence: str,
+    inline: bool,
+    profile_source: str,
+    case: str,
+) -> None:
+    # Requirement: ownership refusal survives a retaining backend and applies to inline agents.
+    class RetainingAgentBackend:
+        def capabilities(self) -> RunnerCapabilities:
+            return RunnerCapabilities(
+                batch=True,
+                sessions=False,
+                shared_workspace=True,
+                snapshots=False,
+                agent=True,
+                retained_workspace=True,
+            )
+
+    monkeypatch.setitem(BACKEND_CAPABILITY_PROVIDERS, "local", RetainingAgentBackend())
+    settings = {"name": "openai" if case == "mismatch" else "copilot"}
+    if case in {"external", "override", "explicit_override", "script", "remote"}:
+        settings["runtime_url"] = "localhost:1"
+    step: dict[str, object] = {"name": "probe", "type": "agent"}
+    if case == "override":
+        step["provider"] = "openai"
+    if case in {"explicit_override", "mismatch"}:
+        step["provider"] = "copilot"
+    if case == "script":
+        step = {"name": "probe", "type": "script", "command": "unused"}
+    if profile_source == "step" or case == "remote":
+        step["execution"] = {"profile": "container" if case == "remote" else "local"}
+    workflow: dict[str, object] = {
+        "name": "ownership",
+        "entry_point": "batch" if inline else "probe",
+        "workspace": {"persistence": persistence},
+        "runtime": {"provider": settings},
+    }
+    if profile_source != "environment":
+        workflow["defaults"] = {
+            "execution": {"profile": "container" if profile_source == "step" else "local"}
+        }
+    raw: dict[str, object] = {
+        "workflow": workflow,
+        "agents": [] if inline else [step],
+    }
+    if inline:
+        raw["for_each"] = [
+            {
+                "name": "batch",
+                "type": "for_each",
+                "source": "workflow.input.items",
+                "as": "item",
+                "agent": step,
+            }
+        ]
+    config = WorkflowConfig.model_validate(raw)
+    environment = _environment(
+        docker=DockerProfileOptions(image="base:test", runner_image="runner:test")
+    )
+    environment.document.default = "local" if profile_source == "environment" else "container"
+    if persistence != "ephemeral" and case in {"external", "explicit_override"}:
+        with pytest.raises(ConfigurationError) as error:
+            _ = compile_run_manifest(config, workflow_path=None, environment=environment)
+        assert error.value.field_path == "workflow.runtime.provider.runtime_url"
+    else:
+        manifest = compile_run_manifest(config, workflow_path=None, environment=environment)
+        key = "for_each.batch.agent" if inline else "probe"
+        assert manifest.profiles[key].backend == ("docker" if case == "remote" else "local")
+
+
+def test_copilot_runtime_ownership_precedes_unsupported_local_retention(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Requirement: generic capability refusal cannot hide dedicated ownership diagnostics.
+    class UnsupportedBackend:
+        def capabilities(self) -> RunnerCapabilities:
+            return RunnerCapabilities(
+                batch=True,
+                sessions=False,
+                shared_workspace=True,
+                snapshots=False,
+                agent=True,
+                retained_workspace=False,
+            )
+
+    monkeypatch.setitem(BACKEND_CAPABILITY_PROVIDERS, "local", UnsupportedBackend())
+    config = WorkflowConfig.model_validate(
+        {
+            "workflow": {
+                "name": "ownership",
+                "entry_point": "probe",
+                "workspace": {"persistence": "durable"},
+                "runtime": {"provider": {"name": "copilot", "runtime_url": "localhost:1"}},
+            },
+            "agents": [{"name": "probe"}],
+        }
+    )
+    with pytest.raises(ConfigurationError) as error:
+        _ = compile_run_manifest(config, workflow_path=None, environment=_environment())
+    assert error.value.field_path == "workflow.runtime.provider.runtime_url"
 
 
 def test_docker_script_records_normalized_execution_with_explicit_nulls(
@@ -367,8 +484,8 @@ def test_legacy_payload_without_script_steps_uses_all_backends_fallback() -> Non
     ids=["agent", "workflow", "mcp"],
 )
 def test_reserved_non_script_docker_profiles_fail(step: Any) -> None:
-    # Requirement: Docker remains reserved to scripts until agent realms arrive.
-    with pytest.raises(ConfigurationError, match="script steps only.*step 7"):
+    # Requirement: Docker agents need runner_image; workflow and MCP steps stay local.
+    with pytest.raises(ConfigurationError, match="docker.runner_image|requires the local backend"):
         compile_run_manifest(
             _config(step),
             workflow_path=None,
@@ -425,3 +542,157 @@ def test_docker_script_checks_registered_batch_capability(
         environment=_environment(docker=DockerProfileOptions(image="busybox")),
     )
     assert manifest.profiles["run"].backend == "docker"
+
+
+class TestWorkspaceManifest:
+    def test_legacy_bytes_and_digest_are_unchanged(self) -> None:
+        # Requirement: absent workspace keeps the pre-policy manifest byte-for-byte stable.
+        payload = {
+            "version": 1,
+            "workflow": {"name": "old", "digest": None},
+            "environment": {"name": "test", "source": "path", "digest": "sha256:x"},
+            "profiles": {},
+            "secrets": [],
+            "conductor_version": "old",
+            "audit": {"hermetic": False, "classification": "non-hermetic-compatibility"},
+        }
+        manifest = ResolvedRunManifest.model_validate(payload)
+        expected = json.dumps(payload, separators=(",", ":")).encode()
+        assert (
+            json.dumps(manifest.model_dump(mode="json"), separators=(",", ":")).encode() == expected
+        )
+        assert manifest.model_dump_json().encode() == expected
+        assert canonical_json_digest(manifest.model_dump(mode="json")) == canonical_json_digest(
+            payload
+        )
+        assert canonical_json_digest(manifest.model_dump(mode="json")) == (
+            "sha256:90cbc54ea127c0cd6a12c66223e5613dc6e53b21c607393eddf28b967ccface7"
+        )
+        assert "workspace" not in manifest.model_dump(exclude={"audit"})
+
+    def test_workspace_is_recorded_and_affects_semantic_digest(self) -> None:
+        # Requirement: a declared policy is audited and changes the semantic identity.
+        plain = compile_run_manifest(
+            _config(_script("run", "default")),
+            workflow_path=None,
+            environment=builtin_local_environment(),
+        )
+        config = _config(_script("run", "default"))
+        config.workflow.workspace = WorkspaceConfig(mode="shared", persistence="ephemeral")
+        manifest = compile_run_manifest(
+            config, workflow_path=None, environment=builtin_local_environment()
+        )
+        assert manifest.model_dump(mode="json")["workspace"] == {
+            "mode": "shared",
+            "persistence": "ephemeral",
+        }
+        assert manifest_semantic_digest(manifest) != manifest_semantic_digest(plain)
+        assert manifest_semantic_digest(manifest) == manifest_semantic_digest(manifest)
+        assert manifest_semantic_digest(
+            manifest.model_copy(update={"conductor_version": "new"})
+        ) == (manifest_semantic_digest(manifest))
+        assert manifest_semantic_digest(
+            manifest.model_copy(
+                update={"audit": manifest.audit.model_copy(update={"classification": "changed"})}
+            )
+        ) == manifest_semantic_digest(manifest)
+
+    @pytest.mark.parametrize(
+        ("workspace", "defaults", "step_restart", "error"),
+        [
+            (WorkspaceConfig(mode="isolated"), None, None, "isolated.*follow-up"),
+            (None, RestartConfig(mode="reuse"), None, "reuse.*follow-up"),
+            (None, None, RestartConfig(mode="reuse"), "reuse.*follow-up"),
+        ],
+        ids=["isolated", "reuse_default", "reuse_step"],
+    )
+    def test_reserved_and_unsupported_policies_fail_compilation(
+        self,
+        workspace: WorkspaceConfig | None,
+        defaults: RestartConfig | None,
+        step_restart: RestartConfig | None,
+        error: str,
+    ) -> None:
+        # Requirement: compiler refuses unsupported policies before the run starts.
+        config = WorkflowConfig(
+            workflow=WorkflowDef(
+                name="policy",
+                entry_point="run",
+                workspace=workspace,
+                defaults=WorkflowDefaults(restart=defaults),
+            ),
+            agents=[ScriptStepDef(name="run", command="true", timeout=None, restart=step_restart)],
+        )
+        with pytest.raises(ConfigurationError, match=error):
+            compile_run_manifest(
+                config, workflow_path=None, environment=builtin_local_environment()
+            )
+
+    def test_retention_uses_registered_backend_capability(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Requirement: retention selection follows capabilities, not backend name.
+        class RetainingBackend(_BatchBackend):
+            def capabilities(self) -> RunnerCapabilities:
+                return RunnerCapabilities(
+                    batch=True,
+                    sessions=False,
+                    shared_workspace=False,
+                    snapshots=False,
+                    retained_workspace=True,
+                )
+
+        monkeypatch.setitem(BACKEND_CAPABILITY_PROVIDERS, "docker", RetainingBackend())
+        config = _config(_script("run", "container"))
+        config.workflow.workspace = WorkspaceConfig(persistence="durable")
+        manifest = compile_run_manifest(
+            config,
+            workflow_path=None,
+            environment=_environment(docker=DockerProfileOptions(image="busybox")),
+        )
+        assert manifest.workspace is not None
+        assert manifest.workspace.persistence == "durable"
+
+    def test_local_child_workspace_is_rejected(self, tmp_path: Path) -> None:
+        # Requirement: a statically resolved child inherits the root policy.
+        child = tmp_path / "child.yaml"
+        child.write_text(
+            "workflow:\n  name: child\n  entry_point: run\n  workspace:\n"
+            "    persistence: durable\nagents:\n  - name: run\n    type: script\n"
+            "    command: 'true'\n"
+        )
+        config = _config(WorkflowStepDef(name="child", workflow="child.yaml", max_depth=None))
+        with pytest.raises(ConfigurationError, match="inherited from the root"):
+            compile_run_manifest(
+                config,
+                workflow_path=tmp_path / "root.yaml",
+                environment=builtin_local_environment(),
+            )
+
+    def test_legacy_manifest_digest_matches_fixed_golden(self) -> None:
+        # Requirement: a missing workspace leaves the existing canonical digest unchanged.
+        payload = {
+            "version": 1,
+            "workflow": {"name": "old", "digest": None},
+            "environment": {"name": "test", "source": "path", "digest": "sha256:x"},
+            "profiles": {},
+            "secrets": [],
+            "conductor_version": "old",
+            "audit": {"hermetic": False, "classification": "non-hermetic-compatibility"},
+        }
+        manifest = ResolvedRunManifest.model_validate(payload)
+        assert canonical_json_digest(manifest.model_dump(mode="json")) == (
+            "sha256:90cbc54ea127c0cd6a12c66223e5613dc6e53b21c607393eddf28b967ccface7"
+        )
+
+    def test_retained_docker_script_policy_compiles(self) -> None:
+        # Requirement: a backend advertising retention accepts a durable script workspace.
+        config = _config(_script("run", "container"))
+        config.workflow.workspace = WorkspaceConfig(persistence="durable")
+        manifest = compile_run_manifest(
+            config,
+            workflow_path=None,
+            environment=_environment(docker=DockerProfileOptions(image="busybox")),
+        )
+        assert manifest.workspace is not None
+        assert manifest.workspace.persistence == "durable"

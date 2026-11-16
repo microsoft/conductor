@@ -17,9 +17,9 @@ import tempfile
 import time as _time
 import traceback
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 from conductor import redaction
 from conductor.billing import BillingMode, aggregate_label
@@ -38,20 +38,29 @@ from conductor.config.schema import (
 )
 from conductor.duration import parse_duration
 from conductor.engine.bundle_prep import prepare_run_bundle
-from conductor.engine.checkpoint import CheckpointManager, CheckpointTrigger
+from conductor.engine.checkpoint import CheckpointData, CheckpointManager, CheckpointTrigger
 from conductor.engine.context import WorkflowContext
 from conductor.engine.execution_resolution import ExecutionResolver, ExecutionResolverSession
 from conductor.engine.guidance import GuidanceChannel
 from conductor.engine.limits import LimitEnforcer
+from conductor.engine.local_workspace import LocalWorkspacePathMapper
 from conductor.engine.pricing import ModelPricing
+from conductor.engine.realm_credentials import resolve_realm_credentials
 from conductor.engine.router import Router, RouteResult
-from conductor.engine.run_manifest import executable_step_identity, script_step_backends
+from conductor.engine.run_manifest import (
+    executable_step_identity,
+    manifest_semantic_digest,
+    remote_dialog_error,
+    script_step_backends,
+)
 from conductor.engine.secrets import SecretValueCache
 from conductor.engine.usage import UsageTracker, WorkflowUsage
+from conductor.engine.workspace_claim import WorkspaceClaim, acquire_workspace_claim
 from conductor.events import WorkflowEvent, WorkflowEventEmitter
 from conductor.exceptions import (
     AgentTimeoutError,
     BudgetExceededError,
+    CheckpointError,
     ConductorError,
     ConfigurationError,
     ExecutionError,
@@ -64,7 +73,18 @@ from conductor.exceptions import (
 from conductor.exceptions import (
     TimeoutError as ConductorTimeoutError,
 )
-from conductor.execution import BundleRef, RunnerBackend, RunOutcome, RunSpec, WorkspaceLease
+from conductor.execution import (
+    AgentSpec,
+    BundleRef,
+    ResolvedExecutionSpec,
+    RunnerBackend,
+    RunOutcome,
+    RunSpec,
+    WorkspaceIdentity,
+    WorkspaceLease,
+)
+from conductor.execution.local import LocalRunnerBackend
+from conductor.execution.types import LocalWorkspaceBinding, ManagedWorkspaceContext
 from conductor.executor import questions as questions_mod
 from conductor.executor.agent import AgentExecutor
 from conductor.executor.linkify import linkify_markdown
@@ -100,7 +120,30 @@ from conductor.providers.capabilities import native_otel_spans_active
 from conductor.redaction import RunRedactor
 from conductor.telemetry import guards
 
+if TYPE_CHECKING:
+    from conductor.bundle.collector import CollectedAgentDependencies
+
 logger = logging.getLogger(__name__)
+
+_McpStepPoolKey = tuple[str, str] | tuple[str, str, str, str]
+
+
+def _release_workspace_claim(claim: WorkspaceClaim) -> None:
+    """Keep an in-flight outcome when claim cleanup fails."""
+    active_error = sys.exc_info()[1]
+    try:
+        claim.release()
+    except Exception:
+        if active_error is None:
+            raise
+        logger.warning(
+            "Failed to release workspace claim for run %s at %s; "
+            "inspect the claim before removing it manually.",
+            claim.run_id,
+            claim.path,
+            exc_info=True,
+        )
+
 
 # Maximum nesting depth for sub-workflow composition.
 # Prevents runaway recursion when workflows reference each other.
@@ -108,7 +151,7 @@ MAX_SUBWORKFLOW_DEPTH = 10
 
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine, Mapping
+    from collections.abc import Callable, Coroutine, Mapping
 
     from conductor.config.schema import (
         ForEachDef,
@@ -137,6 +180,51 @@ class RunContext:
     log_file: str = ""
     dashboard_port: int | None = None
     bg_mode: bool = False
+
+
+@dataclass(frozen=True)
+class AgentRealm:
+    """Placement fixed for an agent, its grader, and all re-executions."""
+
+    backend: RunnerBackend
+    lease: WorkspaceLease | None
+    execution: ResolvedExecutionSpec | None
+    env_overlay: Mapping[str, str]
+    credential_resolver: Callable[[str], Mapping[str, Any] | None]
+    image: str | None
+    name: str
+    on_dispatch: Callable[[], None] | None = None
+    binding: LocalWorkspaceBinding | None = field(default=None, repr=False)
+    dependencies: CollectedAgentDependencies | None = None
+
+
+class _RealmKwargs(TypedDict, total=False):
+    execution_backend: RunnerBackend
+    workspace_lease: WorkspaceLease | None
+    resolved_execution: ResolvedExecutionSpec | None
+    agent_env_overlay: Mapping[str, str]
+    realm_credential_resolver: Callable[[str], Mapping[str, Any] | None]
+    on_dispatch: Callable[[], None] | None
+
+
+class _ManagedDialogKwargs(TypedDict, total=False):
+    managed_workspace: ManagedWorkspaceContext
+    working_dir: str | None
+    on_dispatch: Callable[[], None]
+
+
+def _realm_kwargs(realm: AgentRealm | None) -> _RealmKwargs:
+    """Leave the historical call shape untouched for local agents."""
+    if realm is None:
+        return {}
+    return {
+        "execution_backend": realm.backend,
+        "workspace_lease": realm.lease,
+        "resolved_execution": realm.execution,
+        "agent_env_overlay": realm.env_overlay,
+        "realm_credential_resolver": realm.credential_resolver,
+        "on_dispatch": realm.on_dispatch,
+    }
 
 
 @dataclass(frozen=True)
@@ -614,6 +702,10 @@ class WorkflowEngine:
             isinstance(agent, AgentDef) and agent.on_timeout is not None for agent in config.agents
         ):
             raise ConfigurationError("on_timeout is only supported in root workflows")
+        if _subworkflow_depth and config.workflow.workspace is not None:
+            raise ConfigurationError(
+                "Sub-workflows cannot declare workflow.workspace; the root policy applies."
+            )
         self.skip_gates = skip_gates
         self.workflow_path = workflow_path
         self._run_context = run_context or RunContext()
@@ -683,7 +775,13 @@ class WorkflowEngine:
         # only ever covers dict mutation and the admission reservation, never
         # I/O, so distinct servers connect concurrently; the per-server slot
         # lock is held across the lazy connect + call by _run_mcp_step.
-        self._mcp_step_managers: dict[tuple[str, str], MCPManager] = {}
+        self._mcp_step_managers: dict[_McpStepPoolKey, MCPManager] = {}
+        # Keep failed/cancelled startup independently of successful pool insertion.
+        # MCPManager itself registers its lifetime owner in the root controller.
+        self._managed_mcp_step_managers: dict[MCPManager, LocalWorkspaceBinding] = {}
+        self._terminal_write = False
+        self._pending_terminal_event: tuple[str, dict[str, Any]] | None = None
+        self._pending_checkpoint_error: BaseException | None = None
         self._mcp_step_locks: dict[str, asyncio.Lock] = {}
         self._mcp_step_pool_guard: asyncio.Lock = asyncio.Lock()
         # Count of in-flight pool connects (reserved slots). Checked together
@@ -806,11 +904,16 @@ class WorkflowEngine:
         self._current_agent_name: str | None = None
         self._last_checkpoint_path: Path | None = None
         self._pending_timeout_error: AgentTimeoutError | None = None
+        self._in_flight_attempts: dict[str, str] = {}
+        self._explicit_terminal_failure = False
         # Idempotency flag for handle_dashboard_stop (issue #245). Tracked
         # separately from _last_checkpoint_path because periodic checkpoints
         # (issue #244) also set _last_checkpoint_path, so it can no longer
         # double as "the dashboard-stop handler already ran".
         self._dashboard_stop_handled: bool = False
+        self._dashboard_stop_workspace: (
+            tuple[dict[str, WorkspaceIdentity], frozenset[str]] | None
+        ) = None
 
         # True only for the first questions node reached via resume(), so a
         # loop-back re-asks rather than replaying the prior pass's answers.
@@ -864,6 +967,35 @@ class WorkflowEngine:
         """Resolved parent directory of the workflow file, or None if unset."""
         return Path(self.workflow_path).resolve().parent if self.workflow_path else None
 
+    def _local_workspace_binding(self) -> LocalWorkspaceBinding | None:
+        """Obtain authority only from the backend's original issued lease."""
+        if self._execution_session.sealed:
+            raise ExecutionError("Managed root admission is sealed.")
+        backend = self._execution_session.backends["local"]
+        lease = self._execution_session.lease_for_backend("local")
+        if isinstance(backend, LocalRunnerBackend) and lease is not None:
+            return backend.local_workspace_binding(lease)
+        return None
+
+    def _local_workspace_mapper(self, binding: LocalWorkspaceBinding) -> LocalWorkspacePathMapper:
+        """Use the current child workflow's staged namespace, not the root's cwd."""
+        mapper = LocalWorkspacePathMapper(binding)
+        if self.workflow_path is None:
+            return mapper
+        # Retained translation is lexical; deleted or replaced original sources
+        # cannot redirect a prepared run back to a host namespace.
+        directory = mapper(os.path.abspath(self.workflow_path.parent))
+        namespace = Path(directory).relative_to(binding.work_root).as_posix()
+        return LocalWorkspacePathMapper(binding, namespace)
+
+    def _mark_local_workspace_dispatch(self, step: str | None = None) -> None:
+        """Persist active and execution history before a direct MCP launch/call."""
+        backend = self._execution_session.backends["local"]
+        lease = self._execution_session.lease_for_backend("local")
+        assert isinstance(backend, LocalRunnerBackend) and lease is not None
+        backend.mark_workspace_in_use(lease)
+        self._execution_session.record_backend_execution("local", step=step)
+
     async def _mcp_step_slot(self, server_name: str) -> asyncio.Lock:
         """Return the per-server slot lock for an MCP step, creating it if needed.
 
@@ -906,10 +1038,17 @@ class WorkflowEngine:
         # this module is imported by cli/app.py on every conductor invocation.
         from conductor.mcp.manager import MCPManager
 
-        key = (server_name, resolved_cwd)
+        binding = self._local_workspace_binding()
+        key: _McpStepPoolKey = (
+            (server_name, resolved_cwd, binding.workspace_root, binding.incarnation)
+            if binding is not None
+            else (server_name, resolved_cwd)
+        )
 
         while True:
             async with self._mcp_step_pool_guard:
+                if binding is not None:
+                    binding.runtime_context.process_scopes.check_admission()
                 manager = self._mcp_step_managers.get(key)
                 if manager is not None:
                     return manager
@@ -956,36 +1095,58 @@ class WorkflowEngine:
             secret_uses=self._execution_resolver.secret_uses,
         )
 
+        connected: MCPManager | None = None
         try:
-            manager = MCPManager(tool_output=self.config.workflow.runtime.tool_output)
-            await manager.connect_server(
-                name=server_name,
-                command=resolved["command"],
-                args=resolved.get("args"),
-                env=resolved.get("env"),
-                timeout=resolved.get("timeout"),
-                cwd=resolved_cwd,
-                # Deterministic mcp-step connections take the redacted logging
-                # path: a stdio failure's exception can embed server-supplied
-                # stderr (values the step's no-values policy excludes), so the
-                # manager logs safe metadata only; the raw exception still
-                # chains into the RuntimeError below, and _run_mcp_step's
-                # diagnostic sink is the only place the full traceback lands.
-                redact_errors=True,
+            if binding is None:
+                manager = MCPManager(tool_output=self.config.workflow.runtime.tool_output)
+            else:
+                manager = MCPManager(
+                    tool_output=self.config.workflow.runtime.tool_output,
+                    managed_workspace=binding.runtime_context,
+                )
+                self._managed_mcp_step_managers[manager] = binding
+                self._execution_session.register_resource(
+                    manager, lambda: manager.close(strict=True)
+                )
+                self._mark_local_workspace_dispatch()
+            await self._execution_session.invoke(
+                manager.connect_server(
+                    name=server_name,
+                    command=resolved["command"],
+                    args=resolved.get("args"),
+                    env=resolved.get("env"),
+                    timeout=resolved.get("timeout"),
+                    cwd=resolved_cwd,
+                    # Deterministic mcp-step connections take the redacted logging
+                    # path: a stdio failure's exception can embed server-supplied
+                    # stderr (values the step's no-values policy excludes), so the
+                    # manager logs safe metadata only; the raw exception still
+                    # chains into the RuntimeError below, and _run_mcp_step's
+                    # diagnostic sink is the only place the full traceback lands.
+                    redact_errors=True,
+                )
             )
+            connected = manager
+            async with self._mcp_step_pool_guard:
+                if binding is not None:
+                    binding.runtime_context.process_scopes.check_admission()
+                self._mcp_step_pending -= 1
+                self._mcp_step_managers[key] = manager
+            return manager
         except BaseException:
             # Release the reservation on failure AND cancellation — a leak
             # here would shrink the effective pool capacity for the rest of
             # the run.
             async with self._mcp_step_pool_guard:
                 self._mcp_step_pending -= 1
+            if connected is not None and binding is not None:
+                # Native close bounded-observes its registered owners before
+                # re-raising cancellation; retain the primary admission failure.
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._close_evicted_mcp_step_manager(key, connected)
             raise
-        async with self._mcp_step_pool_guard:
-            self._mcp_step_pending -= 1
-            self._mcp_step_managers[key] = manager
-        return manager
 
-    def _pick_mcp_eviction_target(self, current_server: str) -> tuple[str, str] | None:
+    def _pick_mcp_eviction_target(self, current_server: str) -> _McpStepPoolKey | None:
         """Choose one pool entry to evict for ``current_server``, or None.
 
         CALLER HOLDS ``_mcp_step_pool_guard``. Eviction order:
@@ -1003,7 +1164,7 @@ class WorkflowEngine:
         3. None — every entry is locked; the caller allows the overflow
            rather than blocking (the cap is a soft threshold).
         """
-        target: tuple[str, str] | None = next(
+        target: _McpStepPoolKey | None = next(
             (key for key in self._mcp_step_managers if key[0] == current_server),
             None,
         )
@@ -1016,7 +1177,7 @@ class WorkflowEngine:
         return target
 
     async def _close_evicted_mcp_step_manager(
-        self, evicted_key: tuple[str, str], evicted: MCPManager
+        self, evicted_key: _McpStepPoolKey, evicted: MCPManager
     ) -> None:
         """Close an evicted pool manager without swallowing task cancellation.
 
@@ -1031,6 +1192,18 @@ class WorkflowEngine:
         on to connect or invoke anything. The close itself stays best-effort:
         a failing close is logged and never fails the run.
         """
+        binding = self._managed_mcp_step_managers.get(evicted)
+        if binding is not None:
+            try:
+                # The native manager observes its registered lifetime/connection
+                # owners and process proofs under their original deadlines.
+                # It also re-raises cancellation after that bounded observation.
+                await evicted.close(strict=True)
+            except Exception:
+                # The registered owner keeps cleanup failure sticky at the root;
+                # a primary startup error must not be replaced by teardown.
+                logger.warning("Managed MCP cleanup is unconfirmed for server '%s'", evicted_key[0])
+            return
         cleanup = asyncio.ensure_future(evicted.close())
         cancelled = False
         while True:
@@ -1056,7 +1229,12 @@ class WorkflowEngine:
         managers = list(self._mcp_step_managers.items())
         self._mcp_step_managers.clear()
         self._mcp_step_locks.clear()
+        managed = set(self._managed_mcp_step_managers)
+        for manager in managed:
+            await self._close_evicted_mcp_step_manager(("<managed>", ""), manager)
         for key, manager in managers:
+            if manager in managed:
+                continue
             try:
                 await manager.close()
             except Exception as e:  # noqa: BLE001 - cleanup must not mask the run outcome
@@ -1069,6 +1247,7 @@ class WorkflowEngine:
         *,
         field: Literal["working_dir", "settings_dir"],
         raw: str,
+        mapper: LocalWorkspacePathMapper | None = None,
     ) -> str:
         """Render and absolutize one authored directory value.
 
@@ -1113,6 +1292,8 @@ class WorkflowEngine:
                     f"{field} produced a path."
                 ),
             )
+        if mapper is not None:
+            return mapper(rendered)
         path = Path(rendered).expanduser()
         if not path.is_absolute():
             base = self._workflow_dir if self._workflow_dir is not None else Path.cwd()
@@ -1132,7 +1313,7 @@ class WorkflowEngine:
         return resolved
 
     def _resolve_agent_working_dir(
-        self, agent: AgentDef, agent_context: dict[str, Any]
+        self, agent: AgentDef, agent_context: dict[str, Any], realm: AgentRealm | None = None
     ) -> AgentDef:
         """Resolve an agent's ``working_dir`` and ``settings_dir``, returning a copy.
 
@@ -1155,18 +1336,25 @@ class WorkflowEngine:
         narrower target repository's skills.
         """
         update: dict[str, Any] = {}
+        mapper = (
+            self._local_workspace_mapper(realm.binding)
+            if realm is not None and realm.binding is not None
+            else None
+        )
 
         raw = agent.working_dir
         if raw is None:
             raw = self.config.workflow.runtime.working_dir
         if raw is not None:
             update["working_dir"] = self._resolve_agent_directory(
-                agent, agent_context, field="working_dir", raw=raw
+                agent, agent_context, field="working_dir", raw=raw, mapper=mapper
             )
+        elif mapper is not None:
+            update["working_dir"] = mapper(None)
 
         if agent.settings_dir is not None:
             update["settings_dir"] = self._resolve_agent_directory(
-                agent, agent_context, field="settings_dir", raw=agent.settings_dir
+                agent, agent_context, field="settings_dir", raw=agent.settings_dir, mapper=mapper
             )
 
         if not update:
@@ -1206,6 +1394,16 @@ class WorkflowEngine:
             event_type: The event type identifier (e.g., "agent_started").
             data: Event-specific payload data.
         """
+        if not self._terminal_write:
+            if self._execution_session.sealed:
+                return
+            if (
+                self._subworkflow_depth == 0
+                and self._execution_session.managed
+                and event_type in ("workflow_completed", "workflow_failed")
+            ):
+                self._pending_terminal_event = (event_type, data)
+                return
         if self._event_emitter is None:
             return
         # Auto-stamp subworkflow_path on every event from sub-engines so the
@@ -1815,20 +2013,26 @@ class WorkflowEngine:
             return None
 
         def _callback(event_type: str, data: dict[str, Any]) -> None:
+            if self._execution_session.sealed:
+                return
             data_with_agent = {"agent_name": agent_name, **data}
             self._emit(event_type, data_with_agent)
 
         return _callback
 
-    async def _get_executor_for_agent(self, agent: AgentDef) -> AgentExecutor:
+    async def _get_executor_for_agent(
+        self, agent: AgentDef, realm: AgentRealm | None = None
+    ) -> AgentExecutor:
         """Get the appropriate executor for an agent.
 
-        When using a ProviderRegistry (multi-provider mode), this creates
-        an executor with the provider appropriate for the agent. When using
-        a single provider (backward compat mode), returns the shared executor.
+        Remote realms use static registry configuration without constructing
+        a host provider. Local registry agents still obtain their provider;
+        unmanaged local single-provider mode returns the shared executor.
+        Managed local calls receive a fresh executor over their frozen selection.
 
         Args:
             agent: The agent definition.
+            realm: Fixed placement, including the prepared local binding when managed.
 
         Returns:
             AgentExecutor configured for the agent's provider.
@@ -1836,29 +2040,136 @@ class WorkflowEngine:
         Raises:
             ExecutionError: If no provider or registry is configured.
         """
-        if self._registry is not None:
-            # Multi-provider mode: get provider from registry
-            provider = await self._registry.get_provider(agent)
-            return AgentExecutor(
-                provider,
-                workflow_tools=self.config.tools,
-                instructions_preamble=self._instructions_preamble,
-                workflow_skills=self._workflow_skills,
-                workflow_dir=self._workflow_dir,
-                skill_injection=self.config.workflow.runtime.skill_injection,
-                skill_discovery=self.config.workflow.runtime.skill_discovery,
-                workflow_plugins=self._workflow_plugins,
-                plugin_marketplaces=self._plugin_marketplaces,
-                declared_plugin_sources=self._declared_plugin_sources,
-            )
-        elif self.executor is not None:
+        if realm is None and self._registry is None and self.executor is not None:
             # Single provider mode (backward compatibility)
             return self.executor
-        else:
+        if realm is None and self._registry is None:
             raise ExecutionError(
                 "No provider configured for workflow execution",
                 suggestion="Provide either a provider or registry to WorkflowEngine",
             )
+
+        remote_kwargs: dict[str, Any] = {}
+        if realm is not None and realm.binding is None:
+            runtime = (
+                self._registry.runtime
+                if self._registry is not None
+                else self.config.workflow.runtime
+            )
+            remote_kwargs = {
+                "remote_provider_type": self._provider_name_for(agent),
+                "remote_runtime": runtime,
+                "remote_mcp_servers": (
+                    self._registry.mcp_servers
+                    if self._registry is not None
+                    else self.config.workflow.runtime.mcp_servers
+                ),
+            }
+            provider = None
+        else:
+            if self._registry is None:
+                provider = self._single_provider
+            elif realm is not None and realm.binding is not None:
+                provider = await self._registry.get_provider(
+                    agent, managed_workspace=realm.binding.runtime_context
+                )
+            else:
+                provider = await self._registry.get_provider(agent)
+            if realm is not None and realm.binding is not None and provider is not None:
+                self._execution_session.register_provider(provider, self._registry)
+        return AgentExecutor(
+            provider,
+            workflow_tools=self.config.tools,
+            instructions_preamble=self._instructions_preamble,
+            workflow_skills=self._workflow_skills,
+            workflow_dir=self._workflow_dir,
+            skill_injection=self.config.workflow.runtime.skill_injection,
+            skill_discovery=self.config.workflow.runtime.skill_discovery,
+            workflow_plugins=self._workflow_plugins,
+            plugin_marketplaces=self._plugin_marketplaces,
+            declared_plugin_sources=self._declared_plugin_sources,
+            managed_binding=realm.binding if realm is not None else None,
+            managed_dependencies=realm.dependencies if realm is not None else None,
+            **remote_kwargs,
+        )
+
+    def _realm_credentials_for(self, provider_type: str) -> Mapping[str, Any] | None:
+        """Resolve credentials using the registry settings that configure this provider."""
+        settings = (
+            self._registry.provider_settings_for(provider_type)
+            if self._registry is not None
+            else self.config.workflow.runtime.provider
+        )
+        return resolve_realm_credentials(provider_type, settings)
+
+    def _agent_realm(self, name: str, *, for_each_group: str | None = None) -> AgentRealm | None:
+        """Resolve placement once, retaining the identity for every follow-up."""
+        key = executable_step_identity(name, for_each_group=for_each_group)
+        profile = self._execution_resolver.manifest.profiles[key]
+        if profile.backend == "local":
+            binding = self._local_workspace_binding()
+            if binding is None:
+                return None
+            if self.workflow_path is None or self._execution_session.agent_dependencies is None:
+                raise ConfigurationError(
+                    "Managed agents require a run-local frozen dependency view."
+                )
+            mapper = self._local_workspace_mapper(binding)
+            namespace = Path(mapper(None)).relative_to(binding.work_root).as_posix()
+            workflow = f"{namespace}/{self.workflow_path.name}"
+            selected = [
+                item
+                for item in self._execution_session.agent_dependencies
+                if (item.workflow, item.step, item.for_each_group)
+                == (workflow, name, for_each_group)
+            ]
+            if len(selected) != 1:
+                raise ConfigurationError("Managed agent has no unique frozen workflow selection.")
+            return AgentRealm(
+                backend=self._execution_session.backends["local"],
+                lease=self._execution_session.lease_for_backend("local"),
+                execution=self._execution_resolver.execution_spec_for_step(
+                    name, for_each_group=for_each_group
+                ),
+                env_overlay={},
+                credential_resolver=self._realm_credentials_for,
+                image=None,
+                name="local",
+                on_dispatch=lambda: self._execution_session.record_backend_execution(
+                    "local", step=key
+                ),
+                binding=binding,
+                dependencies=selected[0],
+            )
+        backend = self._execution_resolver.backend_for_step(name, for_each_group=for_each_group)
+        if not backend.capabilities().agent:
+            raise ConfigurationError(
+                f"Execution backend '{profile.backend}' does not support agent steps.",
+                suggestion="Use an agent-capable execution profile.",
+            )
+        execution = self._execution_resolver.execution_spec_for_step(
+            name, for_each_group=for_each_group
+        )
+        image = execution.image if execution is not None else None
+        if image is None and profile.backend == "docker":
+            docker = self._execution_session.environment.document.profiles[profile.profile].docker
+            image = docker.runner_image if docker is not None else None
+        return AgentRealm(
+            backend=backend,
+            lease=self._execution_session.lease_for_backend(profile.backend),
+            execution=execution,
+            env_overlay=self._execution_resolver.secret_env_for_step(
+                name, for_each_group=for_each_group
+            ),
+            credential_resolver=self._realm_credentials_for,
+            image=image,
+            name=profile.backend,
+            on_dispatch=(
+                lambda: self._execution_session.record_backend_execution(profile.backend, step=key)
+            )
+            if backend.capabilities().retained_workspace
+            else None,
+        )
 
     async def _execute_script(
         self,
@@ -1901,21 +2212,62 @@ class WorkflowEngine:
                 suggestion="Remove the duplicate from the step's 'env' mapping or choose a "
                 "different secret delivery name.",
             )
+        backend_name = self._execution_resolver.manifest.profiles[
+            executable_step_identity(agent.name, for_each_group=for_each_group)
+        ].backend
+        binding = (
+            backend.local_workspace_binding(lease)
+            if isinstance(backend, LocalRunnerBackend) and lease is not None
+            else None
+        )
+        mapper = self._local_workspace_mapper(binding) if binding is not None else None
+        if binding is not None:
+            agent = agent.model_copy(
+                update={
+                    "working_dir": agent.working_dir
+                    if agent.working_dir is not None
+                    else self.config.workflow.runtime.working_dir
+                }
+            )
+        attempt_id = self._in_flight_attempts.get(agent.name)
+        if attempt_id is None and (
+            binding is not None or self._workspace_persistence() is not None
+        ):
+            attempt_id = self._mint_attempt(agent.name)
         return await self.limits.wait_for_with_timeout(
-            self.script_executor.execute(
-                agent,
-                context,
-                lease=lease,
-                backend=backend,
-                secret_env=secret_env,
-                execution=self._execution_resolver.execution_spec_for_step(
-                    agent.name,
-                    for_each_group=for_each_group,
-                ),
-                inherit_control_environment=self._execution_resolver.inherit_env_for_step(
-                    agent.name,
-                    for_each_group=for_each_group,
-                ),
+            self._execution_session.invoke(
+                self.script_executor.execute(
+                    agent,
+                    context,
+                    attempt_id=(
+                        attempt_id
+                        if binding is not None
+                        or (self._workspace_persistence() is not None and backend_name != "local")
+                        else None
+                    ),
+                    on_dispatch=(
+                        lambda: self._execution_session.record_backend_execution(
+                            backend_name,
+                            step=executable_step_identity(
+                                agent.name, for_each_group=for_each_group
+                            ),
+                        )
+                    )
+                    if binding is not None or backend.capabilities().retained_workspace
+                    else None,
+                    lease=lease,
+                    backend=backend,
+                    secret_env=secret_env,
+                    working_directory_mapper=mapper,
+                    execution=self._execution_resolver.execution_spec_for_step(
+                        agent.name,
+                        for_each_group=for_each_group,
+                    ),
+                    inherit_control_environment=self._execution_resolver.inherit_env_for_step(
+                        agent.name,
+                        for_each_group=for_each_group,
+                    ),
+                )
             ),
             operation_name=f"script '{agent.name}'",
         )
@@ -2148,7 +2500,13 @@ class WorkflowEngine:
             # check). Per-step working_dir is forbidden by the schema, so
             # only the runtime-level value renders.
             raw_cwd = self.config.workflow.runtime.working_dir
-            if raw_cwd is None:
+            binding = self._local_workspace_binding()
+            if binding is not None:
+                rendered_cwd = (
+                    self.renderer.render(raw_cwd, agent_context) if raw_cwd is not None else None
+                )
+                resolved_cwd = self._local_workspace_mapper(binding)(rendered_cwd)
+            elif raw_cwd is None:
                 resolved_cwd = os.path.normpath(
                     str(self._workflow_dir) if self._workflow_dir is not None else os.getcwd()
                 )
@@ -2182,6 +2540,8 @@ class WorkflowEngine:
 
             async def _invoke_under_slot() -> dict[str, Any]:
                 async with await self._mcp_step_slot(server):
+                    if binding is not None:
+                        self._mark_local_workspace_dispatch(agent.name)
                     manager = await self._get_mcp_step_manager(server, resolved_cwd)
                     # The static validator cannot check this: the tool must
                     # actually exist on the connected server.
@@ -2195,7 +2555,11 @@ class WorkflowEngine:
                             f"on server '{server}'",
                             agent_name=agent.name,
                         )
-                    return await self.mcp_step_executor.execute(agent, agent_context, manager)
+                    if binding is not None:
+                        self._mark_local_workspace_dispatch()
+                    return await self._execution_session.invoke(
+                        self.mcp_step_executor.execute(agent, agent_context, manager)
+                    )
 
             if allow_interrupt and self._interrupt_event is not None:
                 envelope = await self._invoke_mcp_interruptible(agent, _invoke_under_slot())
@@ -2468,9 +2832,9 @@ class WorkflowEngine:
     ) -> Any:
         """Wrap an agent execution coroutine with the agent's timeout_seconds.
 
-        If the agent has ``timeout_seconds`` configured, this wraps the coroutine
-        in ``asyncio.timeout()`` with an effective timeout that is the minimum of
-        the agent's timeout and any remaining workflow-level timeout.
+        If the agent has ``timeout_seconds`` configured, a public timeout context
+        distinguishes its expiry from cancellation of the root. The effective
+        timeout is the minimum of the agent and workflow limits.
 
         When the remaining workflow timeout is stricter, the coroutine runs
         without the agent timeout wrapper so the existing workflow timeout
@@ -2489,18 +2853,22 @@ class WorkflowEngine:
             AgentTimeoutError: If the agent exceeds its timeout_seconds.
         """
         if agent.timeout_seconds is None:
-            return await coro
+            return await self._execution_session.invoke(coro)
 
         # If workflow remaining timeout is stricter, let it own the error
         remaining = self.limits.get_remaining_timeout()
         if remaining is not None and remaining <= agent.timeout_seconds:
-            return await coro
+            return await self._execution_session.invoke(coro)
 
         start = _time.monotonic()
         deadline = asyncio.timeout(agent.timeout_seconds)
         try:
             async with deadline:
-                result = await coro
+                result = await self._execution_session.invoke(
+                    coro,
+                    nested_timeout=deadline,
+                    **({"drain_on_timeout": True} if agent.on_timeout is not None else {}),
+                )
         except TimeoutError as e:
             if not deadline.expired() or not isinstance(e.__cause__, asyncio.CancelledError):
                 raise
@@ -2544,6 +2912,7 @@ class WorkflowEngine:
             failure["available_output"] = available_output
         self.context.record_step_failure(agent.name, failure)
         self.limits.record_execution(agent.name)
+        self._in_flight_attempts.pop(agent.name, None)
         self._pending_timeout_error = error
         return agent.on_timeout.to
 
@@ -3040,6 +3409,8 @@ class WorkflowEngine:
         Raises:
             ExecutionError: If a declared source cannot be resolved.
         """
+        if self._execution_session.agent_dependencies is not None:
+            return
         declared = self.config.workflow.runtime.plugin_sources
         # Tested by coverage rather than emptiness: a sub-workflow inherits
         # a non-empty table from its parent, and asking whether the table is
@@ -3305,7 +3676,9 @@ class WorkflowEngine:
             },
         )
 
-    async def _ensure_pricing_resolved(self, agent: AgentDef, model: str | None) -> None:
+    async def _ensure_pricing_resolved(
+        self, agent: AgentDef, model: str | None, realm: AgentRealm | None = None
+    ) -> None:
         """Resolve provider-supplied pricing for ``model`` and cache it.
 
         Best-effort bridge between the async :meth:`AgentProvider.get_model_pricing`
@@ -3336,7 +3709,7 @@ class WorkflowEngine:
         ``(provider, model)`` or returning the price inline to ``record`` — when a
         second provider implements the hook. Acceptable for a best-effort estimate.
         """
-        if not model or not isinstance(model, str):
+        if realm is not None or not model or not isinstance(model, str):
             return
         # Fast path: this model was already attempted this run (price cached, or
         # deliberately left unpriced).
@@ -3397,7 +3770,7 @@ class WorkflowEngine:
             self._pricing_resolved_models.add(model)
 
     async def _get_context_window_for_agent(
-        self, agent: AgentDef, output: AgentOutput | None = None
+        self, agent: AgentDef, output: AgentOutput | None = None, realm: AgentRealm | None = None
     ) -> int | None:
         """Return the SDK-reported max prompt tokens for an agent.
 
@@ -3412,6 +3785,8 @@ class WorkflowEngine:
         reached, or the provider's metadata call fails — context-window
         metadata is best-effort and must never break workflow execution.
         """
+        if realm is not None:
+            return None
         provider = await self._get_provider_for_agent(agent)
         if provider is None:
             return None
@@ -3439,7 +3814,7 @@ class WorkflowEngine:
         return None
 
     async def _context_window_fields(
-        self, agent: AgentDef, output: AgentOutput
+        self, agent: AgentDef, output: AgentOutput, realm: AgentRealm | None = None
     ) -> dict[str, int | None]:
         """Return the ``context_window_used`` / ``context_window_max`` event pair.
 
@@ -3470,7 +3845,7 @@ class WorkflowEngine:
             ready to splice into an event payload.
         """
         used = output.last_call_input_tokens
-        maximum = await self._get_context_window_for_agent(agent, output)
+        maximum = await self._get_context_window_for_agent(agent, output, realm)
         if used is not None and maximum is not None and used > maximum:
             logger.debug(
                 "Dropping impossible context-window pair for agent %s: "
@@ -3498,6 +3873,56 @@ class WorkflowEngine:
             return {"context_window_used": None, "context_window_max": None}
         return {"context_window_used": used, "context_window_max": maximum}
 
+    def _workspace_persistence(self) -> Literal["durable", "on-failure"] | None:
+        policy = self.config.workflow.workspace
+        if policy is not None and policy.persistence in ("durable", "on-failure"):
+            return policy.persistence
+        return None
+
+    def _mint_attempt(self, step_key: str) -> str:
+        attempt_id = uuid.uuid4().hex
+        self._in_flight_attempts[step_key] = attempt_id
+        return attempt_id
+
+    def _agent_attempt_field(
+        self,
+        agent: AgentDef,
+        step_key: str,
+        *,
+        for_each_group: str | None = None,
+    ) -> dict[str, str]:
+        if self._workspace_persistence() is None or (
+            agent.restart is None and self.config.workflow.defaults.restart is None
+        ):
+            return {}
+        backend = self._execution_resolver.backend_for_step(
+            agent.name, for_each_group=for_each_group
+        )
+        if not backend.capabilities().retained_workspace:
+            return {}
+        return {"attempt_id": self._in_flight_attempts[step_key]}
+
+    def _compute_workspace_retain(self, outcome: RunOutcome) -> bool:
+        persistence = self._workspace_persistence()
+        return persistence == "durable" or (
+            persistence == "on-failure"
+            and outcome != "succeeded"
+            and not self._explicit_terminal_failure
+        )
+
+    def _resume_contract(self, bundle: BundleRef | None = None) -> dict[str, Any]:
+        manifest = self._execution_resolver.manifest
+        environment = self._execution_session.environment
+        if bundle is None:
+            bundle = self._execution_session.run_bundle
+        return {
+            "workflow_digest": manifest.workflow.digest,
+            "environment_name": environment.name,
+            "environment_digest": environment.digest,
+            "manifest_digest": manifest_semantic_digest(manifest),
+            "bundle_digest": bundle.digest if bundle is not None else None,
+        }
+
     async def run(self, inputs: dict[str, Any]) -> dict[str, Any]:
         """Execute the workflow from entry_point to $end.
 
@@ -3520,7 +3945,15 @@ class WorkflowEngine:
             ValidationError: If agent output doesn't match schema.
             TemplateError: If template rendering fails.
         """
+        if self._subworkflow_depth == 0:
+            self._execution_session.begin_generation()
+            self._execution_session.root_task = asyncio.current_task()
+            self._pending_terminal_event = None
+            self._pending_checkpoint_error = None
         await self._ensure_plugin_marketplaces()
+        self._explicit_terminal_failure = False
+        self._dashboard_stop_handled = False
+        self._dashboard_stop_workspace = None
 
         # Apply defaults from input schema for optional inputs not provided
         merged_inputs = self._apply_input_defaults(inputs)
@@ -3534,12 +3967,32 @@ class WorkflowEngine:
         # finally without setting it died on an unexpected path.
         outcome: RunOutcome = "failed"
         redaction_token = None
+        claim = None
         try:
+            if self._subworkflow_depth == 0:
+                self._execution_resolver.refresh_manifest()
+            persistence = self._workspace_persistence()
+            if self._subworkflow_depth == 0 and persistence is not None:
+                if not self._run_id:
+                    self._run_id = uuid.uuid4().hex
+                claim = acquire_workspace_claim(self._run_id)
             backend_names = {
                 profile.backend for profile in self._execution_resolver.manifest.profiles.values()
             }
+            # Child configs inherit retention from the root; legacy runs need no inventory.
+            root_spec = self._execution_session._root_run_spec
+            if persistence is not None or (
+                root_spec is not None and root_spec.workspace_persistence is not None
+            ):
+                self._execution_session.note_participants(
+                    self.config, self._execution_resolver.manifest
+                )
+            if self._subworkflow_depth == 0 and persistence is not None:
+                self._execution_session.note_known_children(self.config, self.workflow_path)
+                backend_names |= self._execution_session.retained_participants
             await self._execution_session.ensure_backends(backend_names)
             if self._subworkflow_depth == 0:
+                self._execution_session._registry = self._registry
                 if self._execution_session.owns_secrets:
                     self._execution_session.reset_secrets()
                     self._execution_resolver.refresh_secret_uses()
@@ -3547,10 +4000,11 @@ class WorkflowEngine:
                     self._execution_resolver.manifest,
                     self.workflow_path,
                     self._execution_session.environment,
+                    on_topology=self._execution_session.set_agent_dependencies,
                 )
                 self._run_bundle = bundle
                 backends = script_step_backends(self._execution_resolver.manifest)
-                if len(backends) > 1:
+                if persistence is None and len(backends) > 1:
                     message = "Workflow uses mixed script execution backends: " + ", ".join(
                         sorted(backends)
                     )
@@ -3563,8 +4017,10 @@ class WorkflowEngine:
                         run_id=self._run_id,
                         workflow_name=self.config.workflow.name,
                         bundle=bundle,
+                        workspace_persistence=persistence,
                     ),
                     workflow_path=self.workflow_path,
+                    claim_active=claim is not None,
                 )
                 self._workspace_lease = self._execution_session.lease_for_backend("local")
                 set_redactor = getattr(self._event_emitter, "set_redactor", None)
@@ -3587,7 +4043,8 @@ class WorkflowEngine:
             # The backend finalization sits in an inner finally: a cancellation
             # landing mid-close must not skip the realm cleanup below.
             try:
-                await self._close_mcp_step_managers()
+                if not self._execution_session.managed:
+                    await self._close_mcp_step_managers()
                 # The pricing verdict belongs to the run ending, not to anyone
                 # asking for a summary. Drawing it here covers the run that dies
                 # part way -- the case where "these numbers came from the static
@@ -3597,16 +4054,25 @@ class WorkflowEngine:
             finally:
                 if self._subworkflow_depth == 0:
                     try:
-                        await self._execution_session.finalize_leases(outcome)
+                        if outcome == "cancelled":
+                            self._dashboard_stop_workspace = (
+                                self._execution_session.workspace_identities(),
+                                self._execution_session.executed_backends(),
+                            )
+                        await self._finish_root(outcome, sys.exc_info()[1])
                     finally:
                         self._workspace_lease = None
                         if redaction_token is not None:
                             redaction.reset_current(redaction_token)
+                        if claim is not None:
+                            _release_workspace_claim(claim)
         # Successful completion: this run's periodic checkpoints are now stale.
         self._cleanup_run_periodic_checkpoints()
         return result
 
-    async def resume(self, current_agent_name: str) -> dict[str, Any]:
+    async def resume(
+        self, current_agent_name: str, *, checkpoint: CheckpointData | None = None
+    ) -> dict[str, Any]:
         """Resume workflow execution from a specific agent.
 
         Assumes ``self.context`` and ``self.limits`` have been pre-loaded
@@ -3625,7 +4091,15 @@ class WorkflowEngine:
             MaxIterationsError: If max iterations limit is exceeded.
             TimeoutError: If timeout limit is exceeded.
         """
+        if self._subworkflow_depth == 0:
+            self._execution_session.begin_generation()
+            self._execution_session.root_task = asyncio.current_task()
+            self._pending_terminal_event = None
+            self._pending_checkpoint_error = None
         await self._ensure_plugin_marketplaces()
+        self._explicit_terminal_failure = False
+        self._dashboard_stop_handled = False
+        self._dashboard_stop_workspace = None
 
         # A questions node restores its partial answers only here. On an
         # ordinary loop-back the node must ask its new questions, not replay
@@ -3640,12 +4114,138 @@ class WorkflowEngine:
         # prepare/finalize (run/resume parity).
         outcome: RunOutcome = "failed"
         redaction_token = None
+        claim = None
         try:
+            if self._subworkflow_depth == 0:
+                self._execution_resolver.refresh_manifest()
+            persistence = self._workspace_persistence()
+            root_spec = self._execution_session._root_run_spec
+            if persistence is not None or (
+                root_spec is not None and root_spec.workspace_persistence is not None
+            ):
+                self._execution_session.note_participants(
+                    self.config, self._execution_resolver.manifest
+                )
+            if self._subworkflow_depth == 0 and persistence is not None:
+                self._execution_session.note_known_children(self.config, self.workflow_path)
+            if checkpoint is None and persistence is not None:
+                raise CheckpointError(
+                    "Retained workspace resume requires checkpoint data; start a fresh run."
+                )
+            resume_identities: dict[str, WorkspaceIdentity] | None = None
+            expect_staged: dict[str, bool] | None = None
+            if checkpoint is not None:
+                contract = checkpoint.resume_contract
+                if contract is None and persistence is not None:
+                    raise CheckpointError(
+                        "Checkpoint predates the workspace lifecycle; start a fresh run."
+                    )
+                if contract is not None:
+                    current = self._resume_contract()
+                    for field_name in (
+                        "workflow_digest",
+                        "environment_name",
+                        "environment_digest",
+                        "manifest_digest",
+                    ):
+                        if contract.get(field_name) != current[field_name]:
+                            raise CheckpointError(
+                                f"Checkpoint {field_name} mismatch: recorded "
+                                f"{contract.get(field_name)!r}, current {current[field_name]!r}; "
+                                "select the recorded environment with --environment "
+                                "or start a fresh run with the current workflow and environment."
+                            )
+                workspace = checkpoint.workspace
+                if persistence is not None:
+                    if workspace is None or workspace.get("policy") != persistence:
+                        raise CheckpointError(
+                            "Checkpoint workspace policy mismatch; start a fresh run."
+                        )
+                    identities = workspace.get("identities", {})
+                    resume_identities = {}
+                    for name, raw in identities.items():
+                        try:
+                            identity = WorkspaceIdentity(**raw)
+                        except (TypeError, ValueError) as exc:
+                            raise CheckpointError(
+                                f"Checkpoint workspace identity for {name!r} is invalid."
+                            ) from exc
+                        if (
+                            identity.backend != name
+                            or identity.lease_id != self._run_id
+                            or not identity.incarnation
+                        ):
+                            raise CheckpointError(
+                                f"Checkpoint workspace identity mismatch for {name!r}; "
+                                "start a fresh run."
+                            )
+                        resume_identities[name] = identity
+                    retained_names = self._execution_session.retained_participants | set(
+                        workspace.get("executed_backends") or ()
+                    )
+                    if not retained_names.issubset(resume_identities):
+                        raise CheckpointError(
+                            "Checkpoint is missing an identity for a retained backend; "
+                            "start a fresh run."
+                        )
+                    executed = workspace.get("executed_backends")
+                    if executed is None:
+                        staged = bool(checkpoint.context.get("execution_history")) or (
+                            checkpoint.interrupted_step is not None
+                        )
+                        expect_staged = dict.fromkeys(resume_identities, staged)
+                    else:
+                        expect_staged = {name: name in executed for name in resume_identities}
+                    self._execution_session.restore_executed_backends(executed or [])
+                failures = checkpoint.context.get("step_failures") or []
+                last_failure = failures[-1] if failures else {}
+                handled_timeout = (
+                    checkpoint.interrupted_step is None
+                    and checkpoint.failure.get("error_type") == "AgentTimeoutError"
+                    and last_failure.get("status") == "timed_out"
+                    and last_failure.get("agent_name") == checkpoint.failure.get("agent")
+                    and last_failure.get("next_agent") == checkpoint.current_agent
+                    and last_failure.get("iteration") == checkpoint.context.get("current_iteration")
+                )
+                # A handled deadline saved the next boundary before dispatch;
+                # restart refusal applies only to unknown in-flight attempts.
+                if checkpoint.trigger == "failure" and not handled_timeout:
+                    interrupted = checkpoint.interrupted_step
+                    step_name = (interrupted or {}).get("name") or checkpoint.current_agent
+                    step = self._find_agent(step_name)
+                    parallel_group = self._find_parallel_group(step_name)
+                    for_each_group = self._find_for_each_group(step_name)
+                    if parallel_group is not None:
+                        members = [self._find_agent(name) for name in parallel_group.agents]
+                    elif for_each_group is not None:
+                        members = [for_each_group.agent]
+                    else:
+                        members = [step]
+                    default_restart = self.config.workflow.defaults.restart
+                    for member in members:
+                        restart = getattr(member, "restart", None) or default_restart
+                        if restart is not None and restart.mode == "fail":
+                            member_name = getattr(member, "name", step_name)
+                            raise CheckpointError(
+                                f"Interrupted step {step_name!r} includes {member_name!r} "
+                                "with restart.mode: fail; start a fresh run."
+                            )
+                    note = (
+                        f"Resuming interrupted step {step_name!r} at least once "
+                        "(legacy current_agent is a heuristic, not a proven in-flight identity)"
+                    )
+                    logger.info(note)
+                    from conductor.cli.run import verbose_log
+
+                    verbose_log(note, style="yellow")
+            if self._subworkflow_depth == 0 and persistence is not None:
+                claim = acquire_workspace_claim(self._run_id)
             backend_names = {
                 profile.backend for profile in self._execution_resolver.manifest.profiles.values()
             }
-            await self._execution_session.ensure_backends(backend_names)
+            backend_names |= self._execution_session.retained_participants
             if self._subworkflow_depth == 0:
+                self._execution_session._registry = self._registry
                 if self._execution_session.owns_secrets:
                     self._execution_session.reset_secrets()
                     self._execution_resolver.refresh_secret_uses()
@@ -3653,10 +4253,20 @@ class WorkflowEngine:
                     self._execution_resolver.manifest,
                     self.workflow_path,
                     self._execution_session.environment,
+                    on_topology=self._execution_session.set_agent_dependencies,
                 )
                 self._run_bundle = bundle
+                if checkpoint is not None and checkpoint.resume_contract is not None:
+                    recorded_bundle = checkpoint.resume_contract.get("bundle_digest")
+                    current_bundle = bundle.digest if bundle is not None else None
+                    if recorded_bundle is not None and recorded_bundle != current_bundle:
+                        raise CheckpointError(
+                            f"Checkpoint bundle_digest mismatch: recorded {recorded_bundle!r}, "
+                            f"current {current_bundle!r}; start a fresh run."
+                        )
+                await self._execution_session.ensure_backends(backend_names)
                 backends = script_step_backends(self._execution_resolver.manifest)
-                if len(backends) > 1:
+                if persistence is None and len(backends) > 1:
                     message = "Workflow uses mixed script execution backends: " + ", ".join(
                         sorted(backends)
                     )
@@ -3669,8 +4279,12 @@ class WorkflowEngine:
                         run_id=self._run_id,
                         workflow_name=self.config.workflow.name,
                         bundle=bundle,
+                        workspace_persistence=persistence,
                     ),
                     workflow_path=self.workflow_path,
+                    resume_identities=resume_identities,
+                    expect_staged=expect_staged,
+                    claim_active=claim is not None,
                 )
                 self._workspace_lease = self._execution_session.lease_for_backend("local")
                 set_redactor = getattr(self._event_emitter, "set_redactor", None)
@@ -3678,6 +4292,8 @@ class WorkflowEngine:
                     set_redactor(self._execution_session.redactor)
                 if redaction.current() is not self._execution_session.redactor:
                     redaction_token = redaction.set_current(self._execution_session.redactor)
+            else:
+                await self._execution_session.ensure_backends(backend_names)
             result = await self._execute_loop(current_agent_name)
         except asyncio.CancelledError:
             outcome = "cancelled"
@@ -3691,21 +4307,76 @@ class WorkflowEngine:
             # Same inner-finally reasoning as :meth:`run` -- a cancellation
             # landing mid-close must not skip the backend finalization.
             try:
-                await self._close_mcp_step_managers()
+                if not self._execution_session.managed:
+                    await self._close_mcp_step_managers()
                 # Same reasoning as :meth:`run` -- a resumed run that dies part way
                 # is still a run that priced nothing.
                 self._warn_if_pricing_hook_silent()
             finally:
                 if self._subworkflow_depth == 0:
                     try:
-                        await self._execution_session.finalize_leases(outcome)
+                        if outcome == "cancelled":
+                            self._dashboard_stop_workspace = (
+                                self._execution_session.workspace_identities(),
+                                self._execution_session.executed_backends(),
+                            )
+                        await self._finish_root(outcome, sys.exc_info()[1])
                     finally:
                         self._workspace_lease = None
                         if redaction_token is not None:
                             redaction.reset_current(redaction_token)
+                        if claim is not None:
+                            _release_workspace_claim(claim)
         # Successful completion: this run's periodic checkpoints are now stale.
         self._cleanup_run_periodic_checkpoints()
         return result
+
+    async def _finish_root(self, outcome: RunOutcome, primary: BaseException | None) -> None:
+        """Finish the sole root episode, then publish terminal state synchronously."""
+        session = self._execution_session
+        try:
+            await session.finalize_leases(outcome, retain=self._compute_workspace_retain(outcome))
+        except asyncio.CancelledError:
+            if primary is None:
+                raise
+        if not session.managed:
+            return
+        cleanup_error = (
+            ExecutionError(
+                "Managed workspace cleanup is unconfirmed; retained workspace cannot be reused.",
+                suggestion="Inspect and release the remaining owners before manual cleanup.",
+            )
+            if session.cleanup_uncertain
+            else None
+        )
+        error = primary or cleanup_error
+        self._terminal_write = True
+        try:
+            checkpoint_error = self._pending_checkpoint_error or (
+                cleanup_error if primary is None else None
+            )
+            self._pending_checkpoint_error = None
+            if checkpoint_error is not None and not self._explicit_terminal_failure:
+                self._save_checkpoint_on_failure(checkpoint_error)
+            pending = self._pending_terminal_event
+            self._pending_terminal_event = None
+            if primary is None and cleanup_error is not None:
+                self._emit(
+                    "workflow_failed",
+                    {
+                        "error_type": type(cleanup_error).__name__,
+                        "message": str(cleanup_error),
+                        "agent_name": self._current_agent_name,
+                    },
+                )
+            elif pending is not None:
+                self._emit(*pending)
+        finally:
+            self._terminal_write = False
+            if session.owns_secrets and self._registry is None:
+                session.reset_secrets()
+        if primary is None and error is not None:
+            raise error
 
     def set_context(self, context: WorkflowContext) -> None:
         """Replace the engine's workflow context with a restored one.
@@ -3767,6 +4438,17 @@ class WorkflowEngine:
             Path to the saved checkpoint, or ``None`` when no ``workflow_path``
             is set or saving failed.
         """
+        if not self._terminal_write and self._execution_session.sealed:
+            return None
+        if (
+            self._execution_session.managed
+            and trigger == "failure"
+            and self._subworkflow_depth == 0
+            and not self._terminal_write
+            and failed_agent is None
+        ):
+            self._pending_checkpoint_error = error
+            return None
         if self.workflow_path is None:
             logger.debug("No workflow_path set; skipping checkpoint save")
             return None
@@ -3824,6 +4506,24 @@ class WorkflowEngine:
             copilot_session_ids = None
             copilot_session_cwds = None
 
+        persistence = self._workspace_persistence()
+        if self._dashboard_stop_handled and self._dashboard_stop_workspace is not None:
+            identities, executed_backends = self._dashboard_stop_workspace
+        else:
+            identities = self._execution_session.workspace_identities()
+            executed_backends = self._execution_session.executed_backends()
+        interrupted = None
+        if (
+            persistence is not None
+            and trigger == "failure"
+            and self._current_agent_name is not None
+            and failed_agent is None
+        ):
+            interrupted = {
+                "name": self._current_agent_name,
+                "status": "unknown",
+                "attempt_id": self._in_flight_attempts.get(self._current_agent_name),
+            }
         return CheckpointManager.save_checkpoint(
             workflow_path=self.workflow_path,
             context=self.context,
@@ -3835,14 +4535,27 @@ class WorkflowEngine:
             copilot_session_cwds=copilot_session_cwds,
             system_metadata=self._system_metadata,
             instructions_preamble=self._instructions_preamble,
-            run_id=self._run_context.run_id,
+            run_id=self._run_id,
             event_log_path=self._run_context.log_file,
             trigger=trigger,
             redactor=self._execution_session.redactor,
             failed_agent=failed_agent,
+            workspace=(
+                {
+                    "policy": persistence,
+                    "identities": {name: asdict(identity) for name, identity in identities.items()},
+                    "executed_backends": sorted(executed_backends),
+                }
+                if persistence is not None
+                else None
+            ),
+            resume_contract=(
+                self._resume_contract(self._run_bundle) if persistence is not None else None
+            ),
+            interrupted_step=interrupted,
         )
 
-    def _save_checkpoint_on_failure(self, error: BaseException) -> None:
+    def _save_checkpoint_on_failure(self, error: BaseException) -> Path | None:
         """Attempt to save a checkpoint after a failure.
 
         This method never raises — on failure it logs a warning so the
@@ -3864,8 +4577,23 @@ class WorkflowEngine:
                     "agent_name": self._current_agent_name,
                     "error_type": type(error).__name__,
                     "trigger": "failure",
+                    **(
+                        {
+                            "interrupted_step": {
+                                "name": self._current_agent_name,
+                                "status": "unknown",
+                                "attempt_id": self._in_flight_attempts.get(
+                                    self._current_agent_name
+                                ),
+                            }
+                        }
+                        if self._workspace_persistence() is not None
+                        and self._current_agent_name is not None
+                        else {}
+                    ),
                 },
             )
+        return checkpoint_path
 
     @property
     def _periodic_checkpoints_active(self) -> bool:
@@ -4092,7 +4820,19 @@ class WorkflowEngine:
         # outcome (path, or the reason none was written) atomically. This emits
         # ``checkpoint_saved`` on success; harmless here since the dashboard
         # reads the path inline from ``workflow_failed``.
-        self._save_checkpoint_on_failure(error)
+        try:
+            self._terminal_write = True
+            checkpoint_path = self._save_checkpoint_on_failure(error)
+        finally:
+            self._terminal_write = False
+            self._dashboard_stop_workspace = None
+        if checkpoint_path is None and self._compute_workspace_retain("cancelled"):
+            logger.warning(
+                "Retained workspace for run %s has no current checkpoint; "
+                "manual cleanup: docker volume rm conductor-ws-%s",
+                self._run_id,
+                self._run_id,
+            )
 
         fail_data: dict[str, Any] = {
             "error_type": type(error).__name__,
@@ -4100,17 +4840,21 @@ class WorkflowEngine:
             "agent_name": self._current_agent_name,
             "stopped_by_user": True,
         }
-        if self._last_checkpoint_path is not None:
-            fail_data["checkpoint_path"] = str(self._last_checkpoint_path)
+        if checkpoint_path is not None:
+            fail_data["checkpoint_path"] = str(checkpoint_path)
         else:
             fail_data["checkpoint_unavailable_reason"] = (
                 "no workflow file is associated with this run"
                 if self.workflow_path is None
                 else "the checkpoint could not be written"
             )
-        self._emit("workflow_failed", fail_data)
+        self._terminal_write = True
+        try:
+            self._emit("workflow_failed", fail_data)
+        finally:
+            self._terminal_write = False
 
-        return self._last_checkpoint_path
+        return checkpoint_path
 
     def _get_top_level_agent_names(self) -> list[str]:
         """Return names of top-level agents (excluding parallel/for-each nested agents).
@@ -5055,6 +5799,7 @@ class WorkflowEngine:
         agent: AgentDef,
         executor: AgentExecutor,
         guidance_text: str,
+        realm: AgentRealm | None = None,
     ) -> AgentOutput | None:
         """Send guidance as a follow-up to an interrupted Copilot session.
 
@@ -5080,6 +5825,17 @@ class WorkflowEngine:
         if isinstance(provider, CopilotProvider):
             session = provider.get_interrupted_session()
             if session is not None:
+                if realm is not None and realm.binding is not None:
+                    self._mark_local_workspace_dispatch(agent.name)
+                    return await self._execution_session.invoke(
+                        provider.send_followup(
+                            session,
+                            guidance_text,
+                            agent_name=agent.name,
+                            agent_model=agent.model,
+                            managed_workspace=realm.binding.runtime_context,
+                        )
+                    )
                 return await provider.send_followup(
                     session,
                     guidance_text,
@@ -5096,6 +5852,7 @@ class WorkflowEngine:
         guidance_section: str | None,
         executor: AgentExecutor,
         agent_start_time: float,
+        realm: AgentRealm | None = None,
     ) -> AgentOutput:
         """Handle partial output from a mid-agent interrupt.
 
@@ -5146,13 +5903,24 @@ class WorkflowEngine:
         self.add_user_guidance(interrupt_result.guidance, source="interrupt")
 
         # Try Copilot follow-up if provider supports it
-        followup = await self._send_guidance_followup(agent, executor, interrupt_result.guidance)
+        followup = (
+            await self._send_guidance_followup(agent, executor, interrupt_result.guidance, realm)
+            if realm is None or realm.binding is not None
+            else None
+        )
         if followup is not None:
             return followup
 
         # Fallback: re-execute the agent with guidance appended to prompt
         new_guidance_section = self.context.get_guidance_prompt_section()
-        return await executor.execute(agent, agent_context, guidance_section=new_guidance_section)
+        return await self._execution_session.invoke(
+            executor.execute(
+                agent,
+                agent_context,
+                guidance_section=new_guidance_section,
+                **_realm_kwargs(realm),
+            )
+        )
 
     async def _handle_dialog(
         self,
@@ -5160,6 +5928,7 @@ class WorkflowEngine:
         output: AgentOutput,
         agent_context: dict[str, Any],
         executor: AgentExecutor,
+        realm: AgentRealm | None = None,
     ) -> AgentOutput:
         """Handle dialog mode evaluation and conversation for an agent.
 
@@ -5179,14 +5948,27 @@ class WorkflowEngine:
             The original output if dialog was not triggered or declined,
             or an updated output after re-execution with dialog context.
         """
+        if realm is not None and realm.binding is None:
+            raise ConfigurationError(remote_dialog_error(agent.name, realm.name))
+
         provider = executor.provider
+        assert provider is not None
 
         # Suspend keyboard listener for interactive dialog
         if self._keyboard_listener is not None:
             await self._keyboard_listener.suspend()
 
         try:
-            evaluation = await self._dialog_evaluator.evaluate(agent, output.content, provider)
+            dialog_kwargs: _ManagedDialogKwargs = {}
+            if realm is not None and realm.binding is not None:
+                dialog_kwargs = {
+                    "managed_workspace": realm.binding.runtime_context,
+                    "working_dir": agent.working_dir,
+                    "on_dispatch": lambda: self._mark_local_workspace_dispatch(agent.name),
+                }
+            evaluation = await self._execution_session.invoke(
+                self._dialog_evaluator.evaluate(agent, output.content, provider, **dialog_kwargs)
+            )
 
             if not evaluation.trigger:
                 logger.debug("Dialog not triggered for '%s': %s", agent.name, evaluation.reason)
@@ -5194,12 +5976,15 @@ class WorkflowEngine:
 
             logger.info("Dialog triggered for '%s': %s", agent.name, evaluation.reason)
 
-            dialog_result = await self._dialog_handler.handle_dialog(
-                agent=agent,
-                agent_output=output.content,
-                opening_question=evaluation.question,
-                provider=provider,
-                base_dir=self.workflow_path.parent if self.workflow_path else None,
+            dialog_result = await self._execution_session.invoke(
+                self._dialog_handler.handle_dialog(
+                    agent=agent,
+                    agent_output=output.content,
+                    opening_question=evaluation.question,
+                    provider=provider,
+                    base_dir=self.workflow_path.parent if self.workflow_path else None,
+                    **dialog_kwargs,
+                )
             )
 
             # If user declined or no meaningful dialog occurred, keep original output
@@ -5226,8 +6011,13 @@ class WorkflowEngine:
             guidance_section = self.context.get_guidance_prompt_section() or ""
             guidance_section += dialog_guidance
 
-            new_output = await executor.execute(
-                agent, agent_context, guidance_section=guidance_section
+            new_output = await self._execution_session.invoke(
+                executor.execute(
+                    agent,
+                    agent_context,
+                    guidance_section=guidance_section,
+                    **_realm_kwargs(realm),
+                )
             )
             return new_output
 
@@ -5253,6 +6043,7 @@ class WorkflowEngine:
         guidance_section: str | None,
         event_callback: EventCallback | None,
         usage_label: str | None = None,
+        realm: AgentRealm | None = None,
     ) -> AgentOutput:
         """Run an agent's ``validator:`` and, on failure, re-run the primary once.
 
@@ -5341,21 +6132,71 @@ class WorkflowEngine:
         # workflow — failing open on timeout rather than hanging. A direct
         # ``wait_for`` is used (not ``_execute_with_agent_timeout``) to avoid
         # emitting a misleading ``agent_timeout`` event for the primary agent.
-        validate_coro = self._output_validator.validate(
-            agent,
-            primary_prompt,
-            output.content,
-            provider,
-            interrupt_signal=self._interrupt_event,
-        )
+        if realm is not None and realm.binding is not None:
+            validate_coro = self._output_validator.validate(
+                agent,
+                primary_prompt,
+                output.content,
+                provider,
+                interrupt_signal=self._interrupt_event,
+                execution_backend=realm.backend,
+                workspace_lease=realm.lease,
+                on_dispatch=realm.on_dispatch,
+                managed_binding=realm.binding,
+            )
+        elif realm is None:
+            validate_coro = self._output_validator.validate(
+                agent,
+                primary_prompt,
+                output.content,
+                provider,
+                interrupt_signal=self._interrupt_event,
+            )
+        else:
+
+            def grader_spec(grader: AgentDef, prompt: str) -> AgentSpec:
+                grader_agent = (
+                    grader.model_copy(update={"sandbox": agent.sandbox})
+                    if realm.name == "aca"
+                    else grader
+                )
+                return replace(
+                    executor.build_realm_spec(
+                        grader_agent,
+                        prompt,
+                        {},
+                        tools=[],
+                        execution=realm.execution,
+                        credential_resolver=realm.credential_resolver,
+                        backend_name=realm.lease.backend if realm.lease is not None else None,
+                    ),
+                    mcp_servers=None,
+                )
+
+            validate_coro = self._output_validator.validate(
+                agent,
+                primary_prompt,
+                output.content,
+                provider,
+                interrupt_signal=self._interrupt_event,
+                execution_backend=realm.backend,
+                workspace_lease=realm.lease,
+                spec_factory=grader_spec,
+                on_dispatch=realm.on_dispatch,
+            )
         try:
             if agent.timeout_seconds is not None:
-                outcome = await asyncio.wait_for(validate_coro, timeout=agent.timeout_seconds)
+                async with asyncio.timeout(agent.timeout_seconds) as local_timeout:
+                    outcome = await self._execution_session.invoke(
+                        validate_coro, nested_timeout=local_timeout
+                    )
             else:
-                outcome = await validate_coro
+                outcome = await self._execution_session.invoke(validate_coro)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if self._execution_session.sealed:
+                raise
             logger.warning(
                 "Validator call for '%s' timed out or failed; treating as pass (%s: %s)",
                 agent.name,
@@ -5369,7 +6210,7 @@ class WorkflowEngine:
         v_cost: float | None = None
         v_billing_mode: BillingMode | None = None
         if outcome.output is not None:
-            await self._ensure_pricing_resolved(agent, outcome.output.model)
+            await self._ensure_pricing_resolved(agent, outcome.output.model, realm)
             v_usage = self.usage_tracker.record(validator_row, outcome.output, _v_elapsed)
             v_cost = v_usage.cost_usd
             v_billing_mode = v_usage.billing_mode
@@ -5426,6 +6267,7 @@ class WorkflowEngine:
                     continuation_state=continuation_state,
                     interrupt_signal=self._interrupt_event,
                     event_callback=event_callback,
+                    **_realm_kwargs(realm),
                 ),
             )
         except asyncio.CancelledError:
@@ -5478,7 +6320,7 @@ class WorkflowEngine:
         # The re-run succeeded and is now the effective output (recorded under
         # the primary name by the caller). Attribute the now-discarded first
         # attempt to the validator row so its cost isn't lost.
-        await self._ensure_pricing_resolved(agent, output.model)
+        await self._ensure_pricing_resolved(agent, output.model, realm)
         self.usage_tracker.record(validator_row, output, primary_elapsed)
         return new_output
 
@@ -5531,6 +6373,8 @@ class WorkflowEngine:
                 _workflow_start = _time.time()
 
                 while True:
+                    if self._execution_session.sealed:
+                        raise ExecutionError("Managed root cannot continue after teardown.")
                     self._current_agent_name = current_agent_name
 
                     # Periodic checkpoint at this step boundary (opt-in,
@@ -5569,6 +6413,8 @@ class WorkflowEngine:
 
                         # Execute for-each group with timeout enforcement
                         _group_start = _time.time()
+                        if self._workspace_persistence() is not None:
+                            self._mint_attempt(for_each_group.name)
                         for_each_output = await self.limits.wait_for_with_timeout(
                             self._execute_for_each_group(for_each_group),
                             operation_name=f"for-each group '{for_each_group.name}'",
@@ -5598,6 +6444,11 @@ class WorkflowEngine:
                         self.limits.record_execution(
                             for_each_group.name, count=for_each_output.count
                         )
+                        self._in_flight_attempts.pop(for_each_group.name, None)
+                        member_prefix = f"{for_each_group.agent.name}["
+                        for member_key in tuple(self._in_flight_attempts):
+                            if member_key.startswith(member_prefix):
+                                self._in_flight_attempts.pop(member_key)
 
                         # Check timeout and budget after for-each group
                         self.limits.check_timeout()
@@ -5642,6 +6493,8 @@ class WorkflowEngine:
 
                         # Execute parallel group with timeout enforcement
                         _group_start = _time.time()
+                        if self._workspace_persistence() is not None:
+                            self._mint_attempt(parallel_group.name)
                         parallel_output = await self.limits.wait_for_with_timeout(
                             self._execute_parallel_group(parallel_group),
                             operation_name=f"parallel group '{parallel_group.name}'",
@@ -5670,6 +6523,11 @@ class WorkflowEngine:
                         # (both successful and failed agents count toward iteration limit)
                         agent_count = len(parallel_group.agents)
                         self.limits.record_execution(parallel_group.name, count=agent_count)
+                        self._in_flight_attempts.pop(parallel_group.name, None)
+                        for member_name in parallel_group.agents:
+                            self._in_flight_attempts.pop(
+                                f"{parallel_group.name}.{member_name}", None
+                            )
 
                         # Check timeout and budget after parallel group
                         self.limits.check_timeout()
@@ -5730,14 +6588,21 @@ class WorkflowEngine:
                             mode=self.config.workflow.context.mode,
                             agent_type=agent.type,
                         )
+                        if self._workspace_persistence() is not None:
+                            self._mint_attempt(agent.name)
 
                         # Resolve working_dir / settings_dir for provider-backed LLM agents
                         # (type "agent"). wait/set/terminate/human_gate/
                         # workflow are schema-rejected from declaring one, and
                         # script resolves its own in ScriptExecutor.
                         resolved_agent: AgentDef | None = None
+                        agent_realm = (
+                            self._agent_realm(agent.name) if isinstance(agent, AgentDef) else None
+                        )
                         if isinstance(agent, AgentDef):
-                            resolved_agent = self._resolve_agent_working_dir(agent, agent_context)
+                            resolved_agent = self._resolve_agent_working_dir(
+                                agent, agent_context, agent_realm
+                            )
                         event_provider = (
                             self._provider_name_for(resolved_agent)
                             if resolved_agent is not None
@@ -5760,12 +6625,18 @@ class WorkflowEngine:
                             "provider": event_provider,
                             "context_window_max": (
                                 await self._get_context_window_for_agent(resolved_agent)
-                                if resolved_agent is not None
+                                if resolved_agent is not None and agent_realm is None
                                 else None
                             ),
                         }
                         if resolved_agent is not None:
                             started_payload["working_dir"] = resolved_agent.working_dir
+                            if agent_realm is not None:
+                                started_payload["execution_backend"] = agent_realm.name
+                                started_payload["realm_image"] = agent_realm.image
+                            started_payload.update(
+                                self._agent_attempt_field(resolved_agent, agent.name)
+                            )
                             # Emitted alongside working_dir because it is a
                             # trust decision: settings_dir loads another
                             # repository's conventions and, when the session
@@ -5813,6 +6684,7 @@ class WorkflowEngine:
                             # MaxIterationsError from record_execution.
                             self.limits.check_timeout()
                             self.limits.record_execution(agent.name)
+                            self._in_flight_attempts.pop(agent.name, None)
 
                             # Build the final output: prefer output_template
                             # when set (replaces workflow-level output:);
@@ -5888,6 +6760,7 @@ class WorkflowEngine:
                             # checkpoints (the raise below bypasses the
                             # run()/resume() success cleanup).
                             self._cleanup_run_periodic_checkpoints()
+                            self._explicit_terminal_failure = True
                             raise WorkflowTerminated(
                                 rendered_reason,
                                 output=output,
@@ -5957,6 +6830,7 @@ class WorkflowEngine:
 
                             # Record human gate as executed
                             self.limits.record_execution(agent.name)
+                            self._in_flight_attempts.pop(agent.name, None)
 
                             if gate_result.route == "$end":
                                 result = self._build_final_output()
@@ -5978,6 +6852,7 @@ class WorkflowEngine:
                             questions_output = await self._run_questions_step(agent)
                             self.context.store(agent.name, questions_output)
                             self.limits.record_execution(agent.name)
+                            self._in_flight_attempts.pop(agent.name, None)
                             self.limits.check_timeout()
 
                             if questions_output["outcome"] == questions_mod.OUTCOME_ABORTED:
@@ -6118,6 +6993,7 @@ class WorkflowEngine:
 
                             self.context.store(agent.name, output_content)
                             self.limits.record_execution(agent.name)
+                            self._in_flight_attempts.pop(agent.name, None)
                             self.limits.check_timeout()
                             self._check_budget()
 
@@ -6256,6 +7132,7 @@ class WorkflowEngine:
 
                             self.context.store(agent.name, output_content)
                             self.limits.record_execution(agent.name)
+                            self._in_flight_attempts.pop(agent.name, None)
                             self.limits.check_timeout()
 
                             route_result = self._evaluate_routes(agent, output_content)
@@ -6298,6 +7175,7 @@ class WorkflowEngine:
                             set_output = await self._run_set_step(agent, agent_context)
                             self.context.store(agent.name, set_output.value)
                             self.limits.record_execution(agent.name)
+                            self._in_flight_attempts.pop(agent.name, None)
                             self.limits.check_timeout()
 
                             # Routes attached to a set step evaluate against
@@ -6391,6 +7269,7 @@ class WorkflowEngine:
                                 continue
                             self.context.store(agent.name, mcp_envelope)
                             self.limits.record_execution(agent.name)
+                            self._in_flight_attempts.pop(agent.name, None)
                             self.limits.check_timeout()
 
                             route_result = self._evaluate_routes(agent, mcp_envelope)
@@ -6477,6 +7356,7 @@ class WorkflowEngine:
                             # Store sub-workflow output in context
                             self.context.store(agent.name, sub_output)
                             self.limits.record_execution(agent.name)
+                            self._in_flight_attempts.pop(agent.name, None)
                             self.limits.check_timeout()
                             self._check_budget()
 
@@ -6525,7 +7405,7 @@ class WorkflowEngine:
                                 "executed as a provider-backed agent"
                             )
                         _agent_start = _time.time()
-                        executor = await self._get_executor_for_agent(resolved_agent)
+                        executor = await self._get_executor_for_agent(resolved_agent, agent_realm)
                         guidance_section = self.context.get_guidance_prompt_section()
                         event_callback = self._make_event_callback(agent.name)
                         try:
@@ -6537,6 +7417,7 @@ class WorkflowEngine:
                                     guidance_section=guidance_section,
                                     interrupt_signal=self._interrupt_event,
                                     event_callback=event_callback,
+                                    **_realm_kwargs(agent_realm),
                                 ),
                             )
                         except AgentTimeoutError as error:
@@ -6568,7 +7449,7 @@ class WorkflowEngine:
                                 if pause_outcome.guidance:
                                     combined_guidance = "\n".join(pause_outcome.guidance)
                                     followup = await self._send_guidance_followup(
-                                        resolved_agent, executor, combined_guidance
+                                        resolved_agent, executor, combined_guidance, agent_realm
                                     )
                                 if followup is None:
                                     # Plain Resume, or guidance with no
@@ -6600,6 +7481,7 @@ class WorkflowEngine:
                                     guidance_section,
                                     executor,
                                     _agent_start,
+                                    agent_realm,
                                 )
                                 _agent_elapsed = _time.time() - _agent_start
 
@@ -6610,6 +7492,7 @@ class WorkflowEngine:
                                 output,
                                 agent_context,
                                 executor,
+                                agent_realm,
                             )
                             _agent_elapsed = _time.time() - _agent_start
 
@@ -6624,6 +7507,7 @@ class WorkflowEngine:
                                     executor,
                                     guidance_section,
                                     event_callback,
+                                    realm=agent_realm,
                                 )
                             except AgentTimeoutError as error:
                                 current_agent_name = self._record_timeout_route(
@@ -6633,7 +7517,9 @@ class WorkflowEngine:
                             _agent_elapsed = _time.time() - _agent_start
 
                         # Record usage and calculate cost
-                        await self._ensure_pricing_resolved(resolved_agent, output.model)
+                        await self._ensure_pricing_resolved(
+                            resolved_agent, output.model, agent_realm
+                        )
                         usage = self.usage_tracker.record(agent.name, output, _agent_elapsed)
                         if output.session_seconds is not None:
                             self.usage_tracker.record_sandbox(
@@ -6656,8 +7542,18 @@ class WorkflowEngine:
                                 "cost_usd": usage.cost_usd,
                                 "output": output.content,
                                 "output_keys": output_keys,
+                                **(
+                                    {
+                                        "execution_backend": agent_realm.name,
+                                        "realm_image": agent_realm.image,
+                                    }
+                                    if agent_realm
+                                    else {}
+                                ),
                                 **_billing_mode_field(usage.billing_mode),
-                                **await self._context_window_fields(resolved_agent, output),
+                                **await self._context_window_fields(
+                                    resolved_agent, output, agent_realm
+                                ),
                             },
                         )
 
@@ -6666,6 +7562,7 @@ class WorkflowEngine:
 
                         # Record successful execution
                         self.limits.record_execution(agent.name)
+                        self._in_flight_attempts.pop(agent.name, None)
 
                         # Check timeout and budget after each agent
                         self.limits.check_timeout()
@@ -6743,8 +7640,14 @@ class WorkflowEngine:
                 # renders a calm "Workflow Stopped" banner, matching the
                 # hard-Kill path handled by ``handle_dashboard_stop``. #245.
                 fail_data["stopped_by_user"] = True
-            self._emit("workflow_failed", fail_data)
-            self._save_checkpoint_on_failure(e)
+            if self._subworkflow_depth == 0 and self._execution_session.managed:
+                # Root orchestration owns this intent even if its timeout sealed admission.
+                # Resource callbacks still pass through the sealed event/checkpoint guards.
+                self._pending_terminal_event = ("workflow_failed", fail_data)
+                self._pending_checkpoint_error = e
+            else:
+                self._emit("workflow_failed", fail_data)
+                self._save_checkpoint_on_failure(e)
             raise
         except Exception as e:
             self._emit(
@@ -7561,6 +8464,8 @@ class WorkflowEngine:
                 Exception: Any exception from agent execution (wrapped).
             """
             _agent_start = _time.time()
+            if self._workspace_persistence() is not None:
+                self._mint_attempt(f"{parallel_group.name}.{agent.name}")
             output_for_error: AgentOutput | None = None
             try:
                 # Build context for this agent using the snapshot
@@ -7637,7 +8542,8 @@ class WorkflowEngine:
                         f"Step '{agent.name}' of type {agent.type!r} cannot execute "
                         "in a parallel group"
                     )
-                resolved_agent = self._resolve_agent_working_dir(agent, agent_context)
+                realm = self._agent_realm(agent.name)
+                resolved_agent = self._resolve_agent_working_dir(agent, agent_context, realm)
 
                 # LLM-only per-member start event: emitted only here (after the
                 # per-agent resolution) so ``working_dir`` is the resolved value;
@@ -7649,16 +8555,24 @@ class WorkflowEngine:
                         "group_name": parallel_group.name,
                         "agent_name": agent.name,
                         "working_dir": resolved_agent.working_dir,
+                        **self._agent_attempt_field(
+                            resolved_agent, f"{parallel_group.name}.{agent.name}"
+                        ),
                         "settings_dir": resolved_agent.settings_dir,
                         "provider": event_provider,
                         "native_otel_spans_active": self._native_otel_spans_active_for(
                             event_provider
                         ),
+                        **(
+                            {"execution_backend": realm.name, "realm_image": realm.image}
+                            if realm
+                            else {}
+                        ),
                     },
                 )
 
                 # Execute agent (get executor for multi-provider support)
-                executor = await self._get_executor_for_agent(resolved_agent)
+                executor = await self._get_executor_for_agent(resolved_agent, realm)
                 event_callback = self._make_event_callback(agent.name)
                 guidance_section = self.context.get_guidance_prompt_section()
                 output = await self._execute_with_agent_timeout(
@@ -7668,6 +8582,7 @@ class WorkflowEngine:
                         agent_context,
                         guidance_section=guidance_section,
                         event_callback=event_callback,
+                        **_realm_kwargs(realm),
                     ),
                 )
                 output_for_error = output
@@ -7683,12 +8598,13 @@ class WorkflowEngine:
                         executor,
                         guidance_section,
                         event_callback,
+                        realm=realm,
                     )
                     output_for_error = output
                     _agent_elapsed = _time.time() - _agent_start
 
                 # Record usage and calculate cost
-                await self._ensure_pricing_resolved(resolved_agent, output.model)
+                await self._ensure_pricing_resolved(resolved_agent, output.model, realm)
                 usage = self.usage_tracker.record(agent.name, output, _agent_elapsed)
                 if output.session_seconds is not None:
                     self.usage_tracker.record_sandbox(
@@ -7706,8 +8622,13 @@ class WorkflowEngine:
                         "input_tokens": output.input_tokens,
                         "output_tokens": output.output_tokens,
                         "cost_usd": usage.cost_usd,
+                        **(
+                            {"execution_backend": realm.name, "realm_image": realm.image}
+                            if realm
+                            else {}
+                        ),
                         **_billing_mode_field(usage.billing_mode),
-                        **await self._context_window_fields(resolved_agent, output),
+                        **await self._context_window_fields(resolved_agent, output, realm),
                     },
                 )
 
@@ -8223,7 +9144,12 @@ class WorkflowEngine:
                 # Resolve working_dir / settings_dir AFTER loop variables were injected into
                 # agent_context so a `{{ item }}` (or `{{ <as_> }}`) template in
                 # the path resolves to this iteration's value.
-                qualified_agent = self._resolve_agent_working_dir(qualified_agent, agent_context)
+                realm = self._agent_realm(inline_agent.name, for_each_group=for_each_group.name)
+                qualified_agent = self._resolve_agent_working_dir(
+                    qualified_agent, agent_context, realm
+                )
+                if self._workspace_persistence() is not None:
+                    self._mint_attempt(qualified_agent.name)
 
                 # LLM-only per-item start event: emitted only here (after the
                 # per-item resolution) so ``working_dir`` is the resolved value;
@@ -8236,6 +9162,11 @@ class WorkflowEngine:
                         "group_name": for_each_group.name,
                         "agent_name": qualified_agent.name,
                         "item_key": key,
+                        **self._agent_attempt_field(
+                            inline_agent,
+                            qualified_agent.name,
+                            for_each_group=for_each_group.name,
+                        ),
                         "index": index,
                         "working_dir": qualified_agent.working_dir,
                         "settings_dir": qualified_agent.settings_dir,
@@ -8243,10 +9174,15 @@ class WorkflowEngine:
                         "native_otel_spans_active": self._native_otel_spans_active_for(
                             event_provider
                         ),
+                        **(
+                            {"execution_backend": realm.name, "realm_image": realm.image}
+                            if realm
+                            else {}
+                        ),
                     },
                 )
 
-                executor = await self._get_executor_for_agent(qualified_agent)
+                executor = await self._get_executor_for_agent(qualified_agent, realm)
 
                 # Item-scoped event callback that tags all streaming events
                 # with the for-each group name + item_key. Wrapper keys are
@@ -8273,6 +9209,7 @@ class WorkflowEngine:
                         agent_context,
                         guidance_section=guidance_section,
                         event_callback=event_callback,
+                        **_realm_kwargs(realm),
                     ),
                 )
                 _item_elapsed = _time.time() - _item_start
@@ -8288,11 +9225,12 @@ class WorkflowEngine:
                         guidance_section,
                         event_callback,
                         usage_label=f"{for_each_group.name}[{key}]",
+                        realm=realm,
                     )
                     _item_elapsed = _time.time() - _item_start
 
                 # Record usage and calculate cost
-                await self._ensure_pricing_resolved(qualified_agent, output.model)
+                await self._ensure_pricing_resolved(qualified_agent, output.model, realm)
                 usage = self.usage_tracker.record(
                     f"{for_each_group.name}[{key}]", output, _item_elapsed
                 )
@@ -8311,6 +9249,11 @@ class WorkflowEngine:
                         "tokens": output.tokens_used,
                         "cost_usd": usage.cost_usd,
                         "output": output.content,
+                        **(
+                            {"execution_backend": realm.name, "realm_image": realm.image}
+                            if realm
+                            else {}
+                        ),
                         **_billing_mode_field(usage.billing_mode),
                     },
                 )

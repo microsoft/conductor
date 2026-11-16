@@ -612,9 +612,32 @@ agents (none of which call a model).
 
   Extended thinking is only valid on thinking-capable models, including `claude-3-7-*`, `claude-opus-4*`, `claude-sonnet-4*`, and `claude-haiku-4*` formats. A `ValidationError` is raised otherwise. The provider also auto-coerces `temperature` to `1.0` (required by the Anthropic API for extended thinking, logged at INFO) and bumps `max_tokens` to at least `budget + 4096`, capped at `64000` (logged at INFO when clamped). For `low` and `medium` efforts, because the budget plus headroom is below 16384, the default `max_tokens` of 16384 is sent.
 
+- **Claude Agent SDK** — Forwards the chosen effort verbatim as
+  `ClaudeAgentOptions.effort`, which the SDK passes to the `claude` CLI as
+  `--effort <level>`. The SDK's own `EffortLevel` is the same five literals as
+  Conductor's, so there is no mapping table. The CLI never rejects a level a
+  model cannot use: it drops effort on models without it and runs an
+  unsupported `xhigh` or `max` at `high`. The provider therefore refuses those
+  combinations for explicit model ids before the session starts:
+
+  | Model | Unsupported levels |
+  |---|---|
+  | Claude 3.x, `claude-opus-4-0`, `claude-opus-4-1`, `claude-sonnet-4-0`, `claude-sonnet-4-5`, `claude-haiku-4-5` | all |
+  | `claude-opus-4-5` | `xhigh`, `max` |
+  | `claude-opus-4-6`, `claude-sonnet-4-6` (the provider default) | `xhigh` |
+
+  Model aliases such as `sonnet` or `opus` are resolved by the CLI and are not
+  checked. When effort is set, the provider also pins
+  `CLAUDE_CODE_EFFORT_LEVEL` to the same level in the child environment and in
+  `--settings`, because the CLI ranks that variable above `--effort`; only a
+  managed (policy) settings file can still override it. When neither
+  `reasoning.effort` nor `runtime.default_reasoning_effort` is set, nothing is
+  sent or pinned and the CLI's own default (including an inherited
+  `CLAUDE_CODE_EFFORT_LEVEL`) applies.
+
 Reasoning / thinking content emitted by the model is surfaced via
 `agent_reasoning` events and rendered in the dashboard, JSONL logs, and
-`-vv` console output for both providers.
+`-vv` console output for all three providers.
 
 ## Context Tier
 
@@ -1014,9 +1037,30 @@ secrets:
 
 Each profile under `profiles` supports:
 
-- `backend` (required): The runner backend implementing this profile (`local` or `docker`).
-- `inherit_control_environment` (optional, boolean): Controls whether subprocesses executed under this profile inherit the host process environment. When omitted (`None`), the backend decides the default. The local subprocess runner defaults to effective `true`, while the `docker` backend defaults to effective `false`. Setting `inherit_control_environment: true` on a Docker profile triggers a validation warning because it copies the full host environment into container metadata visible to daemon administrators.
-- `docker` (optional, object): Configuration options required when `backend: docker` is selected. Rejected when `backend: local`.
+- `backend` (required): The runner backend implementing this profile (`local`, `docker`, or `aca`).
+- `inherit_control_environment` (optional, boolean): Controls whether script subprocesses executed under this profile inherit the host process environment. When omitted (`None`), the backend decides the default. The local subprocess runner defaults to effective `true`, while the `docker` backend defaults to effective `false`. Setting `inherit_control_environment: true` on a Docker profile triggers a validation warning because it copies the full host environment into container metadata visible to daemon administrators. For local profiles, this flag applies only to script steps; local agent runtimes and direct MCP consumers use provider/SDK-specific environment inheritance and explicit overrides instead.
+- `docker` (optional, object): Configuration options required when `backend: docker` is selected. Rejected when `backend` is not `docker`.
+- `aca` (optional, object): Configuration options required when `backend: aca` is selected. Rejected when `backend` is not `aca`.
+
+#### Retained local workspaces
+
+An ordinary `backend: local` profile can participate in a retained workspace.
+Opt in on the root workflow with `workflow.workspace.mode: shared` and
+`workflow.workspace.persistence: durable` or `on-failure`; there is no
+separate local profile flag. Only actual local script, agent, and direct MCP
+consumers participate. A profile that no step uses, or a technical local
+lease in a Docker-only run, doesn't create a retained local tree.
+
+The local and Docker realms have separate filesystems. Their context JSON
+outputs still pass between steps, but their file changes aren't synchronized.
+Local script steps continue to honor the profile's
+`inherit_control_environment` setting. Local agent runtimes and direct MCP
+consumers do not consume this flag; their environment follows the provider's
+or SDK's own inheritance and explicit overrides.
+Retained local execution isn't filesystem isolation: subprocesses still have
+the access granted by the host. See the
+[workspace lifecycle](workflow-syntax.md#workspace-lifecycle) and
+[local retained workspace design](design/local-retained-workspace.md).
 
 #### Docker Profile Configuration (`docker`)
 
@@ -1029,6 +1073,13 @@ profiles:
     backend: docker
     docker:
       image: node:20
+
+  # Agent realm configuration
+  agent_runner:
+    backend: docker
+    docker:
+      image: alpine:3.20
+      runner_image: conductor-agent-runner@sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
 
   # Fully hardened configuration
   secure_runner:
@@ -1052,6 +1103,7 @@ profiles:
 | Field | Type | Default | Validation Bounds and Description |
 |-------|------|---------|-----------------------------------|
 | `image` | string (required) | (none) | Container image reference (tag or digest). Must be a non-empty string without whitespace. |
+| `runner_image` | string (optional) | `None` | OCI reference of the agent-realm runtime image (an image with Conductor installed). When set, the profile becomes agent-capable. Script steps keep using `image`. |
 | `platform` | string (optional) | `None` | Target platform: `linux/amd64` or `linux/arm64`. When omitted, the platform is auto-resolved by Docker. |
 | `network` | string (optional) | `None` | Container network mode: `none`, `bridge`, or `host`. `None` keeps the daemon default. `host` triggers a validation warning. |
 | `user` | string (optional) | `None` | Container user in Docker syntax `<name\|uid>[:<group\|gid>]`. When omitted, uses the image `USER`. |
@@ -1073,6 +1125,43 @@ The `resources` mapping configures resource constraints on the container:
 | `pids` | integer (optional) | `None` | Process limit. Bounded between `16` and `65536`. |
 
 When omitted, resource constraints are not set on the container and it shares host resources unconstrained. On shared CI environments, setting resource bounds is recommended.
+
+#### ACA Profile Configuration (`aca`)
+
+When a profile uses `backend: aca`, the `aca` block configures connection and session settings for Azure Container Apps dynamic sessions:
+
+```yaml
+profiles:
+  azure_sandbox:
+    backend: aca
+    aca:
+      pool_endpoint: https://my-session-pool.eastus.dynamicsessions.io
+      api_version: "2025-07-01"
+      identifier_scope: agent
+      egress: enabled
+      lifecycle: timed
+      auth: azure_default
+```
+
+| Field | Type | Default | Validation Bounds and Description |
+|-------|------|---------|-----------------------------------|
+| `pool_endpoint` | string (required) | (none) | ACA dynamic-sessions pool management endpoint. Must be an `https://` URL with a hostname and no query string or fragment. |
+| `api_version` | string (optional) | `None` | ACA management API version. |
+| `identifier_scope` | string (optional) | `"agent"` | Granularity for sequential session reuse: `workflow`, `agent`, `item`, or `none`. |
+| `egress` | string (optional) | `None` | Advisory pool egress mode: `enabled` or `disabled`. |
+| `lifecycle` | string (optional) | `None` | Advisory session lifecycle policy: `timed` or `on_container_exit`. |
+| `auth` | string (optional) | `"azure_default"` | Session Executor authentication strategy. |
+
+##### Identifier Scope Semantics (`identifier_scope`)
+
+The `identifier_scope` field controls how Conductor reuses dynamic session sandboxes across sequential agent steps:
+
+* `agent` (default): Reuses the session across repeated invocations of the same agent step.
+* `workflow`: Shares a single sandbox across all agent steps within the workflow run.
+* `item`: Allocates a distinct sandbox for each item in a for-each loop.
+* `none`: Disables session reuse entirely, provisioning a fresh sandbox for each agent call.
+
+Concurrent branches always allocate separate sessions regardless of this setting. Conductor derives distinct session identifiers for parallel tasks to prevent concurrent executions from writing over each other's workspace files.
 
 #### Secret Bindings
 

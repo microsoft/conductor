@@ -11,7 +11,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict, TypeGuard
+from typing import TYPE_CHECKING, Any, NamedTuple, NotRequired, TypedDict, TypeGuard
 
 import jinja2
 from jinja2 import Environment, meta, nodes
@@ -20,6 +20,7 @@ from conductor.config.schema import (
     AgentDef,
     ExecutableStepBase,
     HumanGateStepDef,
+    MCPStepDef,
     QuestionsStepDef,
     RoutableStepBase,
     ScriptStepDef,
@@ -59,6 +60,7 @@ if TYPE_CHECKING:
 
     from conductor.config.environment import ResolvedEnvironment
     from conductor.config.schema import StepDef, WorkflowConfig
+    from conductor.engine.run_manifest import RunPreflight
     from conductor.plugins.registry import ResolvedPlugin
     from conductor.skills import ResolvedSkill
 
@@ -70,6 +72,7 @@ class _EnvironmentValidationContext(TypedDict):
     root_workflow_dir: Path | None
     warned_no_environments: bool
     warned_no_secret_environments: bool
+    preflights: NotRequired[dict[str, RunPreflight]]
 
 
 # Shared Jinja2 environment used purely for AST parsing of template strings.
@@ -326,6 +329,19 @@ def validate_workflow_config(
             "warned_no_secret_environments": False,
         }
 
+    if _environment_context["explicit"] and _subworkflow_depth == 0:
+        preflights = _environment_context.setdefault("preflights", {})
+        for name, preflight in preflights.items():
+            environment = (_environment_context["environments"] or {}).get(name)
+            if (
+                environment is None
+                or workflow_path is None
+                or preflight.path
+                != Path(os.path.abspath(os.path.normpath(workflow_path.expanduser())))
+            ):
+                raise ConfigurationError("Run preflight does not match the validation root.")
+            preflight.require_matches(config, workflow_path, environment)
+
     profile_errors, profile_warnings = _validate_profile_references(
         config,
         _environment_context,
@@ -339,6 +355,18 @@ def validate_workflow_config(
     )
     errors.extend(docker_errors)
     warnings.extend(docker_warnings)
+
+    if _subworkflow_depth and config.workflow.workspace is not None:
+        errors.append(
+            "Sub-workflow declares workflow.workspace; workspace policy is inherited "
+            "from the root workflow and cannot be overridden."
+        )
+    else:
+        workspace_errors, workspace_warnings = _validate_workspace_policy(
+            config, _environment_context, workflow_path
+        )
+        errors.extend(workspace_errors)
+        warnings.extend(workspace_warnings)
 
     if _has_secret_references(config):
         secret_errors, secret_warnings = _validate_secret_references(
@@ -1696,19 +1724,95 @@ def _validate_secret_references(
     # environment, mirroring the manifest compiler's fail-fast order.
     references: list[tuple[str, str, str]] = []
     consumers = effective_mcp_consumer_providers(config)
+    from conductor.engine.run_manifest import (
+        LOCAL_AGENT_SCOPE_ERROR,
+        agent_has_stdio_mcp,
+        agent_scope_stdio_error,
+        agent_secret_name_error,
+    )
+
+    environment = (
+        next(
+            (item for item in (context["environments"] or {}).values() if item is not None),
+            None,
+        )
+        if context["explicit"]
+        else None
+    )
+    workflow_profile = (
+        config.workflow.defaults.execution.profile
+        if config.workflow.defaults.execution is not None
+        else None
+    )
+
+    def backend_for(key: str, step: ExecutableStepBase) -> str | None:
+        if environment is None:
+            return None
+        name = (
+            (step.execution.profile if step.execution is not None else None)
+            or workflow_profile
+            or environment.document.default
+        )
+        definition = environment.document.profiles.get(name) if name is not None else None
+        return definition.backend if definition is not None else None
+
+    local_mcp_consumer = any(
+        isinstance(step, AgentDef)
+        and step.tools != []
+        and provider_type_for_agent(step, config.workflow.runtime.provider.name) != "hermes"
+        and backend_for(key, step) == "local"
+        for key, step in _executable_steps(config)
+    )
 
     for key, step in _secret_step_consumers(config):
         assert step.execution is not None
         secrets = step.execution.secrets
-        if not isinstance(step, ScriptStepDef) or any(
-            secret.scope == "agent" for secret in secrets
-        ):
-            errors.append(
-                f"Step '{key}' requests secret delivery, but agent-scope delivery is "
-                "reserved until agent execution realms (step 7)."
-            )
-            continue
         for secret in secrets:
+            if isinstance(step, AgentDef):
+                if secret.scope != "agent":
+                    errors.append(
+                        f"Agent step '{key}' cannot consume secret '{secret.ref}' with scope "
+                        f"'{secret.scope}'; this position requires scope 'agent'."
+                    )
+                    continue
+                if secret.delivery.env is not None and (
+                    error := agent_secret_name_error(secret.delivery.env)
+                ):
+                    errors.append(error)
+                    continue
+                backend = backend_for(key, step)
+                if backend == "local":
+                    errors.append(f"Agent step '{key}': {LOCAL_AGENT_SCOPE_ERROR}.")
+                    continue
+                if secret.delivery.env is None:
+                    errors.append(
+                        f"Agent step '{key}' requires delivery.env for secret '{secret.ref}': "
+                        "env_overlay reaches the spawn-env of in-realm stdio MCP processes "
+                        "per call, never the model SDK environment."
+                    )
+                    continue
+                if backend is None:
+                    warnings.append(
+                        f"Agent step '{key}' agent-scope delivery requires a remote execution "
+                        "profile; run conductor validate --environment <name> "
+                        "for the full cross-check"
+                    )
+                elif not agent_has_stdio_mcp(config, step):
+                    errors.append(agent_scope_stdio_error(key))
+                    continue
+                references.append((secret.ref, secret.scope, key))
+                continue
+            if not isinstance(step, ScriptStepDef):
+                errors.append(
+                    f"Step '{key}' does not support secret delivery; use an agent or script step."
+                )
+                continue
+            if secret.scope == "agent":
+                errors.append(
+                    f"Script step '{key}' cannot consume secret '{secret.ref}' with scope "
+                    "'agent'; this position requires scope 'script'."
+                )
+                continue
             if secret.delivery.header is not None:
                 errors.append(
                     f"Script step '{key}' requests header delivery for secret "
@@ -1725,7 +1829,7 @@ def _validate_secret_references(
         errors.extend(
             _delivery_collision_errors(
                 key,
-                literal_env=step.env,
+                literal_env=step.env if isinstance(step, ScriptStepDef) else (),
                 literal_headers=(),
                 secrets=secrets,
             )
@@ -1742,10 +1846,29 @@ def _validate_secret_references(
                 continue
         for secret in server.secrets:
             if secret.scope == "agent":
-                errors.append(
-                    f"MCP server '{server_name}' requests agent-scope delivery, but "
-                    "agent-scope delivery is reserved until agent execution realms (step 7)."
-                )
+                if secret.delivery.env is not None and (
+                    error := agent_secret_name_error(secret.delivery.env)
+                ):
+                    errors.append(error)
+                    continue
+                if local_mcp_consumer:
+                    errors.append(f"MCP server '{server_name}': {LOCAL_AGENT_SCOPE_ERROR}.")
+                    continue
+                if secret.delivery.env is None or server.type != "stdio":
+                    errors.append(
+                        f"MCP server '{server_name}' requires stdio and delivery.env for "
+                        f"agent-scope secret '{secret.ref}': env_overlay reaches the spawn-env "
+                        "of in-realm stdio MCP processes per call, never the model SDK "
+                        "environment."
+                    )
+                    continue
+                if environment is None:
+                    warnings.append(
+                        f"MCP server '{server_name}' agent-scope delivery requires all consuming "
+                        "agents in remote realms; run conductor validate --environment <name> "
+                        "for the full cross-check"
+                    )
+                references.append((secret.ref, secret.scope, consumer))
                 continue
             if secret.scope != "mcp":
                 errors.append(
@@ -1781,6 +1904,53 @@ def _validate_secret_references(
                 secrets=server.secrets,
             )
         )
+
+    agent_server_secrets = [
+        secret
+        for server in config.workflow.runtime.mcp_servers.values()
+        for secret in server.secrets
+        if secret.scope == "agent"
+    ]
+    literal_mcp_env = {
+        name
+        for server in config.workflow.runtime.mcp_servers.values()
+        if server.type == "stdio"
+        for name in server.env
+    }
+    for key, step in _executable_steps(config):
+        if (
+            isinstance(step, AgentDef)
+            and step.tools != []
+            and provider_type_for_agent(step, config.workflow.runtime.provider.name) != "hermes"
+        ):
+            step_secrets = (
+                [secret for secret in step.execution.secrets if secret.scope == "agent"]
+                if step.execution is not None
+                else []
+            )
+            if step_secrets or agent_server_secrets:
+                errors.extend(
+                    _delivery_collision_errors(
+                        key,
+                        literal_env=literal_mcp_env,
+                        literal_headers=(),
+                        secrets=[*step_secrets, *agent_server_secrets],
+                    )
+                )
+                for server in config.workflow.runtime.mcp_servers.values():
+                    if server.type == "stdio":
+                        errors.extend(
+                            _delivery_collision_errors(
+                                key,
+                                literal_env=(
+                                    secret.delivery.env
+                                    for secret in server.secrets
+                                    if secret.scope == "mcp" and secret.delivery.env is not None
+                                ),
+                                literal_headers=(),
+                                secrets=[*step_secrets, *agent_server_secrets],
+                            )
+                        )
 
     context["refs_found"] = True
     if context["explicit"]:
@@ -1967,10 +2137,99 @@ def _executable_steps(config: WorkflowConfig) -> list[tuple[str, ExecutableStepB
     return steps
 
 
+def _validate_workspace_policy(
+    config: WorkflowConfig,
+    context: _EnvironmentValidationContext,
+    workflow_path: Path | None = None,
+) -> tuple[list[str], list[str]]:
+    """Check reserved modes and resolved backend retention without contacting a daemon."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    workspace = config.workflow.workspace
+    if workspace is not None and workspace.mode == "isolated":
+        errors.append(
+            "workspace.mode: isolated is reserved until the isolated workspace follow-up."
+        )
+    defaults_restart = config.workflow.defaults.restart
+    if defaults_restart is not None and defaults_restart.mode == "reuse":
+        errors.append(
+            "workflow.defaults.restart.mode: reuse is reserved until the restart follow-up."
+        )
+    for key, step in _executable_steps(config):
+        if step.restart is not None and step.restart.mode == "reuse":
+            errors.append(
+                f"Step '{key}' restart.mode: reuse is reserved until the restart follow-up."
+            )
+
+    if workspace is None or workspace.persistence == "ephemeral":
+        return errors, warnings
+    if not context["explicit"]:
+        warnings.append(
+            "workspace persistence capability cross-check requires "
+            "conductor validate --environment <name>"
+        )
+        return errors, warnings
+
+    # Import after config initialization; the engine package imports the config loader.
+    from conductor.engine.run_manifest import (
+        BACKEND_CAPABILITY_PROVIDERS,
+        RunPreflight,
+        _require_local_agent_runtime_ownership,
+        _require_managed_local_consumer,
+    )
+
+    for environment_name, environment in sorted((context["environments"] or {}).items()):
+        if environment is None:
+            continue
+        default_execution = config.workflow.defaults.execution
+        default_profile = default_execution.profile if default_execution is not None else None
+        has_local = False
+        local_checks_passed = True
+        for key, step in _executable_steps(config):
+            profile = step.execution.profile if step.execution is not None else None
+            profile_name = profile or default_profile or environment.document.default
+            definition = environment.document.profiles.get(profile_name) if profile_name else None
+            if definition is None:
+                continue  # Profile resolution already reports the missing profile.
+            if not isinstance(step, (AgentDef, ScriptStepDef, MCPStepDef, WorkflowStepDef)):
+                continue
+            if definition.backend == "local":
+                has_local = True
+                try:
+                    _require_local_agent_runtime_ownership(key, step, config)
+                    _require_managed_local_consumer(key, step, config)
+                except ConfigurationError as exc:
+                    local_checks_passed = False
+                    errors.append(str(exc))
+                    continue
+            if not isinstance(step, (AgentDef, ScriptStepDef, MCPStepDef)):
+                continue
+            provider = BACKEND_CAPABILITY_PROVIDERS.get(definition.backend)
+            if provider is not None and not provider.capabilities().retained_workspace:
+                errors.append(
+                    f"Step '{key}': {definition.backend} backend does not support retained "
+                    "workspaces; choose a retaining backend or drop persistence."
+                )
+        if has_local and local_checks_passed and workflow_path is not None:
+            preflights = context.setdefault("preflights", {})
+            preflight = preflights.get(environment_name)
+            if preflight is None:
+                preflight = RunPreflight(config, workflow_path, environment)
+                preflights[environment_name] = preflight
+            try:
+                preflight.require_matches(config, workflow_path, environment)
+                preflight.validate_local()
+            except ConfigurationError as exc:
+                errors.append(str(exc))
+    return errors, warnings
+
+
 def _validate_docker_profiles(
     config: WorkflowConfig,
     context: _EnvironmentValidationContext,
 ) -> tuple[list[str], list[str]]:
+    from conductor.engine.run_manifest import _require_agent_backend_capability
+
     if not context["explicit"] and not _profile_references(config):
         return [], []
 
@@ -2002,26 +2261,49 @@ def _validate_docker_profiles(
             if definition is None:
                 continue
             resolved.append((key, step, profile_name, definition.backend))
-            if definition.backend == "docker" and not isinstance(step, ScriptStepDef):
+            if isinstance(step, AgentDef):
+                try:
+                    _require_agent_backend_capability(
+                        key,
+                        definition.backend,
+                        definition,
+                        agent=step,
+                        runtime=config.workflow.runtime,
+                    )
+                except ConfigurationError as exc:
+                    errors.append(f"environment '{environment_name}': {exc}")
+            elif definition.backend != "local" and not isinstance(step, ScriptStepDef):
                 errors.append(
-                    f"Step '{key}' resolves to backend 'docker' in environment "
-                    f"'{environment_name}', but backend 'docker' is available for script steps "
-                    "only; agent execution realms arrive in step 7."
+                    f"Step '{key}' resolves to backend '{definition.backend}' in environment "
+                    f"'{environment_name}', but this step requires the local backend."
                 )
 
+        retained = config.workflow.workspace is not None and (
+            config.workflow.workspace.persistence != "ephemeral"
+        )
+        consumer_types = (AgentDef, ScriptStepDef, MCPStepDef) if retained else (ScriptStepDef,)
         script_backends = {
-            backend for _, step, _, backend in resolved if isinstance(step, ScriptStepDef)
+            backend for _, step, _, backend in resolved if isinstance(step, consumer_types)
         }
         if "local" in script_backends and "docker" in script_backends:
             assignments = ", ".join(
                 f"{key} ({backend})"
                 for key, step, _, backend in resolved
-                if isinstance(step, ScriptStepDef) and backend in {"local", "docker"}
+                if isinstance(step, consumer_types) and backend in {"local", "docker"}
             )
             warnings.append(
-                f"environment '{environment_name}' mixes local and docker script backends: "
-                f"{assignments}. Docker steps see the bundle snapshot collected before the run, "
-                "not host filesystem mutations made by local steps."
+                (
+                    f"environment '{environment_name}' declares independent local/Docker "
+                    f"file consumers: {assignments}. There is no filesystem synchronization "
+                    "between realms; context JSON outputs are shared unchanged."
+                )
+                if retained
+                else (
+                    f"environment '{environment_name}' mixes local and docker script backends: "
+                    f"{assignments}. Docker steps see the bundle snapshot collected "
+                    "before the run, "
+                    "not host filesystem mutations made by local steps."
+                )
             )
 
         used_docker_profiles = {
@@ -2166,7 +2448,18 @@ def _validate_subworkflow_refs(
         try:
             from conductor.config.loader import load_config
 
-            sub_config = load_config(sub_path)
+            sub_config = next(
+                (
+                    node.config
+                    for preflight in ((_environment_context or {}).get("preflights", {}).values())
+                    if preflight.collected is not None
+                    for node in preflight.nodes
+                    if node.path == sub_path or node.path.resolve() == sub_path
+                ),
+                None,
+            )
+            if sub_config is None:
+                sub_config = load_config(sub_path)
         except Exception as exc:
             errors.append(f"{label}: failed to load sub-workflow '{sub_path}': {exc}")
             continue
@@ -3298,9 +3591,13 @@ def _validate_provider_capabilities(
             # #262: whether the provider supports reasoning effort AT ALL is a
             # value-INDEPENDENT fact known at validate time, so reject even a
             # templated effort here — no resolved value could ever be valid on
-            # a provider with reasoning_effort=None (e.g. claude-agent-sdk,
-            # which ignores reasoning entirely). Only the membership check
-            # (does the resolved literal fall in the supported subset?) is
+            # a provider that declares reasoning_effort=None. No in-tree
+            # provider does today — claude-agent-sdk was the last one and now
+            # forwards ``ClaudeAgentOptions.effort`` — but this is the
+            # capability contract rather than a per-provider special case, and
+            # a provider with no reasoning concept stays a legal declaration.
+            # Only the membership check (is the resolved literal in the
+            # supported subset?) is
             # value-dependent and must be deferred for templates; providers
             # that support reasoning re-validate the resolved value at runtime
             # (copilot._validate_reasoning_effort_for_model / claude thinking).

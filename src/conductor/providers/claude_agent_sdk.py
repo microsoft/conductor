@@ -8,18 +8,22 @@ import dataclasses
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 import tempfile
 import time
+import traceback
 import types
 import unicodedata
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, assert_never, cast, get_args
+from uuid import uuid4
 
 from conductor.billing import BillingMode
 from conductor.exceptions import ProviderError
+from conductor.execution.types import ManagedWorkspaceContext, ProcessLaunchSpec, ShutdownResult
 from conductor.install_hint import install_command
 from conductor.providers._schema import (
     SchemaDepthError,
@@ -33,6 +37,7 @@ from conductor.providers.base import (
     refuse_mcp_server_clashes,
 )
 from conductor.providers.capabilities import ProviderCapabilities
+from conductor.providers.reasoning import ReasoningEffort, resolve_reasoning_effort
 
 if TYPE_CHECKING:
     from claude_agent_sdk import SdkPluginConfig  # ty: ignore[unresolved-import]
@@ -55,10 +60,28 @@ try:
         ClaudeSDKClient,
     )
 
+    class _OwnedClaudeClient(ClaudeSDKClient):
+        """Begin custody teardown before every public native disconnect."""
+
+        resource: _ManagedClaudeResource
+
+        async def disconnect(self) -> None:
+            match sys.exc_info()[1]:
+                case (Exception() | asyncio.CancelledError()) as primary:
+                    self.resource.primary_error = primary
+                case BaseException() | None:
+                    pass
+                case unreachable:
+                    assert_never(unreachable)
+            self.resource.begin_teardown()
+            await super().disconnect()
+
+    _managed_client_type: type[_OwnedClaudeClient] | None = _OwnedClaudeClient
     CLAUDE_AGENT_SDK_AVAILABLE = True
 except ImportError:
     CLAUDE_AGENT_SDK_AVAILABLE = False
     ClaudeSDKClient: Any = None
+    _managed_client_type = None
     ClaudeAgentOptions: Any = None
     AgentDefinition: Any = None
 
@@ -454,7 +477,94 @@ _TOOL_RESULT_PREVIEW_LEN: Final[int] = 500
 # one. The string must match a model alias accepted by the upstream
 # ``claude-agent-sdk`` package; revalidate when bumping the upstream pin
 # in pyproject.toml.
-_DEFAULT_MODEL: Final[str] = "claude-sonnet-4-5"
+_DEFAULT_MODEL: Final[str] = "claude-sonnet-4-6"
+
+# The CLI reads this variable ahead of ``--effort``: a level set here replaces
+# the flag's, and ``unset``/``auto`` suppresses effort entirely. Pinned to the
+# resolved level whenever one is set (see ``_execute_session``).
+_EFFORT_ENV_VAR: Final[str] = "CLAUDE_CODE_EFFORT_LEVEL"
+
+_ALL_EFFORT_LEVELS: Final[tuple[ReasoningEffort, ...]] = get_args(ReasoningEffort)
+
+# Models whose effort support the CLI hard-codes, keyed (family, major, minor).
+# Transcribed from the CLI bundled with claude-agent-sdk 0.2.121 (Claude Code
+# 2.1.212). The CLI never rejects an unsupported level: on these models it drops
+# ``--effort`` entirely, and it downgrades an unsupported ``max`` or ``xhigh`` to
+# ``high``. Claude 3.x models take no effort either; see
+# ``_unsupported_effort_levels``. Re-check after an SDK bump.
+_ClaudeModelKey = tuple[str, int, int]
+_NO_EFFORT_MODELS: Final[frozenset[_ClaudeModelKey]] = frozenset(
+    {("opus", 4, 0), ("opus", 4, 1), ("sonnet", 4, 0), ("sonnet", 4, 5), ("haiku", 4, 5)}
+)
+_NO_MAX_EFFORT_MODELS: Final[frozenset[_ClaudeModelKey]] = _NO_EFFORT_MODELS | {("opus", 4, 5)}
+_NO_XHIGH_EFFORT_MODELS: Final[frozenset[_ClaudeModelKey]] = _NO_MAX_EFFORT_MODELS | {
+    ("opus", 4, 6),
+    ("sonnet", 4, 6),
+}
+# Searched, not matched, so provider-qualified ids (``us.anthropic.claude-…``,
+# ``claude-…@20250929``) resolve too. The minor version is one or two digits
+# not followed by another digit, so a dated id such as
+# ``claude-opus-4-20250514`` reads as 4.0 rather than 4.20.
+_CLAUDE_MODEL_VERSION: Final[re.Pattern[str]] = re.compile(
+    r"claude-(opus|sonnet|haiku)-(\d+)(?:-(\d{1,2})(?!\d))?"
+)
+
+
+def _unsupported_effort_levels(model: str) -> frozenset[ReasoningEffort]:
+    """Return the effort levels the ``claude`` CLI would not honor on ``model``.
+
+    Empty for aliases (``sonnet``, ``opus``) and unrecognized ids: the CLI
+    resolves those itself, possibly through ``ANTHROPIC_DEFAULT_*_MODEL``, so
+    only explicit model ids can be checked here.
+    """
+    lowered = model.lower()
+    if "claude-3-" in lowered:
+        return frozenset(_ALL_EFFORT_LEVELS)
+    match = _CLAUDE_MODEL_VERSION.search(lowered)
+    if match is None:
+        return frozenset()
+    key = (match[1], int(match[2]), int(match[3] or 0))
+    if key in _NO_EFFORT_MODELS:
+        return frozenset(_ALL_EFFORT_LEVELS)
+    unsupported: set[ReasoningEffort] = set()
+    if key in _NO_MAX_EFFORT_MODELS:
+        unsupported.add("max")
+    if key in _NO_XHIGH_EFFORT_MODELS:
+        unsupported.add("xhigh")
+    return frozenset(unsupported)
+
+
+def _refuse_unsupported_effort(agent: AgentDef, model: str, effort: ReasoningEffort | None) -> None:
+    """Refuse an effort level the CLI would silently drop or downgrade on ``model``.
+
+    Raises:
+        ProviderError: Non-retryable, when ``effort`` is a known-unsupported
+            level for ``model``.
+    """
+    if effort is None:
+        return
+    unsupported = _unsupported_effort_levels(model)
+    if effort not in unsupported:
+        return
+    source = (
+        "reasoning.effort" if agent.reasoning is not None else "runtime.default_reasoning_effort"
+    )
+    if len(unsupported) == len(_ALL_EFFORT_LEVELS):
+        consequence = "that model takes no effort level, so the claude CLI would ignore it"
+        suggestion = f"Remove {source} for this agent, or use a model that supports effort."
+    else:
+        supported = ", ".join(level for level in _ALL_EFFORT_LEVELS if level not in unsupported)
+        consequence = (
+            f"the claude CLI does not support {effort!r} on that model and would run it at "
+            "'high' instead"
+        )
+        suggestion = f"Use one of {supported} with this model, or a model that supports {effort!r}."
+    raise ProviderError(
+        f"Agent '{agent.name}' resolves {source}={effort!r} on model {model!r}, but {consequence}.",
+        suggestion=suggestion,
+        is_retryable=False,
+    )
+
 
 # Claude Code settings tiers, mirroring the SDK's own `SettingSource`. Kept as
 # a local alias rather than imported so the narrowing survives when the SDK is
@@ -617,6 +727,8 @@ async def _run_auth_status_subprocess(
     child_env: Mapping[str, str],
     cwd: str,
     setting_sources: Sequence[SettingSource],
+    *,
+    on_teardown: Callable[[], None] | None = None,
 ) -> tuple[bytes, bytes, int]:
     """Run ``claude --setting-sources=<tiers> auth status --json`` with a hard timeout.
 
@@ -668,6 +780,8 @@ async def _run_auth_status_subprocess(
     try:
         process = await asyncio.shield(spawn_task)
     except asyncio.CancelledError:
+        if on_teardown is not None:
+            on_teardown()
         # Our own await was cancelled, but the shielded spawn keeps running.
         # Recover the process handle (if the spawn itself did not also fail)
         # so it can be reaped instead of leaked, then re-raise.
@@ -689,10 +803,14 @@ async def _run_auth_status_subprocess(
             timeout=_CLAUDE_AUTH_TIMEOUT,
         )
     except TimeoutError:
+        if on_teardown is not None:
+            on_teardown()
         process.kill()
         await process.wait()
         raise
     except BaseException:
+        if on_teardown is not None:
+            on_teardown()
         with contextlib.suppress(Exception):
             process.kill()
         with contextlib.suppress(Exception):
@@ -1332,6 +1450,214 @@ def _resolve_skill_plugins(
     return skill_names, [{"type": "local", "path": path} for path in plugin_paths]
 
 
+class _ManagedSDKClient(Protocol):
+    async def connect(self) -> None: ...
+
+    async def disconnect(self) -> None: ...
+
+
+class _ManagedSDKOptions(Protocol):
+    cli_path: str | Path | None
+
+
+class _ManagedClaudeResource:
+    """Own one invocation's native operations through terminal process proof.
+
+    Mutable state records attempted startup, not just successful connections.
+    The native client owner is separate from the calling session so its release
+    barrier never contains the task awaiting that barrier.
+    """
+
+    def __init__(self, workspace: ManagedWorkspaceContext) -> None:
+        self.workspace = workspace
+        self.invocation = "claude-sdk-" + uuid4().hex
+        self.stop = asyncio.Event()
+        self.ready = asyncio.Event()
+        self.owner: asyncio.Future[None] | None = None
+        self.connect_error: BaseException | None = None
+        self.primary_error: Exception | asyncio.CancelledError | None = None
+        self.cleanup_error: BaseException | None = None
+        self.uncertain = False
+
+    def begin_teardown(self) -> None:
+        scopes = self.workspace.process_scopes
+        scopes.begin_teardown(self.invocation, deadline=scopes.owners.deadline(self.invocation))
+        self.stop.set()
+
+    def register[T](self, operation: Awaitable[T]) -> asyncio.Future[T]:
+        task = asyncio.ensure_future(operation)
+        try:
+            self.workspace.process_scopes.owners.register(self.invocation, task)
+        except Exception:
+            # Registration is synchronous: cancellation here precedes first spawn.
+            task.cancel()
+            raise
+        return task
+
+    async def observe[T](self, task: asyncio.Future[T]) -> T:
+        """Observe a registered owner without waiting for cancellation acknowledgement."""
+        scopes = self.workspace.process_scopes
+        terminal = asyncio.create_task(scopes.owners.wait_terminal(self.invocation))
+        try:
+            try:
+                await asyncio.wait({task, terminal}, return_when=asyncio.FIRST_COMPLETED)
+                if not await scopes.owners.observe(self.invocation, task):
+                    self.uncertain = True
+                    raise ProviderError(
+                        "Managed Claude SDK owner release is unconfirmed", is_retryable=False
+                    )
+                return task.result()
+            except asyncio.CancelledError:
+                self.begin_teardown()
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await scopes.owners.observe(self.invocation, task)
+                raise
+        finally:
+            terminal.cancel()
+
+    async def run[T](self, operation: Awaitable[T]) -> T:
+        return await self.observe(self.register(operation))
+
+    async def start_client(
+        self, client: _ManagedSDKClient, options: _ManagedSDKOptions, auth: EffectiveAuthContext
+    ) -> None:
+        async def own_client() -> None:
+            try:
+                if auth.cli_path is None:
+                    raise ProviderError(
+                        "Managed Claude SDK requires a resolved CLI", is_retryable=False
+                    )
+                launch = await self.workspace.process_scopes.wrap_stdio(
+                    self.invocation,
+                    ProcessLaunchSpec(
+                        (str(auth.cli_path),), auth.finalized_child_env, auth.resolved_cwd
+                    ),
+                )
+                options.cli_path = launch.argv[0]
+                await client.connect()
+            except (Exception, asyncio.CancelledError) as exc:
+                self.connect_error = exc
+            finally:
+                self.ready.set()
+            try:
+                if self.connect_error is None:
+                    await self.stop.wait()
+            finally:
+                self.begin_teardown()
+                try:
+                    await client.disconnect()
+                except (Exception, asyncio.CancelledError) as exc:
+                    self.cleanup_error = exc
+                    logger.warning(
+                        "claude-agent-sdk: managed native disconnect failed (invocation=%s): %s",
+                        self.invocation,
+                        self.workspace.process_scopes.scrub(
+                            "".join(traceback.format_exception(exc))
+                        ),
+                    )
+
+        self.owner = self.register(own_client())
+        await self.run(self.ready.wait())
+        if self.connect_error is not None:
+            raise self.connect_error
+
+    async def race[T](
+        self,
+        operation: Awaitable[T],
+        interrupt: asyncio.Event | None,
+        deadline: float | None,
+    ) -> T | _ReadOutcome:
+        """Race execution signals while retaining the actual SDK operation owner."""
+        task = self.register(operation)
+        terminal = asyncio.create_task(
+            self.workspace.process_scopes.owners.wait_terminal(self.invocation)
+        )
+        signal = asyncio.create_task(interrupt.wait()) if interrupt is not None else None
+        watchers: set[asyncio.Future[T] | asyncio.Task[ShutdownResult] | asyncio.Task[bool]] = {
+            task,
+            terminal,
+        }
+        if signal is not None:
+            watchers.add(signal)
+        try:
+            try:
+                done, _ = await asyncio.wait(
+                    watchers,
+                    timeout=None if deadline is None else max(0.0, deadline - time.monotonic()),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if task in done:
+                    result = await self.observe(task)
+                    if self.stop.is_set():
+                        raise ProviderError(
+                            "Managed Claude SDK invocation closed during execution",
+                            is_retryable=False,
+                        )
+                    return result
+                self.begin_teardown()
+                task.cancel()
+                if not await self.workspace.process_scopes.owners.observe(self.invocation, task):
+                    self.uncertain = True
+                    raise ProviderError(
+                        "Managed Claude SDK operation did not join", is_retryable=False
+                    )
+                if not task.cancelled():
+                    task.result()
+                return _READ_INTERRUPTED if signal in done else _READ_TIMED_OUT
+            except asyncio.CancelledError:
+                self.begin_teardown()
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self.observe(task)
+                raise
+        finally:
+            terminal.cancel()
+            if signal is not None:
+                signal.cancel()
+
+    async def close(self) -> None:
+        self.begin_teardown()
+        scopes = self.workspace.process_scopes
+        cancelled: asyncio.CancelledError | None = None
+        if self.owner is not None:
+            try:
+                if not await scopes.owners.observe(self.invocation, self.owner):
+                    self.uncertain = True
+                else:
+                    self.owner.result()
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        try:
+            result = await scopes.await_release(self.invocation)
+        except asyncio.CancelledError as exc:
+            cancelled = cancelled or exc
+            # await_release only re-raises after the terminal event was observed.
+            result = await scopes.owners.wait_terminal(self.invocation)
+        if result.status != "released" or self.uncertain:
+            self.uncertain = True
+            if cancelled is not None:
+                raise cancelled
+            raise ProviderError("Managed Claude SDK release is unconfirmed", is_retryable=False)
+        if cancelled is not None:
+            raise cancelled
+
+
+@dataclasses.dataclass(slots=True)
+class _ManagedClaudeWorkspace:
+    """Keep attempted resources and sticky release state for one incarnation."""
+
+    context: ManagedWorkspaceContext
+    resources: list[_ManagedClaudeResource] = dataclasses.field(default_factory=list)
+    sealed: bool = False
+    failed: bool = False
+
+    def resource(self) -> _ManagedClaudeResource:
+        resource = _ManagedClaudeResource(self.context)
+        self.resources.append(resource)
+        return resource
+
+
 class ClaudeAgentSdkProvider(AgentProvider):
     """Claude Agent SDK provider.
 
@@ -1366,10 +1692,17 @@ class ClaudeAgentSdkProvider(AgentProvider):
         streaming_events=True,
         # ``ThinkingBlock`` content is forwarded as ``agent_reasoning``.
         agent_reasoning_events=True,
-        # The SDK does expose an ``effort`` field on ClaudeAgentOptions,
-        # but the provider does not currently wire ``agent.reasoning.effort``
-        # through to it. Declare ``None`` until that plumbing exists.
-        reasoning_effort=None,
+        # ``ClaudeAgentOptions.effort`` takes the same five discrete levels
+        # as Conductor's own ``ReasoningEffort``, so ``execute`` forwards the
+        # resolved value verbatim as ``--effort``. The CLI silently drops or
+        # downgrades a level the model does not support, so
+        # ``_refuse_unsupported_effort`` refuses the known combinations first,
+        # and ``_execute_session`` pins ``CLAUDE_CODE_EFFORT_LEVEL`` so an
+        # inherited value cannot replace the level. An alias or unknown model
+        # id is resolved by the CLI and cannot be checked here. The field is
+        # present at the ``upstream_pin`` floor declared below, so every
+        # supported build has it and it needs no feature detection.
+        reasoning_effort=("low", "medium", "high", "xhigh", "max"),
         # The SDK's ``output_format={"type": "json_schema", ...}`` plus
         # follow-on JSON parsing approximates native schema enforcement,
         # but the model still occasionally returns prose. Mark as
@@ -1406,6 +1739,7 @@ class ClaudeAgentSdkProvider(AgentProvider):
         # rather than being stamped individually as they are for Copilot:
         # the SDK's ``McpStdioServerConfig`` has no cwd field.
         working_dir=True,
+        managed_local_workspace=True,
         # ``settings_dir`` reaches ``ClaudeAgentOptions.add_dirs``, the CLI's
         # ``--add-dir``. It is the only provider that has anywhere to put it.
         settings_dir=True,
@@ -1443,6 +1777,7 @@ class ClaudeAgentSdkProvider(AgentProvider):
         *,
         auth_mode: ClaudeAuthMode = "auto",
         native_tools: ClaudeNativeTools = "none",
+        default_reasoning_effort: ReasoningEffort | None = None,
     ) -> None:
         if not CLAUDE_AGENT_SDK_AVAILABLE:
             raise ProviderError(
@@ -1489,6 +1824,9 @@ class ClaudeAgentSdkProvider(AgentProvider):
             )
         self._default_model = model or _DEFAULT_MODEL
         self._default_max_turns = max_turns if max_turns is not None else 50
+        # Workflow-wide floor for ``ClaudeAgentOptions.effort``; a per-agent
+        # ``reasoning.effort`` overrides it in ``_execute_session``.
+        self._default_reasoning_effort = default_reasoning_effort
         self._max_session_seconds = max_session_seconds
         self._auth_mode = auth_mode
         self._last_validation_error: str | None = None
@@ -1532,6 +1870,7 @@ class ClaudeAgentSdkProvider(AgentProvider):
         # Slots currently executing, so a second execution cannot resume a
         # session the first still has open — see :meth:`_claim_session_slot`.
         self._in_flight_sessions: set[tuple[str, str]] = set()
+        self._managed_workspaces: dict[str, _ManagedClaudeWorkspace] = {}
         if get_session_info is None or project_key_for_directory is None:
             _warn_if_session_lookup_unavailable()
 
@@ -1668,7 +2007,10 @@ class ClaudeAgentSdkProvider(AgentProvider):
         )
 
     async def _check_auth_readiness(
-        self, context: EffectiveAuthContext | None = None
+        self,
+        context: EffectiveAuthContext | None = None,
+        *,
+        managed: _ManagedClaudeResource | None = None,
     ) -> ClaudeAuthStatus:
         """Return whether ``context``'s authentication path is ready.
 
@@ -1778,12 +2120,34 @@ class ClaudeAgentSdkProvider(AgentProvider):
             )
 
         try:
-            stdout_bytes, stderr_bytes, returncode = await _run_auth_status_subprocess(
-                cli_path,
-                context.finalized_child_env,
-                context.resolved_cwd,
-                context.setting_sources,
-            )
+            if managed is None:
+                stdout_bytes, stderr_bytes, returncode = await _run_auth_status_subprocess(
+                    cli_path,
+                    context.finalized_child_env,
+                    context.resolved_cwd,
+                    context.setting_sources,
+                )
+            else:
+
+                async def own_auth() -> tuple[bytes, bytes, int]:
+                    launch = await managed.workspace.process_scopes.wrap_stdio(
+                        managed.invocation,
+                        ProcessLaunchSpec(
+                            (str(cli_path),), context.finalized_child_env, context.resolved_cwd
+                        ),
+                    )
+                    return await _run_auth_status_subprocess(
+                        Path(launch.argv[0]),
+                        context.finalized_child_env,
+                        context.resolved_cwd,
+                        context.setting_sources,
+                        on_teardown=managed.begin_teardown,
+                    )
+
+                try:
+                    stdout_bytes, stderr_bytes, returncode = await managed.run(own_auth())
+                finally:
+                    await managed.close()
         except TimeoutError:
             return ClaudeAuthStatus(
                 requested_mode=mode,
@@ -1909,6 +2273,7 @@ class ClaudeAgentSdkProvider(AgentProvider):
         extra_mcp_servers: dict[str, Any] | None = None,
         continuation_state: object | None = None,
         suppress_mcp_servers: bool = False,
+        managed_workspace: ManagedWorkspaceContext | None = None,
     ) -> AgentOutput:
         """Run one agent, holding its ``session_key`` slot for the duration.
 
@@ -1936,6 +2301,75 @@ class ClaudeAgentSdkProvider(AgentProvider):
         # different environments, cwds, settings tiers, or CLI binaries. The
         # agent is passed so its ``skills: []`` opt-out shapes both.
         auth_context = self._capture_auth_context(resolved_cwd, agent)
+
+        if managed_workspace is not None:
+            workspace = self._managed_workspaces.get(managed_workspace.root)
+            if workspace is None:
+                workspace = _ManagedClaudeWorkspace(managed_workspace)
+                self._managed_workspaces[managed_workspace.root] = workspace
+            if (
+                workspace.sealed
+                or workspace.failed
+                or any(resource.uncertain for resource in workspace.resources)
+                or workspace.context.incarnation != managed_workspace.incarnation
+                or workspace.context.process_scopes is not managed_workspace.process_scopes
+            ):
+                raise ProviderError("Stale or sealed managed Claude workspace", is_retryable=False)
+            slot = (session_key, resolved_cwd) if session_key is not None else None
+            if slot is not None:
+                self._claim_session_slot(agent, slot)
+            call = workspace.resource()
+            session = workspace.resource()
+            auth = workspace.resource()
+            try:
+                return await call.run(
+                    self._execute_session(
+                        agent=agent,
+                        resolved_cwd=resolved_cwd,
+                        rendered_prompt=rendered_prompt,
+                        tools=tools,
+                        interrupt_signal=interrupt_signal,
+                        event_callback=event_callback,
+                        skill_directories=skill_directories,
+                        custom_agents=custom_agents,
+                        extra_mcp_servers=extra_mcp_servers,
+                        suppress_mcp_servers=suppress_mcp_servers,
+                        auth_context=auth_context,
+                        managed_session=session,
+                        managed_auth=auth,
+                    )
+                )
+            except ProviderError:
+                if call.uncertain and session.primary_error is not None:
+                    match session.primary_error:
+                        case (ProviderError() | asyncio.CancelledError()) as error:
+                            raise error from error.__cause__
+                        case Exception() as error:
+                            raise ProviderError(
+                                f"Claude Agent SDK execution error: {error}",
+                                suggestion=_classify_error_suggestion(error),
+                                is_retryable=_is_retryable_exception(error),
+                            ) from error
+                        case unreachable:
+                            assert_never(unreachable)
+                raise
+            finally:
+                try:
+                    primary = sys.exc_info()[1]
+                    try:
+                        await call.close()
+                    except ProviderError as error:
+                        if primary is None:
+                            raise
+                        logger.warning(
+                            "claude-agent-sdk: managed execution cleanup unconfirmed: %s",
+                            call.workspace.process_scopes.scrub(
+                                "".join(traceback.format_exception(error))
+                            ),
+                        )
+                finally:
+                    if slot is not None:
+                        self._in_flight_sessions.discard(slot)
 
         if session_key is None:
             return await self._execute_session(
@@ -2048,6 +2482,8 @@ class ClaudeAgentSdkProvider(AgentProvider):
         custom_agents: list[dict[str, Any]] | None = None,
         extra_mcp_servers: dict[str, Any] | None = None,
         suppress_mcp_servers: bool = False,
+        managed_session: _ManagedClaudeResource | None = None,
+        managed_auth: _ManagedClaudeResource | None = None,
     ) -> AgentOutput:
         if ClaudeSDKClient is None or ClaudeAgentOptions is None:
             raise ProviderError("Claude Agent SDK not available")
@@ -2086,6 +2522,13 @@ class ClaudeAgentSdkProvider(AgentProvider):
             else self._max_session_seconds
         )
 
+        # Per-agent ``reasoning.effort`` wins over the workflow-wide
+        # ``runtime.default_reasoning_effort``; the shared resolver also
+        # refuses a ``{{ ... }}`` template that reached the provider
+        # unrendered rather than casting it straight into the SDK.
+        effort = resolve_reasoning_effort(agent, self._default_reasoning_effort)
+        _refuse_unsupported_effort(agent, model, effort)
+
         # The tiers the readiness probe ran with (see
         # ``_effective_setting_sources`` for the ``skills: []`` opt-out), read
         # from the context rather than re-derived so the two cannot diverge.
@@ -2117,9 +2560,16 @@ class ClaudeAgentSdkProvider(AgentProvider):
         )
 
         session_key = agent.session_key
-        resume_session_id = (
-            await self._resolve_resume_session(session_key, resolved_cwd) if session_key else None
-        )
+        if session_key and managed_session is not None:
+            resume_session_id = await self._resolve_resume_session(
+                session_key, resolved_cwd, managed=True
+            )
+        else:
+            resume_session_id = (
+                await self._resolve_resume_session(session_key, resolved_cwd)
+                if session_key
+                else None
+            )
 
         content_parts: list[str] = []
         structured_output: Any = None
@@ -2130,22 +2580,30 @@ class ClaudeAgentSdkProvider(AgentProvider):
         last_call_input_tokens: int | None = None
         result_model: str | None = model
 
-        auth_task = asyncio.create_task(self._check_auth_readiness(context=auth_context))
-        try:
-            await auth_task
-        except asyncio.CancelledError:
-            # Outer task cancellation (Esc/Ctrl+G, workflow timeout, etc.) must
-            # still terminate and reap the preflight subprocess rather than
-            # leaking it — but the preflight is no longer raced against
-            # interrupt_signal (see module docstring / ticket
-            # TICKET-20260816-0002): interrupt-vs-preflight *ordering* is
-            # deliberately out of scope here (TICKET-20260816-0004).
-            auth_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
+        if managed_auth is not None:
+            try:
+                auth_status = await self._check_auth_readiness(
+                    context=auth_context, managed=managed_auth
+                )
+            finally:
+                await managed_auth.close()
+        else:
+            auth_task = asyncio.create_task(self._check_auth_readiness(context=auth_context))
+            try:
                 await auth_task
-            raise
+            except asyncio.CancelledError:
+                # Outer task cancellation (Esc/Ctrl+G, workflow timeout, etc.) must
+                # still terminate and reap the preflight subprocess rather than
+                # leaking it — but the preflight is no longer raced against
+                # interrupt_signal (see module docstring / ticket
+                # TICKET-20260816-0002): interrupt-vs-preflight *ordering* is
+                # deliberately out of scope here (TICKET-20260816-0004).
+                auth_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await auth_task
+                raise
 
-        auth_status = auth_task.result()
+            auth_status = auth_task.result()
         if not auth_status.ready:
             raise ProviderError(
                 f"Agent '{agent.name}' authentication preflight failed: "
@@ -2171,8 +2629,39 @@ class ClaudeAgentSdkProvider(AgentProvider):
                 ", ".join(overridden),
             )
 
+        # The CLI ranks ``CLAUDE_CODE_EFFORT_LEVEL`` above ``--effort``, so a
+        # requested level is pinned in two places. The child environment beats
+        # an inherited value (including ``unset``, which would drop effort);
+        # ``--settings`` env beats a settings tier's or ``~/.claude.json``'s
+        # ``env`` block, which the CLI applies over the inherited environment.
+        # Only managed policy settings still outrank it. Unset effort leaves
+        # both alone so the ambient configuration applies. Not an auth input,
+        # so the readiness probe's environment does not need it.
+        child_env = dict(auth_context.finalized_child_env)
+        effort_settings: str | None = None
+        if effort is not None:
+            inherited_effort = child_env.get(_EFFORT_ENV_VAR, "").strip()
+            if inherited_effort and inherited_effort.lower() != effort:
+                logger.warning(
+                    "Agent %r: overriding inherited %s with reasoning effort %r for the "
+                    "Claude child process.",
+                    agent.name,
+                    _EFFORT_ENV_VAR,
+                    effort,
+                )
+            child_env[_EFFORT_ENV_VAR] = effort
+            effort_settings = json.dumps({"env": {_EFFORT_ENV_VAR: effort}})
+
         options = ClaudeAgentOptions(
             model=model,
+            # Conductor's ``ReasoningEffort`` and the SDK's ``EffortLevel`` are
+            # the same five literals, so the resolved level goes through
+            # unmapped. ``None`` is the SDK default and genuinely inert: the
+            # transport appends ``--effort`` only when this is set, so a
+            # workflow that configures nothing keeps the CLI's own default
+            # rather than being pinned to one by Conductor.
+            effort=effort,
+            settings=effort_settings,
             system_prompt=agent.system_prompt,
             resume=resume_session_id,
             # Explicit though it matches the SDK default: forking would mint a
@@ -2289,8 +2778,9 @@ class ClaudeAgentSdkProvider(AgentProvider):
             # so every key captured here wins over any later parent change;
             # only a key first set in the parent after capture can still pass
             # through, which is why explicit modes pin their neutralized keys
-            # even when absent. ``os.environ`` itself is never written.
-            env=dict(auth_context.finalized_child_env),
+            # even when absent. ``os.environ`` itself is never written. Plus
+            # the effort pin above, when a level is set.
+            env=child_env,
             # The binary the preflight vouched for. ``None`` (no CLI found)
             # leaves the SDK's own lookup in place, as before.
             cli_path=auth_context.cli_path,
@@ -2417,7 +2907,13 @@ class ClaudeAgentSdkProvider(AgentProvider):
             if deadline is not None and time.monotonic() > deadline:
                 raise _session_timeout_error(agent.name, max_session_seconds, turn_count)
 
-            client = ClaudeSDKClient(options)
+            if managed_session is not None:
+                if _managed_client_type is None:
+                    raise ProviderError("Managed Claude SDK client unavailable", is_retryable=False)
+                client = _managed_client_type(options)
+                client.resource = managed_session
+            else:
+                client = ClaudeSDKClient(options)
 
             # S1 -- connect. Never cancelled by a signal, and this is the one
             # place that asymmetry is load-bearing: the SDK adds the spawned
@@ -2427,9 +2923,14 @@ class ClaudeAgentSdkProvider(AgentProvider):
             # leave a live CLI with no public handle to reach it. The cost is
             # that a signal raised during startup is honoured once the CLI has
             # finished starting, which the SDK does not bound.
-            connect_task = asyncio.ensure_future(client.connect())
-            connect_cancelled = await _await_uncancellable(connect_task)
-            connect_error = _task_failure(connect_task)
+            if managed_session is not None:
+                await managed_session.start_client(client, options, auth_context)
+                connect_cancelled = None
+                connect_error = None
+            else:
+                connect_task = asyncio.ensure_future(client.connect())
+                connect_cancelled = await _await_uncancellable(connect_task)
+                connect_error = _task_failure(connect_task)
 
             if connect_cancelled is not None:
                 # Outer cancellation outranks everything, including an SDK error
@@ -2457,12 +2958,17 @@ class ClaudeAgentSdkProvider(AgentProvider):
             # S2 -- send the prompt. Safe to cancel: the session exists now, so
             # ``disconnect()`` owns cleanup, and a half-written stdin line is
             # harmless once stdin is closed and the session abandoned.
-            sent = await _race_signals(
-                lambda: client.query(rendered_prompt, session_id=""),
-                interrupt_signal,
-                deadline,
-                describe="send",
-            )
+            if managed_session is not None:
+                sent = await managed_session.race(
+                    client.query(rendered_prompt, session_id=""), interrupt_signal, deadline
+                )
+            else:
+                sent = await _race_signals(
+                    lambda: client.query(rendered_prompt, session_id=""),
+                    interrupt_signal,
+                    deadline,
+                    describe="send",
+                )
             if sent is _READ_INTERRUPTED:
                 return _partial_output()
             if sent is _READ_TIMED_OUT:
@@ -2475,7 +2981,12 @@ class ClaudeAgentSdkProvider(AgentProvider):
             while True:
                 # Reads the next message, pre-empting a blocked read when the
                 # interrupt fires or the absolute deadline passes.
-                message = await _next_message_or_sentinel(agen, interrupt_signal, deadline)
+                if managed_session is not None:
+                    message = await managed_session.race(
+                        anext(agen, _READ_EXHAUSTED), interrupt_signal, deadline
+                    )
+                else:
+                    message = await _next_message_or_sentinel(agen, interrupt_signal, deadline)
                 if message is _READ_EXHAUSTED:
                     break
                 if message is _READ_INTERRUPTED:
@@ -2611,18 +3122,25 @@ class ClaudeAgentSdkProvider(AgentProvider):
 
             completed_normally = True
 
-        except ProviderError:
+        except ProviderError as exc:
+            if managed_session is not None:
+                managed_session.primary_error = exc
             raise
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
             # Do NOT translate into ProviderError — upstream interrupt
             # handlers rely on CancelledError to unwind cleanly.
+            if managed_session is not None:
+                managed_session.primary_error = exc
             raise
         except Exception as e:
-            raise ProviderError(
+            error = ProviderError(
                 f"Claude Agent SDK execution error: {e}",
                 suggestion=_classify_error_suggestion(e),
                 is_retryable=_is_retryable_exception(e),
-            ) from e
+            )
+            if managed_session is not None:
+                managed_session.primary_error = error
+            raise error from e
         finally:
             # S4 then S5. The nesting is what makes the ordering a guarantee
             # rather than a happy path: the config file holds resolved MCP
@@ -2646,9 +3164,24 @@ class ClaudeAgentSdkProvider(AgentProvider):
                             await aclose()
 
                 if client is not None:
-                    shutdown_failure, shutdown_cancelled = await _shutdown_sdk_client(
-                        client, agent_name=agent.name
-                    )
+                    if managed_session is not None:
+                        primary = sys.exc_info()[1]
+                        try:
+                            await managed_session.close()
+                        except ProviderError as error:
+                            if primary is None:
+                                raise
+                            logger.warning(
+                                "claude-agent-sdk: managed session cleanup unconfirmed: %s",
+                                managed_session.workspace.process_scopes.scrub(
+                                    "".join(traceback.format_exception(error))
+                                ),
+                            )
+                        shutdown_cancelled = None
+                    else:
+                        shutdown_failure, shutdown_cancelled = await _shutdown_sdk_client(
+                            client, agent_name=agent.name
+                        )
                     if shutdown_cancelled is not None:
                         # Outer cancellation outranks every other outcome, but
                         # only now that the CLI has actually been shut down.
@@ -2714,6 +3247,68 @@ class ClaudeAgentSdkProvider(AgentProvider):
     async def close(self) -> None:
         pass
 
+    async def release_workspace(self, workspace_root: str) -> None:
+        """Release this provider's invocation resources, never the outer root barrier."""
+        workspace = self._managed_workspaces.get(workspace_root)
+        if workspace is None or workspace.failed:
+            raise ProviderError(
+                "Unknown or unconfirmed managed Claude workspace", is_retryable=False
+            )
+        workspace.sealed = True
+        for resource in workspace.resources:
+            resource.begin_teardown()
+        try:
+            for resource in workspace.resources:
+                await resource.close()
+        except (Exception, asyncio.CancelledError):
+            workspace.failed = True
+            raise
+
+    async def execute_dialog_turn(
+        self,
+        system_prompt: str,
+        user_message: str,
+        history: list[dict[str, str]] | None = None,
+        model: str | None = None,
+        *,
+        managed_workspace: ManagedWorkspaceContext | None = None,
+        working_dir: str | None = None,
+    ) -> str:
+        """Run a fresh managed dialog in the caller's explicitly selected namespace.
+
+        ``working_dir`` is the already-mapped native staged cwd, required for
+        managed calls. The ownership context does not select a namespace.
+        Legacy calls keep the original four positional arguments.
+        """
+        if managed_workspace is None:
+            return await super().execute_dialog_turn(system_prompt, user_message, history, model)
+        if not working_dir:
+            raise ProviderError(
+                "Managed Claude SDK dialog requires an explicit working_dir", is_retryable=False
+            )
+        from conductor.config.schema import AgentDef
+
+        prompt = "\n".join(
+            [*(f"{item['role']}: {item['content']}" for item in history or []), user_message]
+        )
+        output = await self.execute(
+            AgentDef(
+                name="dialog",
+                prompt=prompt,
+                system_prompt=system_prompt,
+                model=model,
+                working_dir=working_dir,
+                timeout_seconds=None,
+                max_session_seconds=None,
+                max_agent_iterations=None,
+            ),
+            {},
+            prompt,
+            suppress_mcp_servers=True,
+            managed_workspace=managed_workspace,
+        )
+        return str(output.content["response"])
+
     def get_session_ids(self) -> dict[str, str]:
         """Return the Claude session id recorded for each session.
 
@@ -2772,7 +3367,9 @@ class ClaudeAgentSdkProvider(AgentProvider):
             restored[(key, cwd)] = sid
         self._resume_session_ids = restored
 
-    async def _resolve_resume_session(self, session_key: str, cwd: str) -> str | None:
+    async def _resolve_resume_session(
+        self, session_key: str, cwd: str, *, managed: bool = False
+    ) -> str | None:
         """Return the session id to resume for ``session_key``, if usable.
 
         A session recorded this run takes precedence over one restored from a
@@ -2807,7 +3404,13 @@ class ClaudeAgentSdkProvider(AgentProvider):
         # Off the event loop: on a miss ``get_session_info`` falls through to
         # a `git worktree list` subprocess (5s timeout), which would otherwise
         # stall every concurrently running agent.
-        if not await asyncio.to_thread(self._session_transcript_exists, session_id, cwd):
+        if managed:
+            # The SDK fallback may run an unowned `git worktree list` process.
+            # Managed sessions require the exact same-cwd transcript instead.
+            exists = self._session_transcript_exists(session_id, cwd, exact_only=True)
+        else:
+            exists = await asyncio.to_thread(self._session_transcript_exists, session_id, cwd)
+        if not exists:
             logger.warning(
                 "Claude session %s for session_key '%s' could not be found under %s "
                 "(the CLI prunes transcripts on its own schedule); starting a fresh session.",
@@ -2826,7 +3429,7 @@ class ClaudeAgentSdkProvider(AgentProvider):
         return session_id
 
     @staticmethod
-    def _session_transcript_exists(session_id: str, cwd: str) -> bool:
+    def _session_transcript_exists(session_id: str, cwd: str, *, exact_only: bool = False) -> bool:
         """Report whether ``session_id`` has a transcript resumable from ``cwd``.
 
         Checks the exact on-disk path the CLI uses,
@@ -2847,7 +3450,7 @@ class ClaudeAgentSdkProvider(AgentProvider):
                 if transcript.is_file():
                     return True
 
-            if get_session_info is None:
+            if exact_only or get_session_info is None:
                 return False
             info = get_session_info(session_id, directory=cwd)
             if info is None:

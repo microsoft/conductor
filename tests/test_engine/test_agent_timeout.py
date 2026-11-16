@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from unittest.mock import patch
 
 import pytest
@@ -26,6 +26,7 @@ from conductor.config.schema import (
     LimitsConfig,
     OutputField,
     ParallelGroup,
+    RestartConfig,
     RouteDef,
     RuntimeConfig,
     ScriptStepDef,
@@ -34,6 +35,7 @@ from conductor.config.schema import (
     WorkflowConfig,
     WorkflowDef,
     WorkflowStepDef,
+    WorkspaceConfig,
 )
 from conductor.engine.checkpoint import CheckpointManager
 from conductor.engine.context import WorkflowContext
@@ -46,7 +48,11 @@ from conductor.exceptions import (
     ExecutionError,
 )
 from conductor.exceptions import TimeoutError as ConductorTimeoutError
+from conductor.execution.types import ManagedWorkspaceContext
+from conductor.providers.base import AgentOutput, AgentProvider
+from conductor.providers.capabilities import ProviderCapabilities
 from conductor.providers.copilot import CopilotProvider
+from conductor.providers.openai import OpenAIProvider
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -471,8 +477,9 @@ class TestAgentTimeoutParallel:
         # Patch only slow_agent's execution to be slow
         original_get_executor = engine._get_executor_for_agent
 
-        async def patched_get_executor(agent):
-            executor = await original_get_executor(agent)
+        async def patched_get_executor(agent, realm=None):
+            assert realm is None  # Requirement: local timeout tests keep using the local provider.
+            executor = await original_get_executor(agent, realm)
             if agent.name == "slow_agent":
                 original_exec = executor.execute
 
@@ -541,8 +548,9 @@ class TestAgentTimeoutParallel:
 
         original_get_executor = engine._get_executor_for_agent
 
-        async def patched_get_executor(agent):
-            executor = await original_get_executor(agent)
+        async def patched_get_executor(agent, realm=None):
+            assert realm is None  # Requirement: local timeout tests keep using the local provider.
+            executor = await original_get_executor(agent, realm)
             if agent.name == "slow_agent":
                 original_exec = executor.execute
 
@@ -713,7 +721,7 @@ class TestTimeoutRouting:
         tmp_path: Path,
         config: WorkflowConfig | None = None,
         *,
-        provider: CopilotProvider | None = None,
+        provider: AgentProvider | None = None,
     ) -> WorkflowEngine:
         config = config or _timeout_routing_config()
         path = tmp_path / "workflow.yaml"
@@ -772,6 +780,115 @@ class TestTimeoutRouting:
         assert await resumed.resume(checkpoint.current_agent) == {"result": "reviewed"}
         assert resumed.context.execution_history == ["slow", "next"]
         assert resumed.context.step_failures == engine.context.step_failures
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "outcome",
+        ["cancelled", "late_result", "runtime_error", "timeout_error", "validator_timeout"],
+    )
+    async def test_managed_timeout_joins_cleanup_before_checkpoint_and_realm_dispatch(
+        self, tmp_path: Path, outcome: str
+    ) -> None:
+        config = _timeout_routing_config()
+        config.workflow.runtime.provider = "openai"
+        config.workflow.workspace = WorkspaceConfig(persistence="durable")
+        config.agents[1].restart = RestartConfig(mode="fail")
+        if outcome == "validator_timeout":
+            config.agents[0].validator = ValidatorConfig(criteria="Require complete evidence")
+        cleaned = asyncio.Event()
+        primary_calls = 0
+        calls: list[str] = []
+
+        class ManagedProvider(AgentProvider, abstract=True):
+            CAPABILITIES: ClassVar[ProviderCapabilities | None] = OpenAIProvider.CAPABILITIES
+
+            def __init__(self) -> None:
+                self.resuming = False
+
+            async def execute(self, agent, context, rendered_prompt, **kwargs) -> AgentOutput:
+                nonlocal primary_calls
+                assert isinstance(kwargs.get("managed_workspace"), ManagedWorkspaceContext)
+                calls.append(agent.name)
+                if agent.output and "passed" in agent.output:
+                    return AgentOutput(
+                        content={"passed": False, "issues": ["incomplete"]}, raw_response=""
+                    )
+                if agent.name == "slow":
+                    primary_calls += 1
+                    if outcome == "validator_timeout" and primary_calls == 1:
+                        return AgentOutput(content={"result": "available"}, raw_response="")
+                    try:
+                        await asyncio.sleep(10)
+                    except asyncio.CancelledError:
+                        await asyncio.sleep(0)
+                        cleaned.set()
+                        if outcome == "runtime_error":
+                            raise RuntimeError("managed cleanup failed") from None
+                        if outcome == "timeout_error":
+                            raise TimeoutError("managed cleanup failed") from None
+                        if outcome == "late_result":
+                            return AgentOutput(content={"result": "late"}, raw_response="")
+                        raise
+                assert cleaned.is_set()
+                if self.resuming:
+                    assert context["context"]["step_failures"][0]["status"] == "timed_out"
+                    return AgentOutput(content={"result": "reviewed"}, raw_response="")
+                assert engine._last_checkpoint_path is not None
+                checkpoint = CheckpointManager.load_checkpoint(engine._last_checkpoint_path)
+                assert checkpoint.current_agent == "next"
+                assert checkpoint.failure["agent"] == "slow"
+                assert checkpoint.workspace is not None
+                assert checkpoint.workspace["executed_backends"] == ["local"]
+                assert checkpoint.resume_contract is not None
+                assert checkpoint.interrupted_step is None
+                assert engine._in_flight_attempts.get("slow") is None
+                assert not engine._execution_session.sealed
+                return AgentOutput(content={"result": "reviewed"}, raw_response="")
+
+            async def validate_connection(self) -> bool:
+                return True
+
+            async def close(self) -> None:
+                return None
+
+        engine = self._engine(tmp_path, config, provider=ManagedProvider())
+        if outcome in ("runtime_error", "timeout_error"):
+            with pytest.raises(
+                (RuntimeError, TimeoutError, ConductorTimeoutError), match="cleanup"
+            ):
+                await engine.run({})
+            assert calls == ["slow"]
+            assert engine.context.step_failures == []
+        else:
+            assert await engine.run({}) == {"result": "reviewed"}
+            assert cleaned.is_set()
+            assert engine.context.execution_history == ["slow", "next"]
+            assert engine.limits.current_iteration == 2
+            assert set(engine.context.agent_outputs) == {"next"}
+            if outcome == "validator_timeout":
+                assert engine.context.step_failures[0]["available_output"] == {
+                    "result": "available"
+                }
+            assert not engine._execution_session._resource_tasks
+            if outcome == "cancelled":
+                assert engine._last_checkpoint_path is not None
+                checkpoint = CheckpointManager.load_checkpoint(engine._last_checkpoint_path)
+                provider = ManagedProvider()
+                provider.resuming = True
+                resumed = self._engine(tmp_path, config, provider=provider)
+                resumed._run_id = checkpoint.run_id
+                resumed.set_context(WorkflowContext.from_dict(checkpoint.context))
+                resumed.set_limits(
+                    LimitEnforcer.from_dict(
+                        checkpoint.limits,
+                        timeout_seconds=None,
+                        budget_usd=None,
+                        budget_mode="audit",
+                    )
+                )
+                assert await resumed.resume("next", checkpoint=checkpoint) == {"result": "reviewed"}
+                assert resumed.context.step_failures == engine.context.step_failures
+                assert resumed.context.execution_history == ["slow", "next"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("rerun_error", [None, RuntimeError, TimeoutError])
@@ -1017,8 +1134,9 @@ class TestAgentTimeoutForEach:
 
         original_get_executor = engine._get_executor_for_agent
 
-        async def patched_get_executor(agent):
-            executor = await original_get_executor(agent)
+        async def patched_get_executor(agent, realm=None):
+            assert realm is None  # Requirement: local timeout tests keep using the local provider.
+            executor = await original_get_executor(agent, realm)
             # for_each qualifies the per-iteration name ("processor[0]") before
             # resolving the executor, so match the base agent name by prefix.
             if agent.name.startswith("processor"):
@@ -1096,8 +1214,9 @@ class TestAgentTimeoutForEach:
 
         original_get_executor = engine._get_executor_for_agent
 
-        async def patched_get_executor(agent):
-            executor = await original_get_executor(agent)
+        async def patched_get_executor(agent, realm=None):
+            assert realm is None  # Requirement: local timeout tests keep using the local provider.
+            executor = await original_get_executor(agent, realm)
             # for_each qualifies the per-iteration name ("processor[0]") before
             # resolving the executor, so match the base agent name by prefix.
             if agent.name.startswith("processor"):

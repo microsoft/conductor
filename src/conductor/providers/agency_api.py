@@ -18,6 +18,7 @@ from pydantic import ValidationError
 
 from conductor.config.schema import AgencyAPISettings, AgentDef
 from conductor.exceptions import ProviderError
+from conductor.execution.types import ManagedWorkspaceContext
 from conductor.install_hint import install_command
 from conductor.providers._agency import (
     AGENCY_CAPABILITIES,
@@ -242,12 +243,20 @@ class AgencyAPIProvider(AgentProvider):
         extra_mcp_servers: dict[str, Any] | None = None,
         continuation_state: object | None = None,
         suppress_mcp_servers: bool = False,
+        managed_workspace: ManagedWorkspaceContext | None = None,
     ) -> AgentOutput:
         """Submit or reattach to one remote request.
 
         ``continuation_state`` and ``suppress_mcp_servers`` are ignored:
         this adapter has neither session continuation nor MCP attachment.
+        Non-None ``managed_workspace`` contexts are refused before submission.
         """
+        if managed_workspace is not None:
+            raise ProviderError(
+                "agency-api does not support managed local workspaces",
+                provider_name="agency-api",
+                is_retryable=False,
+            )
         del continuation_state, suppress_mcp_servers
         reject_unsupported_agent(
             agent,

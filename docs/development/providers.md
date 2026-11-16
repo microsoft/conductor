@@ -48,6 +48,12 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
 - Capability lookups that must not instantiate a provider go through `get_capabilities`,
   `uses_native_skills`, `uses_native_plugins`, `plugin_flavor_for`, which return `None` when the
   answer cannot be determined so callers skip rather than guess.
+- Retained local agents require both `working_dir` and `managed_local_workspace`. A provider
+  declaring the latter must account for attempted resources and implement targeted
+  `release_workspace(workspace_root)` without closing unrelated roots or the provider itself.
+  The root combines that release with native process proof and owner joins; API success alone
+  doesn't authorize an idle marker or deletion. See
+  [local retained workspace design](../design/local-retained-workspace.md#ownership-and-shutdown).
 
 ### Registering a provider
 
@@ -192,9 +198,13 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
   `CAPABILITIES.reasoning_effort` (or `None` for no concept), translates it natively, and re-checks
   the resolved value at run time (it may only be known after Jinja rendering), raising
   `ValidationError` with a clear message.
-- Current declarations: `copilot`, `claude`, `aca` all five; `hermes` omits `max`; `openai` declares
-  `("low", "medium", "high")`; `claude-agent-sdk` declares `None` (not wired), and the validator
-  rejects any effort on it, templated or not.
+- Current declarations: `copilot`, `claude`, `aca`, `claude-agent-sdk` all five; `hermes` omits
+  `max`; `openai` declares `("low", "medium", "high")`.
+- `claude-agent-sdk` forwards the resolved level as `ClaudeAgentOptions.effort`, whose
+  `EffortLevel` is the same five literals, so nothing is mapped; the CLI receives `--effort`.
+  Because the CLI silently drops or downgrades an unsupported level, `_refuse_unsupported_effort`
+  refuses known model/level combinations with a non-retryable `ProviderError`, like the provider's
+  other run-time refusals.
 - Copilot validates per model against `supported_reasoning_efforts`
   (`CopilotProvider._validate_reasoning_effort_for_model`). Claude maps effort to an extended
   thinking budget via `EFFORT_TO_BUDGET_TOKENS` (low=2048, medium=8192, high=16384, xhigh=32768,
@@ -322,6 +332,17 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
 - `ProviderSettings(name="openai")` rejects Copilot-only fields; `type` and `wire_api` get targeted
   "always speaks Chat Completions" messages, the rest the generic Copilot-only message.
 
+### Host-effective runner authentication
+
+- The concrete Copilot, Claude and OpenAI constructors accept keyword-only
+  `resolve_environment=True`. The runner passes `False` whenever `inner_provider_settings`
+  is a supplied dict, including an empty dict: missing fields are authoritative absences,
+  not invitations to read the runner's environment. `None` retains legacy environment fallback.
+- Claude and OpenAI propagate this mode to lazy model construction for execution and dialog.
+  In isolated mode, materialize canonical API URLs only at the SDK boundary, keeping `_base_url`
+  unset for compaction's custom-endpoint detection. Explicit empty Anthropic credentials suppress
+  the SDK's independent fallback for the absent opposite credential. Never mutate `os.environ`.
+
 ### Temperature bounds
 
 - The schema allows `0..2`; each provider's ceiling is `CAPABILITIES.max_temperature` (`1.0` for all
@@ -343,7 +364,7 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
   session identifier, authenticates with `DefaultAzureCredential`, and relays NDJSON frames from the
   in-container runner (`src/conductor/aca_runner/server.py`, which wraps a real `CopilotProvider`)
   verbatim to `event_callback`. The wire contract is `src/conductor/runner/protocol.py`;
-  `src/conductor/providers/aca_protocol.py` is a deprecated re-export shim that warns on import.
+  the former ACA-specific protocol shim has been removed.
 - Inner credential precedence (`_resolve_inner_provider_settings`): `COPILOT_PROVIDER_BASE_URL`
   (BYOK, with optional `COPILOT_PROVIDER_API_KEY`/`COPILOT_PROVIDER_BEARER_TOKEN`), then
   `COPILOT_GITHUB_TOKEN`/`GH_TOKEN`/`GITHUB_TOKEN`, then `gh auth token` (`_resolve_gh_cli_token`,

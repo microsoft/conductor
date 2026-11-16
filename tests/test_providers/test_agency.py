@@ -27,6 +27,7 @@ from conductor.config.schema import (
 )
 from conductor.engine.workflow import WorkflowEngine
 from conductor.exceptions import ProviderError, ValidationError
+from conductor.execution.types import ManagedWorkspaceContext
 from conductor.executor.agent import AgentExecutor
 from conductor.providers.agency_api import AgencyAPIProvider
 from conductor.providers.agency_cli import AgencyCLIProvider
@@ -1452,6 +1453,38 @@ def test_capability_lookup_does_not_initialize_agents() -> None:
     assert get_capabilities("agency-cli").working_dir is True
     assert get_capabilities("agency-api").workflow_tools_passthrough is False
     assert get_capabilities("agency-api").usage_tracking is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider_name", ["agency-cli", "agency-api"])
+async def test_provider_refuses_managed_workspace_before_startup(
+    provider_name: str,
+    agent: AgentDef,
+    api_settings: AgencyAPISettings,
+    credential: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    handler = Mock(side_effect=AssertionError("must refuse before network"))
+    spawn = AsyncMock(side_effect=AssertionError("must refuse before subprocess startup"))
+    monkeypatch.setattr("conductor.providers.agency_cli.asyncio.create_subprocess_exec", spawn)
+    workspace = ManagedWorkspaceContext(
+        root=str(tmp_path), incarnation="test-incarnation", process_scopes=Mock()
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = (
+            AgencyCLIProvider()
+            if provider_name == "agency-cli"
+            else AgencyAPIProvider(api_settings, client=client, credential=credential)
+        )
+        try:
+            with pytest.raises(ProviderError, match="does not support managed local workspaces"):
+                await provider.execute(agent, {}, "Answer", managed_workspace=workspace)
+        finally:
+            await provider.close()
+    handler.assert_not_called()
+    spawn.assert_not_awaited()
+    credential.get_token.assert_not_awaited()
 
 
 @pytest.mark.asyncio

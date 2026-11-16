@@ -23,6 +23,7 @@ from pydantic import ValidationError
 from conductor.config.loader import ENV_VAR_PATTERN
 from conductor.config.schema import AgencyCLISettings, AgentDef, MCPServerDef
 from conductor.exceptions import ProviderError
+from conductor.execution.types import ManagedWorkspaceContext
 from conductor.providers._agency import (
     AGENCY_CAPABILITIES,
     agency_output,
@@ -123,11 +124,19 @@ class AgencyCLIProvider(AgentProvider):
         extra_mcp_servers: dict[str, Any] | None = None,
         continuation_state: object | None = None,
         suppress_mcp_servers: bool = False,
+        managed_workspace: ManagedWorkspaceContext | None = None,
     ) -> AgentOutput:
         """Execute one local prompt.
 
         Workflow MCP configuration is invocation-scoped. ``continuation_state`` is ignored.
+        Non-None ``managed_workspace`` contexts are refused before process startup.
         """
+        if managed_workspace is not None:
+            raise ProviderError(
+                "agency-cli does not support managed local workspaces",
+                provider_name="agency-cli",
+                is_retryable=False,
+            )
         del continuation_state
         reject_unsupported_agent(
             agent,

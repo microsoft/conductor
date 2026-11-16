@@ -24,6 +24,9 @@ runtime, dead-runtime recovery, usage and pricing, and per-agent tool allowlists
   `OPENAI_API_KEY` MUST NOT be a fallback. It raises `ProviderError` when routing is active but
   every resolved field is empty.
 - `api_key`, `bearer_token`, `runtime_token` are `SecretStr`; `ProviderSettings` is frozen.
+- With `resolve_environment=False`, only explicit settings are used: neither custom routing
+  fields nor runtime URL/token fall back to environment variables. The runner uses this mode
+  for host-effective settings, including missing fields.
 - The schema rejects combinations that would silently no-op at the SDK boundary: `type`, `wire_api`,
   `headers`, or `azure` without `base_url`/`api_key`/`bearer_token`; empty `headers`; empty or
   whitespace-only secrets; `azure` without `api_version` or without `type: azure`
@@ -46,6 +49,11 @@ runtime, dead-runtime recovery, usage and pricing, and per-agent tool allowlists
   once. `has_structured_config()` counts either, so neither collapses to bare-string serialization.
 - Schema rejects `runtime_token` without `runtime_url`, empty/whitespace values, and both fields on
   any provider other than `copilot`.
+- Retained local calls require an owned native stdio runtime. `_managed_call` refuses an
+  external `runtime_url`, including the ambient `COPILOT_PROVIDER_RUNTIME_URL`, and an injected
+  external client. Keep this guard scoped to managed calls; the unmanaged external runtime path
+  remains supported. Each managed call registers its process scope and uses targeted workspace
+  release as described in the [local retained workspace design](../../design/local-retained-workspace.md).
 
 ### Dead spawned runtime recovery (#483)
 
