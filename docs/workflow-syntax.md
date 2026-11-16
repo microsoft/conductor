@@ -174,6 +174,64 @@ agents:
         when: "{{ condition }}"     # Optional: Route condition
 ```
 
+### Agent Timeout Routing
+
+An agent's `timeout_seconds` is a hard wall-clock deadline, including its provider
+execution and retries. Without `on_timeout`, exceeding it fails the workflow as
+before. Sequential provider-backed agents in a root workflow can explicitly route
+after a deadline:
+
+```yaml
+- name: collect_evidence
+  timeout_seconds: 600
+  on_timeout: {to: review}
+  prompt: "Collect evidence and save verified results incrementally."
+  routes:
+    - to: review
+- name: review
+  input: ["collect_evidence.output?"]
+  prompt: |
+    Review verified available evidence. Handled failures:
+    {{ context.step_failures | default([]) | json }}
+  routes:
+    - to: $end
+```
+
+`on_timeout` accepts only `to`, naming an existing step, parallel group or for-each
+group. Use an explicit `terminate` step rather than `$end` as the timeout target.
+The field requires `timeout_seconds` and is rejected on non-agent step types,
+parallel members, for-each inline agents and inside sub-workflows.
+
+The engine cancels execution and waits for coroutine/provider cleanup before
+continuing. A cleanup exception, provider exception, user cancellation or
+workflow-level deadline does **not** take this route. Provider cancellation must
+stop its owned work; detached or external side effects are not rolled back or
+proven complete by a timeout. Configure continuation only where incomplete
+evidence and the provider's cancellation semantics are safe.
+
+No declared output is invented and no `agent_completed` event is emitted for the
+timed-out attempt. It counts against iteration limits. Existing files are not
+deleted. A record in `context.step_failures` contains `agent_name`, `iteration`,
+`status: timed_out`, `error_type`, `elapsed_seconds`, `timeout_seconds` and
+`next_agent`. An earlier output from the same step is removed from current outputs
+and retained only as `previous_output` in that record. Downstream dependencies and
+templates must explicitly tolerate missing output; a timeout is never passing
+evidence or approval.
+
+For an agent using `validator:`, a deadline during its primary re-run also takes
+the timeout route. The earlier, unvalidated content is retained as
+`available_output` in the failure record, not published as successful output.
+Opted-in agents do not fall back to that content on re-run/provider failure;
+agents without `on_timeout` retain existing validator fallback behavior.
+
+Before the destination executes, Conductor saves a retained failure checkpoint,
+even when periodic checkpointing is disabled. `failure.agent` identifies the
+timed-out step; `current_agent` identifies the destination, so resume does not
+rerun the timed-out step. This requires a real `workflow_path` and writable
+checkpoint storage. If saving fails, the workflow stops rather than continuing
+without durable recovery state. Existing checkpoints load with empty failure
+history when the new context field is absent. This does not migrate old runs.
+
 ### Retry Policy
 
 Per-agent retry controls how an agent retries on transient failures. The `retry:` block is optional; when omitted the agent makes a single attempt with no retries.

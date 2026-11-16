@@ -35,6 +35,7 @@ class TestWorkflowContextToDict:
             "current_iteration": 0,
             "execution_history": [],
             "user_guidance": [],
+            "step_failures": [],
         }
 
     def test_single_agent_output(self) -> None:

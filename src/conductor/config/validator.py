@@ -354,6 +354,15 @@ def validate_workflow_config(
     for_each_names = {fe.name for fe in config.for_each}
     all_names = agent_names | parallel_names | for_each_names
 
+    try:
+        config.check_timeout_routes()
+    except ValueError as exc:
+        errors.append(str(exc))
+    if _subworkflow_depth and any(
+        isinstance(agent, AgentDef) and agent.on_timeout is not None for agent in config.agents
+    ):
+        errors.append("on_timeout is only supported in root workflows")
+
     # Validate entry_point exists (already done by Pydantic, but good to have explicit)
     if config.workflow.entry_point not in all_names:
         errors.append(
@@ -1062,6 +1071,8 @@ def _build_routing_graph(config: WorkflowConfig) -> dict[str, list[tuple[str, bo
         # agent reachable only via abort is invisible to path analysis.
         if isinstance(agent, QuestionsStepDef) and agent.allow_abort:
             edges.append((agent.abort_route or "$end", True))
+        if isinstance(agent, AgentDef) and agent.on_timeout is not None:
+            edges.append((agent.on_timeout.to, True))
         graph[agent.name] = edges
     for pg in config.parallel:
         graph[pg.name] = [(r.to, r.when is not None) for r in pg.routes]

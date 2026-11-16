@@ -329,6 +329,14 @@ class RouteDef(BaseModel):
         return v
 
 
+class TimeoutRouteDef(BaseModel):
+    """Unconditional destination after a handled agent timeout."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    to: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
 class ParallelGroup(BaseModel):
     """Definition for a parallel agent execution group."""
 
@@ -1324,6 +1332,7 @@ class AgentDef(ExecutableStepBase):
         None
     )
     timeout_seconds: float | None = Field(None, ge=1.0)
+    on_timeout: TimeoutRouteDef | None = None
     max_session_seconds: float | None = Field(None, ge=1.0)
     max_agent_iterations: int | None = Field(None, ge=1, le=500)
     session_key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] | None = (
@@ -1375,6 +1384,8 @@ class AgentDef(ExecutableStepBase):
 
     @model_validator(mode="after")
     def validate_agent(self) -> AgentDef:
+        if self.on_timeout is not None and self.timeout_seconds is None:
+            raise ValueError("on_timeout requires timeout_seconds")
         if (
             self.context_tier is not None
             and not is_jinja_template(self.context_tier)
@@ -3325,6 +3336,40 @@ class WorkflowConfig(BaseModel):
 
     output: dict[str, str] = Field(default_factory=dict)
     """Final output template expressions."""
+
+    def check_timeout_routes(self) -> None:
+        """Validate timeout routing, including nested models copied without validation."""
+        all_names = (
+            {a.name for a in self.agents}
+            | {p.name for p in self.parallel}
+            | {f.name for f in self.for_each}
+        )
+        parallel_members = {name for group in self.parallel for name in group.agents}
+        for agent in self.agents:
+            if not isinstance(agent, AgentDef) or agent.on_timeout is None:
+                continue
+            if agent.timeout_seconds is None:
+                raise ValueError(f"Agent '{agent.name}' on_timeout requires timeout_seconds")
+            if agent.on_timeout.to not in all_names:
+                raise ValueError(
+                    f"Agent '{agent.name}' on_timeout must name an existing step, "
+                    f"not '{agent.on_timeout.to}'; use a terminate step to end the workflow"
+                )
+            if agent.name in parallel_members:
+                raise ValueError(
+                    f"Agent '{agent.name}' on_timeout is not supported inside parallel groups"
+                )
+        for group in self.for_each:
+            if isinstance(group.agent, AgentDef) and group.agent.on_timeout is not None:
+                raise ValueError(
+                    f"For-each group '{group.name}' inline agent cannot declare on_timeout"
+                )
+
+    @model_validator(mode="after")
+    def validate_timeout_routes(self) -> WorkflowConfig:
+        """Apply timeout-route checks during configuration loading."""
+        self.check_timeout_routes()
+        return self
 
     @model_validator(mode="after")
     def validate_references(self) -> WorkflowConfig:

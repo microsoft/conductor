@@ -94,6 +94,40 @@ class TestSaveCheckpointRedaction:
     """Requirement: registered secrets are scrubbed from the checkpoint file
     only — the live engine context and caller inputs keep the raw values."""
 
+    def test_timeout_protocol_and_historical_evidence_survive_redaction(
+        self, tmp_path: Path
+    ) -> None:
+        ctx = _make_context(agents={"slow": {"result": "private-token"}})
+        ctx.record_step_failure(
+            "slow",
+            {
+                "status": "timed_out",
+                "error_type": "AgentTimeoutError",
+                "elapsed_seconds": 2,
+                "timeout_seconds": 1,
+                "next_agent": "review",
+                "available_output": {"result": "private-token"},
+            },
+        )
+        redactor = RunRedactor()
+        redactor.register(
+            [
+                "private-token",
+                "step_failures",
+                "timeout_seconds",
+                "previous_output",
+                "available_output",
+            ]
+        )
+        path = _save(tmp_path, context=ctx, redactor=redactor)
+        restored = WorkflowContext.from_dict(CheckpointManager.load_checkpoint(path).context)
+        failure = restored.step_failures[0]
+        assert failure["status"] == "timed_out"
+        assert failure["timeout_seconds"] == 1
+        assert failure["previous_output"]["result"] == REDACTED_MARKER
+        assert failure["available_output"]["result"] == REDACTED_MARKER
+        assert ctx.step_failures[0]["previous_output"]["result"] == "private-token"
+
     def test_context_output_secret_scrubbed_in_file_but_live_context_keeps_value(
         self, tmp_path: Path
     ) -> None:

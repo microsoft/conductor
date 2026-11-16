@@ -119,6 +119,20 @@ class WorkflowContext:
     user_guidance: list[str] = field(default_factory=list)
     """Accumulated user guidance from interrupts."""
 
+    step_failures: list[dict[str, Any]] = field(default_factory=list)
+    """Handled failures, separate from successful step outputs."""
+
+    def record_step_failure(self, agent_name: str, failure: dict[str, Any]) -> None:
+        """Record a failed attempt and invalidate any output from an earlier attempt."""
+        record = copy.deepcopy(failure)
+        record["agent_name"] = agent_name
+        record["iteration"] = self.current_iteration + 1
+        if agent_name in self.agent_outputs:
+            record["previous_output"] = self.agent_outputs.pop(agent_name)
+        self.step_failures.append(record)
+        self.execution_history.append(agent_name)
+        self.current_iteration += 1
+
     def add_guidance(self, text: str) -> None:
         """Append a user guidance entry.
 
@@ -255,7 +269,10 @@ class WorkflowContext:
             elif mode == "last_only" and self.execution_history:
                 # Only the most recent agent's output
                 last_agent = self.execution_history[-1]
-                last_output = self.agent_outputs.get(last_agent, {})
+                last_output = self.agent_outputs.get(last_agent)
+                if last_agent not in self.agent_outputs:
+                    ctx["context"]["step_failures"] = copy.deepcopy(self.step_failures)
+                    return ctx
 
                 # Check if this is a parallel group output
                 is_parallel_group = (
@@ -269,6 +286,8 @@ class WorkflowContext:
                 else:
                     ctx[last_agent] = {"output": last_output}
 
+        if self.step_failures:
+            ctx["context"]["step_failures"] = copy.deepcopy(self.step_failures)
         return ctx
 
     def _add_explicit_input(self, ctx: dict[str, Any], input_ref: str) -> None:
@@ -567,6 +586,7 @@ class WorkflowContext:
             "current_iteration": self.current_iteration,
             "execution_history": list(self.execution_history),
             "user_guidance": list(self.user_guidance),
+            "step_failures": copy.deepcopy(self.step_failures),
         }
 
     @classmethod
@@ -587,6 +607,7 @@ class WorkflowContext:
         ctx.current_iteration = data.get("current_iteration", 0)
         ctx.execution_history = list(data.get("execution_history", []))
         ctx.user_guidance = list(data.get("user_guidance", []))
+        ctx.step_failures = copy.deepcopy(data.get("step_failures", []))
         return ctx
 
     def get_for_template(self) -> dict[str, Any]:

@@ -111,8 +111,26 @@ Esc/Ctrl+G interrupt listener).
 ### Checkpoints
 
 - Failure checkpoints are written from the engine's exception handlers
-  (`_save_checkpoint_on_failure`); periodic and failure saves share `_write_checkpoint`, which
+  (`_save_checkpoint_on_failure`), or at the next loop boundary after an opt-in
+  `AgentDef.on_timeout` route; periodic and failure saves share `_write_checkpoint`, which
   must never raise (it guards provider `get_session_ids()`).
+- `on_timeout: {to: step}` is root/sequential-agent only and requires a step
+  `timeout_seconds`. Validate its targets and placement in Pydantic and at engine
+  construction, not only in `validate_workflow_config`. Timeout edges belong in
+  static routing analysis. Only the engine's own agent deadline may route; provider
+  errors, failed cleanup, workflow deadlines and caller cancellation stay fatal.
+- The timeout wrapper drains cancellation before routing. Record handled failures
+  in `WorkflowContext.step_failures`, not as schema-valid agent output or completion.
+  Remove any stale current output, retaining it as historical `previous_output`,
+  and count the failed attempt in both context and limits. Opted-in validator
+  re-runs must propagate timeout/cleanup errors instead of falling back to the
+  unvalidated original; retain its content as failure-only `available_output`.
+- A pending handled timeout is checkpointed through the loop-top
+  `_maybe_save_periodic_checkpoint` choke point before the destination executes.
+  Unlike optional periodic saves, this failure save is mandatory: if unavailable,
+  raise rather than continue. Persist the destination in `current_agent` and the
+  timeout source in `failure.agent`; keep the failure checkpoint through periodic
+  retention/clean completion. Resume must preserve failure history and counters.
 - Periodic checkpoints (`runtime.checkpoint`, `CheckpointConfig`; off unless `every_agent` or
   `every_seconds` is set) are saved ONLY from `_maybe_save_periodic_checkpoint()` at the top of
   `WorkflowEngine._execute_loop`. At that point prior outputs are committed and

@@ -65,6 +65,13 @@ _CHECKPOINT_PROTOCOL_KEYS: frozenset[str] = frozenset(
         "agent_outputs",
         "execution_history",
         "user_guidance",
+        "step_failures",
+        "status",
+        "elapsed_seconds",
+        "timeout_seconds",
+        "next_agent",
+        "previous_output",
+        "available_output",
         # ``LimitEnforcer.to_dict()`` block (``current_iteration`` is listed
         # even though ``context.to_dict()`` also emits it: key scrubbing is
         # substring-based, so a secret equal to a protocol key's substring —
@@ -204,8 +211,8 @@ class CheckpointData:
             For non-failure triggers (e.g. ``"periodic"``) ``error_type`` and
             ``message`` are ``None``.
         inputs: Workflow inputs at the time the checkpoint was taken.
-        current_agent: Name of the step that was executing (failure) or about
-            to run (periodic) when the checkpoint was taken.
+        current_agent: Name of the step that was executing (unhandled failure)
+            or about to run (periodic or handled timeout) when saved.
         context: Serialized ``WorkflowContext`` state.
         limits: Serialized ``LimitEnforcer`` state.
         copilot_session_ids: Merged session map from every active provider —
@@ -322,6 +329,7 @@ class CheckpointManager:
         trigger: CheckpointTrigger = "failure",
         *,
         redactor: RunRedactor | None = None,
+        failed_agent: str | None = None,
     ) -> Path | None:
         """Serialize workflow state to a checkpoint file.
 
@@ -369,6 +377,8 @@ class CheckpointManager:
                 and the caller's ``inputs`` mapping are never mutated. When
                 ``None`` or inactive, output is byte-identical to an
                 unredacted save.
+            failed_agent: Failed step when a handled timeout checkpoint resumes
+                at a different ``current_agent``.
 
         Returns:
             Path to the saved checkpoint file, or ``None`` if saving failed.
@@ -402,7 +412,7 @@ class CheckpointManager:
                 "failure": {
                     "error_type": type(error).__name__ if error is not None else None,
                     "message": str(error).split("\n")[0] if error is not None else None,
-                    "agent": current_agent,
+                    "agent": failed_agent if failed_agent is not None else current_agent,
                     "iteration": limits.current_iteration,
                 },
                 "inputs": _make_json_serializable(inputs),

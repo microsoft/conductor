@@ -606,6 +606,14 @@ class WorkflowEngine:
             backward compatibility.
         """
         self.config = config
+        try:
+            config.check_timeout_routes()
+        except ValueError as exc:
+            raise ConfigurationError(str(exc)) from exc
+        if _subworkflow_depth and any(
+            isinstance(agent, AgentDef) and agent.on_timeout is not None for agent in config.agents
+        ):
+            raise ConfigurationError("on_timeout is only supported in root workflows")
         self.skip_gates = skip_gates
         self.workflow_path = workflow_path
         self._run_context = run_context or RunContext()
@@ -797,6 +805,7 @@ class WorkflowEngine:
         # Checkpoint tracking
         self._current_agent_name: str | None = None
         self._last_checkpoint_path: Path | None = None
+        self._pending_timeout_error: AgentTimeoutError | None = None
         # Idempotency flag for handle_dashboard_stop (issue #245). Tracked
         # separately from _last_checkpoint_path because periodic checkpoints
         # (issue #244) also set _last_checkpoint_path, so it can no longer
@@ -2460,7 +2469,7 @@ class WorkflowEngine:
         """Wrap an agent execution coroutine with the agent's timeout_seconds.
 
         If the agent has ``timeout_seconds`` configured, this wraps the coroutine
-        in ``asyncio.wait_for()`` with an effective timeout that is the minimum of
+        in ``asyncio.timeout()`` with an effective timeout that is the minimum of
         the agent's timeout and any remaining workflow-level timeout.
 
         When the remaining workflow timeout is stricter, the coroutine runs
@@ -2488,23 +2497,55 @@ class WorkflowEngine:
             return await coro
 
         start = _time.monotonic()
+        deadline = asyncio.timeout(agent.timeout_seconds)
         try:
-            return await asyncio.wait_for(coro, timeout=agent.timeout_seconds)
+            async with deadline:
+                result = await coro
         except TimeoutError as e:
-            elapsed = _time.monotonic() - start
-            self._emit(
-                "agent_timeout",
-                {
-                    "agent_name": agent.name,
-                    "elapsed": elapsed,
-                    "timeout_seconds": agent.timeout_seconds,
-                },
-            )
-            raise AgentTimeoutError(
-                agent_name=agent.name,
-                elapsed_seconds=elapsed,
-                timeout_seconds=agent.timeout_seconds,
-            ) from e
+            if not deadline.expired() or not isinstance(e.__cause__, asyncio.CancelledError):
+                raise
+            timeout_error = e
+        else:
+            if not deadline.expired():
+                return result
+            # A provider may suppress cancellation; its late result is not timely evidence.
+            timeout_error = TimeoutError("Agent returned after its deadline")
+        elapsed = _time.monotonic() - start
+        self._emit(
+            "agent_timeout",
+            {
+                "agent_name": agent.name,
+                "elapsed": elapsed,
+                "timeout_seconds": agent.timeout_seconds,
+            },
+        )
+        raise AgentTimeoutError(
+            agent_name=agent.name,
+            elapsed_seconds=elapsed,
+            timeout_seconds=agent.timeout_seconds,
+        ) from timeout_error
+
+    def _record_timeout_route(
+        self, agent: AgentDef, error: AgentTimeoutError, *, available_output: Any = None
+    ) -> str:
+        """Commit a handled failure for checkpointing at the next loop boundary."""
+        if agent.on_timeout is None:
+            raise error
+        self.limits.check_timeout()
+        self._check_budget()
+        failure: dict[str, Any] = {
+            "status": "timed_out",
+            "error_type": type(error).__name__,
+            "elapsed_seconds": error.elapsed_seconds,
+            "timeout_seconds": error.timeout_seconds,
+            "next_agent": agent.on_timeout.to,
+        }
+        if available_output is not None:
+            failure["available_output"] = available_output
+        self.context.record_step_failure(agent.name, failure)
+        self.limits.record_execution(agent.name)
+        self._pending_timeout_error = error
+        return agent.on_timeout.to
 
     def _build_subworkflow_inputs(
         self,
@@ -3701,7 +3742,11 @@ class WorkflowEngine:
         self.limits = limits
 
     def _write_checkpoint(
-        self, error: BaseException | None, trigger: CheckpointTrigger
+        self,
+        error: BaseException | None,
+        trigger: CheckpointTrigger,
+        *,
+        failed_agent: str | None = None,
     ) -> Path | None:
         """Serialize the current workflow state to a checkpoint file.
 
@@ -3715,6 +3760,8 @@ class WorkflowEngine:
             error: The exception that triggered the save, or ``None`` for a
                 periodic checkpoint.
             trigger: ``"failure"`` or ``"periodic"``.
+            failed_agent: Timeout source when saving a handled failure at its
+                destination rather than the step that raised.
 
         Returns:
             Path to the saved checkpoint, or ``None`` when no ``workflow_path``
@@ -3792,6 +3839,7 @@ class WorkflowEngine:
             event_log_path=self._run_context.log_file,
             trigger=trigger,
             redactor=self._execution_session.redactor,
+            failed_agent=failed_agent,
         )
 
     def _save_checkpoint_on_failure(self, error: BaseException) -> None:
@@ -3863,8 +3911,50 @@ class WorkflowEngine:
         context). Never raises — a failed periodic save must not disrupt the
         running workflow; it is surfaced via a ``checkpoint_save_failed`` event
         instead, so a user relying on periodic checkpoints for recovery is not
-        left silently without one. See issue #244.
+        left silently without one. See issue #244. Handled timeouts also use this
+        boundary, but require a retained failure save; failure to save that
+        mandatory recovery state raises rather than executing the destination.
         """
+        # A handled timeout requires a durable next-step boundary even when
+        # optional periodic saves are disabled. Keep it as a failure checkpoint
+        # so periodic retention never removes the timeout evidence.
+        if self._pending_timeout_error is not None:
+            error = self._pending_timeout_error
+            checkpoint_path = self._write_checkpoint(
+                error, trigger="failure", failed_agent=error.agent_name
+            )
+            if checkpoint_path is None:
+                self._emit(
+                    "checkpoint_save_failed",
+                    {"agent_name": error.agent_name, "trigger": "failure", "reason": "timeout"},
+                )
+                raise ExecutionError(
+                    f"Cannot continue after '{error.agent_name}' timed out: "
+                    "the required checkpoint could not be saved",
+                    suggestion="Provide a writable workflow_path and checkpoint directory.",
+                )
+            self._last_checkpoint_path = checkpoint_path
+            self._pending_timeout_error = None
+            self._emit(
+                "checkpoint_saved",
+                {
+                    "path": str(checkpoint_path),
+                    "agent_name": self._current_agent_name,
+                    "error_type": type(error).__name__,
+                    "trigger": "failure",
+                    "reason": "timeout",
+                },
+            )
+            self._emit(
+                "route_taken",
+                {
+                    "from_agent": error.agent_name,
+                    "to_agent": self._current_agent_name,
+                    "reason": "timeout",
+                },
+            )
+            return
+
         if not self._periodic_checkpoints_active:
             return
         # Skip the first boundary of a fresh run (nothing executed yet). Resume
@@ -5341,6 +5431,10 @@ class WorkflowEngine:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if agent.on_timeout is not None:
+                # Opt-in timeout handling must not commit an unvalidated original
+                # after a timed-out re-run or hide failed provider cleanup.
+                raise
             # The re-run hit a real failure (provider error, agent timeout, or
             # the retried output failed the agent's output schema). Fail open
             # to the original output, but surface it — otherwise enabling the
@@ -6434,16 +6528,20 @@ class WorkflowEngine:
                         executor = await self._get_executor_for_agent(resolved_agent)
                         guidance_section = self.context.get_guidance_prompt_section()
                         event_callback = self._make_event_callback(agent.name)
-                        output = await self._execute_with_agent_timeout(
-                            resolved_agent,
-                            executor.execute(
+                        try:
+                            output = await self._execute_with_agent_timeout(
                                 resolved_agent,
-                                agent_context,
-                                guidance_section=guidance_section,
-                                interrupt_signal=self._interrupt_event,
-                                event_callback=event_callback,
-                            ),
-                        )
+                                executor.execute(
+                                    resolved_agent,
+                                    agent_context,
+                                    guidance_section=guidance_section,
+                                    interrupt_signal=self._interrupt_event,
+                                    event_callback=event_callback,
+                                ),
+                            )
+                        except AgentTimeoutError as error:
+                            current_agent_name = self._record_timeout_route(resolved_agent, error)
+                            continue
                         _agent_elapsed = _time.time() - _agent_start
 
                         # Handle mid-agent interrupt (partial output)
@@ -6517,15 +6615,21 @@ class WorkflowEngine:
 
                         # Validator: grade output and re-run once on failure
                         if agent.validator and not output.partial:
-                            output = await self._apply_validator(
-                                resolved_agent,
-                                output,
-                                _agent_elapsed,
-                                agent_context,
-                                executor,
-                                guidance_section,
-                                event_callback,
-                            )
+                            try:
+                                output = await self._apply_validator(
+                                    resolved_agent,
+                                    output,
+                                    _agent_elapsed,
+                                    agent_context,
+                                    executor,
+                                    guidance_section,
+                                    event_callback,
+                                )
+                            except AgentTimeoutError as error:
+                                current_agent_name = self._record_timeout_route(
+                                    resolved_agent, error, available_output=output.content
+                                )
+                                continue
                             _agent_elapsed = _time.time() - _agent_start
 
                         # Record usage and calculate cost

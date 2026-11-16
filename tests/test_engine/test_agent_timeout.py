@@ -11,6 +11,9 @@ Tests cover:
 from __future__ import annotations
 
 import asyncio
+import json
+from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -26,13 +29,23 @@ from conductor.config.schema import (
     RouteDef,
     RuntimeConfig,
     ScriptStepDef,
+    TimeoutRouteDef,
+    ValidatorConfig,
     WorkflowConfig,
     WorkflowDef,
     WorkflowStepDef,
 )
+from conductor.engine.checkpoint import CheckpointManager
+from conductor.engine.context import WorkflowContext
+from conductor.engine.limits import LimitEnforcer
 from conductor.engine.workflow import WorkflowEngine
 from conductor.events import WorkflowEvent, WorkflowEventEmitter
-from conductor.exceptions import AgentTimeoutError
+from conductor.exceptions import (
+    AgentTimeoutError,
+    ConfigurationError,
+    ExecutionError,
+)
+from conductor.exceptions import TimeoutError as ConductorTimeoutError
 from conductor.providers.copilot import CopilotProvider
 
 # ---------------------------------------------------------------------------
@@ -573,8 +586,6 @@ class TestAgentTimeoutError:
 
     def test_agent_timeout_error_is_timeout_error(self) -> None:
         """AgentTimeoutError inherits from conductor.exceptions.TimeoutError."""
-        from conductor.exceptions import TimeoutError as ConductorTimeoutError
-
         err = AgentTimeoutError(
             agent_name="test",
             elapsed_seconds=5.0,
@@ -591,6 +602,353 @@ class TestAgentTimeoutError:
         )
         assert "timeout_seconds" in err.suggestion
         assert "researcher" in err.suggestion
+
+
+def _timeout_routing_config() -> WorkflowConfig:
+    return WorkflowConfig(
+        workflow=WorkflowDef(
+            name="timeout-routing",
+            entry_point="slow",
+            runtime=RuntimeConfig(provider="copilot"),
+            context=ContextConfig(mode="explicit"),
+            limits=LimitsConfig(max_iterations=10),
+        ),
+        agents=[
+            AgentDef(
+                name="slow",
+                prompt="Collect evidence",
+                timeout_seconds=1,
+                on_timeout=TimeoutRouteDef(to="next"),
+                output={"result": OutputField(type="string")},
+                routes=[RouteDef(to="next")],
+            ),
+            AgentDef(
+                name="next",
+                input=["slow.output?"],
+                prompt="Review failures: {{ context.step_failures | default([]) | json }}",
+                output={"result": OutputField(type="string")},
+                routes=[RouteDef(to="$end")],
+            ),
+        ],
+        output={"result": "{{ next.output.result }}"},
+    )
+
+
+class TestTimeoutRoutingSchema:
+    def test_requires_explicit_agent_timeout(self) -> None:
+        with pytest.raises(ValueError, match="requires timeout_seconds"):
+            AgentDef(name="invalid", on_timeout=TimeoutRouteDef(to="next"))
+
+    @pytest.mark.parametrize(
+        "route",
+        [{"to": ""}, {"to": " "}, {"to": "next", "when": "true"}, {"to": "next", "output": {}}],
+    )
+    def test_rejects_empty_or_conditional_timeout_routes(self, route: dict[str, Any]) -> None:
+        with pytest.raises(ValueError):
+            TimeoutRouteDef.model_validate(route)
+
+    @pytest.mark.parametrize("target", ["missing", "$end"])
+    def test_rejects_unknown_or_implicit_terminal_target(self, target: str) -> None:
+        config = _timeout_routing_config()
+        invalid = config.agents[0].model_copy(update={"on_timeout": TimeoutRouteDef(to=target)})
+        with pytest.raises(ValueError, match="on_timeout must name an existing step"):
+            WorkflowConfig.model_validate(
+                config.model_copy(update={"agents": [invalid, config.agents[1]]})
+            )
+
+    @pytest.mark.parametrize("placement", ["parallel", "for_each"])
+    def test_rejects_group_members(self, placement: str) -> None:
+        config = _timeout_routing_config()
+        if placement == "parallel":
+            changes = {"parallel": [ParallelGroup(name="group", agents=["slow", "next"])]}
+        else:
+            changes = {
+                "for_each": [
+                    ForEachDef.model_validate(
+                        {
+                            "name": "group",
+                            "type": "for_each",
+                            "source": "workflow.input.items",
+                            "as": "item",
+                            "agent": config.agents[0],
+                        }
+                    )
+                ]
+            }
+        with pytest.raises(ValueError, match="on_timeout"):
+            WorkflowConfig.model_validate(config.model_copy(update=changes))
+
+    def test_engine_rechecks_programmatic_config(self) -> None:
+        config = _timeout_routing_config()
+        invalid = config.agents[0].model_copy(update={"on_timeout": TimeoutRouteDef(to="missing")})
+        config = config.model_copy(update={"agents": [invalid, config.agents[1]]})
+        with pytest.raises(ConfigurationError, match="on_timeout"):
+            WorkflowEngine(config, CopilotProvider(mock_handler=lambda a, p, c: {}))
+
+    def test_rejects_subworkflow_routing(self) -> None:
+        with pytest.raises(ConfigurationError, match="root workflows"):
+            WorkflowEngine(
+                _timeout_routing_config(),
+                CopilotProvider(mock_handler=lambda a, p, c: {}),
+                _subworkflow_depth=1,
+            )
+
+    def test_static_validation_rejects_subworkflow_routing(self) -> None:
+        from conductor.config.validator import validate_workflow_config
+
+        with pytest.raises(ConfigurationError, match="root workflows"):
+            validate_workflow_config(_timeout_routing_config(), _subworkflow_depth=1)
+
+    def test_timeout_edge_is_visible_to_static_analysis(self) -> None:
+        from conductor.config.validator import _build_routing_graph
+
+        config = _timeout_routing_config()
+        config.agents[0].routes = [RouteDef(to="$end")]
+        assert ("next", True) in _build_routing_graph(config)["slow"]
+
+
+class TestTimeoutRouting:
+    def _engine(
+        self,
+        tmp_path: Path,
+        config: WorkflowConfig | None = None,
+        *,
+        provider: CopilotProvider | None = None,
+    ) -> WorkflowEngine:
+        config = config or _timeout_routing_config()
+        path = tmp_path / "workflow.yaml"
+        path.write_text(json.dumps(config.model_dump(mode="json")), encoding="utf-8")
+        return WorkflowEngine(
+            config,
+            provider or CopilotProvider(mock_handler=lambda a, p, c: {"result": "reviewed"}),
+            workflow_path=path,
+            skip_gates=True,
+        )
+
+    @pytest.mark.asyncio
+    async def test_timeout_drains_cleanup_and_checkpoints_before_next_step(
+        self, tmp_path: Path
+    ) -> None:
+        engine = self._engine(tmp_path)
+        emitter, collector = _make_emitter_and_collector()
+        engine._event_emitter = emitter
+        original_execute = engine.executor.execute
+        cleaned = False
+
+        async def execute(agent, context, **kwargs):
+            nonlocal cleaned
+            if agent.name == "slow":
+                try:
+                    await asyncio.sleep(10)
+                finally:
+                    await asyncio.sleep(0)
+                    cleaned = True
+            assert cleaned
+            assert "slow" not in context
+            assert context["context"]["step_failures"][0]["status"] == "timed_out"
+            assert engine._last_checkpoint_path is not None
+            return await original_execute(agent, context, **kwargs)
+
+        with patch.object(engine.executor, "execute", side_effect=execute):
+            assert await engine.run({}) == {"result": "reviewed"}
+
+        assert engine.context.execution_history == ["slow", "next"]
+        assert engine.limits.current_iteration == 2
+        assert engine._last_checkpoint_path is not None
+        checkpoint = CheckpointManager.load_checkpoint(engine._last_checkpoint_path)
+        assert checkpoint.current_agent == "next"
+        assert checkpoint.failure["agent"] == "slow"
+        assert checkpoint.failure["error_type"] == "AgentTimeoutError"
+        assert checkpoint.context["step_failures"][0]["next_agent"] == "next"
+        assert "slow" not in checkpoint.context["agent_outputs"]
+        assert [e.data["agent_name"] for e in collector.of_type("agent_completed")] == ["next"]
+        assert collector.of_type("route_taken")[0].data["reason"] == "timeout"
+
+        resumed = self._engine(tmp_path)
+        resumed.context = WorkflowContext.from_dict(checkpoint.context)
+        resumed.limits = LimitEnforcer.from_dict(
+            checkpoint.limits, timeout_seconds=None, budget_usd=None, budget_mode="audit"
+        )
+        assert await resumed.resume(checkpoint.current_agent) == {"result": "reviewed"}
+        assert resumed.context.execution_history == ["slow", "next"]
+        assert resumed.context.step_failures == engine.context.step_failures
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("rerun_error", [None, RuntimeError, TimeoutError])
+    async def test_validator_rerun_cannot_hide_opted_in_timeout_or_failure(
+        self, tmp_path: Path, rerun_error: type[Exception] | None
+    ) -> None:
+        config = _timeout_routing_config()
+        config.agents[0].validator = ValidatorConfig(criteria="Require complete evidence")
+
+        def handler(agent, prompt, context):
+            if agent.output and "passed" in agent.output:
+                return {"passed": False, "issues": ["incomplete evidence"]}
+            return {"result": "reviewed"}
+
+        engine = self._engine(tmp_path, config, provider=CopilotProvider(mock_handler=handler))
+        original_execute = engine.executor.execute
+        primary_calls = 0
+
+        async def execute(agent, context, **kwargs):
+            nonlocal primary_calls
+            if agent.name == "slow":
+                primary_calls += 1
+                if primary_calls == 2:
+                    if rerun_error is not None:
+                        raise rerun_error("re-run failed")
+                    await asyncio.sleep(10)
+            return await original_execute(agent, context, **kwargs)
+
+        with patch.object(engine.executor, "execute", side_effect=execute):
+            if rerun_error is not None:
+                with pytest.raises((rerun_error, ConductorTimeoutError)):
+                    await engine.run({})
+                assert engine.context.execution_history == []
+            else:
+                assert await engine.run({}) == {"result": "reviewed"}
+                assert "slow" not in engine.context.agent_outputs
+                assert engine.context.step_failures[0]["available_output"] == {"result": "reviewed"}
+                assert engine.context.execution_history == ["slow", "next"]
+        assert primary_calls == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cleanup_error", [RuntimeError, TimeoutError])
+    async def test_cleanup_failure_does_not_route(
+        self, tmp_path: Path, cleanup_error: type[Exception]
+    ) -> None:
+        engine = self._engine(tmp_path)
+
+        async def execute(*args, **kwargs):
+            try:
+                await asyncio.sleep(10)
+            finally:
+                raise cleanup_error("cleanup failed")
+
+        with (
+            patch.object(engine.executor, "execute", side_effect=execute) as mock_execute,
+            pytest.raises((cleanup_error, ConductorTimeoutError), match="cleanup failed"),
+        ):
+            await engine.run({})
+        assert mock_execute.call_count == 1
+        assert engine.context.step_failures == []
+
+    @pytest.mark.asyncio
+    async def test_provider_timeout_is_not_agent_deadline(self, tmp_path: Path) -> None:
+        engine = self._engine(tmp_path)
+        with (
+            patch.object(
+                engine.executor, "execute", side_effect=TimeoutError("provider timeout")
+            ) as execute,
+            pytest.raises((TimeoutError, ConductorTimeoutError)),
+        ):
+            await engine.run({})
+        assert execute.call_count == 1
+        assert engine.context.step_failures == []
+
+    @pytest.mark.asyncio
+    async def test_checkpoint_failure_stops_before_downstream(self, tmp_path: Path) -> None:
+        engine = self._engine(tmp_path)
+
+        async def execute(*args, **kwargs):
+            await asyncio.sleep(10)
+
+        with (
+            patch.object(engine.executor, "execute", side_effect=execute) as mock_execute,
+            patch.object(CheckpointManager, "save_checkpoint", return_value=None),
+            pytest.raises(ExecutionError, match="required checkpoint could not be saved"),
+        ):
+            await engine.run({})
+        assert mock_execute.call_count == 1
+        assert engine.context.step_failures[0]["status"] == "timed_out"
+
+    @pytest.mark.asyncio
+    async def test_consecutive_timeouts_preserve_history_and_late_results_are_not_outputs(
+        self, tmp_path: Path
+    ) -> None:
+        config = _timeout_routing_config()
+        config.agents[1] = config.agents[1].model_copy(
+            update={"timeout_seconds": 1, "on_timeout": TimeoutRouteDef(to="finish")}
+        )
+        config.agents.append(
+            AgentDef(name="finish", prompt="Report unresolved work", routes=[RouteDef(to="$end")])
+        )
+        config.output = {"result": "{{ finish.output.result }}"}
+        engine = self._engine(tmp_path, config)
+        original_execute = engine.executor.execute
+
+        async def execute(agent, context, **kwargs):
+            if agent.name != "finish":
+                try:
+                    await asyncio.sleep(10)
+                except asyncio.CancelledError:
+                    # Even a provider that returns on cancellation cannot publish a late pass.
+                    return await original_execute(agent, context, **kwargs)
+            return await original_execute(agent, context, **kwargs)
+
+        with patch.object(engine.executor, "execute", side_effect=execute):
+            assert await engine.run({}) == {"result": "reviewed"}
+        assert [f["agent_name"] for f in engine.context.step_failures] == ["slow", "next"]
+        assert set(engine.context.agent_outputs) == {"finish"}
+        assert engine.limits.current_iteration == 3
+        assert engine._last_checkpoint_path is not None
+        checkpoint = CheckpointManager.load_checkpoint(engine._last_checkpoint_path)
+        assert checkpoint.current_agent == "finish"
+        assert len(checkpoint.context["step_failures"]) == 2
+
+    @pytest.mark.asyncio
+    async def test_workflow_deadline_never_routes(self, tmp_path: Path) -> None:
+        config = _timeout_routing_config()
+        config.workflow.limits.timeout_seconds = 1
+        config.agents[0].timeout_seconds = 2
+        engine = self._engine(tmp_path, config)
+
+        async def execute(*args, **kwargs):
+            await asyncio.sleep(10)
+
+        with (
+            patch.object(engine.executor, "execute", side_effect=execute) as mock_execute,
+            pytest.raises(ConductorTimeoutError),
+        ):
+            await engine.run({})
+        assert mock_execute.call_count == 1
+        assert engine.context.step_failures == []
+
+    @pytest.mark.asyncio
+    async def test_caller_cancellation_never_routes(self, tmp_path: Path) -> None:
+        engine = self._engine(tmp_path)
+        started = asyncio.Event()
+        cleaned = asyncio.Event()
+
+        async def execute(*args, **kwargs):
+            started.set()
+            try:
+                await asyncio.sleep(10)
+            finally:
+                cleaned.set()
+
+        with patch.object(engine.executor, "execute", side_effect=execute) as mock_execute:
+            task = asyncio.create_task(engine.run({}))
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert cleaned.is_set()
+        assert mock_execute.call_count == 1
+        assert engine.context.step_failures == []
+
+    @pytest.mark.parametrize("mode", ["accumulate", "last_only", "explicit"])
+    def test_stale_output_is_retained_only_as_previous_evidence(self, mode: str) -> None:
+        context = WorkflowContext()
+        context.store("slow", {"result": "old result"})
+        context.record_step_failure("slow", {"status": "timed_out"})
+        built = context.build_for_agent("next", ["slow.output?"], mode)
+        assert "slow" not in built
+        assert built["context"]["step_failures"][0]["previous_output"] == {"result": "old result"}
+        restored = WorkflowContext.from_dict(context.to_dict())
+        assert restored.step_failures == context.step_failures
+        assert restored.execution_history == ["slow", "slow"]
+        assert WorkflowContext.from_dict({}).step_failures == []
 
 
 # ---------------------------------------------------------------------------
