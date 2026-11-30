@@ -276,19 +276,16 @@ async def test_no_log_record_contains_argument_or_exception_values(
     assert "secret_arg" not in caplog.text
 
 
-@pytest.mark.parametrize("kind", ["end", "broken", "closed", "connection", "rpc_closed"])
+@pytest.mark.parametrize("kind", ["end", "broken", "closed", "connection"])
 async def test_transport_signal_is_classified_only_at_tool_await(kind) -> None:
     # Requirement: declared stream failures provide a typed, value-free invalidation signal.
     import anyio
-    from mcp import McpError
-    from mcp.types import CONNECTION_CLOSED, ErrorData
 
     errors = {
         "end": anyio.EndOfStream(),
         "broken": anyio.BrokenResourceError(),
         "closed": anyio.ClosedResourceError(),
         "connection": ConnectionError("private transport value"),
-        "rpc_closed": McpError(ErrorData(code=CONNECTION_CLOSED, message="private RPC value")),
     }
     manager = _make_manager()
     manager._safe_transport_diagnostics["server"] = True
@@ -299,7 +296,7 @@ async def test_transport_signal_is_classified_only_at_tool_await(kind) -> None:
     assert "private" not in str(caught.value)
 
 
-@pytest.mark.parametrize("kind", ["protocol", "timeout", "cancel"])
+@pytest.mark.parametrize("kind", ["protocol", "rpc_closed", "timeout", "cancel"])
 async def test_protocol_and_control_errors_preserve_type_and_session(kind) -> None:
     # Requirement: ordinary protocol failures and control flow never invalidate a healthy session.
     import asyncio
@@ -309,6 +306,7 @@ async def test_protocol_and_control_errors_preserve_type_and_session(kind) -> No
 
     errors = {
         "protocol": McpError(ErrorData(code=-32602, message="invalid parameters")),
+        "rpc_closed": McpError(ErrorData(code=-32000, message="private RPC value")),
         "timeout": TimeoutError(),
         "cancel": asyncio.CancelledError(),
     }

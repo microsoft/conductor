@@ -1130,9 +1130,15 @@ class DockerRunnerBackend:
                 try:
                     _unlink_with_retry(Path(path))
                 except OSError as exc:
+                    logger.warning(
+                        "credential_file_cleanup_failed: Could not remove Docker container "
+                        "env file %r (errno=%s). Remove this file manually; it may contain "
+                        "credentials.",
+                        path,
+                        exc.errno if exc.errno is not None else "unknown",
+                    )
                     if strict:
                         raise
-                    logger.warning("Could not remove Docker container env file %s: %s", path, exc)
 
     def _create_argv(
         self,

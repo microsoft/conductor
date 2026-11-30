@@ -41,6 +41,7 @@ from conductor.mcp.diagnostics import (
     SAFE_TRANSPORT_DIAGNOSTICS,
     install_safe_record_factory,
 )
+from conductor.mcp.stdio_health import StdioHealth
 
 logger = logging.getLogger(__name__)
 
@@ -192,6 +193,7 @@ class MCPManager:
 
         install_safe_record_factory()
         self._safe_transport_diagnostics: dict[str, bool] = {}
+        self._stdio: dict[str, StdioHealth] = {}
         self.sessions: dict[str, Any] = {}
         self.tools: dict[str, list[dict[str, Any]]] = {}  # server -> tools
         self.tool_to_server: dict[str, str] = {}  # prefixed_name -> server
@@ -424,6 +426,7 @@ class MCPManager:
                         ):
                             raise asyncio.CancelledError
                         self.sessions[name] = session
+                        self._stdio[name] = StdioHealth(read_stream)
                         self.tools[name] = tools
                         for tool in tools:
                             self.tool_to_server[tool["name"]] = name
@@ -725,9 +728,13 @@ class MCPManager:
         safe = self._safe_transport_diagnostics.get(server_name, False)
         token = SAFE_TRANSPORT_DIAGNOSTICS.set(safe)
         from mcp import McpError
-        from mcp.types import CONNECTION_CLOSED
 
+        transport = self._stdio.get(server_name)
         try:
+            if transport is not None:
+                if transport.closed:
+                    raise anyio.EndOfStream
+                transport.observe(session)
             result = await session.call_tool(tool_name, arguments=arguments)
         except (
             anyio.EndOfStream,
@@ -744,7 +751,7 @@ class MCPManager:
                 f"MCP tool call failed: {tool_name}: {_scrub_log_value(str(error))}"
             ) from error
         except McpError as error:
-            if error.error.code != CONNECTION_CLOSED:
+            if transport is None or not transport.lost_response(error.error):
                 raise
             raise McpTransportError(
                 f"MCP tool transport closed for server '{server_name}'"
@@ -1035,7 +1042,13 @@ class MCPManager:
         """
         return len(self.sessions) > 0
 
+    def transport_closed(self, server_name: str) -> bool:
+        """Whether a pool must retire this connection before dispatching another request."""
+        transport = self._stdio.get(server_name)
+        return server_name not in self.sessions or (transport is not None and transport.closed)
+
     def _discard_server_state(self, server_name: str) -> None:
+        self._stdio.pop(server_name, None)
         self.sessions.pop(server_name, None)
         self.tools.pop(server_name, None)
         stale_tools = [

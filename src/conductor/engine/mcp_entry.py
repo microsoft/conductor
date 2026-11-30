@@ -31,6 +31,7 @@ class McpStepEntry:
     _expired: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
     _timer: asyncio.TimerHandle | None = field(default=None, init=False, repr=False)
     _cleanup: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
+    _completed_at: float | None = field(default=None, init=False, repr=False)
 
     async def allocate(self, operation: Callable[[], Awaitable[McpStdioTarget]]) -> McpStdioTarget:
         """Register the allocation owner before dispatch and retain its late result."""
@@ -48,11 +49,15 @@ class McpStepEntry:
 
     def seal(self, deadline: float) -> None:
         """Only shorten the existing observation budget; cancellation never renews it."""
+        if self.deadline is not None and self.deadline <= deadline:
+            return
         self.sealed = True
-        self.deadline = deadline if self.deadline is None else min(deadline, self.deadline)
+        self.deadline = deadline
         if self._timer is not None:
             self._timer.cancel()
-        if self._cleanup is not None and self._cleanup.done():
+        if self._completed_at is not None:
+            if self._completed_at > self.deadline:
+                self.mark_uncertain()
             return
         self._timer = asyncio.get_running_loop().call_at(self.deadline, self._expired.set)
 
@@ -80,6 +85,11 @@ class McpStepEntry:
             except (Exception, asyncio.CancelledError):
                 self.mark_uncertain()
                 logger.warning("Docker MCP target cleanup is unconfirmed")
+            # The owner may finish before a due timer or its waiter gets to run.
+            self._completed_at = asyncio.get_running_loop().time()
+            assert self.deadline is not None
+            if self._completed_at > self.deadline:
+                self.mark_uncertain()
             if self._timer is not None:
                 self._timer.cancel()
             _PENDING_ENTRIES.discard(self)
@@ -90,21 +100,21 @@ class McpStepEntry:
         if self._cleanup is None:
             _PENDING_ENTRIES.add(self)
             self._cleanup = asyncio.create_task(self._close())
-        cancelled = False
+        cancelled: asyncio.CancelledError | None = None
         expiry = asyncio.create_task(self._expired.wait())
         try:
             while not self._cleanup.done() and not self._expired.is_set():
                 try:
                     await asyncio.wait({self._cleanup, expiry}, return_when=asyncio.FIRST_COMPLETED)
-                except asyncio.CancelledError:
-                    cancelled = True
+                except asyncio.CancelledError as error:
+                    cancelled = error
             if not self._cleanup.done():
                 self.mark_uncertain()
             else:
                 self._cleanup.result()
         finally:
             expiry.cancel()
+        if cancelled is not None:
+            raise cancelled
         if self.cleanup_unconfirmed:
             raise ExecutionSpecError("Docker MCP entry cleanup is unconfirmed")
-        if cancelled:
-            raise asyncio.CancelledError

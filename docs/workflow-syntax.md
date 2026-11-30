@@ -1628,9 +1628,11 @@ and [workspace lifecycle](#workspace-lifecycle).
 
 **Concurrency and slot serialization:**
 
-Calls to the same server name are serialized, including calls with different
-profiles or working directories. Calls to different servers can run in
-parallel. The engine reuses a connection when its pool key matches. For
+Within a `WorkflowEngine` instance, calls to the same server name are
+serialized, including calls with different profiles or working directories.
+Calls to different servers can run in parallel. Each child workflow engine has
+its own server locks and connection pool, independent of its parent and other
+children. An engine reuses a connection when its pool key matches. For
 ordinary local execution the key includes the server and resolved working
 directory; a retained local workspace also contributes its identity. For
 Docker, the key includes the server, profile and resolved execution options,
@@ -1638,12 +1640,12 @@ workspace lease and incarnation, and mapped container working directory.
 For-each item identity and resolved server environment values aren't separate
 key components. A different rendered working directory still changes the key.
 
-The pool has a soft threshold of 16 entries. At the threshold, it closes the
-oldest idle entry for the current server first, or an idle entry for another
-server if available. If every candidate is busy, the pool allows overflow
-rather than blocking or failing the call. A Docker tool transport failure
-invalidates that connection without retrying the call. A later explicit call
-can create a new connection.
+Each `WorkflowEngine` instance has a soft pool threshold of 16 entries. At the
+threshold, it closes the oldest idle entry for the current server first, or an
+idle entry for another server if available. If all entries are busy, the pool
+can grow beyond 16 rather than blocking or failing the call. A Docker tool
+transport failure invalidates that connection without retrying the call.
+A later explicit call can create a new connection.
 
 **Timeouts:**
 
@@ -1651,7 +1653,7 @@ The step-level `timeout` field sets a per-call timeout in seconds for the MCP to
 
 **Composition:**
 
-- **Parallel groups:** MCP steps can run inside `parallel` groups. Invocations targeting distinct servers execute concurrently; invocations targeting the same server serialize on the server slot lock.
+- **Parallel groups:** MCP steps can run inside `parallel` groups. Within one engine, invocations targeting distinct server names can run concurrently; invocations targeting the same server name serialize on that engine's server slot lock.
 - **For-each groups:** MCP steps can serve as the inline agent of a `for_each` group.
 - **Working directory:** The server process inherits the workflow's `runtime.working_dir`, rendered dynamically per execution. Step-level `working_dir` is not allowed on MCP steps.
 

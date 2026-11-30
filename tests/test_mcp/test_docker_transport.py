@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import sys
-from collections.abc import Mapping
 from datetime import timedelta
 from pathlib import Path
 from typing import Literal
@@ -16,6 +15,7 @@ from mcp.client.stdio import stdio_client
 
 from conductor.exceptions import ConfigurationError
 from conductor.execution.types import McpServerSpec, ResolvedExecutionSpec
+from tests.test_mcp.fixtures.child_environment import assert_child_environment
 from tests.test_mcp.fixtures.docker_realm import (
     _CANARY,
     _PEER,
@@ -30,12 +30,6 @@ from tests.test_mcp.fixtures.docker_stdio import LaunchReceipt, PeerReceipt
 @pytest.fixture
 def realm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Realm:
     return create_realm(tmp_path, monkeypatch)
-
-
-def _names(env: Mapping[str, str]) -> Mapping[str, str]:
-    return {
-        (key.casefold() if sys.platform == "win32" else key): value for key, value in env.items()
-    }
 
 
 @pytest.mark.parametrize("delivery", ["AMBIENT_SOURCE", "RENAMED_TOKEN"])
@@ -103,8 +97,9 @@ async def test_environment_delivery_through_real_sdk(
             launch = LaunchReceipt.model_validate_json(
                 receipt.with_suffix(".launcher.json").read_text()
             )
-            assert _names(launch.env) == _names(realm.operator)
-            assert launch.payload == expected and peer.env == expected
+            assert_child_environment(launch.env, realm.operator, platform=sys.platform)
+            assert launch.payload == expected
+            assert_child_environment(peer.env, expected, platform=sys.platform)
             assert peer.is_owned_by(launch.pid, launch.child_pid)
             assert peer.called is (failure != "startup") and peer.closed and launch.joined
             assert launch.exit_code == (23 if failure == "startup" else 0)

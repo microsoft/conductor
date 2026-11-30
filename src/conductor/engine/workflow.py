@@ -1081,27 +1081,32 @@ class WorkflowEngine:
                 if binding is not None:
                     binding.runtime_context.process_scopes.check_admission()
                 manager = self._mcp_step_managers.get(key)
-                if manager is not None:
-                    if isinstance(manager, McpStepEntry):
+                if isinstance(manager, McpStepEntry):
+                    if not manager.manager.transport_closed(server_name):
                         self._execution_session.record_backend_execution(
                             "docker", step=dispatch_key
                         )
                         return manager.manager
+                    # EOF can follow a valid reply. Retire on the next lookup,
+                    # never replay the step that received that reply.
+                    target = key
+                elif manager is not None:
                     return manager
-                if len(self._mcp_step_managers) + self._mcp_step_pending < _MCP_STEP_POOL_MAX:
+                elif len(self._mcp_step_managers) + self._mcp_step_pending < _MCP_STEP_POOL_MAX:
                     self._mcp_step_pending += 1
                     break
-                target = self._pick_mcp_eviction_target(server_name)
-                if target is None:
-                    # Soft cap: every entry is serving a call right now, so
-                    # nothing is safe to evict. Allow the overflow rather
-                    # than block or fail the step.
-                    logger.debug(
-                        "MCP step pool at cap %d with every entry locked; allowing overflow",
-                        _MCP_STEP_POOL_MAX,
-                    )
-                    self._mcp_step_pending += 1
-                    break
+                else:
+                    target = self._pick_mcp_eviction_target(server_name)
+                    if target is None:
+                        # Soft cap: every entry is serving a call right now, so
+                        # nothing is safe to evict. Allow the overflow rather
+                        # than block or fail the step.
+                        logger.debug(
+                            "MCP step pool at cap %d with every entry locked; allowing overflow",
+                            _MCP_STEP_POOL_MAX,
+                        )
+                        self._mcp_step_pending += 1
+                        break
                 evicted = self._mcp_step_managers.pop(target)
             # The close runs outside the guard (the guard never spans I/O) and
             # with cancellation-safe semantics — see the helper.
@@ -1218,7 +1223,7 @@ class WorkflowEngine:
             if entry is not None:
                 try:
                     await entry.aclose()
-                except (Exception, asyncio.CancelledError):
+                except Exception:
                     logger.warning("Docker MCP startup cleanup is unconfirmed")
             if connected is not None and binding is not None:
                 # Native close bounded-observes its registered owners before
@@ -1316,21 +1321,47 @@ class WorkflowEngine:
         managers = list(self._mcp_step_managers.items())
         self._mcp_step_managers.clear()
         self._mcp_step_locks.clear()
-        managed = set(self._managed_mcp_step_managers)
-        for manager in managed:
-            await self._close_evicted_mcp_step_manager(("<managed>", ""), manager)
-        for key, manager in managers:
-            if isinstance(manager, McpStepEntry):
-                # In a workflow the root lease owns even child and unpublished entries.
-                if self._execution_session.root_task is None:
-                    await self._close_evicted_mcp_step_manager(key, manager)
-                continue
-            if manager in managed:
-                continue
-            try:
-                await manager.close()
-            except Exception as e:  # noqa: BLE001 - cleanup must not mask the run outcome
-                logger.warning("Error closing MCP manager for %s: %s", key, e)
+        session = self._execution_session
+        docker = [(key, entry) for key, entry in managers if isinstance(entry, McpStepEntry)]
+        try:
+            if docker and (self._subworkflow_depth or session.root_task is None):
+                # Child connections end with their pool. The root retains the same
+                # release callbacks and alone decides whether to dispose of the lease.
+                deadline = session.cleanup_deadline
+                if deadline is None:
+                    deadline = asyncio.get_running_loop().time() + 30
+                for _, entry in docker:
+                    entry.seal(deadline)
+
+                async def close_batch() -> None:
+                    async with asyncio.TaskGroup() as group:
+                        for key, entry in docker:
+                            group.create_task(self._close_evicted_mcp_step_manager(key, entry))
+
+                # Once detached, the batch owns every release, even if the caller
+                # is cancelled before the first entry gets an event-loop turn.
+                batch = asyncio.create_task(close_batch())
+                cancelled: asyncio.CancelledError | None = None
+                while not batch.done():
+                    try:
+                        await asyncio.shield(batch)
+                    except asyncio.CancelledError as error:
+                        cancelled = cancelled or error
+                batch.result()
+                if cancelled is not None:
+                    raise cancelled
+        finally:
+            managed = set(self._managed_mcp_step_managers)
+            if not session.managed or session.root_task is None:
+                for manager in managed:
+                    await self._close_evicted_mcp_step_manager(("<managed>", ""), manager)
+            for key, manager in managers:
+                if isinstance(manager, McpStepEntry) or manager in managed:
+                    continue
+                try:
+                    await manager.close()
+                except Exception as e:  # noqa: BLE001 - cleanup must not mask the run outcome
+                    logger.warning("Error closing MCP manager for %s: %s", key, e)
 
     def _resolve_agent_directory(
         self,
@@ -2677,7 +2708,7 @@ class WorkflowEngine:
                                     self._mcp_step_managers.pop(pool_key)
                                     try:
                                         await pooled.aclose()
-                                    except (Exception, asyncio.CancelledError):
+                                    except Exception:
                                         logger.warning(
                                             "Docker MCP invalidation cleanup unconfirmed"
                                         )
@@ -4157,7 +4188,7 @@ class WorkflowEngine:
             # The backend finalization sits in an inner finally: a cancellation
             # landing mid-close must not skip the realm cleanup below.
             try:
-                if not self._execution_session.managed:
+                if self._subworkflow_depth or not self._execution_session.managed:
                     await self._close_mcp_step_managers()
                 # The pricing verdict belongs to the run ending, not to anyone
                 # asking for a summary. Drawing it here covers the run that dies
@@ -4409,7 +4440,7 @@ class WorkflowEngine:
             # Same inner-finally reasoning as :meth:`run` -- a cancellation
             # landing mid-close must not skip the backend finalization.
             try:
-                if not self._execution_session.managed:
+                if self._subworkflow_depth or not self._execution_session.managed:
                     await self._close_mcp_step_managers()
                 # Same reasoning as :meth:`run` -- a resumed run that dies part way
                 # is still a run that priced nothing.

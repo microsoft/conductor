@@ -16,6 +16,7 @@ import psutil
 import pytest
 
 from tests.test_engine.mcp_placement import preserve_primary
+from tests.test_mcp.fixtures.child_environment import assert_child_environment
 from tests.test_mcp.fixtures.docker_realm import _PEER, _Realm, create_realm
 
 _ENTRY: Final = """
@@ -91,7 +92,7 @@ def test_control_preserves_argv_environment_empty_stdin_and_result(
     assert (result.returncode, result.stdout, result.stderr) == expected
     record = json.loads((realm.root / "docker.jsonl").read_text())
     assert record["argv"] == list(argv) and record["stdin"] == ""
-    assert record["env"] == environment
+    assert_child_environment(record["env"], environment, platform=sys.platform)
     if argv[:2] == ("volume", "create"):
         state = json.loads((realm.root / "state.json").read_text())
         assert state["volumes"] == {"volume with spaces": {"key": "literal & $HOME"}}
