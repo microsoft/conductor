@@ -9,7 +9,7 @@ from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Annotated, Final
+from typing import TYPE_CHECKING, Annotated, Final
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -17,6 +17,9 @@ from conductor.bundle import store
 from conductor.bundle.errors import BundleError
 from conductor.bundle.importer import verify_bundle
 from conductor.bundle.oci import OciConfig, OciReference, _load, _root_entrypoint
+
+if TYPE_CHECKING:
+    from conductor.bundle.oci_remote import AuthBackend
 
 _OFFLINE_LIMIT: Final = 4 * 1024 * 1024
 
@@ -79,7 +82,13 @@ def _write(directory: Path, selector: _Selector) -> None:
         cleanup.pop_all()
 
 
-def record_receipt(reference: OciReference, manifest_digest: str, config: OciConfig) -> OciReceipt:
+def record_receipt(
+    reference: OciReference,
+    manifest_digest: str,
+    config: OciConfig,
+    *,
+    auth: AuthBackend = "token",
+) -> OciReceipt:
     """Record a successful transfer only after the caller verifies its CAS entry."""
     store.bundle_store_key(manifest_digest)
     if reference.is_digest and reference.selector != manifest_digest:
@@ -92,12 +101,15 @@ def record_receipt(reference: OciReference, manifest_digest: str, config: OciCon
         directory = _directory(create=True)
         _write(directory, receipt)
     except (OSError, OciReceiptError) as exc:
+        # Quote IPv6 brackets in the command, not in the standalone reference.
+        pull_ref = f'"{immutable}"' if reference.authority.startswith("[") else immutable
+        auth_option = " --auth basic" if auth == "basic" else ""
         raise OciReceiptError(
             f"The verified OCI transfer succeeded, but the local immutable receipt "
             f"could not be recorded: {exc}\n"
             f"Immutable reference:\n{immutable}\n"
             f"Fix local receipt storage, then run this online pull to record the receipt:\n"
-            f"conductor bundle pull {immutable}"
+            f"conductor bundle pull {pull_ref}{auth_option}"
         ) from exc
     if not reference.is_digest:
         pointer = _TagPointer(version=1, ref=str(reference), manifest_digest=manifest_digest)

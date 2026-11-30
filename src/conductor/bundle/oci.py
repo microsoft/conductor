@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv6Address
 from typing import Annotated, Literal, Self, TypeGuard
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from conductor.bundle.model import BundleManifest, compute_bundle_digest
 from conductor.digest import canonical_json
@@ -151,7 +151,13 @@ class OciConfig(BaseModel):
     version: Annotated[int, Field(ge=1, le=1)]
     bundle_digest: Annotated[str, Field(pattern=rf"^{_SHA256}$")]
     entrypoint: str
-    manifest: Annotated[BundleManifest, BeforeValidator(_manifest_input)]
+    manifest: BundleManifest
+
+    @field_validator("manifest", mode="before")
+    @classmethod
+    def _validate_manifest(cls, value: object) -> BundleManifest:
+        # A strict parent config alone does not make the shared nested model strict.
+        return BundleManifest.model_validate(_manifest_input(value), strict=True)
 
     @model_validator(mode="after")
     def _check_content(self) -> Self:
@@ -231,8 +237,7 @@ class OciManifest(BaseModel):
 def parse_oci_config(raw: bytes) -> OciConfig:
     """Validate bounded config bytes and recompute the shared bundle digest."""
     try:
-        # A strict parent config alone does not make the shared nested model strict.
-        return OciConfig.model_validate(_load(raw, MAX_CONFIG_BYTES), strict=True)
+        return OciConfig.model_validate(_load(raw, MAX_CONFIG_BYTES))
     except OciFormatError:
         raise
     except ValueError as exc:

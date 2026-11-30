@@ -4,6 +4,7 @@ import json
 from collections.abc import Callable
 
 import pytest
+from pydantic import ValidationError
 
 from conductor.bundle import oci
 from conductor.bundle.model import BundleEntry, BundleManifest, compute_bundle_digest
@@ -99,7 +100,32 @@ def test_config_accepts_typed_manifest_and_python_dump(bundle_manifest: BundleMa
 
     assert config.manifest == manifest
     assert oci.OciConfig.model_validate(config.model_dump()) == config
+    payload = config.model_dump()
+    payload["manifest"]["entries"] = manifest.entries
+    assert oci.OciConfig.model_validate(payload) == config
     assert oci.prepare_oci_config(manifest) == (config, oci.encode_oci_config(manifest))
+
+
+@pytest.mark.parametrize(
+    "validate",
+    [
+        pytest.param(lambda payload: oci.OciConfig(**payload), id="constructor"),
+        pytest.param(oci.OciConfig.model_validate, id="model_validate"),
+    ],
+)
+def test_python_config_rejects_string_entry_size(
+    bundle_manifest: BundleManifest, validate: Callable[[dict[str, object]], oci.OciConfig]
+) -> None:
+    # Neither Python entry point may coerce a nested string size into an integer.
+    config = oci.parse_oci_config(oci.encode_oci_config(bundle_manifest))
+    payload = config.model_dump()
+    payload["manifest"]["entries"][0]["size"] = "0"
+
+    with pytest.raises(ValidationError) as error:
+        validate(payload)
+    assert [(item["loc"], item["type"]) for item in error.value.errors()] == [
+        (("manifest", "entries", 0, "size"), "int_type")
+    ]
 
 
 def test_config_rejects_permutation_preserving_digest(bundle_manifest: BundleManifest) -> None:

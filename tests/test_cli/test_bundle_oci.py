@@ -100,6 +100,38 @@ def test_push_uses_fresh_verified_archive(workflow: Path, monkeypatch: pytest.Mo
     assert f"Entrypoint: {_ENTRYPOINT}" in resolved.stdout
 
 
+def test_push_receipt_failure_preserves_basic_auth(
+    workflow: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: after one successful upload, a receipt failure gives a usable Basic pull.
+    tag = _TAG.replace("registry.example", "[::1]:5000")
+    immutable = f"{tag.removesuffix(':Live')}@{_M1}"
+    uploads = 0
+
+    def upload(self: oci_remote.OciRemote, config_bytes: bytes, layer: Path) -> str:
+        nonlocal uploads
+        uploads += 1
+        return _M1
+
+    replace_file = oci_receipts.os.replace
+
+    def fail_receipt_replace(source: Path, target: Path) -> None:
+        if target.parent.name == "oci-receipts":
+            raise PermissionError("injected receipt write failure")
+        replace_file(source, target)
+
+    monkeypatch.setattr(oci_remote.OciRemote, "__init__", lambda self, ref, auth: None)
+    monkeypatch.setattr(oci_remote.OciRemote, "push", upload)
+    monkeypatch.setattr(oci_receipts.os, "replace", fail_receipt_replace)
+    pushed = runner.invoke(app, ["bundle", "push", str(workflow), "--to", tag, "--auth", "basic"])
+
+    assert pushed.exit_code == 1, pushed.output
+    assert not pushed.stdout
+    assert uploads == 1
+    assert immutable in pushed.stderr.splitlines()
+    assert f'conductor bundle pull "{immutable}" --auth basic' in pushed.stderr.splitlines()
+
+
 def test_push_refuses_a_corrupt_local_cas_before_registry_setup(
     workflow: Path,
 ) -> None:

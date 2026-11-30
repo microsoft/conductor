@@ -245,7 +245,7 @@ def push_bundle(
         collected, _, _ = _collect(workflow_path, environment, warnings)
         with prepare_bundle_push(collected) as (config, raw, layer):
             digest = OciRemote(reference, auth).push(raw, layer)
-        receipt = record_receipt(reference, digest, config)
+        receipt = record_receipt(reference, digest, config, auth=auth)
     except (OciFormatError, ConfigurationError, PluginError, OSError) as exc:
         _fail(exc, copyable=True)
     for warning in warnings:
@@ -278,7 +278,7 @@ def pull_bundle(
 
             with OciRemote(reference, auth).pull() as pulled:
                 store_path = import_bundle(pulled.layer_path, pulled.config)
-            receipt = record_receipt(reference, pulled.manifest_digest, pulled.config)
+            receipt = record_receipt(reference, pulled.manifest_digest, pulled.config, auth=auth)
     except (BundleError, OciFormatError, OSError) as exc:
         _fail(exc, copyable=True)
     _print_oci_result(receipt)
