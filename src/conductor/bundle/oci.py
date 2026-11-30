@@ -10,7 +10,7 @@ from typing import Annotated, Literal, Self, TypeGuard
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from conductor.bundle.model import BundleManifest, compute_bundle_digest
+from conductor.bundle.model import BundleEntry, BundleManifest, compute_bundle_digest
 from conductor.digest import canonical_json
 
 MANIFEST_MEDIA_TYPE = "application/vnd.oci.image.manifest.v1+json"
@@ -117,7 +117,7 @@ def _is_json_object(value: object) -> TypeGuard[dict[str, object]]:
 
 def _manifest_input(value: object) -> object:
     if isinstance(value, BundleManifest):
-        value = value.model_dump(mode="python")
+        value = dict(value)
     if not _is_json_object(value):
         raise ValueError("Expected a bundle manifest object")
     version = value.get("version")
@@ -126,8 +126,13 @@ def _manifest_input(value: object) -> object:
         raise ValueError("Invalid bundle manifest version")
     if not isinstance(entries, (list, tuple)) or len(entries) > MAX_ENTRIES:
         raise ValueError("Invalid bundle entry list or entry count")
-    # The wire array is JSON, but the shared strict model stores a tuple.
-    return {**value, "entries": tuple(entries)}
+    # Normalize wire arrays and force revalidation of typed entries without serialization.
+    return {
+        **value,
+        "entries": tuple(
+            dict(entry) if isinstance(entry, BundleEntry) else entry for entry in entries
+        ),
+    }
 
 
 def _root_entrypoint(manifest: BundleManifest) -> str:

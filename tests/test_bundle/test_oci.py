@@ -113,13 +113,20 @@ def test_config_accepts_typed_manifest_and_python_dump(bundle_manifest: BundleMa
         pytest.param(oci.OciConfig.model_validate, id="model_validate"),
     ],
 )
-def test_python_config_rejects_string_entry_size(
-    bundle_manifest: BundleManifest, validate: Callable[[dict[str, object]], oci.OciConfig]
+@pytest.mark.parametrize("typed", [False, True], ids=["dict-string", "typed-boolean"])
+def test_python_config_rejects_invalid_entry_size(
+    bundle_manifest: BundleManifest,
+    validate: Callable[[dict[str, object]], oci.OciConfig],
+    typed: bool,
 ) -> None:
-    # Neither Python entry point may coerce a nested string size into an integer.
+    # Both Python entry points must enforce integer sizes, even when B is unchanged.
     config = oci.parse_oci_config(oci.encode_oci_config(bundle_manifest))
     payload = config.model_dump()
-    payload["manifest"]["entries"][0]["size"] = "0"
+    if typed:
+        empty_entry, root = config.manifest.entries
+        payload["manifest"]["entries"] = (empty_entry.model_copy(update={"size": False}), root)
+    else:
+        payload["manifest"]["entries"][0]["size"] = "0"
 
     with pytest.raises(ValidationError) as error:
         validate(payload)
