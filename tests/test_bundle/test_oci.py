@@ -90,6 +90,18 @@ def test_config_round_trip(bundle_manifest: BundleManifest) -> None:
     assert config.manifest.entries == bundle_manifest.entries[::-1]
 
 
+def test_config_accepts_typed_manifest_and_python_dump(bundle_manifest: BundleManifest) -> None:
+    # Requirement: typed manifests and tuple-backed Python dumps round-trip strictly.
+    manifest = bundle_manifest.model_copy(update={"entries": bundle_manifest.entries[::-1]})
+    config = oci.OciConfig(
+        version=1, bundle_digest=manifest.bundle_digest, entrypoint=ROOT, manifest=manifest
+    )
+
+    assert config.manifest == manifest
+    assert oci.OciConfig.model_validate(config.model_dump()) == config
+    assert oci.prepare_oci_config(manifest) == (config, oci.encode_oci_config(manifest))
+
+
 def test_config_rejects_permutation_preserving_digest(bundle_manifest: BundleManifest) -> None:
     # B alone cannot detect a noncanonical ordering on the wire.
     payload = json.loads(oci.encode_oci_config(bundle_manifest))

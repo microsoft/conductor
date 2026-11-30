@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from conductor.bundle import importer
 from conductor.bundle.importer import BundleImportError, import_bundle, verify_bundle
 from conductor.bundle.model import (
     BundleEntry,
@@ -45,14 +46,18 @@ def _link(path: str, link: str) -> BundleEntry:
     return BundleEntry.for_symlink(path, link, origin_kind="asset", origin_detail=path)
 
 
-def _config(*extra: BundleEntry) -> OciConfig:
+def _config(
+    *extra: BundleEntry,
+    skills: dict[str, str] | None = None,
+    plugins: dict[str, str] | None = None,
+) -> OciConfig:
     entries = tuple(sorted((_file(), *extra), key=lambda entry: entry.logical_path))
     manifest = BundleManifest(
         version=1,
-        bundle_digest=compute_bundle_digest(entries, {}, {}),
+        bundle_digest=compute_bundle_digest(entries, skills or {}, plugins or {}),
         entries=entries,
-        skills_topology={},
-        plugins_topology={},
+        skills_topology=skills or {},
+        plugins_topology=plugins or {},
     )
     return parse_oci_config(encode_oci_config(manifest))
 
@@ -121,7 +126,7 @@ def test_imports_effective_pax_paths_and_publishes_ordinary_archive(tmp_path: Pa
 
 
 def test_import_materializes_contained_directory_link(tmp_path: Path) -> None:
-    # Requirement: shared directory targets are valid, and file aliases stay file links.
+    # Requirement: both topology maps support contained file and directory aliases.
     probe = tmp_path / "probe"
     try:
         probe.symlink_to(".", target_is_directory=True)
@@ -134,6 +139,10 @@ def test_import_materializes_contained_directory_link(tmp_path: Path) -> None:
         _link(link, "project"),
         _link("tree/shared", "other"),
         _link("tree/file-alias", "shared/flow.yaml"),
+        _link("tree/project/SKILL.md", "flow.yaml"),
+        _link("tree/project/.claude-plugin/plugin.json", "../flow.yaml"),
+        skills={"sample": "tree/shared/SKILL.md"},
+        plugins={"sample": "tree/other/.claude-plugin/plugin.json"},
     )
 
     final = import_bundle(_layer(tmp_path / "layer.gz", config), config)
@@ -143,6 +152,82 @@ def test_import_materializes_contained_directory_link(tmp_path: Path) -> None:
     assert (final / "tree/shared/flow.yaml").read_bytes() == _PAYLOAD
     assert (final / "tree/file-alias").is_symlink()
     assert (final / "tree/file-alias").read_bytes() == _PAYLOAD
+    assert verify_bundle(config.bundle_digest) == config.manifest
+
+
+@pytest.mark.parametrize("basename", ["SKILL.md", "plugin.json"])
+@pytest.mark.parametrize(
+    "target",
+    [
+        "../outside/{name}",
+        "/tree/project/{name}",
+        "tree//project/{name}",
+        "tree/project/./{name}",
+        "tree/project/missing/{name}",
+        "tree/project/flow.yaml/{name}",
+        "tree/project/{name}",
+        _ROOT,
+    ],
+)
+def test_import_rejects_invalid_topology(tmp_path: Path, basename: str, target: str) -> None:
+    # Requirement: a matching digest and archive cannot legitimize an invalid topology path.
+    topology = {"sample": target.format(name=basename)}
+    config = _config(
+        _file(f"tree/project/{basename}/child"),
+        skills=topology if basename == "SKILL.md" else None,
+        plugins=topology if basename == "plugin.json" else None,
+    )
+
+    with pytest.raises(BundleImportError, match="topology|bundle path"):
+        import_bundle(_layer(tmp_path / "layer.gz", config), config)
+
+    assert not bundle_store_base().exists()
+
+
+def test_import_revalidates_mutated_config(tmp_path: Path) -> None:
+    # Requirement: changing to another valid target invalidates B even if the layer agrees.
+    first, second = "tree/project/first/SKILL.md", "tree/project/second/SKILL.md"
+    config = _config(_file(first), _file(second), skills={"sample": first})
+    config.manifest.skills_topology["sample"] = second
+    layer = _layer(tmp_path / "layer.gz", config)
+
+    with pytest.raises(BundleImportError, match="content digest mismatch"):
+        import_bundle(layer, config)
+
+    assert not bundle_store_base().exists()
+
+
+@pytest.mark.parametrize(
+    ("limit", "diagnostic"),
+    [
+        ("MAX_LAYER_BYTES", "Compressed bundle layer"),
+        ("MAX_TAR_BYTES", "Decoded bundle tar"),
+    ],
+)
+@pytest.mark.parametrize("past_limit", [False, True])
+def test_import_enforces_independent_archive_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str, diagnostic: str, past_limit: bool
+) -> None:
+    # Requirement: either byte limit is inclusive and independently prevents CAS publication.
+    canary = tmp_path / "canary"
+    canary.write_bytes(b"untouched")
+    config = _config()
+    layer = _layer(tmp_path / "layer.gz", config)
+    decoded = gzip.decompress(layer.read_bytes())
+    # The received layer is larger than the canonical layer CAS writes after verification.
+    compressed = gzip.compress(decoded, compresslevel=0)
+    layer.write_bytes(compressed)
+    size = len(compressed) if limit == "MAX_LAYER_BYTES" else len(decoded)
+    monkeypatch.setattr(importer, limit, size - int(past_limit))
+
+    if past_limit:
+        with pytest.raises(BundleImportError, match=diagnostic):
+            import_bundle(layer, config)
+        assert not bundle_store_base().exists()
+    else:
+        assert import_bundle(layer, config) == bundle_store_path(config.bundle_digest)
+        assert verify_bundle(config.bundle_digest) == config.manifest
+    assert canary.read_bytes() == b"untouched"
 
 
 @pytest.mark.parametrize(

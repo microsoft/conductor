@@ -88,8 +88,17 @@ def record_receipt(reference: OciReference, manifest_digest: str, config: OciCon
     receipt = OciReceipt(
         version=1, ref=immutable, bundle_digest=config.bundle_digest, entrypoint=config.entrypoint
     )
-    directory = _directory(create=True)
-    _write(directory, receipt)
+    try:
+        directory = _directory(create=True)
+        _write(directory, receipt)
+    except (OSError, OciReceiptError) as exc:
+        raise OciReceiptError(
+            f"The verified OCI transfer succeeded, but the local immutable receipt "
+            f"could not be recorded: {exc}\n"
+            f"Immutable reference:\n{immutable}\n"
+            f"Fix local receipt storage, then run this online pull to record the receipt:\n"
+            f"conductor bundle pull {immutable}"
+        ) from exc
     if not reference.is_digest:
         pointer = _TagPointer(version=1, ref=str(reference), manifest_digest=manifest_digest)
         try:

@@ -155,7 +155,10 @@ def publish_bundle(
 
         entries_by_path = {entry.logical_path: entry for entry in manifest.entries}
         _stage_and_publish(
-            final, manifest, lambda staging: _stage_tree(staging, files, links, entries_by_path)
+            final,
+            manifest,
+            lambda staging: _stage_tree(staging, files, links, entries_by_path),
+            posix_links=False,
         )
     return final
 
@@ -209,7 +212,7 @@ def _publish_import(
         try:
             _plain_stat(final)
         except FileNotFoundError:
-            _stage_and_publish(final, manifest, stage, verify=verify)
+            _stage_and_publish(final, manifest, stage, posix_links=True, verify=verify)
         else:
             verify(final)
     return final
@@ -220,6 +223,7 @@ def _stage_and_publish(
     manifest: BundleManifest,
     stage: Callable[[Path], None],
     *,
+    posix_links: bool,
     verify: Callable[[Path], None] | None = None,
 ) -> None:
     executable_paths = {
@@ -236,12 +240,9 @@ def _stage_and_publish(
         manifest_copy.parent.mkdir(exist_ok=True)
         content = _manifest_bytes(manifest)
         manifest_copy.write_bytes(content)
-        if verify is None:
-            _ = write_bundle_archive(staging, archive_tmp, executable_paths=executable_paths)
-        else:
-            _ = write_bundle_archive(
-                staging, archive_tmp, executable_paths=executable_paths, posix_links=True
-            )
+        _ = write_bundle_archive(
+            staging, archive_tmp, executable_paths=executable_paths, posix_links=posix_links
+        )
         os.replace(archive_tmp, staging / _ARCHIVE_NAME)
         (staging / _SENTINEL_NAME).write_bytes(content)
         if verify is not None:

@@ -432,6 +432,7 @@ class TestCrashAndRace:
             out: Path,
             *,
             executable_paths: set[str],
+            posix_links: bool,
         ) -> str:
             nonlocal archive_calls
             with archive_calls_lock:
@@ -444,6 +445,7 @@ class TestCrashAndRace:
                     staged_tree,
                     out,
                     executable_paths=executable_paths,
+                    posix_links=posix_links,
                 )
             raise RuntimeError("second writer must reuse the repaired bundle")
 

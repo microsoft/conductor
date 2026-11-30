@@ -111,18 +111,20 @@ def _load(raw: bytes, limit: int) -> object:
 
 
 def _is_json_object(value: object) -> TypeGuard[dict[str, object]]:
-    # Only used on values from json.loads, whose object keys are always strings.
+    # JSON and model_dump produce string keys; model validation checks Python inputs.
     return isinstance(value, dict)
 
 
 def _manifest_input(value: object) -> object:
+    if isinstance(value, BundleManifest):
+        value = value.model_dump(mode="python")
     if not _is_json_object(value):
         raise ValueError("Expected a bundle manifest object")
     version = value.get("version")
     entries = value.get("entries")
     if type(version) is not int or version != 1:
         raise ValueError("Invalid bundle manifest version")
-    if not isinstance(entries, list) or len(entries) > MAX_ENTRIES:
+    if not isinstance(entries, (list, tuple)) or len(entries) > MAX_ENTRIES:
         raise ValueError("Invalid bundle entry list or entry count")
     # The wire array is JSON, but the shared strict model stores a tuple.
     return {**value, "entries": tuple(entries)}
@@ -237,8 +239,8 @@ def parse_oci_config(raw: bytes) -> OciConfig:
         raise OciFormatError("Invalid OCI RunBundle config") from exc
 
 
-def encode_oci_config(manifest: BundleManifest) -> bytes:
-    """Encode a checked config, ordering entries without changing their identity."""
+def prepare_oci_config(manifest: BundleManifest) -> tuple[OciConfig, bytes]:
+    """Return a detached checked config and its exact canonical wire bytes."""
     payload = manifest.model_dump(mode="json")
     payload["entries"] = sorted(payload["entries"], key=lambda entry: entry["logical_path"])
     raw = canonical_json(
@@ -249,8 +251,12 @@ def encode_oci_config(manifest: BundleManifest) -> bytes:
             "manifest": payload,
         }
     ).encode("utf-8")
-    parse_oci_config(raw)
-    return raw
+    return parse_oci_config(raw), raw
+
+
+def encode_oci_config(manifest: BundleManifest) -> bytes:
+    """Encode a checked config, ordering entries without changing their identity."""
+    return prepare_oci_config(manifest)[1]
 
 
 def parse_oci_manifest(raw: bytes) -> OciManifest:

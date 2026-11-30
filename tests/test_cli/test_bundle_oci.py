@@ -1,6 +1,8 @@
 """Hermetic OCI CLI tests at the registry adapter boundary."""
 
+import json
 import re
+import subprocess
 import sys
 import urllib.request
 from collections.abc import Iterator
@@ -14,8 +16,13 @@ import pytest
 from typer.testing import CliRunner
 
 from conductor.bundle import oci_receipts, oci_remote
-from conductor.bundle.model import BundleManifest
-from conductor.bundle.oci import OciReference, encode_oci_config, parse_oci_config
+from conductor.bundle.collector import collect_bundle
+from conductor.bundle.oci import (
+    OciReference,
+    encode_oci_config,
+    parse_oci_config,
+    parse_oci_reference,
+)
 from conductor.bundle.store import bundle_store_path
 from conductor.cli.app import app
 
@@ -62,7 +69,11 @@ def workflow(tmp_path: Path) -> Path:
 
 def test_push_uses_fresh_verified_archive(workflow: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Requirement: push uploads freshly collected bytes, after the CAS is ready.
-    def upload(self: oci_remote.OciRemote, manifest: BundleManifest, layer: Path) -> str:
+    uploaded_layers: list[Path] = []
+
+    def upload(self: oci_remote.OciRemote, config_bytes: bytes, layer: Path) -> str:
+        manifest = parse_oci_config(config_bytes).manifest
+        assert config_bytes == encode_oci_config(manifest)
         assert layer != bundle_store_path(manifest.bundle_digest) / "bundle.tar.gz"
         assert (bundle_store_path(manifest.bundle_digest) / _ENTRYPOINT).read_bytes() == (
             workflow.read_bytes()
@@ -70,6 +81,7 @@ def test_push_uses_fresh_verified_archive(workflow: Path, monkeypatch: pytest.Mo
         with open_tar(layer, "r:gz") as archive:
             assert (member := archive.extractfile(_ENTRYPOINT)) is not None
             assert member.read() == workflow.read_bytes()
+        uploaded_layers.append(layer)
         return f"sha256:{sha256(layer.read_bytes()).hexdigest()}"
 
     def setup(self: oci_remote.OciRemote, ref: OciReference, auth: oci_remote.AuthBackend) -> None:
@@ -80,6 +92,8 @@ def test_push_uses_fresh_verified_archive(workflow: Path, monkeypatch: pytest.Mo
     monkeypatch.setattr(oci_remote.OciRemote, "push", upload)
     pushed = runner.invoke(app, ["bundle", "push", str(workflow), "--to", _TAG, "--auth", "basic"])
     assert pushed.exit_code == 0, pushed.output
+    (uploaded_layer,) = uploaded_layers
+    assert not uploaded_layer.parent.exists()
     resolved = runner.invoke(app, ["bundle", "pull", _TAG, "--offline"])
     assert resolved.exit_code == 0, resolved.output
     assert resolved.stdout == pushed.stdout
@@ -138,6 +152,88 @@ def test_cold_terminal_offline_miss_does_not_check_for_updates(
     assert "without --offline" in result.stderr
 
 
+@pytest.fixture
+def offline_bundle(workflow: Path) -> Path:
+    built = runner.invoke(app, ["bundle", "build", str(workflow)])
+    assert built.exit_code == 0, built.output
+    collected = collect_bundle(
+        workflow, environment=None, allow_network=False, on_warning=pytest.fail
+    )
+    config = parse_oci_config(encode_oci_config(collected.manifest))
+    oci_receipts.record_receipt(parse_oci_reference(_TAG), _M1, config)
+    return bundle_store_path(config.bundle_digest)
+
+
+@pytest.mark.parametrize(
+    ("node", "diagnostic"),
+    [
+        (_ENTRYPOINT, "entry mismatch"),
+        ("bundle.tar.gz", "Not a gzipped file"),
+        ("receipt", "entrypoint"),
+    ],
+)
+def test_offline_refuses_corruption_without_repair(
+    offline_bundle: Path, monkeypatch: pytest.MonkeyPatch, node: str, diagnostic: str
+) -> None:
+    # Requirement: offline CLI verifies content and receipt identity, with no side effects.
+    from conductor.cli import update
+    from conductor.cli.app import console
+
+    args = ["bundle", "pull", _TAG, "--offline", "--auth", "basic"]
+    monkeypatch.setattr(sys, "argv", ["conductor", *args])
+    monkeypatch.setattr(console, "_force_terminal", True)
+    monkeypatch.setattr(update, "check_for_update_hint", lambda _: pytest.fail("Update access"))
+    damaged = offline_bundle / node
+    marker = b"corrupt"
+    if node == "receipt":
+        name = f"{sha256(f'{_REPO}@{_M1}'.encode()).hexdigest()}.json"
+        damaged = offline_bundle.parent / "oci-receipts" / name
+        receipt = json.loads(damaged.read_bytes())
+        receipt["entrypoint"] = "tree/main/another.yaml"
+        marker = json.dumps(receipt).encode()
+    damaged.write_bytes(marker)
+
+    result = runner.invoke(app, args)
+
+    assert result.exit_code == 1, result.output
+    assert not result.stdout
+    assert diagnostic in result.stderr
+    assert damaged.read_bytes() == marker
+
+
+def test_offline_success_does_not_import_oras_in_fresh_process(offline_bundle: Path) -> None:
+    # Requirement: even in a fresh interpreter, a successful offline pull never loads ORAS.
+    script = """\
+import sys
+
+class NoOras:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split(".")[0] == "oras":
+            raise AssertionError("Offline pull attempted to import ORAS")
+
+def no_network(event, args):
+    if event in ("socket.connect", "socket.getaddrinfo"):
+        raise AssertionError("Offline pull attempted network access")
+
+assert "oras" not in sys.modules
+sys.meta_path.insert(0, NoOras())
+sys.addaudithook(no_network)
+from conductor.cli.app import app
+app()
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, "bundle", "pull", _TAG, "--offline"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert f"OCI manifest: {_REPO}@{_M1}" in result.stdout
+    assert f"Bundle digest: {offline_bundle.name.replace('sha256-', 'sha256:', 1)}" in result.stdout
+
+
 def test_terminal_bundle_build_still_checks_for_updates(
     workflow: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -164,8 +260,6 @@ def test_failed_online_pull_never_falls_back_and_pointer_failure_keeps_both_dige
 ) -> None:
     # Requirement: a failed transfer does not use stale data; failed pointer replace
     # leaves the old tag and the new immutable receipt available independently.
-    from conductor.bundle.collector import collect_bundle
-
     monkeypatch.setenv("CONDUCTOR_HOME", str(workflow.parent / "[cas]"))
     built = runner.invoke(app, ["bundle", "build", str(workflow)])
     assert built.exit_code == 0, built.output

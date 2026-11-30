@@ -229,16 +229,8 @@ def push_bundle(
     auth: BundleAuth = "token",
 ) -> None:
     """Build, verify and publish a workflow's run bundle to an OCI tag."""
-    from tempfile import TemporaryDirectory
-
-    from conductor.bundle import store
-    from conductor.bundle.importer import import_bundle
-    from conductor.bundle.oci import (
-        OciFormatError,
-        encode_oci_config,
-        parse_oci_config,
-        parse_oci_reference,
-    )
+    from conductor.bundle.importer import prepare_bundle_push
+    from conductor.bundle.oci import OciFormatError, parse_oci_reference
     from conductor.bundle.oci_receipts import record_receipt
     from conductor.bundle.oci_remote import OciRemote
     from conductor.exceptions import ConfigurationError
@@ -251,22 +243,8 @@ def push_bundle(
             raise OciFormatError("OCI push requires a tag")
         workflow_path, _ = _resolve_workflow(workflow)
         collected, _, _ = _collect(workflow_path, environment, warnings)
-        if collected.descriptor.incomplete:
-            incomplete = ", ".join(collected.descriptor.incomplete)
-            raise OciFormatError(f"Cannot push an incomplete bundle: {incomplete}")
-        config = parse_oci_config(encode_oci_config(collected.manifest))
-        with TemporaryDirectory() as directory:
-            # Use the ordinary writer in private staging, never a parse-only CAS hit.
-            artifact = Path(directory) / "artifact"
-            entries = {entry.logical_path: entry for entry in config.manifest.entries}
-            store._stage_and_publish(
-                artifact,
-                config.manifest,
-                lambda root: store._stage_tree(root, collected.files, collected.links, entries),
-            )
-            layer = artifact / "bundle.tar.gz"
-            import_bundle(layer, config)
-            digest = OciRemote(reference, auth).push(config.manifest, layer)
+        with prepare_bundle_push(collected) as (config, raw, layer):
+            digest = OciRemote(reference, auth).push(raw, layer)
         receipt = record_receipt(reference, digest, config)
     except (OciFormatError, ConfigurationError, PluginError, OSError) as exc:
         _fail(exc, copyable=True)

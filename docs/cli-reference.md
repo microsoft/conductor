@@ -1295,6 +1295,11 @@ the default is the built-in local environment. Push refuses incomplete bundles.
 contents (such as includes, templates, skills, plugins, and declared assets).
 Conductor does not scan the closure for secrets.
 
+Before uploading, push validates the new artifact and ensures that its bundle
+is present and verified in the local content-addressed store (CAS). If the
+existing CAS entry for that bundle is corrupt, push refuses to repair or replace
+it and leaves the destination registry untouched.
+
 The `OCI manifest:` line prints a complete, copyable immutable reference of
 the form `oci://HOST/REPO@sha256:<64 lowercase hex digits>`. The `Bundle digest:`
 line is a separate digest for the bundle contents. `Entrypoint:` is the
@@ -1333,6 +1338,16 @@ an online pull. Offline verification trusts the receipt as part of
 An online failure does not fall back to stale local data, and OCI pull does not
 repair a corrupt existing CAS entry.
 
+After a verified push or online pull, Conductor records a local receipt for the
+immutable OCI manifest reference. For a tag, it then updates a separate local
+pointer to that receipt. If the transfer succeeds but the immutable receipt
+cannot be written, the command exits with an error and prints the exact pinned
+reference and recovery command. Fix local receipt storage, then run the
+printed `conductor bundle pull` command online (without `--offline`) to record
+the receipt. You do not need to push again. If only the tag pointer update
+fails, the new immutable reference already works with `--offline`, but the tag
+still uses its previous local mapping, if any.
+
 ### OCI authentication, trust and limits
 
 Online push and pull start with HTTPS and certificate verification. For a
@@ -1354,8 +1369,15 @@ OCI v1 limits the OCI manifest to 4 MiB, the config and the bundle manifest
 inside the archive to 64 MiB each, and the compressed layer and decoded tar to 640 MiB
 each. A bundle may contain up to 10,000 declared entries, 512 MiB of regular
 file payload, and 50,000 nodes including implicit directories. Logical paths
-and symlink targets are limited to 1,024 UTF-8 bytes. A symlink to an empty
-directory not represented in the archive is not supported.
+and symlink targets are limited to 1,024 UTF-8 bytes. On every platform,
+path components reject Windows device names (even with extensions, such as
+`NUL.txt` or `COM1.yaml`), ASCII control characters U+0000 through U+001F,
+and the characters `<>:"\|?*`. Components may not end in a dot or a space
+(for example, `config.` or `config `). Paths that collide under Unicode
+case folding are rejected, including implicit parent directories: for example,
+`tree/Assets/a.txt` and `tree/assets/b.txt` collide even though the file names
+differ. A symlink to an empty directory not represented in the archive is not
+supported.
 
 Conductor applies download limits to the final manifest, config and layer
 responses returned by ORAS, counting bytes as it reads rather than trusting

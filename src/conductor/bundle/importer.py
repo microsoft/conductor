@@ -16,7 +16,7 @@ from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
-from typing import IO, Final, NamedTuple, assert_never
+from typing import IO, TYPE_CHECKING, Final, NamedTuple, assert_never
 
 from conductor.bundle import store
 from conductor.bundle.errors import BundleError
@@ -27,10 +27,15 @@ from conductor.bundle.oci import (
     MAX_PATH_BYTES,
     MAX_TAR_BYTES,
     OciConfig,
+    OciFormatError,
     _load,
     _manifest_input,
     encode_oci_config,
+    prepare_oci_config,
 )
+
+if TYPE_CHECKING:
+    from conductor.bundle.collector import CollectedBundle
 
 _MANIFEST: Final = store._STORE_MANIFEST_COPY.as_posix()
 _CHUNK: Final = 64 * 1024
@@ -100,6 +105,23 @@ def _layout(manifest: BundleManifest) -> _Tree:
         graph.prepare()
     except CycleError as exc:
         raise BundleImportError("Cycle in bundle directory topology") from exc
+    for topology, basename in (
+        (manifest.skills_topology, "SKILL.md"),
+        (manifest.plugins_topology, "plugin.json"),
+    ):
+        for path in topology.values():
+            parts = _components(path)
+            if len(parts) < 2 or parts[0] != "tree" or parts[-1] != basename:
+                raise BundleImportError(f"Invalid bundle topology path: {path!r}")
+            # The discovery name belongs to the alias, not necessarily its target.
+            current = "tree"
+            for part in parts[1:]:
+                if current not in directories:
+                    raise BundleImportError(f"Invalid bundle topology traversal: {path!r}")
+                current = f"{current}/{part}"
+                current = resolved.get(current, current)
+            if current not in entries or entries[current].kind != "file":
+                raise BundleImportError(f"Bundle topology does not name a declared file: {path!r}")
     return _Tree(entries, directories, directory_links)
 
 
@@ -311,31 +333,60 @@ def _diagnose() -> Generator[None]:
 def import_bundle(layer: Path, config: OciConfig) -> Path:
     """Check a layer against a parsed OCI config, then publish or verify its CAS entry."""
     with _diagnose():
-        manifest = config.manifest
-        tree = _layout(manifest)
-        with _read_archive(layer, manifest, tree) as tar:
+        # A frozen config can still contain mutable topology dictionaries.
+        snapshot = OciConfig.model_validate(config.model_dump(mode="python"), strict=True)
+        manifest = snapshot.manifest
+        return _import_checked(layer, manifest, _layout(manifest))
 
-            def stage(root: Path) -> None:
-                for member in tar.getmembers():
-                    if member.name in tree.entries and member.isreg():
-                        path = root / member.name
-                        path.parent.mkdir(parents=True, exist_ok=True)
-                        with _member_file(tar, member) as source, path.open("xb") as target:
-                            shutil.copyfileobj(source, target)
-                        path.chmod(0o755 if tree.entries[member.name].executable else 0o644)
-                for name, entry in tree.entries.items():
-                    if (link := entry.link_target) is not None:
-                        path = root / name
-                        path.parent.mkdir(parents=True, exist_ok=True)
-                        # Win32 keeps '/' verbatim in relative symlink targets.
-                        path.symlink_to(
-                            link.replace("/", os.sep),
-                            target_is_directory=name in tree.directory_links,
-                        )
 
-            return store._publish_import(
-                manifest, stage, lambda root: _verify(root, manifest, tree)
+def _import_checked(layer: Path, manifest: BundleManifest, tree: _Tree) -> Path:
+    """Import against a detached manifest already checked by the caller."""
+    with _read_archive(layer, manifest, tree) as tar:
+
+        def stage(root: Path) -> None:
+            for member in tar.getmembers():
+                if member.name in tree.entries and member.isreg():
+                    path = root / member.name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    with _member_file(tar, member) as source, path.open("xb") as target:
+                        shutil.copyfileobj(source, target)
+                    path.chmod(0o755 if tree.entries[member.name].executable else 0o644)
+            for name, entry in tree.entries.items():
+                if (link := entry.link_target) is not None:
+                    path = root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    # Win32 keeps '/' verbatim in relative symlink targets.
+                    path.symlink_to(
+                        link.replace("/", os.sep),
+                        target_is_directory=name in tree.directory_links,
+                    )
+
+        return store._publish_import(manifest, stage, lambda root: _verify(root, manifest, tree))
+
+
+@contextmanager
+def prepare_bundle_push(collected: CollectedBundle) -> Generator[tuple[OciConfig, bytes, Path]]:
+    """Yield a fresh upload only after its content and local CAS entry are verified."""
+    if collected.descriptor.incomplete:
+        incomplete = ", ".join(collected.descriptor.incomplete)
+        raise OciFormatError(f"Cannot push an incomplete bundle: {incomplete}")
+    config, raw = prepare_oci_config(collected.manifest)
+    with tempfile.TemporaryDirectory() as directory:
+        artifact = Path(directory) / "artifact"
+        layer = artifact / store._ARCHIVE_NAME
+        with _diagnose():
+            manifest = config.manifest
+            tree = _layout(manifest)
+            store._stage_and_publish(
+                artifact,
+                manifest,
+                lambda root: store._stage_tree(
+                    root, collected.files, collected.links, tree.entries
+                ),
+                posix_links=False,
             )
+            _import_checked(layer, manifest, tree)
+        yield config, raw, layer
 
 
 def verify_bundle(digest: str) -> BundleManifest:
