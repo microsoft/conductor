@@ -732,7 +732,7 @@ async def _assert_realm_resources_gone(run_id: str) -> None:
 async def test_agent_uses_script_created_working_dir(
     docker_daemon: str, runner_image: str, tmp_path: Path
 ) -> None:
-    # Requirement: each dispatch chooses from live volume paths and never falls back on denial.
+    # Requirement: missing live paths allow fallback, but a total miss or denial prevents dispatch.
     del docker_daemon
     run_id = _unique("agent-live-cwd")
     bundle, _skill = _agent_bundle(tmp_path)
@@ -752,14 +752,21 @@ async def test_agent_uses_script_created_working_dir(
     first = "/workspace/roots/00/generated"
     second = "/workspace/main/child/generated"
     try:
-        for mutation, marker in (
+        for mutation, marker, diagnostic in (
             (
                 f"mkdir -p {first} {second}; printf 1 > {first}/marker; printf 2 > {second}/marker",
                 "1",
+                None,
             ),
-            (f"rm -r {first}; touch {first}", "2"),
-            (f"rm {first}; ln -s /tmp {first}", "2"),
-            (f"rm {first}; mkdir {first}; chmod 000 {first}", None),
+            (f"rm -r {first}", "2", None),
+            (f"touch {first}", "2", None),
+            (f"rm {first}; ln -s /tmp {first}", "2", None),
+            (f"rm {first}; mkdir {first}; chmod 000 {first}", None, "filesystem error.*EACCES"),
+            (
+                f"chmod 755 {first}; rmdir {first}; rm -r {second}",
+                None,
+                "not found in the live Docker workspace",
+            ),
         ):
             script = await backend.run_command(
                 CommandSpec(
@@ -772,9 +779,9 @@ async def test_agent_uses_script_created_working_dir(
             )
             assert script.outcome == "completed" and script.exit_code == 0, script
             invocation = replace(spec, execution_id=uuid4().hex)
-            if marker is None:
+            if diagnostic is not None:
                 dispatched = asyncio.Event()
-                with pytest.raises(ConfigurationError, match="filesystem error.*EACCES"):
+                with pytest.raises(ConfigurationError, match=diagnostic):
                     await backend.run_agent(invocation, lease, on_dispatch=dispatched.set)
                 assert not dispatched.is_set()
             else:

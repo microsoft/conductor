@@ -73,6 +73,7 @@ _WINDOWS_PATH = re.compile(r"\A([A-Za-z]:|\\\\)")
 # Keep shell-sensitive source out of argv for Windows .cmd wrappers. Only this
 # static program is executed; the remaining stdin is JSON data.
 _WORKING_DIR_BOOTSTRAP: Final = "import sys;exec(bytes.fromhex(sys.stdin.readline()))"
+_PROBE_ERRNO_NAME = re.compile(r"E[A-Z0-9_]{1,31}")
 _WORKING_DIR_PROBE: Final = """\
 import errno
 import json
@@ -94,7 +95,12 @@ def select(candidates):
                 return {"status": "selected", "index": index}
         except OSError as exc:
             if exc.errno not in (errno.ENOENT, errno.ENOTDIR):
-                return {"status": "filesystem_error", "index": index, "errno": exc.errno}
+                return {
+                    "status": "filesystem_error",
+                    "index": index,
+                    "errno": exc.errno,
+                    "errno_name": errno.errorcode.get(exc.errno),
+                }
     return {"status": "no_candidate"}
 
 print(json.dumps(select(json.load(sys.stdin))))
@@ -577,7 +583,8 @@ class DockerRunnerBackend:
             )
         except OSError as exc:
             raise ConfigurationError(
-                f"{invocation}: Docker working_dir probe failed to launch the Docker CLI"
+                f"{invocation}: Docker working_dir probe failed to launch the Docker CLI: "
+                f"{_bounded(str(exc))}"
             ) from exc
         if rc != 0:
             raise ConfigurationError(
@@ -600,17 +607,39 @@ class DockerRunnerBackend:
                 return replace(mapping.spec, working_dir=candidates[index])
             case {"status": "no_candidate", **extra} if not extra:
                 raise ConfigurationError(f"{invocation} not found in the live Docker workspace")
-            case {"status": "filesystem_error", "index": index, "errno": code, **extra} if (
+            case {
+                "status": "filesystem_error",
+                "index": index,
+                "errno": code,
+                "errno_name": name,
+                **extra,
+            } if (
                 not extra
                 and type(index) is int
                 and 0 <= index < len(candidates)
-                and (code is None or (type(code) is int and code > 0))
-            ):
-                label = (
-                    errno.errorcode.get(code, str(code)) if code is not None else "unknown errno"
+                and (code is None or (type(code) is int and 0 < code <= 2**31 - 1))
+                and (
+                    name is None
+                    or (
+                        code is not None
+                        and isinstance(name, str)
+                        and _PROBE_ERRNO_NAME.fullmatch(name)
+                    )
                 )
+            ):
+                # The numeric code belongs to the Linux container, not the host.
+                label = f"errno {code}" if code is not None else "unknown errno"
+                if name is not None:
+                    label = f"{name} ({label})"
                 raise ConfigurationError(
-                    f"{invocation}: live Docker workspace filesystem error ({label})"
+                    f"{invocation}: live Docker workspace filesystem error: "
+                    f"{label} at {candidates[index]!r}",
+                    suggestion=(
+                        "Check that the configured container user can traverse this directory "
+                        "and its ancestors."
+                        if name in ("EACCES", "EPERM")
+                        else None
+                    ),
                 )
             case _:
                 raise ConfigurationError(malformed)

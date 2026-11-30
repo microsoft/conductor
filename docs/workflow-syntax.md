@@ -3314,7 +3314,9 @@ additional time-bounded runner `exec` to check all candidates before provider
 dispatch. It repeats the check on each agent invocation, including resumed
 runs, rather than caching a previous result. No working-directory probe runs
 when neither the agent nor the runtime sets `working_dir`, or when mapping
-fails.
+fails. When both settings are omitted, the provider uses the runner's
+`/workspace` working directory. Set `working_dir: "."` to select the workflow
+directory's mapped location (typically `/workspace/main`).
 
 The check reflects the live workspace only at the time of the probe. It does
 not create the directory or sandbox the agent, and it cannot prevent workspace

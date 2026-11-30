@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import json
 import os
@@ -1101,10 +1102,34 @@ def _execute_bodies(log: Path) -> list[dict[str, Any]]:
             id="no_candidate",
         ),
         pytest.param(
-            {"status": "filesystem_error", "index": 0, "errno": 13},
+            {"status": "filesystem_error", "index": 1, "errno": 13, "errno_name": "EACCES"},
             0,
-            "live Docker workspace filesystem error.*EACCES",
+            r"filesystem error.*EACCES.*13.*'/workspace/main/child'[\s\S]*ancestors",
             id="filesystem_error",
+        ),
+        pytest.param(
+            {"status": "filesystem_error", "index": 0, "errno": 40, "errno_name": "ELOOP"},
+            0,
+            r"filesystem error.*ELOOP.*40",
+            id="linux_symlink_loop",
+        ),
+        pytest.param(
+            {"status": "filesystem_error", "index": 0, "errno": 36, "errno_name": "ENAMETOOLONG"},
+            0,
+            r"filesystem error.*ENAMETOOLONG.*36",
+            id="linux_name_too_long",
+        ),
+        pytest.param(
+            {"status": "filesystem_error", "index": 0, "errno": 1234, "errno_name": None},
+            0,
+            r"filesystem error: errno 1234 at",
+            id="unnamed_errno",
+        ),
+        pytest.param(
+            {"status": "filesystem_error", "index": 0, "errno": None, "errno_name": None},
+            0,
+            r"filesystem error: unknown errno at",
+            id="missing_errno",
         ),
         pytest.param(
             {"status": "selected", "index": 0},
@@ -1117,19 +1142,26 @@ def _execute_bodies(log: Path) -> list[dict[str, Any]]:
 async def test_working_dir_preflight_refuses_without_dispatch(
     fake_realm: tuple[DockerRunnerBackend, Path, Path],
     tmp_path: Path,
-    reply: dict[str, str | int],
+    monkeypatch: pytest.MonkeyPatch,
+    reply: dict[str, str | int | None],
     exit_code: int,
     diagnostic: str,
 ) -> None:
     # Requirement: a staged cwd does not bypass live validation or allow dispatch on failure.
+    # Simulate a host whose errno assignments differ from those in the Linux probe.
+    monkeypatch.setitem(errno.errorcode, 40, "EMSGSIZE")
+    monkeypatch.setitem(errno.errorcode, 36, "EINPROGRESS")
     backend, log, _state = fake_realm
     backend._cli_env["FAKE_DOCKER_CWD_REPLY"] = json.dumps(reply)
     backend._cli_env["FAKE_DOCKER_CWD_RC"] = str(exit_code)
-    lease = await backend.prepare_run(RunSpec(run_id="run_ABC-1", bundle=_bundle(tmp_path)))
+    child = tmp_path / "child"
+    bundle = _bundle(tmp_path)
+    bundle = replace(bundle, source_roots=(*bundle.source_roots, (str(child), "roots/00")))
+    lease = await backend.prepare_run(RunSpec(run_id="run_ABC-1", bundle=bundle))
     dispatched = asyncio.Event()
     with pytest.raises(ConfigurationError, match=diagnostic):
         await backend.run_agent(
-            replace(_spec(), working_dir=str(tmp_path)), lease, on_dispatch=dispatched.set
+            replace(_spec(), working_dir=str(child)), lease, on_dispatch=dispatched.set
         )
     assert not dispatched.is_set()
     assert _execute_bodies(log) == []
@@ -1144,7 +1176,76 @@ async def test_working_dir_preflight_refuses_without_dispatch(
     ]
     program, candidates = probe["stdin"].split("\n", 1)
     assert bytes.fromhex(program).decode("utf-8").strip()
-    assert json.loads(candidates) == ["/workspace/main"]
+    assert json.loads(candidates) == ["/workspace/roots/00", "/workspace/main/child"]
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        pytest.param("{", id="invalid_json"),
+        pytest.param('{"status":"selected","index":0,"index":0}', id="duplicate_key"),
+        pytest.param('{"status":"selected","index":false}', id="boolean_index"),
+        pytest.param('{"status":"selected","index":-1}', id="negative_index"),
+        pytest.param('{"status":"selected","index":1}', id="out_of_range_index"),
+        pytest.param('{"status":"selected","index":0,"extra":0}', id="unexpected_field"),
+        pytest.param(
+            '{"status":"filesystem_error","index":0,"errno":13,"errno_name":"EACCES\\n"}',
+            id="invalid_errno_name",
+        ),
+        pytest.param(
+            '{"status":"filesystem_error","index":0,"errno":null,"errno_name":"EACCES"}',
+            id="errno_name_without_code",
+        ),
+        pytest.param(
+            '{"status":"filesystem_error","index":0,"errno":true,"errno_name":null}',
+            id="boolean_errno",
+        ),
+    ],
+)
+async def test_malformed_working_dir_probe_response_refuses_without_dispatch(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path], tmp_path: Path, reply: str
+) -> None:
+    # Requirement: malformed probe output cannot select a directory or start an agent.
+    backend, log, _state = fake_realm
+    backend._cli_env["FAKE_DOCKER_CWD_REPLY"] = reply
+    backend._cli_env["FAKE_DOCKER_CWD_RC"] = "0"
+    lease = await backend.prepare_run(RunSpec(run_id="run_ABC-1", bundle=_bundle(tmp_path)))
+    dispatched = asyncio.Event()
+    with pytest.raises(
+        ConfigurationError, match="Docker working_dir probe returned an invalid response"
+    ):
+        await backend.run_agent(
+            replace(_spec(), working_dir=str(tmp_path)), lease, on_dispatch=dispatched.set
+        )
+    assert not dispatched.is_set()
+    assert _execute_bodies(log) == []
+
+
+async def test_working_dir_probe_surfaces_launch_failure(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Requirement: the launch diagnosis is visible without a traceback and no agent starts.
+    backend, log, _state = fake_realm
+    original = asyncio.create_subprocess_exec
+    cause = OSError(errno.EMFILE, "Too many open files")
+
+    async def launch(program: str, *args: str, **kwargs: Any) -> asyncio.subprocess.Process:
+        if args[0:2] == ("exec", "-i") and args[3:5] == ("python", "-I"):
+            raise cause
+        return await original(program, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    lease = await backend.prepare_run(RunSpec(run_id="run_ABC-1", bundle=_bundle(tmp_path)))
+    dispatched = asyncio.Event()
+    with pytest.raises(ConfigurationError, match="failed to launch.*Too many open files") as error:
+        await backend.run_agent(
+            replace(_spec(), working_dir=str(tmp_path)), lease, on_dispatch=dispatched.set
+        )
+    assert error.value.__cause__ is cause
+    assert not dispatched.is_set()
+    assert _execute_bodies(log) == []
 
 
 @pytest.mark.asyncio
