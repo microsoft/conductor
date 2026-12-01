@@ -278,6 +278,34 @@ def main() -> int:
             print(os.environ["FAKE_DOCKER_CWD_REPLY"])
             return int(os.environ["FAKE_DOCKER_CWD_RC"])
         request = json.loads(stdin)
+        if "--release-continuation" in argv:
+            return 0
+        if scenario.startswith("validator-") and request["agent"]["name"].startswith("writer"):
+            grader = "passed" in (request["agent"]["output"] or {})
+            continued = "continuation_handle" in request
+            if continued and scenario == "validator-refuse":
+                print('{"type":"continuation_unavailable","data":{}}', flush=True)
+                return 4
+            if continued and scenario == "validator-lost":
+                print('{"type":"bridge_ready","data":{}}', flush=True)
+                return 1
+            if grader:
+                release_port = os.environ.get("FAKE_DOCKER_RELEASE_PORT")
+                if release_port:
+                    with socket.create_connection(("127.0.0.1", int(release_port))) as release:
+                        release.recv(1)
+                content = {"passed": scenario == "validator-pass", "issues": ["fix the draft"]}
+            else:
+                content = {
+                    "answer": "revised"
+                    if continued or "fix the draft" in (request["rendered_prompt"])
+                    else "original"
+                }
+            result_data: dict[str, Any] = {"content": content}
+            if request.get("retain_continuation"):
+                result_data["continuation_handle"] = "ec" * 16
+            print(json.dumps({"type": "result", "data": result_data}), flush=True)
+            return 0
         if scenario == "realm-malformed":
             sys.stdout.buffer.write(b"{not-json}\n")
             sys.stdout.buffer.flush()

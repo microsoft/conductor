@@ -84,6 +84,8 @@ from conductor.execution import (
     WorkspaceIdentity,
     WorkspaceLease,
 )
+from conductor.execution.backend import AgentValidationCycle, SupportsAgentValidationCycle
+from conductor.execution.errors import ContinuationUnavailable
 from conductor.execution.local import LocalRunnerBackend
 from conductor.execution.types import LocalWorkspaceBinding, ManagedWorkspaceContext, McpServerSpec
 from conductor.executor import questions as questions_mod
@@ -206,6 +208,8 @@ class _RealmKwargs(TypedDict, total=False):
     agent_env_overlay: Mapping[str, str]
     realm_credential_resolver: Callable[[str], Mapping[str, Any] | None]
     on_dispatch: Callable[[], None] | None
+    validation_cycle: AgentValidationCycle
+    continue_remote: bool
 
 
 class _ManagedDialogKwargs(TypedDict, total=False):
@@ -214,11 +218,16 @@ class _ManagedDialogKwargs(TypedDict, total=False):
     on_dispatch: Callable[[], None]
 
 
-def _realm_kwargs(realm: AgentRealm | None) -> _RealmKwargs:
+def _realm_kwargs(
+    realm: AgentRealm | None,
+    validation_cycle: AgentValidationCycle | None = None,
+    *,
+    continue_remote: bool = False,
+) -> _RealmKwargs:
     """Leave the historical call shape untouched for local agents."""
     if realm is None:
         return {}
-    return {
+    kwargs: _RealmKwargs = {
         "execution_backend": realm.backend,
         "workspace_lease": realm.lease,
         "resolved_execution": realm.execution,
@@ -226,6 +235,11 @@ def _realm_kwargs(realm: AgentRealm | None) -> _RealmKwargs:
         "realm_credential_resolver": realm.credential_resolver,
         "on_dispatch": realm.on_dispatch,
     }
+    if validation_cycle is not None:
+        kwargs["validation_cycle"] = validation_cycle
+    if continue_remote:
+        kwargs["continue_remote"] = True
+    return kwargs
 
 
 @dataclass(frozen=True)
@@ -5943,7 +5957,7 @@ class WorkflowEngine:
         executor: AgentExecutor,
         agent_start_time: float,
         realm: AgentRealm | None = None,
-    ) -> AgentOutput:
+    ) -> tuple[AgentOutput, bool]:
         """Handle partial output from a mid-agent interrupt.
 
         Invokes the interrupt handler to collect user guidance, then either:
@@ -5959,7 +5973,7 @@ class WorkflowEngine:
             agent_start_time: The start time of the agent execution.
 
         Returns:
-            The final (non-partial) AgentOutput after handling the interrupt.
+            The final output and whether its semantic validator already ran.
         """
         # Build preview from partial output
         try:
@@ -5987,7 +6001,7 @@ class WorkflowEngine:
         if interrupt_result.action == InterruptAction.CANCEL or not interrupt_result.guidance:
             # No guidance provided — use partial output as final
             partial_output.partial = False
-            return partial_output
+            return partial_output, False
 
         # Add guidance to context
         self.add_user_guidance(interrupt_result.guidance, source="interrupt")
@@ -5999,17 +6013,30 @@ class WorkflowEngine:
             else None
         )
         if followup is not None:
-            return followup
+            return followup, False
 
         # Fallback: re-execute the agent with guidance appended to prompt
         new_guidance_section = self.context.get_guidance_prompt_section()
-        return await self._execution_session.invoke(
-            executor.execute(
+        if self._validation_cycle_backend(agent, realm) is not None:
+            return await self._execute_primary_agent(
                 agent,
+                executor,
                 agent_context,
-                guidance_section=new_guidance_section,
-                **_realm_kwargs(realm),
+                new_guidance_section,
+                self._make_event_callback(agent.name),
+                realm,
+                started_at=agent_start_time,
             )
+        return (
+            await self._execution_session.invoke(
+                executor.execute(
+                    agent,
+                    agent_context,
+                    guidance_section=new_guidance_section,
+                    **_realm_kwargs(realm),
+                )
+            ),
+            False,
         )
 
     async def _handle_dialog(
@@ -6123,6 +6150,72 @@ class WorkflowEngine:
             if self._keyboard_listener is not None:
                 await self._keyboard_listener.resume()
 
+    @staticmethod
+    def _validation_cycle_backend(
+        agent: AgentDef, realm: AgentRealm | None
+    ) -> SupportsAgentValidationCycle | None:
+        if (
+            realm is not None
+            and isinstance(realm.backend, SupportsAgentValidationCycle)
+            and agent.validator is not None
+            and agent.validator.max_retries > 0
+            and not agent.dialog
+        ):
+            return realm.backend
+        return None
+
+    async def _execute_primary_agent(
+        self,
+        agent: AgentDef,
+        executor: AgentExecutor,
+        agent_context: dict[str, Any],
+        guidance_section: str | None,
+        event_callback: EventCallback | None,
+        realm: AgentRealm | None,
+        *,
+        started_at: float,
+        interrupt_signal: asyncio.Event | None = None,
+        usage_label: str | None = None,
+    ) -> tuple[AgentOutput, bool]:
+        """Run the primary, owning any backend reservation through validation."""
+
+        async def primary(cycle: AgentValidationCycle | None = None) -> AgentOutput:
+            return await self._execute_with_agent_timeout(
+                agent,
+                executor.execute(
+                    agent,
+                    agent_context,
+                    guidance_section=guidance_section,
+                    event_callback=event_callback,
+                    interrupt_signal=interrupt_signal,
+                    **_realm_kwargs(realm, cycle),
+                ),
+            )
+
+        backend = self._validation_cycle_backend(agent, realm)
+        if backend is None:
+            return await primary(), False
+
+        async with backend.agent_validation_cycle() as cycle:
+            output = await primary(cycle)
+            if output.partial:
+                return output, False
+            return (
+                await self._apply_validator(
+                    agent,
+                    output,
+                    _time.time() - started_at,
+                    agent_context,
+                    executor,
+                    guidance_section,
+                    event_callback,
+                    usage_label=usage_label,
+                    realm=realm,
+                    validation_cycle=cycle,
+                ),
+                True,
+            )
+
     async def _apply_validator(
         self,
         agent: AgentDef,
@@ -6134,6 +6227,7 @@ class WorkflowEngine:
         event_callback: EventCallback | None,
         usage_label: str | None = None,
         realm: AgentRealm | None = None,
+        validation_cycle: AgentValidationCycle | None = None,
     ) -> AgentOutput:
         """Run an agent's ``validator:`` and, on failure, re-run the primary once.
 
@@ -6273,6 +6367,7 @@ class WorkflowEngine:
                 workspace_lease=realm.lease,
                 spec_factory=grader_spec,
                 on_dispatch=realm.on_dispatch,
+                validation_cycle=validation_cycle,
             )
         try:
             if agent.timeout_seconds is not None:
@@ -6322,7 +6417,7 @@ class WorkflowEngine:
             },
         )
 
-        if outcome.passed:
+        if outcome.passed or (validation_cycle is not None and out is not None and out.partial):
             return output
 
         will_retry = cfg.max_retries > 0
@@ -6336,30 +6431,48 @@ class WorkflowEngine:
 
         feedback = self._build_validation_feedback(outcome.issues)
         continuation_state = output.continuation_state
-        if continuation_state is None:
-            # Stateless re-run: the whole prompt is rebuilt, so the feedback
-            # lands after any guidance already appended to the primary prompt.
-            rerun_guidance = (guidance_section or "") + feedback
-        else:
-            # The provider still holds the first run's conversation, which
-            # already contains the rendered prompt *and* guidance_section —
-            # re-sending either would duplicate it. The feedback is the sole
-            # new user turn, lstripped because _build_validation_feedback
-            # prefixes newlines for the append case.
-            rerun_guidance = feedback.lstrip()
-        try:
-            new_output = await self._execute_with_agent_timeout(
-                agent,
-                executor.execute(
-                    agent,
-                    agent_context,
-                    guidance_section=rerun_guidance,
-                    continuation_state=continuation_state,
-                    interrupt_signal=self._interrupt_event,
-                    event_callback=event_callback,
-                    **_realm_kwargs(realm),
-                ),
+        continue_remote = validation_cycle is not None and validation_cycle.can_continue
+        if validation_cycle is not None and not continue_remote:
+            logger.warning(
+                "Validator retry for '%s' starts a fresh conversation: "
+                "the runner did not provide an available continuation",
+                agent.name,
             )
+
+        async def rerun(remote: bool) -> AgentOutput:
+            return await executor.execute(
+                agent,
+                agent_context,
+                guidance_section=(
+                    feedback.lstrip()
+                    if remote or continuation_state is not None
+                    else (guidance_section or "") + feedback
+                ),
+                continuation_state=continuation_state,
+                interrupt_signal=self._interrupt_event,
+                event_callback=event_callback,
+                **_realm_kwargs(realm, validation_cycle, continue_remote=remote),
+            )
+
+        async def correct() -> AgentOutput | None:
+            nonlocal continue_remote
+            try:
+                return await rerun(continue_remote)
+            except ContinuationUnavailable:
+                if not continue_remote:
+                    raise
+                continue_remote = False
+                logger.warning(
+                    "Validator retry for '%s' starts a fresh conversation: "
+                    "the runner declined continuation before invoking the provider",
+                    agent.name,
+                )
+                if self._interrupt_event is not None and self._interrupt_event.is_set():
+                    return None
+                return await rerun(False)
+
+        try:
+            new_output = await self._execute_with_agent_timeout(agent, correct())
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -6392,7 +6505,7 @@ class WorkflowEngine:
                     # the cause the event says *that* the re-run failed but
                     # never *why*.
                     "error": f"{type(exc).__name__}: {exc}",
-                    "continued": output.continuation_state is not None,
+                    "continued": continue_remote or continuation_state is not None,
                 },
             )
             return output
@@ -6400,7 +6513,7 @@ class WorkflowEngine:
         # A re-run interrupted mid-flight returns partial output; keep the
         # original so the caller's partial / pause-resume handling (which ran
         # against the non-partial original) isn't bypassed.
-        if new_output.partial:
+        if new_output is None or new_output.partial:
             return output
 
         # The re-run succeeded and is now the effective output (recorded under
@@ -7494,16 +7607,15 @@ class WorkflowEngine:
                         executor = await self._get_executor_for_agent(resolved_agent, agent_realm)
                         guidance_section = self.context.get_guidance_prompt_section()
                         event_callback = self._make_event_callback(agent.name)
-                        output = await self._execute_with_agent_timeout(
+                        output, validated = await self._execute_primary_agent(
                             resolved_agent,
-                            executor.execute(
-                                resolved_agent,
-                                agent_context,
-                                guidance_section=guidance_section,
-                                interrupt_signal=self._interrupt_event,
-                                event_callback=event_callback,
-                                **_realm_kwargs(agent_realm),
-                            ),
+                            executor,
+                            agent_context,
+                            guidance_section,
+                            event_callback,
+                            agent_realm,
+                            started_at=_agent_start,
+                            interrupt_signal=self._interrupt_event,
                         )
                         _agent_elapsed = _time.time() - _agent_start
 
@@ -7556,7 +7668,7 @@ class WorkflowEngine:
                                     self._interrupt_event.clear()
                                 continue
                             else:
-                                output = await self._handle_partial_output(
+                                output, validated = await self._handle_partial_output(
                                     resolved_agent,
                                     output,
                                     agent_context,
@@ -7579,7 +7691,7 @@ class WorkflowEngine:
                             _agent_elapsed = _time.time() - _agent_start
 
                         # Validator: grade output and re-run once on failure
-                        if agent.validator and not output.partial:
+                        if agent.validator and not output.partial and not validated:
                             output = await self._apply_validator(
                                 resolved_agent,
                                 output,
@@ -8653,21 +8765,20 @@ class WorkflowEngine:
                 executor = await self._get_executor_for_agent(resolved_agent, realm)
                 event_callback = self._make_event_callback(agent.name)
                 guidance_section = self.context.get_guidance_prompt_section()
-                output = await self._execute_with_agent_timeout(
+                output, validated = await self._execute_primary_agent(
                     resolved_agent,
-                    executor.execute(
-                        resolved_agent,
-                        agent_context,
-                        guidance_section=guidance_section,
-                        event_callback=event_callback,
-                        **_realm_kwargs(realm),
-                    ),
+                    executor,
+                    agent_context,
+                    guidance_section,
+                    event_callback,
+                    realm,
+                    started_at=_agent_start,
                 )
                 output_for_error = output
                 _agent_elapsed = _time.time() - _agent_start
 
                 # Validator: grade output and re-run once on failure
-                if resolved_agent.validator and not output.partial:
+                if resolved_agent.validator and not output.partial and not validated:
                     output = await self._apply_validator(
                         resolved_agent,
                         output,
@@ -9285,20 +9396,20 @@ class WorkflowEngine:
 
                 event_callback = _item_callback if self._event_emitter else None
                 guidance_section = self.context.get_guidance_prompt_section()
-                output = await self._execute_with_agent_timeout(
+                output, validated = await self._execute_primary_agent(
                     qualified_agent,
-                    executor.execute(
-                        qualified_agent,
-                        agent_context,
-                        guidance_section=guidance_section,
-                        event_callback=event_callback,
-                        **_realm_kwargs(realm),
-                    ),
+                    executor,
+                    agent_context,
+                    guidance_section,
+                    event_callback,
+                    realm,
+                    started_at=_item_start,
+                    usage_label=f"{for_each_group.name}[{key}]",
                 )
                 _item_elapsed = _time.time() - _item_start
 
                 # Validator: grade output and re-run once on failure
-                if qualified_agent.validator and not output.partial:
+                if qualified_agent.validator and not output.partial and not validated:
                     output = await self._apply_validator(
                         qualified_agent,
                         output,

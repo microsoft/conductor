@@ -670,7 +670,7 @@ async def test_guidance_reexecution_keeps_primary_realm(monkeypatch: pytest.Monk
     executor = engine.executor
     assert executor is not None
 
-    output = await engine._handle_partial_output(
+    output, validated = await engine._handle_partial_output(
         _agent(),
         AgentOutput(content={"answer": "draft"}, raw_response=None, partial=True),
         {"workflow": {"input": {"topic": "guidance"}}},
@@ -681,5 +681,6 @@ async def test_guidance_reexecution_keeps_primary_realm(monkeypatch: pytest.Monk
     )
 
     assert output.content == {"answer": "remote"}
+    assert not validated
     assert len(backend.specs) == 1
     assert "revise" in backend.specs[0].rendered_prompt

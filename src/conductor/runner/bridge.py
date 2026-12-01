@@ -13,6 +13,11 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
+from conductor.execution.agent_wire import (
+    CONTINUATION_UNAVAILABLE,
+    CONTINUATION_UNAVAILABLE_EXIT_CODE,
+)
+
 _HEALTH_DEADLINE = 15.0
 # Interrupt HTTP 409 is a terminal/duplicate-signal conflict, not a delivery failure.
 INTERRUPT_CONFLICT_EXIT_CODE = 3
@@ -25,6 +30,7 @@ def main() -> int:
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument("--health", action="store_true")
     operation.add_argument("--interrupt", metavar="EXECUTION_ID")
+    operation.add_argument("--release-continuation", action="store_true")
     args = parser.parse_args()
     base_url = f"http://127.0.0.1:{args.port}"
     opener = build_opener(ProxyHandler({}))
@@ -46,7 +52,11 @@ def main() -> int:
         if args.interrupt is not None
         else sys.stdin.buffer.read()
     )
-    route = "/interrupt" if args.interrupt is not None else "/execute"
+    route = "/execute"
+    if args.interrupt is not None:
+        route = "/interrupt"
+    if args.release_continuation:
+        route = "/release-continuation"
     request = Request(
         f"{base_url}{route}",
         data=body,
@@ -54,7 +64,9 @@ def main() -> int:
         method="POST",
     )
     try:
-        with opener.open(request, timeout=10 if args.interrupt is not None else None) as response:
+        with opener.open(request, timeout=10 if route != "/execute" else None) as response:
+            if args.release_continuation:
+                return 0 if response.status == 204 else 1
             if args.interrupt is not None:
                 sys.stdout.buffer.write(response.read(65536))
             else:
@@ -66,6 +78,9 @@ def main() -> int:
                     sys.stdout.buffer.flush()
         return 0
     except HTTPError as exc:
+        if args.release_continuation:
+            print(f"runner continuation release HTTP {exc.code}", file=sys.stderr)
+            return 1
         if args.interrupt is not None:
             print(f"runner interrupt HTTP {exc.code}", file=sys.stderr)
             return INTERRUPT_CONFLICT_EXIT_CODE if exc.code == 409 else 1
@@ -76,6 +91,14 @@ def main() -> int:
         message = None
         if isinstance(payload, dict):
             error = payload.get("error")
+            if (
+                exc.code == 409
+                and isinstance(error, dict)
+                and error.get("code") == CONTINUATION_UNAVAILABLE
+            ):
+                sys.stdout.buffer.write(b'{"type":"continuation_unavailable","data":{}}\n')
+                sys.stdout.buffer.flush()
+                return CONTINUATION_UNAVAILABLE_EXIT_CODE
             if isinstance(error, dict) and isinstance(error.get("message"), str):
                 message = error["message"]
             details = payload.get("detail")

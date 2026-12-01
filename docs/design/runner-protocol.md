@@ -92,6 +92,25 @@ translation. The model is a documenting shape: the host parses frames with
   `traceId` from a cloud front-end, for example); the base model's
   `extra="ignore"` keeps it parseable against such richer bodies.
 
+### Optional validator continuation
+
+A host enables continuation only on a runner advertising
+`validator_continuation` in `/health.features`. The primary sends
+`retain_continuation: true`; a successful complete result may carry a
+private `continuation_handle`. The grader sends neither field. The correction
+sends the handle, a fresh `execution_id`, and only the feedback as the prompt.
+The handle is single-use and valid only in the same live runner process with
+the same primary configuration. Provider message history never crosses the
+wire. If no correction is needed, `POST /release-continuation` accepts the
+handle in the request body and discards it idempotently; unclaimed state also
+expires in memory.
+
+A `409` with `error.code: continuation_unavailable` is single-use proof that
+the runner discarded the reference without running its continuation. An
+already used or unknown reference returns a generic conflict. A generic
+conflict or a broken stream does not permit a fresh correction. Requests and
+results without continuation omit these fields, preserving existing consumers.
+
 ### `/health` and version advertisement
 
 `GET /health` (deliberately unauthenticated — the runner image's own

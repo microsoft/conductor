@@ -12,12 +12,30 @@ from conductor.providers.base import AgentOutput
 
 
 class FixtureProvider:
+    supports_continuation = True
+
     def __init__(self, **_settings):
         pass
 
     async def execute(self, agent, context, prompt, **kwargs):
         callback = kwargs["event_callback"]
         callback("agent_message", {"content": "fixture-event"})
+        if agent.name.startswith("validator_probe"):
+            if "passed" in agent.output:
+                assert kwargs.get("continuation_state") is None
+                assert agent.tools == [] and kwargs["suppress_mcp_servers"]
+                return AgentOutput(
+                    content={"passed": False, "issues": ["fix the draft"]}, raw_response=None
+                )
+            if state := kwargs.get("continuation_state"):
+                assert state == ("primary draft",)
+                assert "fix the draft" in prompt and "write the draft" not in prompt
+                return AgentOutput(content={"answer": "corrected in realm"}, raw_response=None)
+            return AgentOutput(
+                content={"answer": "primary draft"},
+                raw_response=None,
+                continuation_state=("primary draft",),
+            )
         if prompt == "read-cwd-marker":
             marker = subprocess.check_output(
                 [sys.executable, "-I", "-S", "-c", "print(open('marker').read(), end='')"],

@@ -1013,6 +1013,40 @@ async def test_agent_for_each_calls_overlap_across_exclusive_runners(
 
 
 @pytest.mark.asyncio
+async def test_validator_corrects_in_the_original_docker_runner(
+    docker_daemon: str, runner_image: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: correction preserves container-local state over the real exec bridge.
+    del docker_daemon
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-credential")
+    environment_dir = tmp_path / ".conductor/environments"
+    environment_dir.mkdir(parents=True)
+    (environment_dir / "itest.yaml").write_text(
+        "default: docker\nprofiles:\n  docker:\n    backend: docker\n    docker:\n"
+        f"      image: {PINNED_BUSYBOX}\n      runner_image: {runner_image}\n",
+        encoding="utf-8",
+    )
+    workflow = tmp_path / "validator.yaml"
+    workflow.write_text(
+        "workflow:\n  name: continuation\n  entry_point: validator_probe\n"
+        "  runtime:\n    provider: openai\n"
+        "agents:\n  - name: validator_probe\n    prompt: write the draft\n"
+        "    output:\n      answer:\n        type: string\n"
+        "    validator:\n      criteria: Check the draft\n"
+        "    routes:\n      - to: $end\n"
+        "output:\n  answer: '{{ validator_probe.output.answer }}'\n",
+        encoding="utf-8",
+    )
+    engine = WorkflowEngine(
+        load_config(workflow),
+        workflow_path=workflow,
+        execution_environment=resolve_environment("itest", workflow_dir=tmp_path),
+    )
+
+    assert await asyncio.wait_for(engine.run({}), 60) == {"answer": "corrected in realm"}
+
+
+@pytest.mark.asyncio
 async def test_agent_realm_works_on_remote_docker_host(
     docker_daemon: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

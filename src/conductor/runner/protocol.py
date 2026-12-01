@@ -41,7 +41,16 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_serializer, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    SerializerFunctionWrapHandler,
+    field_serializer,
+    field_validator,
+    model_serializer,
+)
 
 # The one definition of the transport-token header name (issue #396),
 # imported by both the runner and the host transport adapter so the two
@@ -275,6 +284,26 @@ class RunnerAgentRequest(BaseModel):
     execution_id: str | None = None
     """Identity of this invocation for a future targeted interrupt."""
 
+    retain_continuation: bool = False
+    continuation_handle: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$", repr=False)
+
+    @model_serializer(mode="wrap")
+    def _omit_unused_continuation(self, encode: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = encode(self)
+        if not self.retain_continuation:
+            data.pop("retain_continuation", None)
+        if self.continuation_handle is None:
+            data.pop("continuation_handle", None)
+        return data
+
+
+class RunnerContinuationRelease(BaseModel):
+    """Discard a pending continuation without executing an agent."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    continuation_handle: str = Field(pattern=r"^[0-9a-f]{32}$", repr=False)
+
 
 class RunnerEventFrame(BaseModel):
     """One line of the ``application/x-ndjson`` event stream (non-terminal).
@@ -328,6 +357,14 @@ class RunnerAgentResult(BaseModel):
     engine can record it as a distinct usage row, separate from token cost."""
 
     partial: bool = False
+    continuation_handle: str | None = Field(default=None, repr=False)
+
+    @model_serializer(mode="wrap")
+    def _omit_unused_continuation(self, encode: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = encode(self)
+        if self.continuation_handle is None:
+            data.pop("continuation_handle", None)
+        return data
 
 
 class RunnerErrorData(BaseModel):

@@ -74,8 +74,15 @@ def _spec() -> AgentSpec:
 def test_v2_body_covers_request_and_payload_fields() -> None:
     assert _DEFAULT_PROTOCOL_VERSION == RUNNER_PROTOCOL_VERSION
     # Routing fields are sent only when set, so set both to cover every payload key.
-    body = agent_spec_to_wire_body(replace(_spec(), fusion_tier="high", auto_tier="efficiency"))
-    assert set(body) == set(RunnerAgentRequest.model_fields)
+    spec = replace(_spec(), fusion_tier="high", auto_tier="efficiency")
+    body = agent_spec_to_wire_body(spec)
+    retained = agent_spec_to_wire_body(spec, retain_continuation=True)
+    continued = agent_spec_to_wire_body(spec, continuation_handle="a" * 32)
+    assert set(body) | set(retained) | set(continued) == set(RunnerAgentRequest.model_fields)
+    assert set(retained) - set(body) == {"retain_continuation"}
+    assert set(continued) - set(body) == {"continuation_handle"}
+    assert RunnerAgentRequest.model_validate(retained).retain_continuation
+    assert RunnerAgentRequest.model_validate(continued).continuation_handle == "a" * 32
     parsed = RunnerAgentRequest.model_validate(body)
     assert set(body["agent"]) == set(RunnerAgentPayload.model_fields)
     assert parsed.env_overlay is not None

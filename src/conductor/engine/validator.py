@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from conductor.execution import AgentSpec, RunnerBackend, WorkspaceLease
+    from conductor.execution.backend import AgentValidationCycle
     from conductor.providers.base import AgentOutput, AgentProvider
 
 logger = logging.getLogger(__name__)
@@ -158,6 +159,7 @@ class OutputValidator:
         spec_factory: Callable[[AgentDef, str], AgentSpec] | None = None,
         on_dispatch: Callable[[], None] | None = None,
         managed_binding: LocalWorkspaceBinding | None = None,
+        validation_cycle: AgentValidationCycle | None = None,
     ) -> ValidationOutcome:
         """Validate ``primary_output`` against ``agent.validator.criteria``.
 
@@ -238,12 +240,16 @@ class OutputValidator:
                 output = local_output
             elif execution_backend is not None and spec_factory is not None:
                 spec = spec_factory(validator_agent, rendered_prompt)
-                result = await execution_backend.run_agent(
+                dispatch = (
+                    validation_cycle.run_agent
+                    if validation_cycle is not None
+                    else execution_backend.run_agent
+                )
+                result = await dispatch(
                     spec,
                     workspace_lease,
                     on_event=None,
                     interrupt_signal=interrupt_signal,
-                    execute_local=None,
                     on_dispatch=on_dispatch,
                 )
                 output = AgentExecutor.output_from_realm_result(result)

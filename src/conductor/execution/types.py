@@ -539,6 +539,8 @@ class AgentSpec:
     """Resolved Copilot Fusion tier; None sends no preference."""
     auto_tier: str | None = None
     """Resolved Copilot Auto routing preference; None sends no preference."""
+    continue_conversation: bool = False
+    """Resume the primary turn through its active validation reservation."""
 
 
 @dataclass(frozen=True)
@@ -560,3 +562,5 @@ class AgentResult:
     partial: bool = False
     raw_response: object | None = field(default=None, repr=False)
     continuation_state: object | None = None
+    continuation_handle: str | None = field(default=None, repr=False)
+    """Private runner reference, never a workflow output or provider state."""
