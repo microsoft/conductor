@@ -182,14 +182,15 @@ def test_cli_run_restores_terminal(tmp_path: Path, interrupt: bool) -> None:
     tmp_dir = tmp_path / "tmp"
     home_dir.mkdir()
     tmp_dir.mkdir()
-    env = dict(
-        os.environ,
-        HOME=str(home_dir),
-        TMPDIR=str(tmp_dir),
-        TMP=str(tmp_dir),
-        TEMP=str(tmp_dir),
-        CONDUCTOR_HOME=str(tmp_path / "conductor-home"),
-    )
+    # Do not pass through provider credentials or user configuration overrides.
+    env = {
+        "HOME": str(home_dir),
+        "USERPROFILE": str(home_dir),
+        "TMPDIR": str(tmp_dir),
+        "TMP": str(tmp_dir),
+        "TEMP": str(tmp_dir),
+        "CONDUCTOR_HOME": str(tmp_path / "conductor-home"),
+    }
     command = [
         sys.executable,
         "-m",
@@ -201,62 +202,81 @@ def test_cli_run_restores_terminal(tmp_path: Path, interrupt: bool) -> None:
     if interrupt:
         command.extend(["--input", "middle_duration_ms=30000"])
 
-    pid, master_fd = pty.fork()
-    if pid == 0:
-        os.execve(command[0], command, env)
-        os._exit(127)
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb") as start, os.fdopen(write_fd, "wb") as release:
+        pid, master_fd = pty.fork()
+        if pid == 0:
+            try:
+                release.close()
+                if start.read(1) == b"1":
+                    start.close()
+                    os.execve(command[0], command, env)
+            finally:
+                os._exit(127)
 
-    baseline = termios.tcgetattr(master_fd)
-    output = bytearray()
-    interrupted = False
-    completed_pid = 0
-    deadline = time.monotonic() + 20
-    try:
-        while time.monotonic() < deadline:
-            if select.select([master_fd], [], [], 0)[0]:
-                try:
-                    output.extend(os.read(master_fd, 65536))
-                except OSError as exc:
-                    if exc.errno != errno.EIO:  # PTY slave closed at child exit.
-                        raise
-            completed_pid, status = os.waitpid(pid, os.WNOHANG)
-            if completed_pid:
-                assert not interrupt or interrupted, (
-                    f"CLI exited before interrupt readiness: {output.decode(errors='replace')}"
-                )
-                assert os.waitstatus_to_exitcode(status) == (130 if interrupt else 0), (
-                    f"interrupted={interrupted}, "
-                    f"terminal_restored={termios.tcgetattr(master_fd) == baseline}\n"
-                    f"{output.decode(errors='replace')}"
-                )
-                break
-            if interrupt and not interrupted:
-                # Requirement: Ctrl+C follows Runner signal setup and listener.start(),
-                # both of which precede the engine's middle wait_started event.
-                for event_log in tmp_dir.glob("conductor/*.events.jsonl"):
-                    # A concurrent write may leave an incomplete final JSONL record.
-                    events = (json.loads(line) for line in event_log.read_text().split("\n")[:-1])
-                    if any(
-                        event["type"] == "wait_started" and event["data"]["agent_name"] == "middle"
-                        for event in events
-                    ):
-                        active = termios.tcgetattr(master_fd)
-                        assert not active[3] & (termios.ICANON | termios.ECHO)
-                        assert active[3] & termios.ISIG
-                        os.write(master_fd, b"\x03")
-                        interrupted = True
-                        break
-            time.sleep(0.02)
-        else:
-            pytest.fail(
-                f"conductor run did not exit before the PTY test deadline; "
-                f"interrupt_ready={interrupted}\n{output.decode(errors='replace')}"
-            )
+        completed_pid = 0
+        try:
+            # Capture the original mode before the child can enter cbreak.
+            baseline = termios.tcgetattr(master_fd)
+            assert baseline[3] & termios.ICANON
+            release.write(b"1")
+            release.close()
 
-        assert termios.tcgetattr(master_fd) == baseline
-    finally:
-        if not completed_pid:
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(pid, signal.SIGKILL)
-            os.waitpid(pid, 0)
-        os.close(master_fd)
+            output = bytearray()
+            interrupted = False
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                if select.select([master_fd], [], [], 0)[0]:
+                    try:
+                        output.extend(os.read(master_fd, 65536))
+                    except OSError as exc:
+                        if exc.errno != errno.EIO:  # PTY slave closed at child exit.
+                            raise
+                completed_pid, status = os.waitpid(pid, os.WNOHANG)
+                if completed_pid:
+                    assert not interrupt or interrupted, (
+                        f"CLI exited before interrupt readiness: {output.decode(errors='replace')}"
+                    )
+                    assert os.waitstatus_to_exitcode(status) == (130 if interrupt else 0), (
+                        f"interrupted={interrupted}, "
+                        f"terminal_restored={termios.tcgetattr(master_fd) == baseline}\n"
+                        f"{output.decode(errors='replace')}"
+                    )
+                    break
+                if interrupt and not interrupted:
+                    # Requirement: Ctrl+C follows Runner signal setup and listener.start(),
+                    # both of which precede the engine's middle wait_started event.
+                    for event_log in tmp_dir.glob("conductor/*.events.jsonl"):
+                        # A concurrent write may leave an incomplete final JSONL record.
+                        events = (
+                            json.loads(line) for line in event_log.read_text().split("\n")[:-1]
+                        )
+                        if any(
+                            event["type"] == "wait_started"
+                            and event["data"]["agent_name"] == "middle"
+                            for event in events
+                        ):
+                            active = termios.tcgetattr(master_fd)
+                            assert not active[3] & (termios.ICANON | termios.ECHO)
+                            assert active[3] & termios.ISIG
+                            os.write(master_fd, b"\x03")
+                            interrupted = True
+                            break
+                time.sleep(0.02)
+            else:
+                pytest.fail(
+                    f"conductor run did not exit before the PTY test deadline; "
+                    f"interrupt_ready={interrupted}\n{output.decode(errors='replace')}"
+                )
+
+            assert termios.tcgetattr(master_fd) == baseline
+        finally:
+            try:
+                # Signal only a still-owned child, never an already reaped PID.
+                with contextlib.suppress(ChildProcessError):
+                    if not completed_pid and os.waitpid(pid, os.WNOHANG)[0] == 0:
+                        with contextlib.suppress(ProcessLookupError):
+                            os.kill(pid, signal.SIGKILL)
+                        os.waitpid(pid, 0)
+            finally:
+                os.close(master_fd)
