@@ -732,10 +732,8 @@ class TestRetryDelay:
         assert _extract_status_code(MockAPIStatusError("503", 503)) == 503
         assert _extract_status_code(MockBadRequestError("bad")) == 400
 
-    def test_execute_with_retry_clamps_retry_after_to_max_delay(self) -> None:
-        """A body-supplied retry-after (issue #454's new trusted-input path)
-        must still be validated even though it never reaches asyncio.sleep
-        directly here — covered end-to-end in TestExecuteWithRetry."""
+    def test_retry_after_parser_preserves_large_body_value(self) -> None:
+        # Preserve the full server minimum for the retry loop to accept or decline (#454).
         err = ModelHTTPError(
             status_code=429,
             model_name="claude-x",
@@ -1049,18 +1047,36 @@ class TestExecuteWithRetry:
 
         assert any("classified non-retryable" in record.getMessage() for record in caplog.records)
 
-    @pytest.mark.asyncio
-    async def test_retry_after_header_respected(self) -> None:
-        """Retry-after header must override calculated backoff."""
+    @pytest.mark.parametrize(
+        ("error", "base_delay", "expected_delay"),
+        [
+            (_make_openai_rate_limit_error("60"), 2.0, 60.0),
+            (ModelHTTPError(429, "gpt-4o", {"retry_after": 58}), 2.0, 58.0),
+            (MockRateLimitError("rate limited"), 65.0, 65.0),
+            (_make_openai_rate_limit_error("300"), 2.0, 300.0),
+        ],
+    )
+    async def test_retry_waits_for_both_backoff_and_server_minimum(
+        self, error: Exception, base_delay: float, expected_delay: float
+    ) -> None:
+        # A retry cannot start before either the local backoff or the server minimum.
         events: list[tuple[str, dict[str, Any]]] = []
 
         def callback(event_type: str, payload: dict[str, Any]) -> None:
             events.append((event_type, payload))
 
-        # max_delay must accommodate the 60s server hint, or it is clamped
-        # (issue #454: an unvalidated retry-after can bypass max_delay).
-        config = RetryConfig(max_attempts=2, base_delay=1.0, max_delay=60.0, jitter=0.0)
-        factory = _make_factory([MockRateLimitError("rate limited"), "ok"])
+        config = _resolve_retry_config(
+            AgentDef(
+                name="retryer",
+                prompt="Test",
+                timeout_seconds=None,
+                max_session_seconds=None,
+                max_agent_iterations=None,
+                retry=RetryPolicy(max_attempts=2, delay_seconds=base_delay),
+            ),
+            RetryConfig(jitter=0.0),
+        )
+        factory = _make_factory([error, "ok"])
 
         with patch("conductor.providers._pydantic_ai.retry.asyncio.sleep") as mock_sleep:
             result = await execute_with_retry(
@@ -1072,33 +1088,37 @@ class TestExecuteWithRetry:
 
         assert result == "ok"
         assert len(events) == 1
-        assert events[0][1]["delay"] == 60.0
-        mock_sleep.assert_called_once_with(60.0)
+        assert events[0][1]["delay"] == expected_delay
+        mock_sleep.assert_awaited_once_with(expected_delay)
 
-    @pytest.mark.asyncio
-    async def test_retry_after_header_clamped_to_max_delay(self) -> None:
-        """A server retry-after above max_delay must be clamped, not honored
-        verbatim (issue #454 blocking finding: unvalidated retry-after can
-        bypass max_delay and stall a run for hours)."""
+    @pytest.mark.parametrize(("hint", "max_attempts"), [("86400", 2), ("9" * 309, 2), ("86400", 1)])
+    async def test_retry_after_above_wait_limit_declines_retry(
+        self, hint: str, max_attempts: int
+    ) -> None:
+        # A long wait must neither trigger an early retry nor obscure the terminal HTTP 429.
         events: list[tuple[str, dict[str, Any]]] = []
 
         def callback(event_type: str, payload: dict[str, Any]) -> None:
             events.append((event_type, payload))
 
-        config = RetryConfig(max_attempts=2, base_delay=1.0, max_delay=30.0, jitter=0.0)
-        factory = _make_factory([MockRateLimitError("rate limited"), "ok"])
+        config = RetryConfig(max_attempts=max_attempts, base_delay=1.0, jitter=0.0)
+        factory = _make_factory([_make_openai_rate_limit_error(hint), "ok"])
 
-        with patch("conductor.providers._pydantic_ai.retry.asyncio.sleep") as mock_sleep:
-            result = await execute_with_retry(
+        with (
+            patch("conductor.providers._pydantic_ai.retry.asyncio.sleep") as mock_sleep,
+            pytest.raises(ProviderError) as exc_info,
+        ):
+            await execute_with_retry(
                 factory,
                 retry_config=config,
                 event_callback=callback,
                 agent_name="retryer",
             )
 
-        assert result == "ok"
-        assert events[0][1]["delay"] == 30.0
-        mock_sleep.assert_called_once_with(30.0)
+        assert exc_info.value.status_code == 429
+        assert not exc_info.value.is_retryable
+        assert not events
+        mock_sleep.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_retry_event_callback_errors_swallowed(self) -> None:

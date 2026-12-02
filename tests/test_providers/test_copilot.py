@@ -3,6 +3,7 @@
 import contextlib
 import logging
 import os
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -222,6 +223,52 @@ class TestCopilotProviderToolsSupport:
 
 class TestCopilotProviderRetryLogic:
     """Tests for retry logic in CopilotProvider."""
+
+    async def test_sdk_rate_limit_preserves_error_metadata_after_retry(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A terminal SDK 429 uses local backoff and retains its identifiers on exhaustion.
+        from copilot.session_events import SessionEvent
+
+        event = SessionEvent.from_dict(
+            {
+                "id": "00000000-0000-0000-0000-000000000001",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "parentId": None,
+                "type": "session.error",
+                "data": {
+                    "errorType": "rate_limit",
+                    "errorCode": "rate_limited",
+                    "providerErrorCode": "upstream_quota",
+                    "message": "Gateway rejected the call",
+                    "statusCode": 429,
+                },
+            }
+        )
+        session = MagicMock(disconnect=AsyncMock())
+        session.send = AsyncMock(side_effect=lambda _: session.on.call_args.args[0](event))
+        provider = CopilotProvider(retry_config=RetryConfig(max_attempts=2, base_delay=2, jitter=0))
+        provider._client = SimpleNamespace(create_session=AsyncMock(return_value=session))
+        monkeypatch.setattr(provider, "_ensure_client_started", AsyncMock())
+        agent = AgentDef(
+            name="test",
+            prompt="Test",
+            timeout_seconds=None,
+            max_session_seconds=None,
+            max_agent_iterations=None,
+        )
+
+        with (
+            patch("conductor.providers.copilot.asyncio.sleep") as sleep,
+            pytest.raises(ProviderError) as exc_info,
+        ):
+            await provider.execute(agent, {}, "Test")
+
+        sleep.assert_awaited_once_with(2.0)
+        assert session.send.await_count == 2
+        assert exc_info.value.status_code == 429
+        assert "rate_limited" in str(exc_info.value)
+        assert "upstream_quota" in str(exc_info.value)
 
     @pytest.mark.asyncio
     async def test_successful_call_no_retry(self) -> None:

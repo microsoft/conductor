@@ -41,10 +41,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import math
 import random
 from collections.abc import Callable, Coroutine
-from typing import Any, cast
+from decimal import Decimal, InvalidOperation
+from typing import Any, Final, cast
+
+import httpx
 
 try:
     import anthropic
@@ -64,6 +66,9 @@ from conductor.exceptions import ProviderError, ValidationError
 logger = logging.getLogger(__name__)
 
 EventCallback = Callable[[str, dict[str, Any]], None]
+
+# Bound server-directed waits independently of the local backoff cap.
+_MAX_RATE_LIMIT_WAIT_SECONDS: Final = 300.0
 
 
 class RetryConfig:
@@ -262,7 +267,18 @@ def _is_retryable_error(exception: Exception) -> bool:
     return False
 
 
-def _retry_after_from_headers(exception: BaseException) -> float | None:
+def _parse_retry_after(value: Any) -> Decimal | None:
+    """Keep the wait exact until it has been checked against the limit."""
+    if not isinstance(value, (str, int, float, Decimal)) or isinstance(value, bool):
+        return None
+    try:
+        parsed = Decimal(str(value)) if isinstance(value, float) else Decimal(value)
+    except InvalidOperation:
+        return None
+    return parsed if parsed.is_finite() and parsed > 0 else None
+
+
+def _retry_after_from_headers(exception: BaseException) -> Decimal | None:
     """Extract a retry-after value from a rate-limit exception's response headers.
 
     Split out of ``_get_retry_after`` so it can run against both the raised
@@ -280,29 +296,13 @@ def _retry_after_from_headers(exception: BaseException) -> float | None:
     if not is_rate_limit:
         is_rate_limit = error_type_name in ("RateLimitError", "MockRateLimitError")
 
-    if is_rate_limit and hasattr(exception, "response") and exception.response:
-        headers = getattr(exception.response, "headers", {})
-        retry_after = headers.get("retry-after") or headers.get("Retry-After")
-        if retry_after is not None:
-            try:
-                parsed = float(retry_after)
-            except (TypeError, ValueError):
-                return None
-            if math.isfinite(parsed) and parsed > 0:
-                return parsed
-    return None
+    response = getattr(exception, "response", None) if is_rate_limit else None
+    headers = getattr(response, "headers", {})
+    return _parse_retry_after(headers.get("retry-after") or headers.get("Retry-After"))
 
 
-def _retry_after_from_body(exception: ModelHTTPError) -> float | None:
-    """Extract a retry-after value from a ``ModelHTTPError``'s response body.
-
-    ``ModelHTTPError`` carries the Anthropic API's parsed JSON ``body`` but
-    not the response headers, so a server that reports retry timing in the
-    body (rather than, or in addition to, a ``retry-after`` header) is only
-    recoverable here. No prose parsing of message strings — that is
-    unreliable and would misfire.
-    """
-    body = exception.body
+def _retry_after_from_body(body: Any) -> Decimal | None:
+    """Read published JSON fields, never durations mentioned in error prose."""
     if not isinstance(body, dict):
         return None
     body_dict = cast("dict[str, Any]", body)
@@ -314,56 +314,39 @@ def _retry_after_from_body(exception: ModelHTTPError) -> float | None:
         candidates.extend([error_dict.get("retry_after"), error_dict.get("retry-after")])
 
     for value in candidates:
-        if value is None:
-            continue
-        try:
-            parsed = float(value)
-        except (TypeError, ValueError):
-            continue
-        if not math.isfinite(parsed) or parsed <= 0:
-            logger.debug(
-                "Ignoring unparseable retry_after %r in %s response body (status %s)",
-                value,
-                type(exception).__name__,
-                getattr(exception, "status_code", None),
-            )
-            continue
-        return parsed
+        if (parsed := _parse_retry_after(value)) is not None:
+            return parsed
     return None
 
 
-def _get_retry_after(exception: Exception) -> float | None:
-    """Extract retry-after value from a rate limit exception.
-
-    Extended for pydantic-ai's translated exceptions (issue #454):
-    ``ModelHTTPError``/``ModelAPIError`` carry no response headers, since the
-    translator drops them. For an HTTP error the ``__cause__`` is the
-    original, untranslated ``APIStatusError`` with ``.response.headers``
-    intact, so it is walked and preferred over the body (the header is the
-    value the server actually sent over HTTP; the body key is an unconfirmed
-    convention Anthropic does not document). A transport-failure cause
-    (``APIConnectionError``) has no ``.response`` at all and yields nothing
-    here.
-    """
-    retry_after = _retry_after_from_headers(exception)
-    if retry_after is not None:
-        return retry_after
-
-    seen: set[int] = {id(exception)}
-    cause = exception.__cause__
-    depth = 0
-    while cause is not None and depth < 5 and id(cause) not in seen:
+def _get_retry_after(exception: Exception) -> Decimal | None:
+    """Prefer SDK response headers over structured timing in a JSON body."""
+    response: httpx.Response | None = None
+    rate_limited = _extract_status_code(exception) == 429
+    seen: set[int] = set()
+    cause: BaseException | None = exception
+    for _ in range(6):
+        if cause is None or id(cause) in seen:
+            break
+        seen.add(id(cause))
         retry_after = _retry_after_from_headers(cause)
         if retry_after is not None:
             return retry_after
-        seen.add(id(cause))
+        if response is None and rate_limited:
+            candidate = getattr(cause, "response", None)
+            if isinstance(candidate, httpx.Response) and candidate.status_code == 429:
+                response = candidate
         cause = cause.__cause__
-        depth += 1
+
+    if response is not None:
+        # OpenAI's SDK unwraps the JSON error object before passing it on, losing siblings.
+        with contextlib.suppress(ValueError, httpx.ResponseNotRead):
+            retry_after = _retry_after_from_body(response.json(parse_float=str, parse_int=str))
+            if retry_after is not None:
+                return retry_after
 
     if isinstance(exception, ModelHTTPError):
-        retry_after = _retry_after_from_body(exception)
-        if retry_after is not None:
-            return retry_after
+        return _retry_after_from_body(exception.body)
 
     return None
 
@@ -569,18 +552,35 @@ async def execute_with_retry[T](
             if attempt >= retry_config.max_attempts:
                 break
 
+            status_code = _extract_status_code(e)
             retry_after = _get_retry_after(e)
-            if retry_after is not None:
-                delay = min(retry_after, retry_config.max_delay)
+            if retry_after is None:
+                delay = _calculate_delay(attempt, retry_config)
+            elif status_code == 429:
+                if retry_after > _MAX_RATE_LIMIT_WAIT_SECONDS:
+                    raise ProviderError(
+                        f"HTTP 429: not retrying because the server requested a {retry_after:.6g}s "
+                        f"wait, above the {_MAX_RATE_LIMIT_WAIT_SECONDS:g}s limit. "
+                        f"Last error: {_describe_stream_error(e)}",
+                        suggestion="Wait for the provider's rate limit to reset before rerunning.",
+                        status_code=status_code,
+                        is_retryable=False,
+                    ) from e
+                delay = max(float(retry_after), _calculate_delay(attempt, retry_config))
                 logger.warning(
-                    "Retry-after value reported for %s (HTTP %s): %ss (clamped to %ss)",
-                    type(e).__name__,
-                    _extract_status_code(e),
+                    "HTTP 429 requires waiting at least %ss; retrying after %ss",
                     retry_after,
                     delay,
                 )
             else:
-                delay = _calculate_delay(attempt, retry_config)
+                delay = float(min(retry_after, retry_config.max_delay))
+                logger.warning(
+                    "Retry-after value reported for %s (HTTP %s): %ss (clamped to %ss)",
+                    type(e).__name__,
+                    status_code,
+                    retry_after,
+                    delay,
+                )
 
             logger.warning(
                 "[Retry %s/%s] Retrying after %.2fs due to %s: %s",
@@ -649,5 +649,6 @@ async def execute_with_retry[T](
         f"Pydantic AI call failed after {retry_config.max_attempts} attempts: "
         f"{_describe_stream_error(last_error)}",
         suggestion=suggestion,
+        status_code=_extract_status_code(last_error) if last_error is not None else None,
         is_retryable=False,
     ) from last_error

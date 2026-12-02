@@ -277,6 +277,16 @@ agents:
 
 `delay_seconds` also raises the provider's internal 30s backoff cap when set above 30, rather than being clamped down to it: the effective cap is `max(30, delay_seconds)`. It does **not** change the cap when set below 30 — with the default `delay_seconds: 2.0` and `backoff: exponential`, the wait sequence is `2, 4, 8, 16, 30, 30` seconds, well beyond `delay_seconds` itself. Setting `delay_seconds: 60` raises the cap to 60s, so waits grow up to ~60s before the default `jitter` of `0.25` (applied after the cap) adds up to another 25%. Note that once `delay_seconds` reaches or exceeds 30s, the base delay and the cap become equal, so `backoff: exponential` degenerates into a fixed wait on every attempt.
 
+For HTTP 429 responses from the `openai` and `claude` providers, a valid numeric
+`Retry-After` header (or `retry_after` in the response body) is a minimum wait.
+An allowed retry waits for the longer of that minimum and the local backoff.
+If the server requests more than 300 seconds, Conductor reports the rate limit
+without retrying rather than retrying early. Agent and workflow timeouts still
+apply during the wait. If no structured delay is available, Conductor uses
+local backoff; it does not infer delays from error messages. The `copilot`
+provider uses local backoff and reports the HTTP status and error codes when
+its SDK supplies them.
+
 #### `max_parse_recovery_attempts`
 
 When an agent declares `output:` (structured JSON), the provider checks the model's response two ways: it parses the JSON, then validates the parsed fields against the declared schema. If either check fails, a correction prompt is sent in the same session asking the model to fix its response. This field controls how many correction prompts to send.

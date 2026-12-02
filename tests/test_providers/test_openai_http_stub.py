@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -85,7 +86,8 @@ def _build_mock_transport(
 
         status, body = responses[call_index[0] - 1]
         if isinstance(body, str):
-            return httpx.Response(status, text=body, headers={"content-type": "text/event-stream"})
+            content_type = "application/json" if status >= 400 else "text/event-stream"
+            return httpx.Response(status, text=body, headers={"content-type": content_type})
         return httpx.Response(status, json=body)
 
     return httpx.MockTransport(handler)
@@ -241,3 +243,63 @@ async def test_openai_pipeline_429_retries_then_succeeds_with_two_requests() -> 
     assert output.content == {"result": "hello"}
     assert output.model == "gpt-5-mini"
     assert len(captured["urls"]) == 2
+
+
+async def test_openai_pipeline_429_recovers_retry_after_outside_error_object() -> None:
+    # The SDK unwraps "error", so the top-level server wait must come from the HTTP response.
+    agent = AgentDef(
+        name="greeter",
+        model="gpt-5-mini",
+        prompt="say hi",
+        timeout_seconds=None,
+        max_session_seconds=None,
+        max_agent_iterations=None,
+    )
+    run, captured = _build_pipeline_runner(
+        agent,
+        responses=[
+            (429, {**_make_openai_429_response(), "retry_after": 58}),
+            (200, _make_openai_success_sse("hello")),
+        ],
+    )
+
+    with patch("conductor.providers._pydantic_ai.retry.asyncio.sleep") as sleep:
+        output = await run()
+
+    assert output.content == {"result": "hello"}
+    assert len(captured["urls"]) == 2
+    assert [call.args[0] for call in sleep.await_args_list if call.args[0] > 0] == [58.0]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {**_make_openai_429_response(), "retry_after": 86400},
+        {"error": {"retry_after": 10**309}},
+        '{"error":{"message":"rate limited"},"retry_after":' + "9" * 4301 + "}",
+    ],
+)
+async def test_openai_pipeline_429_rejects_excessive_body_wait(body: dict[str, Any] | str) -> None:
+    # The second request must not be sent for any valid body delay above the limit.
+    agent = AgentDef(
+        name="greeter",
+        model="gpt-5-mini",
+        prompt="say hi",
+        timeout_seconds=None,
+        max_session_seconds=None,
+        max_agent_iterations=None,
+    )
+    run, captured = _build_pipeline_runner(
+        agent,
+        responses=[
+            (429, body),
+            (200, _make_openai_success_sse("hello")),
+        ],
+    )
+
+    with pytest.raises(ProviderError) as exc_info:
+        await run()
+
+    assert exc_info.value.status_code == 429
+    assert not exc_info.value.is_retryable
+    assert len(captured["urls"]) == 1
