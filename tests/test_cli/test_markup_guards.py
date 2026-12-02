@@ -221,15 +221,6 @@ def _safe_text_names(scope: ast.AST) -> set[str]:
             if _annotation_is_text(arg.annotation):
                 safe.add(arg.arg)
 
-    # A helper declared ``-> Text`` produces one, so a call to it is as safe
-    # as ``styled(...)``. Resolved from the annotation rather than listed by
-    # name, so a helper that later stops returning ``Text`` stops being safe.
-    for node in _scope_nodes(scope):
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and _annotation_is_text(
-            node.returns
-        ):
-            safe.add(node.name)
-
     # A name bound *once* to a plain string literal is conductor's own text,
     # so any markup in it is intended -- the same reason a literal passed
     # directly is already accepted. Bound *more* than once it is not: the
@@ -237,7 +228,15 @@ def _safe_text_names(scope: ast.AST) -> set[str]:
     # otherwise clear a runtime value for the whole scope, since this
     # resolver is flow-insensitive and never un-clears a name.
     assigned_counts: Counter[str] = Counter()
+    assignments: list[ast.Assign | ast.AnnAssign] = []
     for node in _scope_nodes(scope):
+        # A helper declared ``-> Text`` is as safe as ``styled(...)``.
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and _annotation_is_text(
+            node.returns
+        ):
+            safe.add(node.name)
+        if isinstance(node, ast.Assign | ast.AnnAssign):
+            assignments.append(node)
         targets: list[ast.AST] = []
         if isinstance(node, ast.Assign):
             targets = list(node.targets)
@@ -247,7 +246,7 @@ def _safe_text_names(scope: ast.AST) -> set[str]:
             if isinstance(target, ast.Name):
                 assigned_counts[target.id] += 1
 
-    for node in _scope_nodes(scope):
+    for node in assignments:
         if not isinstance(node, ast.Assign):
             continue
         if not (isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)):
@@ -270,7 +269,7 @@ def _safe_text_names(scope: ast.AST) -> set[str]:
 
     # Two passes: an assignment may reference a name defined by a later branch.
     for _ in range(2):
-        for node in _scope_nodes(scope):
+        for node in assignments:
             if isinstance(node, ast.Assign) and _value_is_safe(node.value):
                 for target in node.targets:
                     if isinstance(target, ast.Name):
@@ -360,8 +359,11 @@ def _maybe_text_names(scope: ast.AST) -> set[str]:
             if arg.annotation is not None and _annotation_mentions_text(arg.annotation):
                 names.add(arg.arg)
 
+    assignments = [
+        node for node in _scope_nodes(scope) if isinstance(node, ast.Assign | ast.AnnAssign)
+    ]
     for _ in range(2):
-        for node in _scope_nodes(scope):
+        for node in assignments:
             if isinstance(node, ast.Assign) and _value_may_be_text(node.value):
                 for target in node.targets:
                     if isinstance(target, ast.Name):
@@ -424,17 +426,18 @@ def _scope_names(tree: ast.Module, resolver: Callable[[ast.AST], set[str]]) -> d
         # accumulate inward. ``_get_user_input`` binds ``prompt`` and its inner
         # ``_ask`` is what actually calls ``Prompt.ask(prompt)``.
         names = inherited | resolver(scope)
-        for node in ast.walk(scope):
+        scopes[id(scope)] = names
+        functions: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+        stack = list(reversed(list(ast.iter_child_nodes(scope))))
+        while stack:
+            node = stack.pop()
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                functions.append(node)
+                continue
             scopes[id(node)] = names
-        for node in ast.iter_child_nodes(scope):
-            _walk_for_functions(node, names)
-
-    def _walk_for_functions(node: ast.AST, inherited: set[str]) -> None:
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-            _descend(node, inherited)
-            return
-        for child in ast.iter_child_nodes(node):
-            _walk_for_functions(child, inherited)
+            stack.extend(reversed(list(ast.iter_child_nodes(node))))
+        for function in functions:
+            _descend(function, names)
 
     _descend(tree, set())
     return scopes
