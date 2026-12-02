@@ -280,12 +280,14 @@ agents:
 For HTTP 429 responses from the `openai` and `claude` providers, a valid numeric
 `Retry-After` header (or `retry_after` in the response body) is a minimum wait.
 An allowed retry waits for the longer of that minimum and the local backoff.
-If the server requests more than 300 seconds, Conductor reports the rate limit
-without retrying rather than retrying early. Agent and workflow timeouts still
-apply during the wait. If no structured delay is available, Conductor uses
-local backoff; it does not infer delays from error messages. The `copilot`
-provider uses local backoff and reports the HTTP status and error codes when
-its SDK supplies them.
+There is no fixed time limit on this wait. Set `timeout_seconds` on the agent
+or `workflow.limits.timeout_seconds` to bound the total runtime, including
+the wait. A timeout or an interrupt delivered to the agent stops the wait
+without sending another request. A delay too large for the timer is reported
+as a rate limit without retrying. If no structured delay is available,
+Conductor uses local backoff; it does not infer delays from error messages.
+The `copilot` provider uses local backoff and reports the HTTP status and error
+codes when its SDK supplies them.
 
 #### `max_parse_recovery_attempts`
 

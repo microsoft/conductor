@@ -194,6 +194,7 @@ async def run_agent_pipeline(
         retry_config=retry_cfg,
         event_callback=intercepting_callback,
         agent_name=agent.name,
+        interrupt_signal=interrupt_signal,
     )
 
     if outcome.is_cancelled:

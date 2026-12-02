@@ -1053,7 +1053,7 @@ class TestExecuteWithRetry:
             (_make_openai_rate_limit_error("60"), 2.0, 60.0),
             (ModelHTTPError(429, "gpt-4o", {"retry_after": 58}), 2.0, 58.0),
             (MockRateLimitError("rate limited"), 65.0, 65.0),
-            (_make_openai_rate_limit_error("300"), 2.0, 300.0),
+            (_make_openai_rate_limit_error("3600"), 2.0, 3600.0),
         ],
     )
     async def test_retry_waits_for_both_backoff_and_server_minimum(
@@ -1091,11 +1091,11 @@ class TestExecuteWithRetry:
         assert events[0][1]["delay"] == expected_delay
         mock_sleep.assert_awaited_once_with(expected_delay)
 
-    @pytest.mark.parametrize(("hint", "max_attempts"), [("86400", 2), ("9" * 309, 2), ("86400", 1)])
-    async def test_retry_after_above_wait_limit_declines_retry(
+    @pytest.mark.parametrize(("hint", "max_attempts"), [("9" * 309, 2), ("86400", 1)])
+    async def test_retry_after_without_schedulable_attempt_preserves_http_error(
         self, hint: str, max_attempts: int
     ) -> None:
-        # A long wait must neither trigger an early retry nor obscure the terminal HTTP 429.
+        # An unrepresentable wait or exhausted attempt budget must preserve the terminal 429.
         events: list[tuple[str, dict[str, Any]]] = []
 
         def callback(event_type: str, payload: dict[str, Any]) -> None:

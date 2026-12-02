@@ -41,10 +41,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import random
 from collections.abc import Callable, Coroutine
 from decimal import Decimal, InvalidOperation
-from typing import Any, Final, cast
+from typing import Any, cast
 
 import httpx
 
@@ -66,9 +67,6 @@ from conductor.exceptions import ProviderError, ValidationError
 logger = logging.getLogger(__name__)
 
 EventCallback = Callable[[str, dict[str, Any]], None]
-
-# Bound server-directed waits independently of the local backoff cap.
-_MAX_RATE_LIMIT_WAIT_SECONDS: Final = 300.0
 
 
 class RetryConfig:
@@ -442,6 +440,7 @@ async def execute_with_retry[T](
     retry_config: RetryConfig,
     event_callback: EventCallback | None,
     agent_name: str,
+    interrupt_signal: asyncio.Event | None = None,
 ) -> T:
     """Execute a coroutine with Conductor-level retry semantics.
 
@@ -455,6 +454,7 @@ async def execute_with_retry[T](
         retry_config: Resolved retry configuration.
         event_callback: Optional Conductor event callback.
         agent_name: Name of the agent for events and logging.
+        interrupt_signal: Optional signal to stop between attempts.
 
     Returns:
         The result of the coroutine factory.
@@ -466,6 +466,7 @@ async def execute_with_retry[T](
             ``UnexpectedModelBehavior`` (schema-shape failures name the field
             and expected type, per the issue #343 parity contract).
         ProviderError: On fatal or exhausted retry errors.
+        asyncio.CancelledError: If interrupted while waiting to retry.
     """
     last_error: Exception | None = None
 
@@ -557,16 +558,16 @@ async def execute_with_retry[T](
             if retry_after is None:
                 delay = _calculate_delay(attempt, retry_config)
             elif status_code == 429:
-                if retry_after > _MAX_RATE_LIMIT_WAIT_SECONDS:
+                delay = float(retry_after)
+                if not math.isfinite(delay):
                     raise ProviderError(
-                        f"HTTP 429: not retrying because the server requested a {retry_after:.6g}s "
-                        f"wait, above the {_MAX_RATE_LIMIT_WAIT_SECONDS:g}s limit. "
+                        f"HTTP 429: cannot schedule the server's {retry_after:.6g}s retry delay. "
                         f"Last error: {_describe_stream_error(e)}",
                         suggestion="Wait for the provider's rate limit to reset before rerunning.",
                         status_code=status_code,
                         is_retryable=False,
                     ) from e
-                delay = max(float(retry_after), _calculate_delay(attempt, retry_config))
+                delay = max(delay, _calculate_delay(attempt, retry_config))
                 logger.warning(
                     "HTTP 429 requires waiting at least %ss; retrying after %ss",
                     retry_after,
@@ -605,7 +606,17 @@ async def execute_with_retry[T](
                         },
                     )
 
-            await asyncio.sleep(delay)
+            if interrupt_signal is None:
+                await asyncio.sleep(delay)
+            else:
+                # The outer agent/workflow deadline still cancels this wait.
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(delay):
+                        await interrupt_signal.wait()
+                if interrupt_signal.is_set():
+                    interrupt_signal.clear()
+                    logger.info("Agent '%s' interrupted while waiting to retry", agent_name)
+                    raise asyncio.CancelledError from None
 
     if last_error is not None and type(last_error).__name__ == "UnexpectedModelBehavior":
         # Issue #343 parity contract: once the retry budget is exhausted on a

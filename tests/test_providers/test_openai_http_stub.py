@@ -9,6 +9,7 @@ workflow would exercise.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable
 from typing import Any
@@ -23,6 +24,7 @@ from conductor.exceptions import ProviderError
 from conductor.providers._pydantic_ai.agent_builder import build_agent
 from conductor.providers._pydantic_ai.retry import RetryConfig
 from conductor.providers._pydantic_ai.runner import run_agent_pipeline
+from conductor.providers.base import EventCallback
 
 
 def _make_openai_success_sse(content: str) -> str:
@@ -97,6 +99,9 @@ def _build_pipeline_runner(
     agent: AgentDef,
     responses: list[tuple[int, dict[str, Any] | str]],
     retry_config: RetryConfig | None = None,
+    *,
+    interrupt_signal: asyncio.Event | None = None,
+    event_callback: EventCallback | None = None,
 ) -> tuple[Callable[[], Any], dict[str, Any]]:
     """Assemble a callable that executes ``run_agent_pipeline`` against stub responses.
 
@@ -143,8 +148,8 @@ def _build_pipeline_runner(
             tools=[],
             tool_output_config=ToolOutputConfig(),
             retry_config=default_retry,
-            interrupt_signal=None,
-            event_callback=None,
+            interrupt_signal=interrupt_signal,
+            event_callback=event_callback,
             max_agent_iterations=10,
             max_session_seconds=None,
             default_model="gpt-5-mini",
@@ -274,13 +279,13 @@ async def test_openai_pipeline_429_recovers_retry_after_outside_error_object() -
 @pytest.mark.parametrize(
     "body",
     [
-        {**_make_openai_429_response(), "retry_after": 86400},
+        {**_make_openai_429_response(), "retry_after": "1e1000"},
         {"error": {"retry_after": 10**309}},
         '{"error":{"message":"rate limited"},"retry_after":' + "9" * 4301 + "}",
     ],
 )
-async def test_openai_pipeline_429_rejects_excessive_body_wait(body: dict[str, Any] | str) -> None:
-    # The second request must not be sent for any valid body delay above the limit.
+async def test_openai_pipeline_429_rejects_unrepresentable_wait(body: dict[str, Any] | str) -> None:
+    # A finite server value that cannot be represented by the timer must not trigger a retry.
     agent = AgentDef(
         name="greeter",
         model="gpt-5-mini",
@@ -302,4 +307,53 @@ async def test_openai_pipeline_429_rejects_excessive_body_wait(body: dict[str, A
 
     assert exc_info.value.status_code == 429
     assert not exc_info.value.is_retryable
+    assert len(captured["urls"]) == 1
+
+
+@pytest.mark.parametrize(
+    ("soft_interrupt", "expected_error"),
+    [(True, asyncio.CancelledError), (False, TimeoutError)],
+    ids=["soft-interrupt", "outer-deadline"],
+)
+async def test_openai_pipeline_can_stop_during_retry_after(
+    soft_interrupt: bool, expected_error: type[BaseException]
+) -> None:
+    # Both stop paths terminate a one-hour cooldown without a second model request.
+    loop = asyncio.get_running_loop()
+    signal = asyncio.Event()
+    delays: list[float] = []
+    deadline = asyncio.timeout(None)
+
+    def on_event(name: str, data: dict[str, Any]) -> None:
+        if name == "agent_retry":
+            delays.append(data["delay"])
+            if soft_interrupt:
+                loop.call_soon(signal.set)
+            else:
+                deadline.reschedule(loop.time())
+
+    agent = AgentDef(
+        name="greeter",
+        model="gpt-5-mini",
+        prompt="say hi",
+        timeout_seconds=None,
+        max_session_seconds=None,
+        max_agent_iterations=None,
+    )
+    run, captured = _build_pipeline_runner(
+        agent,
+        responses=[
+            (429, {**_make_openai_429_response(), "retry_after": 3600}),
+            (200, _make_openai_success_sse("unexpected second request")),
+        ],
+        interrupt_signal=signal,
+        event_callback=on_event,
+    )
+
+    async with asyncio.timeout(2):
+        with pytest.raises(expected_error):
+            async with deadline:
+                await run()
+
+    assert delays == [3600.0]
     assert len(captured["urls"]) == 1
