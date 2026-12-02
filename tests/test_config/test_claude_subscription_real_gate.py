@@ -13309,9 +13309,8 @@ def live_source_text() -> str:
     return LIVE_MODULE.read_text(encoding="utf-8")
 
 
-def conductor_imports(source: str) -> set[tuple[Any, ...]]:
+def conductor_imports(live: LiveSource) -> set[tuple[Any, ...]]:
     """Every ``conductor`` binding: static ``from``/``import`` and literal ``import_module``."""
-    live = LiveSource(source)
     found: set[tuple[Any, ...]] = set()
     for node in live.nodes(ast.ImportFrom):
         if (node.module or "").split(".")[0] == "conductor":
@@ -13354,7 +13353,7 @@ def conductor_imports(source: str) -> set[tuple[Any, ...]]:
 def conductor_import_problems(source: str) -> list[str]:
     live = LiveSource(source)
     problems: list[str] = []
-    found = conductor_imports(source)
+    found = conductor_imports(live)
     problems += [f"not in Table A: {row}" for row in sorted(found - LIVE_IMPORT_ALLOWLIST, key=str)]
     problems += [
         f"missing from the source: {row}" for row in sorted(LIVE_IMPORT_ALLOWLIST - found, key=str)
