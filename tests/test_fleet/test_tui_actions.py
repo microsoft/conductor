@@ -908,10 +908,15 @@ class TestGateInputCollection:
                     driver = _GateDriver(pilot, app)
                     await driver.start(record, gate)
                     await driver.choose(questions_mod.FREE_TEXT, gate)
-                    await driver.type(draft.replace("\n", ""))
                     editor = app.screen.query_one("#gate-input-editor")
-                    if isinstance(editor, TextArea):
+                    assert app.screen.focused is editor
+                    # The retry matrix tests draft preservation, not how keys enter the draft.
+                    if multiline:
+                        assert isinstance(editor, TextArea)
                         editor.load_text(draft)
+                    else:
+                        assert isinstance(editor, Input)
+                        editor.value = draft
                     await pilot.press("ctrl+s")
                     await wait_for(
                         pilot,
@@ -922,8 +927,12 @@ class TestGateInputCollection:
 
                     editor = app.screen.query_one("#gate-input-editor")
                     assert app.screen.focused is editor
-                    assert (editor.text if isinstance(editor, TextArea) else editor.value) == draft
-                    assert isinstance(editor, TextArea if multiline else Input)
+                    if multiline:
+                        assert isinstance(editor, TextArea)
+                        assert editor.text == draft
+                    else:
+                        assert isinstance(editor, Input)
+                        assert editor.value == draft
                     hint = str(app.screen.query_one("#gate-input-hint", Static).render())
                     assert "retry" in hint
                     assert expected_error.lower() in notify.call_args.args[0].lower()
