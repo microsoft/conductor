@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import socket
 import sys
 import time
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 
 def _load(path: Path) -> dict[str, Any]:
@@ -177,6 +175,8 @@ def main() -> int:
             ),
             None,
         )
+        from uuid import uuid4
+
         identifier = uuid4().hex + uuid4().hex
         state["containers"][name] = {
             "Id": identifier,
@@ -201,9 +201,11 @@ def main() -> int:
         markers = state.setdefault("markers", {})
         workspace_root = os.environ.get("FAKE_DOCKER_WORKSPACE_ROOT")
         if workspace_root and argv[-2].endswith("/."):
+            from shutil import copytree
+
             name = argv[-1].split(":", 1)[0]
             volume = state["containers"][name]["Volume"]
-            shutil.copytree(
+            copytree(
                 argv[-2][:-2],
                 Path(workspace_root) / volume,
                 dirs_exist_ok=True,
