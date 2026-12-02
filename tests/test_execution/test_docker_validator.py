@@ -29,6 +29,7 @@ from tests.test_execution.test_docker_agent_realm import _bundle, _rows, _spec
     ("mode", "answer", "scoped", "attempts"),
     [
         ("pass", "original", True, 0),
+        ("partial", "original", True, 0),
         ("old", "revised", False, 1),
         ("old-competing", "revised", False, 1),
         ("refuse", "revised", True, 2),
@@ -169,9 +170,15 @@ async def test_validation_retains_runner_and_falls_back_only_before_model_call(
                 next(container for container, body in calls if body["agent"]["name"] == "agent")
                 != primary[0]
             )
-        if mode == "pass":
+        if mode in {"pass", "partial"}:
             releases = [row for row in _rows(log) if "--release-continuation" in row["argv"]]
             assert [row["argv"][2] for row in releases] == [primary[0]]
+        if mode == "partial":
+            # Requirement: a returned partial rejection cannot trigger correction or pin a runner.
+            grader_events = [e.data for e in events if e.type == "agent_validator_complete"]
+            assert [data["passed"] for data in grader_events] == [False]
+            assert (await backend.run_agent(spec, lease)).content == {"answer": "agent"}
+            assert _rows(log)[-1]["argv"][2] == primary[0]
         if mode in {"competing", "refuse"}:
             prompts = [event.data for event in events if event.type == "agent_prompt_rendered"]
             assert [prompt["continuation"] for prompt in prompts] == [

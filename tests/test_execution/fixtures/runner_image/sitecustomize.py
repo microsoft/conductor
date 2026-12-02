@@ -24,8 +24,10 @@ class FixtureProvider:
             if "passed" in agent.output:
                 assert kwargs.get("continuation_state") is None
                 assert agent.tools == [] and kwargs["suppress_mcp_servers"]
+                passed = agent.name.startswith("validator_probe_pass")
                 return AgentOutput(
-                    content={"passed": False, "issues": ["fix the draft"]}, raw_response=None
+                    content={"passed": passed, "issues": [] if passed else ["fix the draft"]},
+                    raw_response=None,
                 )
             if state := kwargs.get("continuation_state"):
                 assert state == ("primary draft",)

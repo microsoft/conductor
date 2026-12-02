@@ -95,10 +95,15 @@ translation. The model is a documenting shape: the host parses frames with
 ### Optional validator continuation
 
 A host enables continuation only on a runner advertising
-`validator_continuation` in `/health.features`. The primary sends
-`retain_continuation: true`; a successful complete result may carry a
-private `continuation_handle`. The grader sends neither field. The correction
-sends the handle, a fresh `execution_id`, and only the feedback as the prompt.
+`validator_continuation` in `/health.features`. The current host integration
+uses this feature only for Docker. Both the primary retention request and
+the correction request must supply their own unique `execution_id` and omit
+the `identifier` query parameter. `retain_continuation` and
+`continuation_handle` are mutually exclusive within a request.
+
+The primary sends `retain_continuation: true`; a successful complete result
+may carry a private `continuation_handle`. The grader sends neither field.
+The correction sends the handle and only the feedback as the prompt.
 The handle is single-use and valid only in the same live runner process with
 the same primary configuration. Provider message history never crosses the
 wire. If no correction is needed, `POST /release-continuation` accepts the

@@ -63,6 +63,11 @@ from conductor.engine.limits import LimitEnforcer
 from conductor.engine.workflow import WorkflowEngine
 from conductor.events import WorkflowEvent, WorkflowEventEmitter
 from conductor.exceptions import ConfigurationError, ExecutionError
+from conductor.execution.agent_wire import (
+    CONTINUATION_UNAVAILABLE,
+    CONTINUATION_UNAVAILABLE_EXIT_CODE,
+    agent_spec_to_wire_body,
+)
 from conductor.execution.docker import (
     _STAGING_COPY_MODE,
     DockerRunnerBackend,
@@ -1044,6 +1049,85 @@ async def test_validator_corrects_in_the_original_docker_runner(
     )
 
     assert await asyncio.wait_for(engine.run({}), 60) == {"answer": "corrected in realm"}
+
+
+@pytest.mark.asyncio
+async def test_passing_grader_discards_continuation_through_the_real_bridge(
+    docker_daemon: str, runner_image: str, tmp_path: Path
+) -> None:
+    # Requirement: a passing grade discards the original handle and leaves the runner reusable.
+    del docker_daemon
+    backend = DockerRunnerBackend()
+    bundle, _ = _agent_bundle(tmp_path)
+    run_id = _unique("validator-release")
+    lease = await backend.prepare_run(RunSpec(run_id=run_id, bundle=bundle))
+    primary = AgentSpec(
+        name="validator_probe_pass",
+        execution_id="primary",
+        model_provider="openai",
+        model="gpt-4.1",
+        rendered_prompt="write the draft",
+        output_schema={"answer": {"type": "string"}},
+        execution=ResolvedExecutionSpec(image=runner_image),
+        provider_credentials={"api_key": "fixture-credential"},
+    )
+    grader = replace(
+        primary,
+        name="validator_probe_pass (validator)",
+        execution_id="grader",
+        rendered_prompt="grade the draft",
+        output_schema={
+            "passed": {"type": "boolean"},
+            "issues": {"type": "array", "items": {"type": "string"}},
+        },
+        tools=(),
+        declared_tools=(),
+    )
+
+    async def runner_names() -> list[str]:
+        rc, names, stderr = await _docker(
+            "ps",
+            "--filter",
+            f"label=io.conductor.run_id={run_id}",
+            "--filter",
+            "label=io.conductor.resource=runner",
+            "--format",
+            "{{.Names}}",
+        )
+        assert rc == 0, stderr
+        return names.splitlines()
+
+    try:
+        async with backend.agent_validation_cycle() as cycle:
+            output = await cycle.run_agent(primary, lease)
+            assert output.content == {"answer": "primary draft"}
+            handle = output.continuation_handle
+            assert handle is not None
+            (runner,) = await runner_names()
+            grade = await cycle.run_agent(grader, lease)
+            assert grade.content == {"passed": True, "issues": []}
+
+        rejected = agent_spec_to_wire_body(
+            replace(primary, execution_id="probe", rendered_prompt="fix the draft"),
+            continuation_handle=handle,
+        )
+        rc, stdout, stderr = await _docker(
+            "exec",
+            "-i",
+            runner,
+            "python",
+            "-m",
+            "conductor.runner.bridge",
+            stdin=json.dumps(rejected).encode(),
+        )
+        assert rc == CONTINUATION_UNAVAILABLE_EXIT_CODE, stderr
+        assert json.loads(stdout) == {"type": CONTINUATION_UNAVAILABLE, "data": {}}
+        assert (await backend.run_agent(replace(primary, execution_id="next"), lease)).content == {
+            "answer": "primary draft",
+        }
+        assert await runner_names() == [runner]
+    finally:
+        await backend.finalize_run(lease, "succeeded")
 
 
 @pytest.mark.asyncio

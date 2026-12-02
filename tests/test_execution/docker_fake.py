@@ -301,7 +301,10 @@ def main() -> int:
                     if continued or "fix the draft" in (request["rendered_prompt"])
                     else "original"
                 }
-            result_data: dict[str, Any] = {"content": content}
+            result_data: dict[str, Any] = {
+                "content": content,
+                "partial": grader and scenario == "validator-partial",
+            }
             if request.get("retain_continuation"):
                 result_data["continuation_handle"] = "ec" * 16
             print(json.dumps({"type": "result", "data": result_data}), flush=True)
