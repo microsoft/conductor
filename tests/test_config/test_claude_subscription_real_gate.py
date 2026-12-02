@@ -13245,8 +13245,9 @@ class LiveSource:
 
     def __init__(self, source: str) -> None:
         self.tree = ast.parse(source)
+        self._all_nodes = list(ast.walk(self.tree))
         self.parents: dict[ast.AST, Any] = {}
-        for node in ast.walk(self.tree):
+        for node in self._all_nodes:
             for child in ast.iter_child_nodes(node):
                 self.parents[child] = node
         self.functions: dict[str, FuncNode] = {}
@@ -13297,7 +13298,7 @@ class LiveSource:
         return False
 
     def nodes(self, kind: Any) -> list[Any]:
-        return [n for n in ast.walk(self.tree) if isinstance(n, kind)]
+        return [n for n in self._all_nodes if isinstance(n, kind)]
 
     def calls_named(self, dotted: str) -> list[ast.Call]:
         return [c for c in self.nodes(ast.Call) if ast.unparse(c.func) == dotted]
