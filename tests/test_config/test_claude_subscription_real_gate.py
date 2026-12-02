@@ -18,6 +18,7 @@ H5c alternate rootdir ........... ``TestSandboxIsolation::test_h5c_other_rootdir
 H5d isolation ok, CLI missing ... ``TestSandboxIsolation::test_h5d_isolation_passes_cli_missing``
 H5e env only, ``--noconftest`` .. ``TestSandboxGates::test_h5e_env_only_noconftest``
 H6  prerequisites one at a time . ``TestSandboxPrerequisites::test_h6_prerequisite_fails_closed``
+                                  and H5d for the missing CLI
 H7  simulated xdist worker ...... ``TestSandboxGates::test_h7_xdist_worker``
 H8  helper reuse / marker expr .. ``TestHelperReuse::*`` and
                                   ``TestSandboxGates::test_h8_marker_expression_sandbox_pair``
@@ -1022,9 +1023,10 @@ class TestSandboxIsolation:
         assert sandbox.hits() == []
 
     def test_h5d_isolation_passes_cli_missing(self, sandbox: Sandbox) -> None:
+        # H5d/H6: valid isolation reaches the missing-CLI check, which fails rather than skips.
         sandbox.conftest(EXTRA_CLI_NONE)
         sandbox.live_tests()
-        result = sandbox.run("test_live_sandbox.py", "-m", "real_api")
+        result = sandbox.run("test_live_sandbox.py", "-m", "real_api", "-rs")
         result.assert_outcomes(failed=2)
         out = result.stdout.str()
         assert "prereq_cli_missing" in out
@@ -1041,11 +1043,10 @@ class TestSandboxPrerequisites:
     @pytest.mark.parametrize(
         ("extra", "enum"),
         [
-            (EXTRA_CLI_NONE, "prereq_cli_missing"),
             (EXTRA_SDK_BLOCKED, "prereq_sdk_missing"),
             (EXTRA_PS_MISSING, "prereq_ps_missing"),
         ],
-        ids=["cli", "sdk", "ps"],
+        ids=["sdk", "ps"],
     )
     def test_h6_prerequisite_fails_closed(self, sandbox: Sandbox, extra: str, enum: str) -> None:
         if enum == "prereq_ps_missing":  # ``ps`` is checked after the bundled CLI (SDK needed)
