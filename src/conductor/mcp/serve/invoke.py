@@ -30,7 +30,9 @@ Flow, in order (data flows A/B in the design doc):
 5. Launch, unconditionally detached, with ``skip_gates=False`` (DD11), an
    MCP-launched metadata stamp (E9-T3), and ``cwd=options.launch_dir`` --
    the operator-configured execution directory frozen at server startup
-   (issue #544), never a per-invocation value.
+   (issue #544), never a per-invocation value -- through the
+   ``reparent=True`` helper handoff, protecting the run from ordinary
+   live-descendant traversal after successful handoff (subject to host containment).
 6. Resolve ``_wait_seconds`` (FR5, E9-T4) and either return the run handle
    immediately, or poll -- emitting ``notifications/progress`` when a
    token was supplied (E9-T5) -- until a terminal status, ``at-gate``, or
@@ -62,7 +64,7 @@ from pydantic import AnyUrl
 from conductor.cli.bg_runner import BackgroundLaunch, launch_background
 from conductor.cli.pid import is_process_alive
 from conductor.config.loader import load_config
-from conductor.exceptions import ConductorError
+from conductor.exceptions import BackgroundLaunchUnconfirmedError, ConductorError
 from conductor.fleet.launch import build_typed_launch_inputs
 from conductor.fleet.records import TerminalRunRecord, read_run_record, read_terminal_record
 from conductor.fleet.summary import RunSummary, derive_run_summary
@@ -118,30 +120,35 @@ class LaunchTracker:
     """
 
     launched_run_ids: set[str] = field(default_factory=set)
+    unconfirmed_run_ids: set[str] = field(default_factory=set)
 
     def register(self, run_id: str) -> None:
         """Record that this process just launched ``run_id``."""
         self.launched_run_ids.add(run_id)
 
-    def live_count(self) -> int:
-        """Count tracked ``run_id``s that are still live.
+    def register_unconfirmed(self, run_id: str) -> None:
+        """Reserve a slot until a record confirms completion or a dead process."""
+        self.unconfirmed_run_ids.add(run_id)
 
-        A tracked ``run_id`` is "live" when its :class:`RunRecord` still
-        exists *and* its process passes :func:`is_process_alive` -- the
-        same liveness test ``fleet/records.py::read_run_records`` applies
-        to every record it surfaces. A ``run_id`` that no longer satisfies
-        that (the run finished, crashed, or its record was pruned) is
-        dropped from the tracked set as a side effect of this call, so a
-        completed run frees its slot rather than counting against the cap
-        for the rest of the server's lifetime.
+    def live_count(self) -> int:
+        """Count live launches and unresolved reservations.
+
+        Missing records never release an unconfirmed reservation. After manually
+        verifying termination, operators can restart the server to reset its ledger.
         """
+        for run_id in self.unconfirmed_run_ids.copy():
+            record = read_run_record(run_id)
+            if record is not None and is_process_alive(record.pid):
+                continue
+            if record is not None or read_terminal_record(run_id) is not None:
+                self.unconfirmed_run_ids.remove(run_id)
         alive: set[str] = set()
         for run_id in self.launched_run_ids:
             record = read_run_record(run_id)
             if record is not None and is_process_alive(record.pid):
                 alive.add(run_id)
         self.launched_run_ids = alive
-        return len(alive)
+        return len(alive | self.unconfirmed_run_ids)
 
 
 def _enforce_concurrency_cap(tracker: LaunchTracker, options: ServeOptions) -> None:
@@ -158,11 +165,20 @@ def _enforce_concurrency_cap(tracker: LaunchTracker, options: ServeOptions) -> N
     if options.max_concurrent_runs <= 0:
         return
     if tracker.live_count() >= options.max_concurrent_runs:
+        recovery = ""
+        if tracker.unconfirmed_run_ids:
+            recovery = (
+                " Unconfirmed launch reservations: "
+                f"{', '.join(sorted(tracker.unconfirmed_run_ids))}. "
+                "Missing status entries do not prove these workflows stopped. "
+                "Check their capture logs and processes; after verifying termination, "
+                "restart this MCP server to clear unresolved reservations."
+            )
         raise ConcurrentRunLimitError(
             f"This server is already running its --max-concurrent-runs="
             f"{options.max_concurrent_runs} limit of MCP-launched workflow(s). "
             "Call conductor_list_runs to see what is running, and "
-            "conductor_cancel_run to free a slot before retrying."
+            "conductor_cancel_run to free a slot before retrying." + recovery
         )
 
 
@@ -758,6 +774,9 @@ async def invoke_workflow_tool(
             already reached (R3).
         LaunchError: If a required input is missing, or the underlying
             ``launch_background()`` call itself fails.
+        BackgroundLaunchUnconfirmedError: If the launch handoff could not
+            be confirmed; the run may still be live under the reported ID,
+            which is registered with ``tracker`` first.
     """
     identity = catalogue.reverse.get(tool_name)
     if identity is None:
@@ -803,15 +822,21 @@ async def invoke_workflow_tool(
     assert _NEVER_SKIP_GATES is False, (
         "DD11: the MCP server must never pass skip_gates=True to launch_background()"
     )
-    launch = launch_background(
-        workflow_path=workflow_path,
-        inputs=inputs,
-        provider_override=None,
-        skip_gates=_NEVER_SKIP_GATES,
-        web_port=0,
-        metadata=_mcp_launch_metadata(tool_name),
-        cwd=options.launch_dir,
-    )
+    # Keep the run out of this server's process tree, which a host may tear down on exit (#668).
+    try:
+        launch = launch_background(
+            workflow_path=workflow_path,
+            inputs=inputs,
+            provider_override=None,
+            skip_gates=_NEVER_SKIP_GATES,
+            web_port=0,
+            metadata=_mcp_launch_metadata(tool_name),
+            cwd=options.launch_dir,
+            reparent=True,
+        )
+    except BackgroundLaunchUnconfirmedError as exc:
+        tracker.register_unconfirmed(exc.run_id)
+        raise
     tracker.register(launch.run_id)
 
     record = read_run_record(launch.run_id)

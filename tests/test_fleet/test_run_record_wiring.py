@@ -36,6 +36,7 @@ import contextlib
 import os
 import signal
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -48,6 +49,17 @@ from conductor.exceptions import WorkflowTerminated
 from conductor.fleet.records import read_run_records, read_terminal_record, read_terminal_records
 
 pytestmark = pytest.mark.asyncio
+
+SELF_RUN_ID_ENV = "CONDUCTOR_SELF_RUN_ID"
+
+# The variables ``bg_runner._build_bg_env`` writes for its detached child.
+_LAUNCHER_ENV_NAMES = (
+    "CONDUCTOR_WEB_BG",
+    "CONDUCTOR_WEB_PORT",
+    "CONDUCTOR_RUN_ID",
+    "CONDUCTOR_BG_STDERR_LOG",
+    "CONDUCTOR_BG_STDOUT_LOG",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -64,12 +76,14 @@ def fleet_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     also pick up any real legacy ``.pid`` files under the developer's actual
     ``~/.conductor/runs/``.
 
-    Also strips any ambient ``CONDUCTOR_WEB_BG``/``CONDUCTOR_RUN_ID`` from
-    the *real* process environment: this test session may itself be running
-    inside a ``--web-bg`` child (e.g. a background Copilot CLI agent), whose
-    real env vars would otherwise leak into ``_derive_run_mode`` and
-    ``EventLogSubscriber``'s own env-var fallback, corrupting the ``mode``
-    and ``run_id`` these tests assert on.
+    Also strips any ambient launcher handoff variables (the five
+    ``bg_runner._build_bg_env`` writes) from the *real* process environment:
+    this test session may itself be running inside a ``--web-bg`` child (e.g.
+    a background Copilot CLI agent), whose real env vars would otherwise be
+    consumed as this test's handoff, corrupting the ``mode`` and ``run_id``
+    these tests assert on. ``CONDUCTOR_SELF_RUN_ID``, which every run
+    exports into this process, is registered with ``monkeypatch`` so it is
+    restored after each test rather than leaking into the next.
     """
     home = tmp_path / "home"
     home.mkdir()
@@ -79,8 +93,12 @@ def fleet_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     legacy_dir.mkdir()
     monkeypatch.setattr("conductor.cli.pid.pid_dir", lambda: legacy_dir)
 
-    monkeypatch.delenv("CONDUCTOR_WEB_BG", raising=False)
-    monkeypatch.delenv("CONDUCTOR_RUN_ID", raising=False)
+    for name in _LAUNCHER_ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    # setenv-then-delenv records the original state even when the variable
+    # is absent, so monkeypatch removes whatever value a run exports.
+    monkeypatch.setenv(SELF_RUN_ID_ENV, "")
+    monkeypatch.delenv(SELF_RUN_ID_ENV)
 
     return home
 
@@ -1177,3 +1195,372 @@ class TestKillStyleExitLeavesNoTerminalRecord:
         # which a real SIGKILL never reaches -- so no terminal record
         # exists for this run, even though it was genuinely mid-execution.
         assert read_terminal_record("deadbeef") is None
+
+
+# ---------------------------------------------------------------------------
+# Launcher handoff: consumed at entry, used explicitly afterwards (issue #671)
+# ---------------------------------------------------------------------------
+
+_BG_PORT = 8124
+_STDERR_LOG = "/tmp/conductor-wf-feedf00d.bg.stderr.log"
+_STDOUT_LOG = "/tmp/conductor-wf-feedf00d.bg.stdout.log"
+
+
+def _set_launcher_env(monkeypatch: pytest.MonkeyPatch, run_id: str = "feedf00d") -> None:
+    """Reproduce the environment ``bg_runner._build_bg_env`` gives its child."""
+    monkeypatch.setenv("CONDUCTOR_WEB_BG", "1")
+    monkeypatch.setenv("CONDUCTOR_WEB_PORT", str(_BG_PORT))
+    monkeypatch.setenv("CONDUCTOR_RUN_ID", run_id)
+    monkeypatch.setenv("CONDUCTOR_BG_STDERR_LOG", _STDERR_LOG)
+    monkeypatch.setenv("CONDUCTOR_BG_STDOUT_LOG", _STDOUT_LOG)
+
+
+def _leaked_launcher_env() -> dict[str, str]:
+    """Launcher variables still visible to anything this process would spawn."""
+    return {name: os.environ[name] for name in _LAUNCHER_ENV_NAMES if name in os.environ}
+
+
+def _resume_engine(fake_resume: Any) -> MagicMock:
+    engine = MagicMock()
+    engine.resume = fake_resume
+    engine.set_context = MagicMock()
+    engine.set_limits = MagicMock()
+    engine.get_execution_summary.return_value = {}
+    engine.clear_web_dashboard = MagicMock()
+    engine.build_workflow_started_data = AsyncMock(return_value={})
+    engine.suppress_workflow_started_emit = MagicMock()
+    return engine
+
+
+@contextlib.contextmanager
+def _patched_cli(
+    mock_config: MagicMock,
+    mock_engine: MagicMock | None,
+    *,
+    snapshots: dict[str, dict[str, str]],
+    dashboard: MagicMock | None = None,
+    mcp_error: BaseException | None = None,
+) -> Any:
+    """Patch the CLI's collaborators, snapshotting the env at each setup step.
+
+    ``load_config`` and ``_build_mcp_servers`` are the earliest and latest
+    setup steps that could spawn a process (an MCP server, a plugin fetch);
+    the launcher variables must already be gone at both.
+    """
+    import sys
+
+    def _load_config(*_args: Any, **_kwargs: Any) -> MagicMock:
+        snapshots["load_config"] = _leaked_launcher_env()
+        return mock_config
+
+    async def _build_mcp_servers(*_args: Any, **_kwargs: Any) -> None:
+        snapshots["build_mcp_servers"] = _leaked_launcher_env()
+        if mcp_error is not None:
+            raise mcp_error
+
+    web_module = MagicMock()
+    if dashboard is not None:
+        web_module.WebDashboard.return_value = dashboard
+
+    with (
+        patch("conductor.cli.run.load_config", side_effect=_load_config),
+        patch("conductor.cli.run.WorkflowEngine", return_value=mock_engine) as engine_cls,
+        patch("conductor.cli.run.ProviderRegistry") as mock_registry,
+        patch("conductor.cli.run._build_mcp_servers", side_effect=_build_mcp_servers),
+        patch.dict(sys.modules, {"conductor.web.server": web_module}),
+        patch("sys.stdin") as mock_stdin,
+    ):
+        mock_stdin.isatty.return_value = False
+        mock_registry.return_value.__aenter__ = AsyncMock(return_value=mock_registry)
+        mock_registry.return_value.__aexit__ = AsyncMock(return_value=None)
+        yield engine_cls, web_module
+
+
+def _assert_no_leaks(snapshots: dict[str, dict[str, str]], *steps: str) -> None:
+    for step in steps:
+        assert snapshots[step] == {}, f"launcher variables visible during {step}"
+
+
+class TestLauncherHandoffConsumption:
+    """A ``--web-bg`` child consumes its launcher handoff before setup.
+
+    ``bg_runner`` launches its child as ``conductor run|resume --web
+    --web-port N`` with five handoff variables. Those describe that child
+    only; left in the environment, a nested ``conductor run`` spawned by an
+    agent adopted the parent's run id and overwrote its records (issue
+    #671). These tests drive the real environment-driven path (``web_bg``
+    is ``False``, as in the real launcher) and assert both halves: the
+    variables are gone before setup and execution, and the parent still
+    keeps its assigned identity, bg record mode, dashboard lifecycle, and
+    diagnostic paths.
+    """
+
+    async def test_run_consumes_handoff_and_keeps_parent_identity(
+        self, tmp_path: Path, fleet_env: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from conductor.cli.run import run_workflow_async
+        from conductor.cli.self_run import partition_own_run
+
+        _set_launcher_env(monkeypatch)
+        monkeypatch.setenv(SELF_RUN_ID_ENV, "outer-run")
+        monkeypatch.setenv("CONDUCTOR_UNRELATED_SETTING", "keep-me")
+        # Ancestry stubbed out: only the inherited env can identify the run.
+        monkeypatch.setattr("conductor.cli.self_run.own_run_pids", lambda: frozenset())
+        wf_path = _write_workflow(tmp_path)
+        dashboard = _mock_dashboard(port=_BG_PORT)
+        snapshots: dict[str, dict[str, str]] = {}
+        seen: dict[str, Any] = {}
+
+        async def _fake_run(inputs: dict[str, Any]) -> dict[str, Any]:
+            snapshots["engine_run"] = _leaked_launcher_env()
+            seen["self_run_id"] = os.environ.get(SELF_RUN_ID_ENV)
+            seen["unrelated"] = os.environ.get("CONDUCTOR_UNRELATED_SETTING")
+            records = read_run_records()
+            seen["records"] = records
+            outer_record = replace(records[0], run_id="outer-run", pid=os.getpid() + 1)
+            seen["outer_record"] = outer_record
+            seen["partition"] = partition_own_run([*records, outer_record])
+            return {"result": "done"}
+
+        mock_engine = MagicMock()
+        mock_engine.run = _fake_run
+        mock_engine.get_execution_summary.return_value = {}
+
+        with _patched_cli(
+            _mock_config(), mock_engine, snapshots=snapshots, dashboard=dashboard
+        ) as (engine_cls, web_module):
+            result = await run_workflow_async(
+                wf_path, {}, web=True, web_port=_BG_PORT, no_interactive=True
+            )
+
+        assert result == {"result": "done"}
+        _assert_no_leaks(snapshots, "load_config", "build_mcp_servers", "engine_run")
+
+        (record,) = seen["records"]
+        assert record.run_id == "feedf00d"
+        assert record.mode == "bg"
+        assert record.port == _BG_PORT
+        assert Path(record.event_log_path).name.endswith("-feedf00d.events.jsonl")
+
+        # Descendant self-stop protection rides on CONDUCTOR_SELF_RUN_ID.
+        assert seen["self_run_id"] == "feedf00d"
+        partition = seen["partition"]
+        assert partition.own == [record]
+        assert partition.others == [seen["outer_record"]]
+        assert partition.reasons[record.pid] == "run id"
+        assert seen["unrelated"] == "keep-me"
+
+        # bg lifecycle: dashboard constructed in bg mode, auto-shutdown path.
+        assert web_module.WebDashboard.call_args.kwargs["bg"] is True
+        dashboard.wait_for_clients_disconnect.assert_awaited_once()
+        run_context = engine_cls.call_args.kwargs["run_context"]
+        assert run_context.run_id == "feedf00d"
+        assert run_context.bg_mode is True
+        assert run_context.bg_stderr_log == _STDERR_LOG
+        assert run_context.bg_stdout_log == _STDOUT_LOG
+
+        terminal = read_terminal_record("feedf00d")
+        assert terminal is not None
+        assert terminal.status == "success"
+        assert terminal.bg_stderr_log == _STDERR_LOG
+        assert terminal.bg_stdout_log == _STDOUT_LOG
+
+        # Consumed, not restored; unrelated settings untouched.
+        assert _leaked_launcher_env() == {}
+        assert os.environ.get("CONDUCTOR_UNRELATED_SETTING") == "keep-me"
+
+    @pytest.mark.parametrize("log_available", [True, False], ids=["log-present", "log-gone"])
+    async def test_resume_consumes_handoff_and_keeps_parent_identity(
+        self,
+        tmp_path: Path,
+        fleet_env: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        log_available: bool,
+    ) -> None:
+        """Resume keeps the id captured by a successful launcher checkpoint peek.
+
+        The missing-log case models the log disappearing after that peek,
+        making the captured launcher id the fallback.
+        """
+        from conductor.cli.run import resume_workflow_async
+        from conductor.cli.self_run import partition_own_run
+
+        wf_path, _cp_path = _write_checkpoint_and_config(tmp_path)
+        original_log = tmp_path / "original.events.jsonl"
+        if not log_available:
+            original_log.unlink()
+        _set_launcher_env(monkeypatch, run_id="deadbeef")
+        monkeypatch.setenv(SELF_RUN_ID_ENV, "outer-run")
+        monkeypatch.setenv("CONDUCTOR_UNRELATED_SETTING", "keep-me")
+        monkeypatch.setattr("conductor.cli.self_run.own_run_pids", lambda: frozenset())
+        dashboard = _mock_dashboard(port=_BG_PORT)
+        snapshots: dict[str, dict[str, str]] = {}
+        seen: dict[str, Any] = {}
+
+        async def _fake_resume(
+            current_agent: str, *, checkpoint: object | None = None
+        ) -> dict[str, Any]:
+            snapshots["engine_resume"] = _leaked_launcher_env()
+            seen["self_run_id"] = os.environ.get(SELF_RUN_ID_ENV)
+            records = read_run_records()
+            seen["records"] = records
+            outer_record = replace(records[0], run_id="outer-run", pid=os.getpid() + 1)
+            seen["outer_record"] = outer_record
+            seen["partition"] = partition_own_run([*records, outer_record])
+            return {"result": "resumed"}
+
+        with _patched_cli(
+            _mock_config(agent_names=["a"]),
+            _resume_engine(_fake_resume),
+            snapshots=snapshots,
+            dashboard=dashboard,
+        ) as (engine_cls, web_module):
+            result = await resume_workflow_async(
+                workflow_path=wf_path, web=True, web_port=_BG_PORT, no_interactive=True
+            )
+
+        assert result == {"result": "resumed"}
+        _assert_no_leaks(snapshots, "load_config", "build_mcp_servers", "engine_resume")
+
+        (record,) = seen["records"]
+        assert record.run_id == "deadbeef"
+        assert record.mode == "bg"
+        assert record.port == _BG_PORT
+        if log_available:
+            assert Path(record.event_log_path) == original_log
+        else:
+            assert Path(record.event_log_path) != original_log
+        assert seen["self_run_id"] == "deadbeef"
+        assert seen["partition"].own == [record]
+        assert seen["partition"].others == [seen["outer_record"]]
+
+        assert web_module.WebDashboard.call_args.kwargs["bg"] is True
+        dashboard.wait_for_clients_disconnect.assert_awaited_once()
+        run_context = engine_cls.call_args.kwargs["run_context"]
+        assert run_context.bg_mode is True
+        assert run_context.bg_stderr_log == _STDERR_LOG
+        assert run_context.bg_stdout_log == _STDOUT_LOG
+
+        terminal = read_terminal_record("deadbeef")
+        assert terminal is not None
+        assert terminal.bg_stderr_log == _STDERR_LOG
+        assert terminal.bg_stdout_log == _STDOUT_LOG
+        assert _leaked_launcher_env() == {}
+        assert os.environ.get("CONDUCTOR_UNRELATED_SETTING") == "keep-me"
+
+    async def test_run_matching_port_dashboard_failure_is_fatal(
+        self, tmp_path: Path, fleet_env: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The port-scoped "tracked child" decision survives consumption."""
+        from conductor.cli.run import run_workflow_async
+
+        _set_launcher_env(monkeypatch)
+        dashboard = _mock_dashboard(port=_BG_PORT)
+        dashboard.start = AsyncMock(side_effect=OSError("Address already in use"))
+        snapshots: dict[str, dict[str, str]] = {}
+
+        with (
+            _patched_cli(_mock_config(), MagicMock(), snapshots=snapshots, dashboard=dashboard),
+            pytest.raises(RuntimeError, match="Dashboard failed to start"),
+        ):
+            await run_workflow_async(
+                _write_workflow(tmp_path), {}, web=True, web_port=_BG_PORT, no_interactive=True
+            )
+
+        assert _leaked_launcher_env() == {}
+
+    async def test_resume_matching_port_dashboard_failure_is_fatal(
+        self, tmp_path: Path, fleet_env: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from conductor.cli.run import resume_workflow_async
+
+        wf_path, _cp_path = _write_checkpoint_and_config(tmp_path)
+        _set_launcher_env(monkeypatch, run_id="deadbeef")
+        dashboard = _mock_dashboard(port=_BG_PORT)
+        dashboard.start = AsyncMock(side_effect=OSError("Address already in use"))
+        snapshots: dict[str, dict[str, str]] = {}
+
+        async def _never_called(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            raise AssertionError("resume must not run after a fatal dashboard failure")
+
+        with (
+            _patched_cli(
+                _mock_config(agent_names=["a"]),
+                _resume_engine(_never_called),
+                snapshots=snapshots,
+                dashboard=dashboard,
+            ),
+            pytest.raises(RuntimeError, match="Dashboard failed to start"),
+        ):
+            await resume_workflow_async(
+                workflow_path=wf_path, web=True, web_port=_BG_PORT, no_interactive=True
+            )
+
+        terminal = read_terminal_record("deadbeef")
+        assert terminal is not None
+        assert terminal.bg_stderr_log == _STDERR_LOG
+
+    async def test_setup_failure_after_event_log_keeps_diagnostic_paths(
+        self, tmp_path: Path, fleet_env: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Failing before the engine exists still records the captured paths."""
+        from conductor.cli.run import run_workflow_async
+
+        _set_launcher_env(monkeypatch)
+        snapshots: dict[str, dict[str, str]] = {}
+
+        with (
+            _patched_cli(
+                _mock_config(),
+                MagicMock(),
+                snapshots=snapshots,
+                dashboard=_mock_dashboard(port=_BG_PORT),
+                mcp_error=RuntimeError("mcp setup failed"),
+            ) as (engine_cls, _web_module),
+            pytest.raises(RuntimeError, match="mcp setup failed"),
+        ):
+            await run_workflow_async(
+                _write_workflow(tmp_path), {}, web=True, web_port=_BG_PORT, no_interactive=True
+            )
+
+        engine_cls.assert_not_called()
+        _assert_no_leaks(snapshots, "load_config", "build_mcp_servers")
+        terminal = read_terminal_record("feedf00d")
+        assert terminal is not None
+        assert terminal.status == "failed"
+        assert terminal.error_message == "mcp setup failed"
+        assert terminal.bg_stderr_log == _STDERR_LOG
+        assert terminal.bg_stdout_log == _STDOUT_LOG
+        assert read_run_records() == []
+
+    async def test_standalone_run_id_override_is_consumed(
+        self, tmp_path: Path, fleet_env: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``CONDUCTOR_RUN_ID`` alone (no bg markers) is honoured and consumed."""
+        from conductor.cli.run import run_workflow_async
+
+        monkeypatch.setenv("CONDUCTOR_RUN_ID", "Custom-ID-7")
+        snapshots: dict[str, dict[str, str]] = {}
+        seen: dict[str, Any] = {}
+
+        async def _fake_run(inputs: dict[str, Any]) -> dict[str, Any]:
+            snapshots["engine_run"] = _leaked_launcher_env()
+            seen["records"] = read_run_records()
+            return {"result": "done"}
+
+        mock_engine = MagicMock()
+        mock_engine.run = _fake_run
+        mock_engine.get_execution_summary.return_value = {}
+
+        with _patched_cli(_mock_config(), mock_engine, snapshots=snapshots) as (engine_cls, _):
+            await run_workflow_async(_write_workflow(tmp_path), {})
+
+        _assert_no_leaks(snapshots, "load_config", "build_mcp_servers", "engine_run")
+        (record,) = seen["records"]
+        assert record.run_id == "Custom-ID-7"
+        assert record.mode == "fg"
+        assert engine_cls.call_args.kwargs["run_context"].bg_mode is False
+        terminal = read_terminal_record("Custom-ID-7")
+        assert terminal is not None
+        assert terminal.bg_stderr_log is None
+        assert terminal.bg_stdout_log is None

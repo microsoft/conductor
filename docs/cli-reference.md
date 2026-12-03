@@ -233,6 +233,14 @@ is not set), Conductor prints a notice with the dashboard URL and the
 
 The same behavior applies to `conductor resume --web-bg`.
 
+**Nested runs get their own identity** (issue #671) — the launcher hands the
+background process its run id, port, and captured log paths through
+environment variables, and the background process removes them from its
+environment as soon as it starts. A `conductor run` started from inside the
+workflow (by an agent's shell tool or a `type: script` step) therefore gets a
+fresh run id, event log, and run record, and never overwrites the background
+run's. The same applies to `conductor resume --web-bg`.
+
 Background workflows can be stopped with `conductor stop` (see below) or via the stop button in the web dashboard.
 
 ##### Debugging background launches
@@ -788,16 +796,23 @@ as fair game just like any other run.
 The caller's own run is identified by three signals, tried in order (first
 match wins):
 
-1. **`CONDUCTOR_RUN_ID` / `CONDUCTOR_SELF_RUN_ID`** env var matching the
-   record's `run_id` (case-insensitively, since a manually-exported env var
-   could differ in case from the minted lowercase id). The first is set on
-   every `--web-bg` child; the second is exported by *every* run into its own
-   environment, so a foreground run — which has no port for signal 2 and no
-   `/proc` for signal 3 on Windows or macOS — can still recognise itself.
-   Both are inherited by descendants, including a spawned `conductor stop`.
+1. **`CONDUCTOR_RUN_ID` / `CONDUCTOR_SELF_RUN_ID`** — selects nonempty
+   `CONDUCTOR_RUN_ID` first, otherwise `CONDUCTOR_SELF_RUN_ID`, and compares
+   only that value with the record's `run_id` (case-insensitively, since a
+   manually-exported env var could differ in case from the minted lowercase
+   id). `CONDUCTOR_SELF_RUN_ID`
+   is exported by *every* run, foreground or background, into its own
+   environment and inherited by its descendants, including a spawned
+   `conductor stop`. This is the normal signal, and it is what lets a
+   foreground run — which has no port for signal 2 and no `/proc` for
+   signal 3 on Windows or macOS — recognise itself. `CONDUCTOR_RUN_ID` is
+   honoured for compatibility with legacy or explicitly supplied environments: a
+   `--web-bg` child receives it from the launcher but removes it at startup,
+   so its descendants don't inherit it.
 2. **`CONDUCTOR_WEB_BG=1` + `CONDUCTOR_WEB_PORT`** matching the entry's port —
    a compatibility signal used only for records written before `run_id`
-   existed (empty `run_id`).
+   existed (empty `run_id`), in legacy or explicitly supplied environments.
+   Like `CONDUCTOR_RUN_ID`, these are removed by the background process at startup.
 3. **Process ancestry** — a `/proc/<pid>/status` `PPid:` walk plus a session-id
    check, so any descendant of the background process (however it was
    re-parented) still resolves to it.
@@ -816,9 +831,11 @@ Effects:
   being stopped is your own.
 
 **Windows caveat**: process ancestry (signal 3) is POSIX-only. On Windows,
-self-identification relies solely on the `CONDUCTOR_RUN_ID` /
-`CONDUCTOR_WEB_BG`+`CONDUCTOR_WEB_PORT` env vars — an agent whose tool runner
-strips `CONDUCTOR_*` env vars before spawning its shell is still exposed.
+self-identification relies on the env vars — normally `CONDUCTOR_SELF_RUN_ID`,
+with nonempty `CONDUCTOR_RUN_ID` taking precedence and
+`CONDUCTOR_WEB_BG`+`CONDUCTOR_WEB_PORT` supporting records without an id in
+legacy or explicitly supplied environments — so an agent whose tool runner strips
+`CONDUCTOR_*` env vars before spawning its shell is still exposed.
 
 See [`conductor status`](#conductor-status) for a non-destructive way to see
 the full list of running workflows, including your own.

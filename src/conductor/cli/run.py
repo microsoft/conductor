@@ -14,6 +14,7 @@ import re
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -50,6 +51,7 @@ from conductor.exceptions import ConfigurationError, WorkflowTerminated
 from conductor.mcp_auth import resolve_mcp_server_config
 from conductor.providers.registry import ProviderRegistry
 from conductor.redaction import RunRedactor
+from conductor.run_id import is_valid_run_id
 
 if TYPE_CHECKING:
     from contextvars import Token
@@ -209,32 +211,54 @@ def verbose_log(message: str | Text, style: str = "dim") -> None:
         _file_console.print(renderable)
 
 
-def _is_scoped_bg_child(web_bg: bool, web_port: int) -> bool:
-    """Whether this invocation is genuinely the ``--web-bg`` child the launcher tracks.
+@dataclass(frozen=True, slots=True)
+class _LauncherHandoff:
+    """Launcher-supplied values captured once by a single run/resume invocation.
 
-    ``web_bg=True`` (the CLI flag on *this* invocation) is authoritative on
-    its own. Otherwise, ``CONDUCTOR_WEB_BG=1`` alone is not — it is set on
-    the bg child's environment by ``bg_runner._build_bg_env`` and, being a
-    normal env var, is inherited by *every* descendant of that child, not
-    just the one process the launcher is watching. A workflow that shells
-    out (a ``type: script`` step, an agent's shell tool) and happens to
-    invoke a fresh, non-bg ``conductor run --web`` would otherwise inherit
-    ``CONDUCTOR_WEB_BG=1`` and be misidentified as the tracked bg child too
-    (see ``cli/self_run.py``'s docstring, which documents and relies on this
-    same inheritance for a different feature — issue #399).
+    Fields hold raw environment values from ``bg_runner._build_bg_env``,
+    or ``None`` when unset.
+    """
 
-    Cross-checking ``CONDUCTOR_WEB_PORT`` (also set by ``_build_bg_env``,
-    to the exact port ``--web-port`` binds on the tracked child) against
-    this invocation's own *web_port* mirrors ``self_run.py``'s signal 2:
-    only the literal child ``_spawn_bg_child`` launched has both env vars
-    agreeing with its own port.
+    web_bg: str | None = None
+    web_port: str | None = None
+    run_id: str | None = None
+    bg_stderr_log: str | None = None
+    bg_stdout_log: str | None = None
+
+    def bg_mode(self, web_bg: bool) -> bool:
+        """Whether this invocation runs in background mode (flag or launcher marker)."""
+        return web_bg or self.web_bg == "1"
+
+
+def _consume_launcher_handoff() -> _LauncherHandoff:
+    """Capture the launcher's handoff variables and remove them from ``os.environ``.
+
+    Must run before setup can start any process: an inherited
+    ``CONDUCTOR_RUN_ID`` makes a nested ``conductor run`` adopt this run's id
+    and overwrite its records (issue #671). The variables are never restored;
+    ``CONDUCTOR_SELF_RUN_ID`` is unaffected.
+    """
+    return _LauncherHandoff(
+        web_bg=os.environ.pop("CONDUCTOR_WEB_BG", None),
+        web_port=os.environ.pop("CONDUCTOR_WEB_PORT", None),
+        run_id=os.environ.pop("CONDUCTOR_RUN_ID", None),
+        bg_stderr_log=os.environ.pop("CONDUCTOR_BG_STDERR_LOG", None),
+        bg_stdout_log=os.environ.pop("CONDUCTOR_BG_STDOUT_LOG", None),
+    )
+
+
+def _is_scoped_bg_child(web_bg: bool, web_port: int, handoff: _LauncherHandoff) -> bool:
+    """Scope fatal dashboard-start handling by the flag or matching marker and port.
+
+    Matching launcher values do not prove process identity: a wrapper can
+    re-export them and request the same port.
     """
     if web_bg:
         return True
-    if os.environ.get("CONDUCTOR_WEB_BG") != "1":
+    if handoff.web_bg != "1":
         return False
     try:
-        inherited_port = int(os.environ.get("CONDUCTOR_WEB_PORT", ""))
+        inherited_port = int(handoff.web_port or "")
     except ValueError:
         return False
     return inherited_port == web_port
@@ -2128,21 +2152,21 @@ def _print_loaded_instructions(detailed: list[DiscoveredInstruction]) -> None:
         )
 
 
-def _derive_run_mode(*, web: bool, web_bg: bool) -> RunMode:
-    """Derive the fleet run-record ``mode`` field from web/web-bg flags.
+def _derive_run_mode(*, web: bool, bg_mode: bool) -> RunMode:
+    """Derive the fleet run-record ``mode`` field from the web flag and bg mode.
 
-    Mirrors the ``bg_mode`` expression used elsewhere in this module to
-    configure ``WebDashboard`` and ``RunContext.bg_mode`` (the ``web_bg``
-    CLI flag OR the ``CONDUCTOR_WEB_BG`` env var set on a ``--web-bg``
-    detached child), so a run is never ``"fg-web"`` from the dashboard's
-    perspective but ``"bg"`` from the run record's.
+    *bg_mode* is the same value used elsewhere in this module to configure
+    ``WebDashboard`` and ``RunContext.bg_mode`` (the ``web_bg`` CLI flag OR
+    the captured ``CONDUCTOR_WEB_BG`` launcher marker), so a run is never
+    ``"fg-web"`` from the dashboard's perspective but ``"bg"`` from the run
+    record's.
 
     Returns:
         ``"bg"`` for a background run (D1 never prompts for stop
         confirmation on these), ``"fg-web"`` for a foreground run with a
         dashboard, or ``"fg"`` for a plain foreground run.
     """
-    if web_bg or os.environ.get("CONDUCTOR_WEB_BG") == "1":
+    if bg_mode:
         return "bg"
     return "fg-web" if web else "fg"
 
@@ -2153,7 +2177,7 @@ def _write_run_record_for_current_process(
     dashboard: Any,
     workflow_path: Path,
     web: bool,
-    web_bg: bool,
+    bg_mode: bool,
 ) -> None:
     """Write (or replace) this process's Fleet Manager run record.
 
@@ -2205,7 +2229,7 @@ def _write_run_record_for_current_process(
                 started_at=datetime.now(UTC).isoformat(),
                 event_log_path=str(event_log_subscriber.path),
                 port=(dashboard.port if dashboard is not None else None),
-                mode=_derive_run_mode(web=web, web_bg=web_bg),
+                mode=_derive_run_mode(web=web, bg_mode=bg_mode),
                 checkpoint_dir=str(CheckpointManager.get_checkpoints_dir()),
             )
         )
@@ -2377,6 +2401,8 @@ def _write_terminal_record_for_current_process(
     error_type: str | None,
     error_message: str | None,
     engine: WorkflowEngine | None,
+    bg_stderr_log: str | None = None,
+    bg_stdout_log: str | None = None,
 ) -> None:
     """Write this run's Fleet Manager *terminal* run record (MCP server plan E2).
 
@@ -2407,6 +2433,9 @@ def _write_terminal_record_for_current_process(
     happens to be off is worse than one that omits cost never. ``engine``
     may itself be ``None`` (a failure before ``WorkflowEngine`` was
     constructed), in which case the totals are left ``None``/``0``.
+
+    ``bg_stderr_log``/``bg_stdout_log`` are the launcher-handoff values the
+    caller captured at entry; the environment no longer holds them.
 
     Never raises: a diagnostic write must not break the dashboard/event-log
     cleanup that runs immediately after this in the same ``finally`` block.
@@ -2457,8 +2486,8 @@ def _write_terminal_record_for_current_process(
                 total_cost_usd=total_cost_usd,
                 unpriced_agent_count=unpriced_agent_count,
                 event_log_path=str(event_log_subscriber.path),
-                bg_stderr_log=os.environ.get("CONDUCTOR_BG_STDERR_LOG"),
-                bg_stdout_log=os.environ.get("CONDUCTOR_BG_STDOUT_LOG"),
+                bg_stderr_log=bg_stderr_log,
+                bg_stdout_log=bg_stdout_log,
                 billing=billing,
             )
         )
@@ -2513,6 +2542,11 @@ async def run_workflow_async(
     """
     from conductor.events import WorkflowEventEmitter
 
+    # First, before any setup can spawn a process that would inherit them.
+    handoff = _consume_launcher_handoff()
+    bg_mode = handoff.bg_mode(web_bg)
+    dashboard_failure_is_fatal = _is_scoped_bg_child(web_bg, web_port, handoff)
+
     start_time = time.time()
     # Captured once, up front, so the terminal run record (MCP server plan
     # E2) reports the same start time regardless of which exit path below
@@ -2557,7 +2591,6 @@ async def run_workflow_async(
     if web:
         from conductor.web.server import WebDashboard
 
-        bg_mode = web_bg or os.environ.get("CONDUCTOR_WEB_BG") == "1"
         dashboard = WebDashboard(
             emitter,
             host="127.0.0.1",
@@ -2612,7 +2645,7 @@ async def run_workflow_async(
                 # CLI's error handler) and silently replace the informative
                 # RuntimeError below with that raw exception instead.
                 dashboard = None
-                if _is_scoped_bg_child(web_bg, web_port):
+                if dashboard_failure_is_fatal:
                     # In a ``--web-bg`` child, silently continuing without a
                     # dashboard would leave the port never reachable, which
                     # the launcher's own probe (``bg_runner._wait_for_server``)
@@ -2634,7 +2667,9 @@ async def run_workflow_async(
         # Start JSONL event log subscriber (always-on structured diagnostics)
         from conductor.engine.event_log import EventLogSubscriber
 
-        event_log_subscriber = EventLogSubscriber(config.workflow.name)
+        event_log_subscriber = EventLogSubscriber(
+            config.workflow.name, fallback_run_id=handoff.run_id
+        )
         emitter.subscribe(event_log_subscriber.on_event)
 
         from conductor.telemetry.setup import init_tracer_provider
@@ -2656,7 +2691,7 @@ async def run_workflow_async(
             dashboard=dashboard,
             workflow_path=workflow_path,
             web=web,
-            web_bg=web_bg,
+            bg_mode=bg_mode,
         )
 
         # Opportunistic event-log retention sweep (E5 — D3). Best-effort and
@@ -2809,7 +2844,9 @@ async def run_workflow_async(
                     run_id=event_log_subscriber.run_id if event_log_subscriber else "",
                     log_file=str(event_log_subscriber.path) if event_log_subscriber else "",
                     dashboard_port=(dashboard.port if dashboard is not None else None),
-                    bg_mode=web_bg or os.environ.get("CONDUCTOR_WEB_BG") == "1",
+                    bg_mode=bg_mode,
+                    bg_stderr_log=handoff.bg_stderr_log,
+                    bg_stdout_log=handoff.bg_stdout_log,
                 ),
             )
 
@@ -2884,9 +2921,8 @@ async def run_workflow_async(
             # final dashboard state in either case.
             if dashboard is not None:
                 # Auto-shutdown if either --web-bg was passed directly or
-                # this is a background child process (CONDUCTOR_WEB_BG env var)
-                is_bg = web_bg or os.environ.get("CONDUCTOR_WEB_BG") == "1"
-                if is_bg:
+                # this is a background child process (captured launcher marker)
+                if bg_mode:
                     await dashboard.wait_for_clients_disconnect()
                 else:
                     from conductor.cli.app import is_verbose
@@ -2982,6 +3018,8 @@ async def run_workflow_async(
                 error_type=record_error_type,
                 error_message=record_error_message,
                 engine=engine,
+                bg_stderr_log=handoff.bg_stderr_log,
+                bg_stdout_log=handoff.bg_stdout_log,
             )
 
             # Clean up the Fleet Manager run record on every exit path (E2 —
@@ -3400,6 +3438,11 @@ async def resume_workflow_async(
     from conductor.events import WorkflowEventEmitter
     from conductor.exceptions import CheckpointError
 
+    # First, before any setup can spawn a process that would inherit them.
+    handoff = _consume_launcher_handoff()
+    bg_mode = handoff.bg_mode(web_bg)
+    dashboard_failure_is_fatal = _is_scoped_bg_child(web_bg, web_port, handoff)
+
     start_time = time.time()
     # Captured once, up front, so the terminal run record (MCP server plan
     # E2) reports the same start time regardless of which exit path below
@@ -3570,7 +3613,6 @@ async def resume_workflow_async(
         if web:
             from conductor.web.server import WebDashboard
 
-            bg_mode = web_bg or os.environ.get("CONDUCTOR_WEB_BG") == "1"
             dashboard = WebDashboard(
                 emitter,
                 host="127.0.0.1",
@@ -3636,14 +3678,15 @@ async def resume_workflow_async(
             # Build the JSONL subscriber BEFORE the engine so RunContext
             # carries the resolved ``run_id`` and ``log_file`` (used by
             # the engine to populate the ``workflow_started`` event payload).
-            # When the checkpoint has the original log info, the subscriber
-            # appends to it and reuses run_id; otherwise it generates fresh.
+            # Reuse the checkpoint run id when replacing a missing log too;
+            # the launcher handoff is only a fallback for older checkpoints.
             from conductor.engine.event_log import EventLogSubscriber
 
             event_log_subscriber = EventLogSubscriber(
                 config.workflow.name,
                 existing_path=existing_log_path,
                 existing_run_id=cp.run_id or None,
+                fallback_run_id=(cp.run_id if is_valid_run_id(cp.run_id) else handoff.run_id),
             )
             emitter.subscribe(event_log_subscriber.on_event)
 
@@ -3672,7 +3715,7 @@ async def resume_workflow_async(
                 dashboard=dashboard,
                 workflow_path=resolved_workflow_path,
                 web=web,
-                web_bg=web_bg,
+                bg_mode=bg_mode,
             )
 
             # Subscribe console output to the event emitter (parity with run)
@@ -3697,7 +3740,9 @@ async def resume_workflow_async(
                     run_id=event_log_subscriber.run_id,
                     log_file=str(event_log_subscriber.path),
                     dashboard_port=(dashboard.port if dashboard is not None else None),
-                    bg_mode=web_bg or os.environ.get("CONDUCTOR_WEB_BG") == "1",
+                    bg_mode=bg_mode,
+                    bg_stderr_log=handoff.bg_stderr_log,
+                    bg_stdout_log=handoff.bg_stdout_log,
                 ),
             )
             engine.set_context(restored_context)
@@ -3814,7 +3859,7 @@ async def resume_workflow_async(
                     # the informative RuntimeError below with that instead.
                     engine.clear_web_dashboard()
                     dashboard = None
-                    if _is_scoped_bg_child(web_bg, web_port):
+                    if dashboard_failure_is_fatal:
                         # Same reasoning as run_workflow_async: silently
                         # continuing without a dashboard in a ``--web-bg``
                         # child leaves the port never reachable, which the
@@ -3843,7 +3888,7 @@ async def resume_workflow_async(
                 dashboard=dashboard,
                 workflow_path=resolved_workflow_path,
                 web=web,
-                web_bg=web_bg,
+                bg_mode=bg_mode,
             )
 
             # Opportunistic event-log retention sweep (E5 — D3), mirroring
@@ -3927,8 +3972,7 @@ async def resume_workflow_async(
             # Post-execution dashboard lifecycle (parity with run) — kept
             # alive for both clean exits and explicit-terminate failures.
             if dashboard is not None:
-                is_bg = web_bg or os.environ.get("CONDUCTOR_WEB_BG") == "1"
-                if is_bg:
+                if bg_mode:
                     await dashboard.wait_for_clients_disconnect()
                 else:
                     from conductor.cli.app import is_verbose
@@ -4014,6 +4058,8 @@ async def resume_workflow_async(
                 error_type=record_error_type,
                 error_message=record_error_message,
                 engine=engine,
+                bg_stderr_log=handoff.bg_stderr_log,
+                bg_stdout_log=handoff.bg_stdout_log,
             )
 
             # Clean up the Fleet Manager run record on every exit path (E2 —

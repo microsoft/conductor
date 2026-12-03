@@ -37,10 +37,17 @@ from conductor.run_id import is_valid_run_id, new_run_id
 
 logger = logging.getLogger(__name__)
 
-# ``CONDUCTOR_RUN_ID`` is set by ``conductor.cli.bg_runner`` when launching a
-# ``--web-bg`` child. We validate it against the shared fleet run-id contract
-# (``conductor.run_id``) before using it in a filename, both to keep the
-# filename path-safe and to reject accidental injection via the env var.
+# Set by ``conductor.cli.bg_runner`` on a ``--web-bg`` child. The CLI consumes
+# it and passes ``fallback_run_id``; other callers keep this env fallback. The
+# candidate is validated against ``conductor.run_id`` to keep filenames safe.
+RUN_ID_ENV = "CONDUCTOR_RUN_ID"
+
+
+class _EnvFallback:
+    """Sentinel type: no explicit fallback supplied, so consult ``RUN_ID_ENV``."""
+
+
+_ENV_FALLBACK = _EnvFallback()
 
 
 def _make_json_safe(obj: Any) -> Any:
@@ -79,6 +86,7 @@ class EventLogSubscriber:
         *,
         existing_path: Path | None = None,
         existing_run_id: str | None = None,
+        fallback_run_id: str | None | _EnvFallback = _ENV_FALLBACK,
     ) -> None:
         """Initialise the subscriber.
 
@@ -93,18 +101,23 @@ class EventLogSubscriber:
                 resume generations.
             existing_run_id: The run identifier associated with
                 ``existing_path``. Reused (not regenerated) so log /
-                timeline correlation tools see one continuous run. A valid
-                id is reused even when ``existing_path`` is missing or not
-                writable; only the log file is replaced.
+                timeline correlation tools see one continuous run. When
+                replacing a log, a valid id is reused unless an explicit
+                fallback id is supplied.
+            fallback_run_id: Run id to adopt when the existing log is not
+                used. The CLI removes the launcher's ``CONDUCTOR_RUN_ID``
+                from the environment at entry (so nested ``conductor``
+                processes cannot adopt it) and passes the consumed value
+                here; ``None`` means the launcher supplied none. When
+                omitted, ``CONDUCTOR_RUN_ID`` is read from the environment.
 
-        When neither ``existing_path`` nor ``existing_run_id`` is
-        provided, the run id is taken from the ``CONDUCTOR_RUN_ID``
-        environment variable when it is set to a value matching the
-        shared fleet run-id contract (:mod:`conductor.run_id`) — used
-        by :mod:`conductor.cli.bg_runner` to propagate the
-        parent-chosen run id to the detached child so all artefacts
-        of a single bg run share the same id in their filenames (see
-        issue #116). Otherwise a fresh random id is generated.
+        When the existing log is not appended to, the run id is taken from
+        the fallback candidate when it matches the shared fleet run-id
+        contract (:mod:`conductor.run_id`) — used by
+        :mod:`conductor.cli.bg_runner` to propagate the parent-chosen run id
+        to the detached child so all artefacts of a single bg run share the
+        same id in their filenames (see issue #116). Otherwise a fresh
+        random id is generated.
         """
         if (
             existing_path is not None
@@ -128,37 +141,38 @@ class EventLogSubscriber:
                 )
 
         # Fall through to a fresh log file. When a parent (e.g.
-        # ``conductor.cli.bg_runner``) launches us with ``CONDUCTOR_RUN_ID``
-        # set, honour it so the parent-created bg stderr/stdout log files
-        # and this child's ``.events.jsonl`` file share a run id in their
-        # filenames and cross-correlate. Fall back to a fresh random id
-        # otherwise. See issue #116.
+        # ``conductor.cli.bg_runner``) launches us with a run id, honour it
+        # so the parent-created bg stderr/stdout log files and this child's
+        # ``.events.jsonl`` file share a run id in their filenames and
+        # cross-correlate. Fall back to a fresh random id otherwise. See
+        # issue #116.
         #
         # Adopted verbatim (no case-folding): the ``existing_run_id`` branch
         # above already adopts its id as-is, and the two branches must agree
         # or a parent (``bg_runner``) that predicts which branch a resumed
         # child will take (``_peek_resume_run_id``) could poll for a key
         # this branch would silently fold into a different one (issue #435).
-        # A resumed run whose original log is unavailable keeps its checkpoint
-        # run id in a replacement log: log-file availability must not change
-        # the run's identity (a continue-as-new run is one run across every
-        # generation and resume). ``bg_runner._peek_resume_run_id`` mirrors this.
-        env_run_id = os.environ.get("CONDUCTOR_RUN_ID", "")
-        if (
-            isinstance(existing_run_id, str)
-            and existing_run_id
-            and is_valid_run_id(existing_run_id)
-        ):
-            self._run_id = existing_run_id
-        elif env_run_id and is_valid_run_id(env_run_id):
-            self._run_id = env_run_id
+        if isinstance(fallback_run_id, _EnvFallback):
+            candidate = (
+                existing_run_id
+                if isinstance(existing_run_id, str)
+                and existing_run_id
+                and is_valid_run_id(existing_run_id)
+                else os.environ.get(RUN_ID_ENV, "")
+            )
+        elif fallback_run_id is None:
+            candidate = existing_run_id or ""
         else:
-            if env_run_id:
-                # Malformed env value — log so a typo in a wrapper script
+            candidate = fallback_run_id
+        if candidate and is_valid_run_id(candidate):
+            self._run_id = candidate
+        else:
+            if candidate:
+                # Malformed value — log so a typo in a wrapper script
                 # doesn't silently disable bg log correlation.
                 logger.debug(
                     "Ignoring malformed CONDUCTOR_RUN_ID=%r; using random id",
-                    env_run_id,
+                    candidate,
                 )
             self._run_id = new_run_id()
         ts = time.strftime("%Y%m%d-%H%M%S")

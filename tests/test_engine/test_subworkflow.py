@@ -3743,3 +3743,168 @@ class TestSubWorkflowGateEnvironment:
         assert result["decision"] == "approve"
         cli_prompt.assert_not_called()
         mock_dashboard.wait_for_gate_response.assert_awaited_once()
+
+
+class TestSubWorkflowBgDiagnostics:
+    """Sub-workflows report the root's bg capture logs, not its identity (issue #671).
+
+    The CLI consumes the launcher's ``CONDUCTOR_BG_*_LOG`` variables at
+    entry, so a child engine can no longer read them from the environment.
+    The root hands them down through a private log-path handoff instead of
+    its whole ``RunContext``, so the child's run id and event-log identity
+    stay unchanged.
+    """
+
+    _SUB_YAML = """\
+        workflow:
+          name: sub-diag
+          entry_point: inner
+          runtime:
+            provider: copilot
+          limits:
+            max_iterations: 5
+        agents:
+          - name: inner
+            prompt: "inner"
+            routes:
+              - to: "$end"
+        output:
+          result: "done"
+        """
+
+    @staticmethod
+    def _root_context() -> Any:
+        from conductor.engine.workflow import RunContext
+
+        return RunContext(
+            run_id="rootrun1",
+            log_file="/tmp/root.events.jsonl",
+            bg_mode=True,
+            bg_stderr_log="/tmp/root.bg.stderr.log",
+            bg_stdout_log="/tmp/root.bg.stdout.log",
+        )
+
+    @staticmethod
+    def _started_systems(events: list[WorkflowEvent]) -> tuple[dict, list[dict]]:
+        started = [e.data for e in events if e.type == "workflow_started"]
+        root = [d["system"] for d in started if not d.get("subworkflow_path")]
+        children = [d["system"] for d in started if d.get("subworkflow_path")]
+        assert len(root) == 1
+        assert children, "expected a nested workflow_started event"
+        return root[0], children
+
+    def _assert_child_systems(self, root: dict, children: list[dict]) -> None:
+        assert root["run_id"] == "rootrun1"
+        assert root["bg_stderr_log"] == "/tmp/root.bg.stderr.log"
+        for system in children:
+            assert system["bg_mode"] is True
+            assert system["bg_stderr_log"] == "/tmp/root.bg.stderr.log"
+            assert system["bg_stdout_log"] == "/tmp/root.bg.stdout.log"
+            assert system["run_id"] == ""
+            assert system["log_file"] == ""
+
+    @pytest.mark.asyncio
+    async def test_sequential_subworkflow_inherits_bg_log_paths_only(
+        self, tmp_workflow_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("CONDUCTOR_BG_STDERR_LOG", raising=False)
+        monkeypatch.delenv("CONDUCTOR_BG_STDOUT_LOG", raising=False)
+        _write_yaml(tmp_workflow_dir / "sub.yaml", self._SUB_YAML)
+        parent_path = tmp_workflow_dir / "parent.yaml"
+        parent_path.write_text("dummy", encoding="utf-8")
+
+        config = WorkflowConfig(
+            workflow=WorkflowDef(
+                name="parent",
+                entry_point="nested",
+                runtime=RuntimeConfig(provider="copilot"),
+                limits=LimitsConfig(max_iterations=10),
+            ),
+            agents=[
+                WorkflowStepDef(name="nested", workflow="sub.yaml", routes=[RouteDef(to="$end")]),
+            ],
+            output={"result": "{{ nested.output.result }}"},
+        )
+
+        emitter = WorkflowEventEmitter()
+        events: list[WorkflowEvent] = []
+        emitter.subscribe(events.append)
+        provider = CopilotProvider(mock_handler=lambda agent, prompt, context: {})
+        engine = WorkflowEngine(
+            config,
+            provider,
+            workflow_path=parent_path,
+            event_emitter=emitter,
+            run_context=self._root_context(),
+        )
+
+        await engine.run({})
+
+        root, children = self._started_systems(events)
+        assert len(children) == 1
+        self._assert_child_systems(root, children)
+
+    @pytest.mark.asyncio
+    async def test_for_each_subworkflow_inherits_bg_log_paths_only(
+        self, tmp_workflow_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("CONDUCTOR_BG_STDERR_LOG", raising=False)
+        monkeypatch.delenv("CONDUCTOR_BG_STDOUT_LOG", raising=False)
+        _write_yaml(tmp_workflow_dir / "sub.yaml", self._SUB_YAML)
+        parent_path = tmp_workflow_dir / "parent.yaml"
+        parent_path.write_text("dummy", encoding="utf-8")
+
+        config = WorkflowConfig(
+            workflow=WorkflowDef(
+                name="parent",
+                entry_point="finder",
+                runtime=RuntimeConfig(provider="copilot"),
+                limits=LimitsConfig(max_iterations=20),
+            ),
+            agents=[
+                AgentDef(
+                    name="finder",
+                    prompt="find",
+                    output={"items": OutputField(type="array")},
+                    routes=[RouteDef(to="batch")],
+                ),
+            ],
+            for_each=[
+                ForEachDef(
+                    name="batch",
+                    type="for_each",
+                    source="finder.output.items",
+                    **{"as": "item"},
+                    max_concurrent=1,
+                    agent=WorkflowStepDef(
+                        name="runner",
+                        workflow="sub.yaml",
+                        input_mapping={"item": "{{ item }}"},
+                    ),
+                    routes=[RouteDef(to="$end")],
+                ),
+            ],
+            output={"done": "1"},
+        )
+
+        def _handler(agent: Any, prompt: str, context: Any) -> dict[str, Any]:
+            if agent.name == "finder":
+                return {"items": ["a", "b"]}
+            return {}
+
+        emitter = WorkflowEventEmitter()
+        events: list[WorkflowEvent] = []
+        emitter.subscribe(events.append)
+        engine = WorkflowEngine(
+            config,
+            CopilotProvider(mock_handler=_handler),
+            workflow_path=parent_path,
+            event_emitter=emitter,
+            run_context=self._root_context(),
+        )
+
+        await engine.run({})
+
+        root, children = self._started_systems(events)
+        assert len(children) == 2
+        self._assert_child_systems(root, children)
