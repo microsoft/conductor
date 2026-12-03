@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 from pathlib import Path
+from threading import Event
 from typing import Any
 from unittest.mock import MagicMock, Mock, patch
 
@@ -541,21 +542,31 @@ class TestHermesExecute:
         assert reason_events[0][1] == {"content": "thinking..."}
 
     def test_interrupt_signal_raises_provider_error(self, provider: HermesProvider) -> None:
+        # A pre-set interrupt must win while the SDK conversation cannot complete.
         agent = _make_agent()
+        release_conversation = Event()
+
+        def finish_after_release(
+            _prompt: str,
+            *,
+            system_message: str | None,
+            conversation_history: list[dict[str, Any]] | None,
+        ) -> dict[str, Any]:
+            assert release_conversation.wait(timeout=10)
+            return _make_result()
 
         async def run_with_pre_set_interrupt() -> None:
             interrupt = asyncio.Event()
             interrupt.set()  # already set before execute — wins the race immediately
 
-            with patch("conductor.providers.hermes.AIAgent") as mock_cls:
-                import time
-
-                mock_instance = Mock()
-                mock_instance.run_conversation.side_effect = lambda *a, **kw: time.sleep(5)
-                mock_cls.return_value = mock_instance
-
-                with pytest.raises(ProviderError, match="interrupted"):
-                    await provider.execute(agent, {}, "hello", interrupt_signal=interrupt)
+            try:
+                with patch("conductor.providers.hermes.AIAgent") as mock_cls:
+                    mock_cls.return_value.run_conversation.side_effect = finish_after_release
+                    async with asyncio.timeout(5):
+                        with pytest.raises(ProviderError, match="interrupted"):
+                            await provider.execute(agent, {}, "hello", interrupt_signal=interrupt)
+            finally:
+                release_conversation.set()
 
         asyncio.run(run_with_pre_set_interrupt())
 

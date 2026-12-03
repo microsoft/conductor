@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Generator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
+from unittest.mock import patch
 
 import pytest
 from pydantic_ai import Agent, InstrumentationSettings
@@ -49,7 +50,12 @@ def native_tracing(monkeypatch: pytest.MonkeyPatch) -> Generator[NativeTracing, 
 
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4317")
     exporter = InMemorySpanExporter()
-    provider = init_tracer_provider(run_id="run-native")
+    # These tests inspect span relationships, not delivery to an OTLP collector.
+    with patch(
+        "conductor.telemetry.setup._create_otlp_exporter",
+        return_value=InMemorySpanExporter(),
+    ):
+        provider = init_tracer_provider(run_id="run-native")
     assert provider is not None
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     guards.set_current_tracer_provider(provider)

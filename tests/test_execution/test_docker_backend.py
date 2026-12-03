@@ -1067,27 +1067,52 @@ async def test_finalize_during_scratch_removal_cleans_host_staging(
     store = tmp_path / "store"
     (store / "tree/main").mkdir(parents=True)
     (store / "tree/main/file.txt").write_text("payload", encoding="utf-8")
-    marker = tmp_path / "scratch-removal-started"
-    monkeypatch.setenv("FAKE_DOCKER_DELAY_COMMAND", "rm -f conductor-stage-")
-    monkeypatch.setenv("FAKE_DOCKER_DELAY_MARKER", str(marker))
-    monkeypatch.setenv("FAKE_DOCKER_DELAY", "30")
-    backend = DockerRunnerBackend("docker")
-    lease = await _lease(backend, bundle=BundleRef("sha256:test", str(store)))
-    command = asyncio.create_task(
-        backend.run_command(CommandSpec(command="true", execution=_minimal()), lease)
+    connected: asyncio.Future[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = (
+        asyncio.get_running_loop().create_future()
     )
-    for _ in range(300):
-        if marker.exists():
-            break
-        await asyncio.sleep(0.01)
-    assert marker.exists()
-    source = next(row["argv"][2] for row in _records(log) if row["argv"][0] == "cp")
-    staging = Path(source.removesuffix("/."))
-    assert staging.exists()
-    await backend.finalize_run(lease, "cancelled")
-    with pytest.raises(asyncio.CancelledError):
-        await command
-    assert not staging.exists()
+    finalizing = asyncio.Event()
+
+    def accept(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if connected.done():
+            writer.close()
+            return
+        connected.set_result((reader, writer))
+
+    async with await asyncio.start_server(accept, "127.0.0.1", 0) as server:
+        monkeypatch.setenv("FAKE_DOCKER_DELAY_COMMAND", "rm -f conductor-stage-")
+        monkeypatch.setenv("FAKE_DOCKER_DELAY_READY_PORT", str(server.sockets[0].getsockname()[1]))
+        backend = DockerRunnerBackend("docker")
+        lease = await _lease(backend, bundle=BundleRef("sha256:test", str(store)))
+
+        async def finalize() -> None:
+            finalizing.set()
+            await backend.finalize_run(lease, "cancelled")
+
+        async with asyncio.timeout(25), asyncio.TaskGroup() as tasks:
+            command = tasks.create_task(
+                backend.run_command(CommandSpec(command="true", execution=_minimal()), lease)
+            )
+            reader, writer = await connected
+            try:
+                _pid, scratch = (await reader.readline()).decode().split()
+                assert scratch.startswith("conductor-stage-")
+                source = next(row["argv"][2] for row in _records(log) if row["argv"][0] == "cp")
+                staging = Path(source.removesuffix("/."))
+                assert staging.exists()
+
+                cleanup = tasks.create_task(finalize())
+                await finalizing.wait()
+                assert not cleanup.done()
+                writer.write(b"\n")
+                await writer.drain()
+                await cleanup
+                assert not staging.exists()
+                # The test deadline must not count as cancellation by the backend.
+                await asyncio.wait({command})
+                assert command.cancelled()
+            finally:
+                writer.close()
+                await writer.wait_closed()
 
 
 @pytest.mark.asyncio

@@ -64,7 +64,7 @@ import ast
 import re
 from collections import Counter
 from collections.abc import Callable, Iterator
-from functools import lru_cache
+from functools import cache, lru_cache
 from pathlib import Path
 
 import pytest
@@ -221,15 +221,6 @@ def _safe_text_names(scope: ast.AST) -> set[str]:
             if _annotation_is_text(arg.annotation):
                 safe.add(arg.arg)
 
-    # A helper declared ``-> Text`` produces one, so a call to it is as safe
-    # as ``styled(...)``. Resolved from the annotation rather than listed by
-    # name, so a helper that later stops returning ``Text`` stops being safe.
-    for node in _scope_nodes(scope):
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and _annotation_is_text(
-            node.returns
-        ):
-            safe.add(node.name)
-
     # A name bound *once* to a plain string literal is conductor's own text,
     # so any markup in it is intended -- the same reason a literal passed
     # directly is already accepted. Bound *more* than once it is not: the
@@ -237,7 +228,15 @@ def _safe_text_names(scope: ast.AST) -> set[str]:
     # otherwise clear a runtime value for the whole scope, since this
     # resolver is flow-insensitive and never un-clears a name.
     assigned_counts: Counter[str] = Counter()
+    assignments: list[ast.Assign | ast.AnnAssign] = []
     for node in _scope_nodes(scope):
+        # A helper declared ``-> Text`` is as safe as ``styled(...)``.
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and _annotation_is_text(
+            node.returns
+        ):
+            safe.add(node.name)
+        if isinstance(node, ast.Assign | ast.AnnAssign):
+            assignments.append(node)
         targets: list[ast.AST] = []
         if isinstance(node, ast.Assign):
             targets = list(node.targets)
@@ -247,7 +246,7 @@ def _safe_text_names(scope: ast.AST) -> set[str]:
             if isinstance(target, ast.Name):
                 assigned_counts[target.id] += 1
 
-    for node in _scope_nodes(scope):
+    for node in assignments:
         if not isinstance(node, ast.Assign):
             continue
         if not (isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)):
@@ -270,7 +269,7 @@ def _safe_text_names(scope: ast.AST) -> set[str]:
 
     # Two passes: an assignment may reference a name defined by a later branch.
     for _ in range(2):
-        for node in _scope_nodes(scope):
+        for node in assignments:
             if isinstance(node, ast.Assign) and _value_is_safe(node.value):
                 for target in node.targets:
                     if isinstance(target, ast.Name):
@@ -360,8 +359,11 @@ def _maybe_text_names(scope: ast.AST) -> set[str]:
             if arg.annotation is not None and _annotation_mentions_text(arg.annotation):
                 names.add(arg.arg)
 
+    assignments = [
+        node for node in _scope_nodes(scope) if isinstance(node, ast.Assign | ast.AnnAssign)
+    ]
     for _ in range(2):
-        for node in _scope_nodes(scope):
+        for node in assignments:
             if isinstance(node, ast.Assign) and _value_may_be_text(node.value):
                 for target in node.targets:
                     if isinstance(target, ast.Name):
@@ -424,17 +426,18 @@ def _scope_names(tree: ast.Module, resolver: Callable[[ast.AST], set[str]]) -> d
         # accumulate inward. ``_get_user_input`` binds ``prompt`` and its inner
         # ``_ask`` is what actually calls ``Prompt.ask(prompt)``.
         names = inherited | resolver(scope)
-        for node in ast.walk(scope):
+        scopes[id(scope)] = names
+        functions: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+        stack = list(reversed(list(ast.iter_child_nodes(scope))))
+        while stack:
+            node = stack.pop()
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                functions.append(node)
+                continue
             scopes[id(node)] = names
-        for node in ast.iter_child_nodes(scope):
-            _walk_for_functions(node, names)
-
-    def _walk_for_functions(node: ast.AST, inherited: set[str]) -> None:
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-            _descend(node, inherited)
-            return
-        for child in ast.iter_child_nodes(node):
-            _walk_for_functions(child, inherited)
+            stack.extend(reversed(list(ast.iter_child_nodes(node))))
+        for function in functions:
+            _descend(function, names)
 
     _descend(tree, set())
     return scopes
@@ -442,6 +445,15 @@ def _scope_names(tree: ast.Module, resolver: Callable[[ast.AST], set[str]]) -> d
 
 def _names_for(scopes: dict[int, set[str]], node: ast.AST) -> frozenset[str]:
     return frozenset(scopes.get(id(node), ()))
+
+
+@cache
+def _safe_source_calls(tree: ast.Module) -> tuple[tuple[ast.Call, frozenset[str]], ...]:
+    """Share name resolution for calls in immutable trees from _parsed_sources."""
+    scopes = _scope_names(tree, _safe_text_names)
+    return tuple(
+        (node, _names_for(scopes, node)) for node in ast.walk(tree) if isinstance(node, ast.Call)
+    )
 
 
 def _docstring_ids(tree: ast.AST) -> set[int]:
@@ -743,10 +755,9 @@ class TestRuleAConsolesAreMarkupFree:
 
     def test_no_bare_console_construction(self) -> None:
         violations: list[str] = []
-        for path in _python_files():
+        for path, tree in _parsed_sources():
             if _is_factory(path):
                 continue
-            tree = ast.parse(path.read_text(encoding="utf-8"))
             for node in ast.walk(tree):
                 violations += [f"{_rel(path)}:{node.lineno}: {v}" for v in _violates_a(node)]
         assert not violations, _report(
@@ -763,10 +774,9 @@ class TestRuleAConsolesAreMarkupFree:
         exists for the *next* one.
         """
         subclasses: list[str] = []
-        for path in _python_files():
+        for path, tree in _parsed_sources():
             if _is_factory(path):
                 continue  # MarkupFreeConsole itself is the one legitimate base
-            tree = ast.parse(path.read_text(encoding="utf-8"))
             for node in ast.walk(tree):
                 subclasses += [
                     f"{_rel(path)}:{node.lineno}: {v}" for v in _violates_a_subclass(node)
@@ -790,11 +800,9 @@ class TestRuleBBypassSinksReceiveText:
     def test_panel_titles_are_not_interpolated_strings(self) -> None:
         violations: list[str] = []
         for path, tree in _parsed_sources():
-            scopes = _scope_names(tree, _safe_text_names)
-            for node in ast.walk(tree):
+            for node, safe in _safe_source_calls(tree):
                 violations += [
-                    f"{_rel(path)}:{node.lineno}: {v}"
-                    for v in _violates_b_panel(node, _names_for(scopes, node))
+                    f"{_rel(path)}:{node.lineno}: {v}" for v in _violates_b_panel(node, safe)
                 ]
         assert not violations, _report(
             violations,
@@ -805,11 +813,9 @@ class TestRuleBBypassSinksReceiveText:
     def test_prompts_are_not_interpolated_strings(self) -> None:
         violations: list[str] = []
         for path, tree in _parsed_sources():
-            scopes = _scope_names(tree, _safe_text_names)
-            for node in ast.walk(tree):
+            for node, safe in _safe_source_calls(tree):
                 violations += [
-                    f"{_rel(path)}:{node.lineno}: {v}"
-                    for v in _violates_b_prompt(node, _names_for(scopes, node))
+                    f"{_rel(path)}:{node.lineno}: {v}" for v in _violates_b_prompt(node, safe)
                 ]
         assert not violations, _report(
             violations,
@@ -823,16 +829,11 @@ class TestRuleCFromMarkupTakesOnlyLiterals:
 
     def test_from_markup_is_never_given_an_f_string(self) -> None:
         violations: list[str] = []
-        for path in _python_files():
+        for path, tree in _parsed_sources():
             if _is_factory(path):
                 continue
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-            scopes = _scope_names(tree, _safe_text_names)
-            for node in ast.walk(tree):
-                violations += [
-                    f"{_rel(path)}:{node.lineno}: {v}"
-                    for v in _violates_c(node, _names_for(scopes, node))
-                ]
+            for node, safe in _safe_source_calls(tree):
+                violations += [f"{_rel(path)}:{node.lineno}: {v}" for v in _violates_c(node, safe)]
         assert not violations, _report(
             violations,
             "Use styled('<template>', value) — it parses the template but "
@@ -907,12 +908,13 @@ class TestRuleFNoTextInsideAnFString:
 
     def test_no_text_value_is_interpolated_into_an_f_string(self) -> None:
         violations: list[str] = []
-        for path in _python_files():
+        for path, tree in _parsed_sources():
             if _is_factory(path):
                 continue
-            tree = ast.parse(path.read_text(encoding="utf-8"))
             scopes = _scope_names(tree, _maybe_text_names)
             for node in ast.walk(tree):
+                if not isinstance(node, ast.JoinedStr):
+                    continue
                 violations += [
                     f"{_rel(path)}:{node.lineno}: {v}"
                     for v in _violates_f(node, _names_for(scopes, node))
@@ -983,13 +985,11 @@ class TestRuleITextualSinksReceiveText:
         helpers = _text_returning_helpers()
         violations: list[str] = []
         for path, tree in _parsed_sources():
-            safe_scopes = _scope_names(tree, _safe_text_names)
             textual_tables = _imports_textual_datatable(tree)
-            for node in ast.walk(tree):
-                safe = _names_for(safe_scopes, node) | helpers
+            for node, safe in _safe_source_calls(tree):
                 violations += [
                     f"{_rel(path)}:{node.lineno}: {v}"
-                    for v in _violates_i(node, safe, textual_tables=textual_tables)
+                    for v in _violates_i(node, safe | helpers, textual_tables=textual_tables)
                 ]
         assert not violations, _report(
             violations,

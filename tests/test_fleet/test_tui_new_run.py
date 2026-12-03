@@ -29,12 +29,12 @@ import pytest
 from textual.widgets import DataTable, Input, Static
 
 from conductor.cli.bg_runner import BackgroundLaunch
-from conductor.fleet.launch import LaunchError
+from conductor.fleet.launch import LaunchError, ResolvedWorkflow
 from conductor.fleet.records import RunRecord, write_run_record
 from conductor.fleet.tui.app import FleetApp
 from conductor.fleet.tui.screens.new_run import NewRunScreen
 from conductor.fleet.tui.screens.runs import RunsScreen
-from tests.test_fleet.conftest import settle
+from tests.test_fleet.conftest import settle, wait_for
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -766,16 +766,15 @@ class TestNewRunResolveRace:
         from conductor.fleet import launch as launch_module
 
         real_resolve_workflow = launch_module.resolve_workflow
-        second_call_started = threading.Event()
+        first_started = threading.Event()
+        release_first = threading.Event()
 
-        def _tracking_resolve_workflow(ref: str, *, base_dir: Path | None = None) -> object:
+        def _tracking_resolve_workflow(
+            ref: str, *, base_dir: Path | None = None
+        ) -> ResolvedWorkflow:
             if ref == str(fixture_workflow):
-                # The first (slower) resolve waits for the second call to
-                # start before returning, so it finishes *after* it --
-                # simulating an out-of-order (stale) response.
-                second_call_started.wait(timeout=2)
-            else:
-                second_call_started.set()
+                first_started.set()
+                assert release_first.wait(timeout=30), "test never released the first resolve"
             return real_resolve_workflow(ref, base_dir=base_dir)
 
         with pytest.MonkeyPatch.context() as mp:
@@ -788,17 +787,29 @@ class TestNewRunResolveRace:
             async with app.run_test() as pilot:
                 await _goto_new_run(pilot)
 
-                ref_input = app.screen.query_one("#workflow-ref", Input)
-                ref_input.value = str(fixture_workflow)
-                await pilot.press("ctrl+r")
-                await pilot.pause(0.3)
+                screen = app.screen
+                assert isinstance(screen, NewRunScreen)
+                ref_input = screen.query_one("#workflow-ref", Input)
+                try:
+                    ref_input.value = str(fixture_workflow)
+                    await pilot.press("ctrl+r")
+                    await wait_for(
+                        pilot, first_started.is_set, message="first resolve did not start"
+                    )
 
-                ref_input.value = str(dotted_name_workflow)
-                await pilot.press("ctrl+r")
-                await pilot.pause(1.5)
-
-                assert app.screen._resolved is not None
-                assert app.screen._resolved.name == "dotted-name-workflow"
+                    ref_input.value = str(dotted_name_workflow)
+                    await pilot.press("ctrl+r")
+                    await wait_for(
+                        pilot,
+                        lambda: screen._resolved is not None
+                        and screen._resolved.name == "dotted-name-workflow",
+                        message="newer resolve was not applied while the first was blocked",
+                    )
+                finally:
+                    release_first.set()
+                await settle(pilot)
+                assert screen._resolved is not None
+                assert screen._resolved.name == "dotted-name-workflow"
 
 
 # ---------------------------------------------------------------------------

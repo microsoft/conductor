@@ -16,6 +16,7 @@ import threading
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -360,6 +361,13 @@ async def test_parent_policy_refusal_obtains_real_empty_proof_without_dispatch(
         assert not controller._accepting.is_alive()
 
 
+@cache
+def _installed_image_digest(source: Path) -> bytes:
+    """Hash the unchanged base Python installation once in this worker."""
+    with source.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").digest()
+
+
 def _copy_windows_image(directory: Path, name: str = "python.exe") -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     base = Path(sys.base_prefix)
@@ -373,10 +381,8 @@ def _copy_windows_image(directory: Path, name: str = "python.exe") -> Path:
         *((path, directory / path.name) for path in dlls),
     ]:
         shutil.copyfile(source, destination)
-        assert (
-            hashlib.sha256(destination.read_bytes()).digest()
-            == hashlib.sha256(source.read_bytes()).digest()
-        )
+        with destination.open("rb") as stream:
+            assert hashlib.file_digest(stream, "sha256").digest() == _installed_image_digest(source)
     return target
 
 
@@ -694,7 +700,6 @@ async def test_windows_explicit_native_error_matches_actual_createprocess(
     native: WindowsFixture, failure: str, extension: str
 ) -> None:
     # Requirement: preflight cannot replace the real native error type/message/errno/filename.
-    image = _copy_windows_image(native.root / "errors", "fixture" + extension)
     cwd = native.work
     match failure:
         case "missing-image":
@@ -704,10 +709,13 @@ async def test_windows_explicit_native_error_matches_actual_createprocess(
             parent.write_bytes(b"file")
             image = parent / ("missing" + extension)
         case "bad-cwd":
+            image = _copy_windows_image(native.root / "errors", "fixture" + extension)
             cwd = native.root / "absent"
         case "bad-image":
             image = native.root / ("bad" + extension)
             image.write_bytes(b"not a PE")
+        case _:
+            raise AssertionError(f"Unknown fixture failure: {failure}")
     argv = (str(image), "-B", str(native.peer))
     with pytest.raises(OSError) as original:
         subprocess.run(argv, env=native.env, cwd=cwd, input=b"", capture_output=True, check=True)

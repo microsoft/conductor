@@ -21,9 +21,12 @@ from conductor import rundir
 _real_runs_dir = rundir.runs_dir
 
 
-def test_runs_dir_is_never_the_real_home() -> None:
+def test_runs_dir_is_never_the_real_home(tmp_path: Path) -> None:
+    # Requirement: callers receive an existing, per-test directory, never the real registry.
     real_home_runs_dir = Path.home() / ".conductor" / "runs"
-    assert rundir.runs_dir() != real_home_runs_dir
+    isolated = rundir.runs_dir()
+    assert isolated != real_home_runs_dir
+    assert isolated.is_relative_to(tmp_path) and isolated.is_dir()
 
 
 def test_runs_dir_resolves_under_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

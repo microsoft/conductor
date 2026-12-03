@@ -908,10 +908,15 @@ class TestGateInputCollection:
                     driver = _GateDriver(pilot, app)
                     await driver.start(record, gate)
                     await driver.choose(questions_mod.FREE_TEXT, gate)
-                    await driver.type(draft.replace("\n", ""))
                     editor = app.screen.query_one("#gate-input-editor")
-                    if isinstance(editor, TextArea):
+                    assert app.screen.focused is editor
+                    # The retry matrix tests draft preservation, not how keys enter the draft.
+                    if multiline:
+                        assert isinstance(editor, TextArea)
                         editor.load_text(draft)
+                    else:
+                        assert isinstance(editor, Input)
+                        editor.value = draft
                     await pilot.press("ctrl+s")
                     await wait_for(
                         pilot,
@@ -922,8 +927,12 @@ class TestGateInputCollection:
 
                     editor = app.screen.query_one("#gate-input-editor")
                     assert app.screen.focused is editor
-                    assert (editor.text if isinstance(editor, TextArea) else editor.value) == draft
-                    assert isinstance(editor, TextArea if multiline else Input)
+                    if multiline:
+                        assert isinstance(editor, TextArea)
+                        assert editor.text == draft
+                    else:
+                        assert isinstance(editor, Input)
+                        assert editor.value == draft
                     hint = str(app.screen.query_one("#gate-input-hint", Static).render())
                     assert "retry" in hint
                     assert expected_error.lower() in notify.call_args.args[0].lower()
@@ -1881,6 +1890,13 @@ class TestDirectoryPickerModal:
     expansion, directories-only tree filtering, and dismiss-with-Path on a
     valid directory."""
 
+    @pytest.fixture
+    def picker_dir(self, tmp_path: Path) -> Path:
+        # The picker scans the current directory's parent. Keep it inside this test's tree.
+        current = tmp_path / "current"
+        current.mkdir()
+        return current
+
     @staticmethod
     async def _push(pilot: Any, app: FleetApp, current: Path) -> dict[str, object]:
         """Push :class:`DirectoryPickerModal` and wait until it has settled.
@@ -1930,13 +1946,13 @@ class TestDirectoryPickerModal:
         return result_holder
 
     async def test_nonexistent_path_is_rejected_in_place(
-        self, fleet_env: Path, tmp_path: Path
+        self, fleet_env: Path, tmp_path: Path, picker_dir: Path
     ) -> None:
         from textual.widgets import Input, Static
 
         app = FleetApp()
         async with app.run_test() as pilot:
-            result_holder = await self._push(pilot, app, tmp_path)
+            result_holder = await self._push(pilot, app, picker_dir)
 
             modal = app.screen
             bad_path = tmp_path / "does-not-exist"
@@ -1954,7 +1970,9 @@ class TestDirectoryPickerModal:
             await settle(pilot)
             assert result_holder["result"] is None
 
-    async def test_empty_input_is_rejected_in_place(self, fleet_env: Path, tmp_path: Path) -> None:
+    async def test_empty_input_is_rejected_in_place(
+        self, fleet_env: Path, picker_dir: Path
+    ) -> None:
         """Blocking finding 3 (issue #477 review): clearing the pre-filled
         input and pressing Enter must not silently dismiss with the
         *process* cwd (``os.path.abspath("")`` -- what an empty string
@@ -1963,7 +1981,7 @@ class TestDirectoryPickerModal:
 
         app = FleetApp()
         async with app.run_test() as pilot:
-            result_holder = await self._push(pilot, app, tmp_path)
+            result_holder = await self._push(pilot, app, picker_dir)
 
             modal = app.screen
             modal.query_one("#dir-path", Input).value = ""
@@ -1979,7 +1997,7 @@ class TestDirectoryPickerModal:
             assert result_holder["result"] is None
 
     async def test_path_naming_a_file_is_rejected_in_place(
-        self, fleet_env: Path, tmp_path: Path
+        self, fleet_env: Path, tmp_path: Path, picker_dir: Path
     ) -> None:
         from textual.widgets import Input, Static
 
@@ -1988,7 +2006,7 @@ class TestDirectoryPickerModal:
 
         app = FleetApp()
         async with app.run_test() as pilot:
-            result_holder = await self._push(pilot, app, tmp_path)
+            result_holder = await self._push(pilot, app, picker_dir)
 
             modal = app.screen
             modal.query_one("#dir-path", Input).value = str(a_file)
@@ -2004,7 +2022,7 @@ class TestDirectoryPickerModal:
             await settle(pilot)
 
     async def test_tilde_is_expanded(
-        self, fleet_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, fleet_env: Path, tmp_path: Path, picker_dir: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from textual.widgets import Input
 
@@ -2021,7 +2039,7 @@ class TestDirectoryPickerModal:
 
         app = FleetApp()
         async with app.run_test() as pilot:
-            result_holder = await self._push(pilot, app, tmp_path)
+            result_holder = await self._push(pilot, app, picker_dir)
 
             modal = app.screen
             modal.query_one("#dir-path", Input).value = "~/project"
@@ -2031,7 +2049,7 @@ class TestDirectoryPickerModal:
         assert result_holder["result"] == Path(os.path.abspath(sub))
 
     async def test_tree_highlight_while_unfocused_leaves_the_input_alone(
-        self, fleet_env: Path, tmp_path: Path
+        self, fleet_env: Path, tmp_path: Path, picker_dir: Path
     ) -> None:
         """The regression itself (issue #486): Textual posts a
         ``NodeHighlighted`` for the tree's own root as soon as the
@@ -2046,7 +2064,7 @@ class TestDirectoryPickerModal:
 
         app = FleetApp()
         async with app.run_test() as pilot:
-            await self._push(pilot, app, tmp_path)
+            await self._push(pilot, app, picker_dir)
 
             modal = app.screen
             tree = modal.query_one("#dir-tree", Tree)
@@ -2056,13 +2074,13 @@ class TestDirectoryPickerModal:
             tree.post_message(Tree.NodeHighlighted(tree.root))
             await pilot.pause()
 
-            assert modal.query_one("#dir-path", Input).value == str(tmp_path)
+            assert modal.query_one("#dir-path", Input).value == str(picker_dir)
 
             await pilot.press("escape")
             await settle(pilot)
 
     async def test_tree_highlight_while_focused_mirrors_into_the_input(
-        self, fleet_env: Path, tmp_path: Path
+        self, fleet_env: Path, tmp_path: Path, picker_dir: Path
     ) -> None:
         """The other half of the fix: a genuine highlight while the user is
         actually browsing the tree must still mirror -- otherwise the fix
@@ -2074,7 +2092,7 @@ class TestDirectoryPickerModal:
 
         app = FleetApp()
         async with app.run_test() as pilot:
-            await self._push(pilot, app, tmp_path)
+            await self._push(pilot, app, picker_dir)
 
             modal = app.screen
             tree = modal.query_one("#dir-tree", Tree)
@@ -2161,7 +2179,7 @@ class TestDirectoryPickerModal:
         assert result_holder["result"] == Path(os.path.abspath(sibling_b))
 
     async def test_valid_directory_dismisses_with_absolute_path(
-        self, fleet_env: Path, tmp_path: Path
+        self, fleet_env: Path, tmp_path: Path, picker_dir: Path
     ) -> None:
         from textual.widgets import Input
 
@@ -2170,7 +2188,7 @@ class TestDirectoryPickerModal:
 
         app = FleetApp()
         async with app.run_test() as pilot:
-            result_holder = await self._push(pilot, app, tmp_path)
+            result_holder = await self._push(pilot, app, picker_dir)
 
             modal = app.screen
             modal.query_one("#dir-path", Input).value = str(chosen)
@@ -2184,10 +2202,10 @@ class TestDirectoryPickerModal:
         assert result == chosen
         assert result.is_absolute()
 
-    async def test_escape_dismisses_with_none(self, fleet_env: Path, tmp_path: Path) -> None:
+    async def test_escape_dismisses_with_none(self, fleet_env: Path, picker_dir: Path) -> None:
         app = FleetApp()
         async with app.run_test() as pilot:
-            result_holder = await self._push(pilot, app, tmp_path)
+            result_holder = await self._push(pilot, app, picker_dir)
 
             await pilot.press("escape")
             await settle(pilot)

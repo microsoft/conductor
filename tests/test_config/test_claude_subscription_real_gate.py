@@ -18,6 +18,7 @@ H5c alternate rootdir ........... ``TestSandboxIsolation::test_h5c_other_rootdir
 H5d isolation ok, CLI missing ... ``TestSandboxIsolation::test_h5d_isolation_passes_cli_missing``
 H5e env only, ``--noconftest`` .. ``TestSandboxGates::test_h5e_env_only_noconftest``
 H6  prerequisites one at a time . ``TestSandboxPrerequisites::test_h6_prerequisite_fails_closed``
+                                  and H5d for the missing CLI
 H7  simulated xdist worker ...... ``TestSandboxGates::test_h7_xdist_worker``
 H8  helper reuse / marker expr .. ``TestHelperReuse::*`` and
                                   ``TestSandboxGates::test_h8_marker_expression_sandbox_pair``
@@ -1022,9 +1023,10 @@ class TestSandboxIsolation:
         assert sandbox.hits() == []
 
     def test_h5d_isolation_passes_cli_missing(self, sandbox: Sandbox) -> None:
+        # H5d/H6: valid isolation reaches the missing-CLI check, which fails rather than skips.
         sandbox.conftest(EXTRA_CLI_NONE)
         sandbox.live_tests()
-        result = sandbox.run("test_live_sandbox.py", "-m", "real_api")
+        result = sandbox.run("test_live_sandbox.py", "-m", "real_api", "-rs")
         result.assert_outcomes(failed=2)
         out = result.stdout.str()
         assert "prereq_cli_missing" in out
@@ -1041,11 +1043,10 @@ class TestSandboxPrerequisites:
     @pytest.mark.parametrize(
         ("extra", "enum"),
         [
-            (EXTRA_CLI_NONE, "prereq_cli_missing"),
             (EXTRA_SDK_BLOCKED, "prereq_sdk_missing"),
             (EXTRA_PS_MISSING, "prereq_ps_missing"),
         ],
-        ids=["cli", "sdk", "ps"],
+        ids=["sdk", "ps"],
     )
     def test_h6_prerequisite_fails_closed(self, sandbox: Sandbox, extra: str, enum: str) -> None:
         if enum == "prereq_ps_missing":  # ``ps`` is checked after the bundled CLI (SDK needed)
@@ -13245,8 +13246,9 @@ class LiveSource:
 
     def __init__(self, source: str) -> None:
         self.tree = ast.parse(source)
+        self._all_nodes = list(ast.walk(self.tree))
         self.parents: dict[ast.AST, Any] = {}
-        for node in ast.walk(self.tree):
+        for node in self._all_nodes:
             for child in ast.iter_child_nodes(node):
                 self.parents[child] = node
         self.functions: dict[str, FuncNode] = {}
@@ -13297,7 +13299,7 @@ class LiveSource:
         return False
 
     def nodes(self, kind: Any) -> list[Any]:
-        return [n for n in ast.walk(self.tree) if isinstance(n, kind)]
+        return [n for n in self._all_nodes if isinstance(n, kind)]
 
     def calls_named(self, dotted: str) -> list[ast.Call]:
         return [c for c in self.nodes(ast.Call) if ast.unparse(c.func) == dotted]
@@ -13307,9 +13309,8 @@ def live_source_text() -> str:
     return LIVE_MODULE.read_text(encoding="utf-8")
 
 
-def conductor_imports(source: str) -> set[tuple[Any, ...]]:
+def conductor_imports(live: LiveSource) -> set[tuple[Any, ...]]:
     """Every ``conductor`` binding: static ``from``/``import`` and literal ``import_module``."""
-    live = LiveSource(source)
     found: set[tuple[Any, ...]] = set()
     for node in live.nodes(ast.ImportFrom):
         if (node.module or "").split(".")[0] == "conductor":
@@ -13352,7 +13353,7 @@ def conductor_imports(source: str) -> set[tuple[Any, ...]]:
 def conductor_import_problems(source: str) -> list[str]:
     live = LiveSource(source)
     problems: list[str] = []
-    found = conductor_imports(source)
+    found = conductor_imports(live)
     problems += [f"not in Table A: {row}" for row in sorted(found - LIVE_IMPORT_ALLOWLIST, key=str)]
     problems += [
         f"missing from the source: {row}" for row in sorted(LIVE_IMPORT_ALLOWLIST - found, key=str)

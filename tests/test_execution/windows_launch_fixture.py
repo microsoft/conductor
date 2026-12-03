@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 import ctypes
-import hashlib
 import json
 import os
-import subprocess
 import sys
-from importlib.metadata import version
 from pathlib import Path
 from types import CodeType
 
@@ -17,6 +14,9 @@ type Json = None | bool | int | float | str | list[Json] | dict[str, Json]
 
 def install_audit() -> None:
     """Observe actual module execution in fresh helpers, including stale-bytecode mismatches."""
+    import hashlib
+    from importlib.metadata import version
+
     root = Path(os.environ["WINDOWS_PEER_AUDIT"])
 
     def audit(event: str, args: tuple[CodeType, ...]) -> None:
@@ -256,6 +256,8 @@ def main() -> None:
             sys.stdout.buffer.write(b"final:" + data)
             sys.stderr.buffer.write(b"err:\0\r\n")
         case "descendant":
+            import subprocess
+
             data = sys.stdin.buffer.read()
             with subprocess.Popen(
                 [sys.executable, "-B", __file__],
