@@ -1539,7 +1539,7 @@ Decision steps require the root workflow's provider to be Copilot (see [Configur
 | `context` | Yes | Shared context every question sees. A string is a Jinja2 template sent as text; a literal object or array of objects is sent as JSON (see below). |
 | `questions` | Yes | Ordered mapping of question name to question. Names are identifiers of at most 64 characters. |
 | `model` | No | Decision model id (may be a template). Omitted means the runtime's **default decision model** — never `runtime.default_model`, which names a chat model. |
-| `timeout_ms` | No | End-to-end decision deadline, an integer from `250` to `30000` (default `5000`). |
+| `timeout_ms` | No | Runtime-side `decisions.ask` deadline, an integer from `250` to `30000` (default `5000`). Excludes preparation, provider acquisition, runtime startup and model discovery; the local RPC wait adds 2 seconds of transport grace. |
 | `input`, `routes`, `description` | No | As for other steps. |
 
 Agent-only fields (`prompt`, `provider`, `tools`, `output`, `skills`, `execution`, ...) are rejected. Decision steps are engine-local and have no `execution:` profile.
@@ -1549,10 +1549,25 @@ Agent-only fields (`prompt`, `provider`, `tools`, `output`, `skills`, `execution
 | `kind` | Extra fields | Answer fields |
 |--------|--------------|---------------|
 | `boolean` | Optional `when_true` / `when_false` descriptions | `probability` — probability that the answer is yes |
-| `choice` | `options`: ordered mapping of option value to description (values are 1-64 letters, digits or `._:/@-`) | `value` (most probable option; on a tie, the first listed), `probabilities` (option value → probability, in request order), `confidence`, `tied` |
+| `choice` | `options`: ordered mapping of option value to description (values are 1-64 letters, digits or `._:/@-`) | `value` (most probable option; on a tie, the first listed), `probabilities` (option value → probability, in request order); `confidence` and `tied` only when reported |
 | `score` | `levels`: ordered list of `{label, description}`, lowest first | `level` (most probable level; on a tie, the lower), `score` (expected zero-based level position), `probabilities` (label → probability) |
 
-Every answer carries `kind`. `instructions`, `when_true`, `when_false` and every description are Jinja2 templates; option values and level labels are never rendered. Each choice and score needs at least two options or levels; per-model maxima come from the runtime's decision-model catalog and are checked before the request is sent. A choice `confidence` measures how peaked the distribution is, `(p_max - 1/n) / (1 - 1/n)` — it is **not** the probability that the answer is correct. Check `tied` as well as `confidence`. Some backends add a diagnostic `vendor_confidence`.
+Every answer carries `kind`. `instructions`, `when_true`, `when_false` and every description are Jinja2 templates; option values and level labels are never rendered. Each choice and score needs at least two options or levels; per-model maxima come from the runtime's decision-model catalog and are checked before the request is sent. When reported, a choice `confidence` measures how peaked the distribution is, `(p_max - 1/n) / (1 - 1/n)` — it is **not** the probability that the answer is correct. Conductor does not derive `confidence` or `tied` from probabilities. Guard both optional fields with `is defined` and provide a fallback route:
+
+```yaml
+routes:
+  - to: billing_queue
+    when: >-
+      {{ output.ok
+         and output.area.confidence is defined
+         and output.area.tied is defined
+         and not output.area.tied
+         and output.area.confidence >= 0.8
+         and output.area.value == 'billing' }}
+  - to: classify_with_agent
+```
+
+Some backends add a diagnostic `vendor_confidence`.
 
 **Output**
 
@@ -1583,11 +1598,11 @@ severity: {kind: score, level: High, score: 1.74, probabilities: {Low: 0.05, Med
 | `unsupported` | The connected runtime does not implement the decisions API (update the Copilot CLI). |
 | `noModel` | No usable decision model (unknown id, not entitled, or none advertised for the account). |
 | `invalidRequest` / `tooLarge` | The request breaks a model limit (question, option or level counts, JSON depth, request size). `error` lists the violations. |
-| `timeout` | No answer within `timeout_ms`. |
+| `timeout` | The runtime-side decision deadline or the local RPC wait (`timeout_ms` plus 2 seconds) expired. |
 | `rateLimited` / `overloaded` / `unauthenticated` / `unavailable` | Backend or connection problems, including a runtime that failed to start. |
 | `upstreamProtocol` | The backend returned answers that break the answer rules. |
 
-Route on `output.ok` (or `error_kind`) to a fallback, for example an ordinary agent that can use any provider. Only authoring errors — a template that fails to render, a context that renders to an invalid shape, or a non-Copilot/BYOK root — fail the step. Workflow `limits.timeout_seconds` and cancellation stop the run as usual; they never become a routable `timeout`.
+Route on `output.ok` (or `error_kind`) to a fallback, for example an ordinary agent that can use any provider. Authoring errors — a template that fails to render, a context that renders to an invalid shape, or a non-Copilot/BYOK root — fail the step. Workflow limits and cancellation still stop the run as usual, rather than routing to a decision fallback; in particular, `limits.timeout_seconds` never becomes a routable `timeout`.
 
 **Context serialization**
 

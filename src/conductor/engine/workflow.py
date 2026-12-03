@@ -636,20 +636,13 @@ class _DecisionRun:
 
     def event_fields(self) -> dict[str, Any]:
         """Lifecycle-event fields shared by every dispatch site."""
-        usage = self.outcome.usage
-        input_tokens = usage.get("input_tokens") if usage is not None else None
-        output_tokens = usage.get("output_tokens") if usage is not None else None
-        tokens = (
-            input_tokens + output_tokens
-            if isinstance(input_tokens, int) and isinstance(output_tokens, int)
-            else None
-        )
+        output = self.outcome.to_agent_output()
         return {
             "agent_type": "decision",
             "model": self.outcome.model,
-            "tokens": tokens,
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
+            "tokens": output.tokens_used,
+            "input_tokens": output.input_tokens,
+            "output_tokens": output.output_tokens,
             "cost_usd": self.cost_usd,
             "ok": self.outcome.ok,
             "error_kind": self.outcome.error_kind,
@@ -2791,7 +2784,10 @@ class WorkflowEngine:
             cost_usd = usage.cost_usd
             billing_mode = usage.billing_mode
         if not outcome.ok:
-            logger.info("%s", outcome.error)
+            diagnostic = outcome.error
+            if (redactor := redaction.current()) is not None:
+                diagnostic = redactor.scrub(diagnostic)
+            logger.info("%s", diagnostic)
         return _DecisionRun(
             output=outcome.to_output(),
             outcome=outcome,
@@ -8254,10 +8250,37 @@ class WorkflowEngine:
                         # only template/eligibility errors fail the step.
                         if isinstance(agent, DecisionStepDef):
                             _decision_start = _time.time()
+                            decision_run = None
                             try:
-                                decision_run = await self._run_decision_step(
+                                decision_call = self._run_decision_step(
                                     agent, agent_context, usage_label=agent.name
                                 )
+                                if self._interrupt_event is None:
+                                    decision_run = await decision_call
+                                else:
+                                    decision_task = asyncio.create_task(decision_call)
+                                    decision_stop_task = asyncio.create_task(
+                                        self._interrupt_event.wait()
+                                    )
+                                    try:
+                                        await asyncio.wait(
+                                            {decision_task, decision_stop_task},
+                                            return_when=asyncio.FIRST_COMPLETED,
+                                        )
+                                        # Interrupts take precedence over routing a result.
+                                        if self._interrupt_event.is_set():
+                                            await _cancel_and_drain_group_tasks([decision_task])
+                                        else:
+                                            decision_run = decision_task.result()
+                                    except BaseException:
+                                        await _cancel_and_drain_group_tasks(
+                                            [decision_task, decision_stop_task]
+                                        )
+                                        raise
+                                    finally:
+                                        decision_stop_task.cancel()
+                                        with contextlib.suppress(asyncio.CancelledError):
+                                            await decision_stop_task
                             except Exception as exc:
                                 self._emit(
                                     "agent_failed",
@@ -8270,6 +8293,23 @@ class WorkflowEngine:
                                     },
                                 )
                                 raise
+                            if decision_run is None:
+                                pause_outcome = await self._handle_web_pause(agent.name, None)
+                                if pause_outcome.handled or self._web_dashboard is not None:
+                                    if pause_outcome.reason == "disconnect":
+                                        self._emit(
+                                            "agent_resumed",
+                                            {"agent_name": agent.name, "with_guidance": False},
+                                        )
+                                    if self._interrupt_event is not None:
+                                        self._interrupt_event.clear()
+                                else:
+                                    interrupt_result = await self._check_interrupt(agent.name)
+                                    if interrupt_result is not None:
+                                        current_agent_name = await self._handle_interrupt_result(
+                                            interrupt_result, agent.name
+                                        )
+                                continue
                             self._emit(
                                 "agent_completed",
                                 {

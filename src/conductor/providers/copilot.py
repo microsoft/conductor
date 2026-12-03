@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeGuard
 from uuid import uuid4
 
+from conductor import redaction
 from conductor.config.schema import ProviderSettings, ToolOutputConfig
 from conductor.exceptions import ProviderError, ValidationError
 from conductor.execution.errors import ExecutionSpecError
@@ -4340,27 +4341,34 @@ class CopilotProvider(AgentProvider):
             return self._decision_catalog
         from copilot.rpc import ModelsListRequest
 
-        async with self._decision_discovery_lock:
-            if self._decision_catalog is not None and self._decision_catalog_client is client:
-                return self._decision_catalog
-            try:
-                listing = await client.rpc.models.list(
-                    ModelsListRequest(git_hub_token=token),
-                    timeout=_DECISION_DISCOVERY_TIMEOUT_SECONDS,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - discovery is advisory
-                logger.debug("Copilot decision-model discovery failed: %s", exc)
-                return None
-            catalog = getattr(listing, "decision_models", None)
-            if catalog is None:
-                return None
-            catalog = list(catalog)
-            if catalog and client is self._session_client():
-                self._decision_catalog = catalog
-                self._decision_catalog_client = client
-            return catalog
+        try:
+            async with asyncio.timeout(_DECISION_DISCOVERY_TIMEOUT_SECONDS):
+                async with self._decision_discovery_lock:
+                    if (
+                        self._decision_catalog is not None
+                        and self._decision_catalog_client is client
+                    ):
+                        return self._decision_catalog
+                    listing = await client.rpc.models.list(
+                        ModelsListRequest(git_hub_token=token),
+                        timeout=_DECISION_DISCOVERY_TIMEOUT_SECONDS,
+                    )
+                    catalog = getattr(listing, "decision_models", None)
+                    if catalog is None:
+                        return None
+                    catalog = list(catalog)
+                    if catalog and client is self._session_client():
+                        self._decision_catalog = catalog
+                        self._decision_catalog_client = client
+                    return catalog
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - discovery is advisory
+            detail = str(exc)
+            if (redactor := redaction.current()) is not None:
+                detail = redactor.scrub(detail)
+            logger.debug("Copilot decision-model discovery failed: %s", detail)
+            return None
 
     async def ask_decisions(self, request: PreparedDecision) -> DecisionOutcome:
         """Answer one decision request through the sessionless decisions RPC.
@@ -4432,7 +4440,8 @@ class CopilotProvider(AgentProvider):
 
         deadline = request.timeout_ms / 1000 + _DECISION_RPC_GRACE_SECONDS
         try:
-            result = await client.rpc.decisions.ask(ask_request, timeout=deadline)
+            async with asyncio.timeout(deadline):
+                result = await client.rpc.decisions.ask(ask_request, timeout=deadline)
         except asyncio.CancelledError:
             raise
         except TimeoutError:

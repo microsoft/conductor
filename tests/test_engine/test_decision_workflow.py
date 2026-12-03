@@ -11,8 +11,9 @@ import asyncio
 import textwrap
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -23,14 +24,17 @@ from conductor.engine.limits import LimitEnforcer
 from conductor.engine.workflow import WorkflowEngine
 from conductor.events import WorkflowEvent, WorkflowEventEmitter
 from conductor.exceptions import (
+    BudgetExceededError,
     ConfigurationError,
     ExecutionError,
+    InterruptError,
     ProviderError,
     TemplateError,
 )
 from conductor.exceptions import (
     TimeoutError as ConductorTimeoutError,
 )
+from conductor.gates.interrupt import InterruptAction, InterruptResult
 from conductor.providers.base import AgentOutput, AgentProvider
 from conductor.providers.copilot import CopilotProvider
 from conductor.providers.copilot_decisions import (
@@ -525,20 +529,30 @@ class TestForEach:
     async def test_ordered_results_one_request_per_item(self) -> None:
         in_flight = 0
         peak = 0
+        first_started = asyncio.Event()
+        second_finished = asyncio.Event()
+        completion_order: list[int] = []
 
         async def script(request: PreparedDecision) -> DecisionOutcome:
             nonlocal in_flight, peak
             in_flight += 1
             peak = max(peak, in_flight)
-            await asyncio.sleep(0.01)
+            n = request.context["n"]
+            if n == 0:
+                first_started.set()
+                await second_finished.wait()
+            elif n == 1:
+                await first_started.wait()
+                second_finished.set()
+            completion_order.append(n)
             in_flight -= 1
-            return answered(request, 0.1 * request.context["n"])
+            return answered(request, 0.1 * n)
 
         provider = DecisionFake(script)
         config = _config(FOR_EACH.format(failure_mode="fail_fast", key_by=""))
         engine = WorkflowEngine(config, provider)
         tickets = [{"n": i} for i in range(5)]
-        await engine.run({"tickets": tickets})
+        await asyncio.wait_for(engine.run({"tickets": tickets}), timeout=2)
 
         outputs = engine.context.agent_outputs["classify"]["outputs"]
         assert [o["spam"]["probability"] for o in outputs] == pytest.approx(
@@ -547,7 +561,8 @@ class TestForEach:
         assert len(provider.requests) == 5
         assert all(r.context_kind == "json" for r in provider.requests)
         assert all(len(r.questions) == 1 for r in provider.requests)
-        assert peak <= 2
+        assert peak == 2
+        assert completion_order.index(1) < completion_order.index(0)
         labels = sorted(row.agent_name for row in engine.usage_tracker.get_summary().agents)
         assert labels == [f"classify[{i}]" for i in range(5)]
 
@@ -607,6 +622,53 @@ class TestForEach:
 
 
 class TestAccounting:
+    @pytest.mark.parametrize("refused", [False, True])
+    @pytest.mark.parametrize("mode", ["enforce", "audit"])
+    async def test_decision_usage_obeys_budget(self, refused: bool, mode: str) -> None:
+        config = _config(
+            TRIAGE.replace(
+                "  runtime:",
+                f"  limits: {{budget_usd: 1.0, budget_mode: {mode}}}\n"
+                "  cost:\n"
+                "    pricing:\n"
+                "      dm-1: {input_per_mtok: 1.0, output_per_mtok: 2.0}\n"
+                "  runtime:",
+                1,
+            ).replace("      - to: fallback", "      - to: page", 1)
+        )
+
+        def script(request: PreparedDecision) -> DecisionOutcome:
+            if refused:
+                return decision_failure(
+                    request,
+                    "refused",
+                    model="dm-1",
+                    usage=dict(USAGE),
+                    answers={"urgent": {"kind": "refused"}},
+                )
+            return answered(request)
+
+        emitter = WorkflowEventEmitter()
+        events = _collect(emitter)
+        engine = WorkflowEngine(config, DecisionFake(script), event_emitter=emitter)
+        if mode == "enforce":
+            with pytest.raises(BudgetExceededError) as raised:
+                await engine.run({"ticket": "t"})
+            assert raised.value.spent_usd == pytest.approx(3.0)
+            assert "page" not in engine.context.agent_outputs
+            assert not [event for event in events if event.type == "route_taken"]
+        else:
+            result = await engine.run({"ticket": "t"})
+            assert result["page"] == "paged"
+        assert engine.context.agent_outputs["triage"]["ok"] is not refused
+        summary = engine.usage_tracker.get_summary()
+        assert summary.total_cost_usd == pytest.approx(3.0)
+        assert summary.execution_count == 1
+        exceeded = [event for event in events if event.type == "budget_exceeded"]
+        assert len(exceeded) == 1
+        assert exceeded[0].data["spent_usd"] == pytest.approx(3.0)
+        assert exceeded[0].data["budget_mode"] == mode
+
     async def test_usage_recorded_once_and_priced_by_override(self) -> None:
         config = _config(
             TRIAGE.replace(
@@ -652,16 +714,160 @@ class TestAccounting:
 
     async def test_no_context_window_lookup(self) -> None:
         provider = DecisionFake()
-
-        async def forbidden(_model: str) -> int:
-            raise AssertionError("decisions must not look up chat context windows")
-
-        provider.get_max_prompt_tokens = forbidden  # type: ignore[method-assign]
-        engine = WorkflowEngine(_config(TRIAGE), provider)
+        lookup = AsyncMock(return_value=100_000)
+        provider.get_max_prompt_tokens = lookup  # type: ignore[method-assign]
+        config = _config(
+            TRIAGE.replace("    type: decision", "    type: decision\n    model: dm-1", 1)
+        )
+        engine = WorkflowEngine(config, provider)
         await engine.run({"ticket": "t"})
+        assert provider.requests[0].model == "dm-1"
+        lookup.assert_not_awaited()
 
 
 class TestCancellationAndTimeouts:
+    @pytest.mark.parametrize("phase", ["acquisition", "inference"])
+    @pytest.mark.parametrize("target", ["$end", "page"])
+    @pytest.mark.parametrize("web", [False, True])
+    async def test_interrupt_drains_decision_before_pause_and_routing(
+        self, phase: str, target: str, web: bool
+    ) -> None:
+        started = asyncio.Event()
+        drained = asyncio.Event()
+        paused = asyncio.Event()
+        resume = asyncio.Event()
+        interrupt = asyncio.Event()
+        config = _config(TRIAGE.replace("- to: page", f"- to: {target}", 1))
+        provider = DecisionFake()
+        registry = ProviderRegistry(config)
+        attempts = 0
+
+        async def block_once() -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    await asyncio.sleep(0)
+                    drained.set()
+
+        async def create(**_kwargs: Any) -> AgentProvider:
+            if phase == "acquisition":
+                await block_once()
+            return provider
+
+        async def infer(request: PreparedDecision) -> DecisionOutcome:
+            if phase == "inference":
+                await block_once()
+            return answered(request)
+
+        async def handle_interrupt(**_kwargs: Any) -> InterruptResult:
+            paused.set()
+            await resume.wait()
+            return InterruptResult(action=InterruptAction.CONTINUE)
+
+        provider.script = infer
+        dashboard: Any = (
+            SimpleNamespace(
+                has_connections=lambda: True,
+                resume_event=resume,
+                kill_event=asyncio.Event(),
+                disconnect_event=asyncio.Event(),
+            )
+            if web
+            else None
+        )
+        emitter = WorkflowEventEmitter()
+        events = _collect(emitter)
+
+        def on_event(event: WorkflowEvent) -> None:
+            if event.type == "agent_paused":
+                paused.set()
+
+        emitter.subscribe(on_event)
+        engine = WorkflowEngine(
+            config,
+            registry=registry,
+            interrupt_event=interrupt,
+            web_dashboard=dashboard,
+            event_emitter=emitter,
+        )
+        with (
+            patch("conductor.providers.registry.create_provider", side_effect=create),
+            patch.object(
+                engine._interrupt_handler,
+                "handle_interrupt",
+                new=AsyncMock(side_effect=handle_interrupt),
+            ),
+        ):
+            task = asyncio.create_task(engine.run({"ticket": "t"}))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                interrupt.set()
+                await asyncio.wait_for(paused.wait(), timeout=2)
+                assert drained.is_set()
+                assert not task.done()
+                assert engine.context.agent_outputs == {}
+                assert not [
+                    event
+                    for event in events
+                    if event.type
+                    in {"agent_completed", "agent_failed", "route_taken", "workflow_completed"}
+                ]
+
+                resume.set()
+                await asyncio.wait_for(task, timeout=2)
+            finally:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        assert attempts == 2
+        assert engine.context.agent_outputs["triage"]["ok"] is True
+        assert ("page" in engine.context.agent_outputs) == (target == "page")
+        completed = [
+            event
+            for event in events
+            if event.type == "agent_completed" and event.data["agent_name"] == "triage"
+        ]
+        assert len(completed) == 1
+        assert not interrupt.is_set()
+
+    @pytest.mark.parametrize("target", ["$end", "page"])
+    async def test_interrupt_wins_when_inference_also_completes(self, target: str) -> None:
+        interrupt = asyncio.Event()
+
+        def finish(request: PreparedDecision) -> DecisionOutcome:
+            interrupt.set()
+            return answered(request)
+
+        emitter = WorkflowEventEmitter()
+        events = _collect(emitter)
+        config = _config(TRIAGE.replace("- to: page", f"- to: {target}", 1))
+        engine = WorkflowEngine(
+            config,
+            DecisionFake(finish),
+            interrupt_event=interrupt,
+            event_emitter=emitter,
+        )
+        handler = AsyncMock(return_value=InterruptResult(action=InterruptAction.STOP))
+        with (
+            patch.object(engine._interrupt_handler, "handle_interrupt", new=handler),
+            pytest.raises(InterruptError),
+        ):
+            await engine.run({"ticket": "t"})
+        handler.assert_awaited_once()
+        assert handler.call_args.kwargs["current_agent"] == "triage"
+        assert engine.context.agent_outputs == {}
+        assert not [
+            event
+            for event in events
+            if event.type
+            in {"agent_completed", "agent_failed", "route_taken", "workflow_completed"}
+        ]
+
     async def test_workflow_timeout_is_not_a_routable_decision_timeout(self) -> None:
         async def hang(_request: PreparedDecision) -> DecisionOutcome:
             await asyncio.sleep(3600)
@@ -675,20 +881,31 @@ class TestCancellationAndTimeouts:
             await engine.run({"ticket": "t"})
         assert "triage" not in engine.context.agent_outputs
 
-    async def test_task_cancellation_propagates(self) -> None:
+    @pytest.mark.parametrize("interruptible", [False, True])
+    async def test_task_cancellation_propagates(self, interruptible: bool) -> None:
         started = asyncio.Event()
+        drained = asyncio.Event()
 
         async def hang(_request: PreparedDecision) -> DecisionOutcome:
             started.set()
-            await asyncio.sleep(3600)
+            try:
+                await asyncio.sleep(3600)
+            finally:
+                await asyncio.sleep(0)
+                drained.set()
             raise AssertionError("unreachable")
 
-        engine = WorkflowEngine(_config(TRIAGE), DecisionFake(hang))
+        engine = WorkflowEngine(
+            _config(TRIAGE),
+            DecisionFake(hang),
+            interrupt_event=asyncio.Event() if interruptible else None,
+        )
         task = asyncio.ensure_future(engine.run({"ticket": "t"}))
         await started.wait()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+        assert drained.is_set()
 
 
 class TestCheckpointAndContinuation:

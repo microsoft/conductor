@@ -214,9 +214,12 @@ runtime, dead-runtime recovery, usage and pricing, and per-agent tool allowlists
   `client.list_models()` is the chat catalog and is never used for decisions. No session is
   created and nothing is retried.
 - It reuses `_ensure_client_started` and the owned/attached client (so dead-runtime recovery
-  applies) and resets `_consecutive_runtime_restarts` after a successful decision RPC. Startup,
-  discovery and invocation are bounded locally; the step deadline is also sent as `timeoutMs`.
-  `asyncio.CancelledError` and outer timeouts are never converted into outcomes.
+  applies) and resets `_consecutive_runtime_restarts` after a successful decision RPC.
+  `timeout_ms` is sent as the runtime-side `timeoutMs` deadline for `decisions.ask`;
+  preparation, provider acquisition, startup and discovery are excluded. Acquisition and startup
+  have separate 120-second bounds, discovery has a 30-second bound, and the local invocation
+  wait allows `timeout_ms / 1000 + 2` seconds for transport grace. Workflow limits and
+  cancellation abort the run rather than becoming fallback outcomes.
 - `decision_refusal()` refuses custom BYOK routing (`has_custom_routing()`) without I/O, and
   `ask_decisions` checks it before sending anything: the sessionless RPC cannot use the
   per-session BYOK endpoint. `runtime_url` connections are supported.

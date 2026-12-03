@@ -3,8 +3,9 @@
 A decision step asks a Copilot decision model typed questions about one shared
 context. This executor renders the step's declared templates against the
 step's own context and produces a :class:`PreparedDecision`; it performs no
-I/O. No workflow instructions, skills, tools or conversation history are added:
-the model sees only the rendered context and questions.
+provider or network I/O. File-backed template rendering may read the filesystem
+and fail before provider invocation. No workflow instructions, skills, tools or
+conversation history are added: the model sees only the rendered context and questions.
 
 Context rendering:
 
@@ -26,6 +27,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any
 
+from conductor.config.schema import DecisionBooleanQuestion, DecisionChoiceQuestion
 from conductor.exceptions import ExecutionError
 from conductor.executor.set_step import _to_json_safe
 from conductor.executor.template import TemplateRenderer
@@ -37,7 +39,7 @@ from conductor.providers.copilot_decisions import (
 from conductor.templating import is_jinja_template
 
 if TYPE_CHECKING:
-    from conductor.config.schema import DecisionStepDef
+    from conductor.config.schema import DecisionQuestionDef, DecisionStepDef
 
 
 def _parse_json_container(text: str) -> dict[str, Any] | list[Any] | None:
@@ -152,7 +154,7 @@ class DecisionExecutor:
         return value
 
     def _render_question(
-        self, name: str, question: Any, context: dict[str, Any], label: str
+        self, name: str, question: DecisionQuestionDef, context: dict[str, Any], label: str
     ) -> DecisionQuestionSpec:
         where = f"{label} question '{name}'"
 
@@ -162,7 +164,7 @@ class DecisionExecutor:
             return self._render_text(template, context, f"{where} {field}")
 
         instructions = self._render_text(question.instructions, context, f"{where} instructions")
-        if question.kind == "boolean":
+        if isinstance(question, DecisionBooleanQuestion):
             return DecisionQuestionSpec(
                 name=name,
                 kind="boolean",
@@ -170,7 +172,7 @@ class DecisionExecutor:
                 when_true=optional(question.when_true, "when_true"),
                 when_false=optional(question.when_false, "when_false"),
             )
-        if question.kind == "choice":
+        if isinstance(question, DecisionChoiceQuestion):
             return DecisionQuestionSpec(
                 name=name,
                 kind="choice",

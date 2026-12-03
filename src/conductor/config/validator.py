@@ -18,6 +18,8 @@ from jinja2 import Environment, meta, nodes
 
 from conductor.config.schema import (
     AgentDef,
+    DecisionBooleanQuestion,
+    DecisionChoiceQuestion,
     DecisionStepDef,
     ExecutableStepBase,
     HumanGateStepDef,
@@ -1813,16 +1815,17 @@ def _collect_decision_template_strings(step: DecisionStepDef) -> list[tuple[str,
     for name, question in step.questions.items():
         where = f"{prefix} questions.{name}"
         templates.append((f"{where}.instructions", question.instructions))
-        when_true = getattr(question, "when_true", None)
-        if when_true:
-            templates.append((f"{where}.when_true", when_true))
-        when_false = getattr(question, "when_false", None)
-        if when_false:
-            templates.append((f"{where}.when_false", when_false))
-        for value, description in (getattr(question, "options", None) or {}).items():
-            templates.append((f"{where}.options.{value}", description))
-        for index, level in enumerate(getattr(question, "levels", None) or []):
-            templates.append((f"{where}.levels[{index}].description", level.description))
+        if isinstance(question, DecisionBooleanQuestion):
+            if question.when_true:
+                templates.append((f"{where}.when_true", question.when_true))
+            if question.when_false:
+                templates.append((f"{where}.when_false", question.when_false))
+        elif isinstance(question, DecisionChoiceQuestion):
+            for value, description in question.options.items():
+                templates.append((f"{where}.options.{value}", description))
+        else:
+            for index, level in enumerate(question.levels):
+                templates.append((f"{where}.levels[{index}].description", level.description))
     return templates
 
 

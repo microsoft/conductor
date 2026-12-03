@@ -538,6 +538,23 @@ class TestErrors:
 
 
 class TestCatalogLimits:
+    async def test_default_model_is_not_first_catalog_entry(self, transport: FakeTransport) -> None:
+        catalog = copy.deepcopy(CATALOG)
+        catalog[0]["isDefault"] = False
+        catalog[1]["isDefault"] = True
+        transport.handlers["models.list"] = lambda _p: {"models": [], "decisionModels": catalog}
+        questions = tuple(
+            DecisionQuestionSpec(name=f"q{i}", kind="boolean", instructions="?") for i in range(4)
+        )
+        transport.handlers["decisions.ask"] = lambda _p: _answers(
+            *({"kind": "boolean", "name": f"q{i}", "probability": 0.5} for i in range(4))
+        )
+        provider, _ = _provider(transport)
+        outcome = await provider.ask_decisions(_request(questions=questions))
+        assert outcome.ok is True
+        assert len(transport.params("decisions.ask")) == 1
+        assert "model" not in transport.params("decisions.ask")[0]
+
     async def test_too_many_questions_not_sent(self, transport: FakeTransport) -> None:
         provider, _ = _provider(transport)
         questions = tuple(
@@ -592,6 +609,15 @@ class TestCatalogLimits:
         assert outcome.error_kind == "tooLarge"
         assert "maxRequestBytes" in (outcome.error or "")
         assert "decisions.ask" not in transport.methods()
+
+    async def test_long_credential_is_not_counted_in_request_size(
+        self, transport: FakeTransport
+    ) -> None:
+        provider, _ = _provider(transport, github_token="x" * 5_000)
+        outcome = await provider.ask_decisions(_request())
+        assert outcome.ok is True
+        assert len(transport.params("decisions.ask")) == 1
+        assert transport.params("decisions.ask")[0]["gitHubToken"] == "x" * 5_000
 
     async def test_token_budget_left_to_runtime(self, transport: FakeTransport) -> None:
         # contextPlusQuestionTokens is 10, far below this context; the

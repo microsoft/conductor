@@ -1899,6 +1899,8 @@ class DecisionBooleanQuestion(_DecisionQuestionBase):
 
     def check_question(self, label: str) -> None:
         super().check_question(label)
+        if self.kind != "boolean":
+            raise ValueError(f"{label} kind must be 'boolean'")
         _optional_text(self.when_true, f"{label} when_true")
         _optional_text(self.when_false, f"{label} when_false")
 
@@ -1921,6 +1923,8 @@ class DecisionChoiceQuestion(_DecisionQuestionBase):
 
     def check_question(self, label: str) -> None:
         super().check_question(label)
+        if self.kind != "choice":
+            raise ValueError(f"{label} kind must be 'choice'")
         if not isinstance(self.options, dict) or len(self.options) < 2:
             raise ValueError(f"{label} options must declare at least two options")
         for value, description in self.options.items():
@@ -1957,6 +1961,8 @@ class DecisionScoreQuestion(_DecisionQuestionBase):
 
     def check_question(self, label: str) -> None:
         super().check_question(label)
+        if self.kind != "score":
+            raise ValueError(f"{label} kind must be 'score'")
         if not isinstance(self.levels, list) or len(self.levels) < 2:
             raise ValueError(f"{label} levels must declare at least two levels")
         seen: set[str] = set()
@@ -2045,7 +2051,10 @@ class DecisionStepDef(RoutableStepBase):
         int,
         Field(strict=True, ge=DECISION_TIMEOUT_MS_MIN, le=DECISION_TIMEOUT_MS_MAX),
     ] = DECISION_TIMEOUT_MS_DEFAULT
-    """End-to-end decision deadline in milliseconds (250-30000)."""
+    """Runtime-side decisions.ask deadline in milliseconds (250-30000).
+
+    Excludes preparation, acquisition, startup and discovery; local RPC wait adds 2s grace.
+    """
 
     @field_validator("context", mode="wrap")
     @classmethod

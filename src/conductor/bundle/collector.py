@@ -47,6 +47,7 @@ from conductor.config.environment import ResolvedEnvironment
 from conductor.config.loader import IncludedFilesGraph, load_config_with_graph, resolve_env_vars
 from conductor.config.schema import (
     AgentDef,
+    DecisionStepDef,
     HumanGateStepDef,
     QuestionsStepDef,
     SkillDiscoveryConfig,
@@ -451,6 +452,16 @@ class _Collector:
 
     @staticmethod
     def _file_strings(config: WorkflowConfig) -> Iterable[FileString]:
+        def context_file_strings(value: object) -> Iterable[FileString]:
+            if isinstance(value, FileString):
+                yield value
+            elif isinstance(value, dict):
+                for item in value.values():
+                    yield from context_file_strings(item)
+            elif isinstance(value, list):
+                for item in value:
+                    yield from context_file_strings(item)
+
         steps = [*config.agents, *(group.agent for group in config.for_each)]
         for step in steps:
             if isinstance(step, AgentDef):
@@ -461,6 +472,8 @@ class _Collector:
                 step.prompt, FileString
             ):
                 yield step.prompt
+            elif isinstance(step, DecisionStepDef):
+                yield from context_file_strings(step.context)
 
     def _scan_template(
         self, path: Path, search_root: Path, visited: set[tuple[Path, Path]]

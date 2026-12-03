@@ -875,8 +875,13 @@ decisions API. They always run on the workflow's **root** provider:
 - The effective root provider must be `copilot`. That includes a
   `conductor run --provider` override, and sub-workflows always use the root
   workflow's provider, whatever their own `runtime.provider` says. A workflow
-  whose root is another provider is refused before any step runs, by both
-  `conductor validate` and `conductor run`/`resume`.
+  whose root is another provider is ineligible. `conductor validate` checks
+  recursively through referenced sub-workflows against the root runtime.
+  At run time, each engine checks its own decision steps before that engine
+  dispatches steps in `run`/`resume`, and again per decision invocation; this
+  is not a recursive preflight of every child before the root starts. Child
+  eligibility errors may therefore occur after parent steps incur costs or
+  side effects.
 - Agents keep their own `provider:` overrides. A common pattern routes an
   `ok: false` decision to a fallback agent on another provider:
 
@@ -906,6 +911,11 @@ decisions API. They always run on the workflow's **root** provider:
   runtime with `runtime_url` is supported.
 - The decision model is chosen by `model:` on the step, or by the runtime's
   default decision model. `runtime.default_model` (a chat model) is never used.
+- `timeout_ms` is the runtime-side `decisions.ask` deadline, not an end-to-end
+  step deadline. Preparation, provider acquisition, runtime startup and model
+  discovery are excluded; the local RPC wait allows an additional 2 seconds
+  of transport grace. Workflow limits and cancellation still stop the run,
+  rather than becoming decision fallback outputs.
 - The decisions API is experimental. When the runtime reports it disabled, the
   step returns `ok: false` with `error_kind: notEnabled`; enable the runtime's
   `DECISIONS_API` feature flag yourself, since Conductor never changes flags on

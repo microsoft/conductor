@@ -21,6 +21,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
+from conductor import redaction
 from conductor.providers.base import AgentOutput
 
 if TYPE_CHECKING:
@@ -235,6 +236,8 @@ def decision_failure(
 
 
 def _truncate(text: str) -> str:
+    if (redactor := redaction.current()) is not None:
+        text = redactor.scrub(text)
     text = " ".join(text.split())
     if len(text) <= _MAX_DIAGNOSTIC_CHARS:
         return text
@@ -380,13 +383,19 @@ def usage_dict(usage: DecisionUsage | None) -> dict[str, int | None] | None:
     """Preserve every reported usage field under snake_case keys."""
     if usage is None:
         return None
-    return {
+    reported = {
         "input_tokens": usage.input_tokens,
         "output_tokens": usage.output_tokens,
         "cached_input_tokens": usage.cached_input_tokens,
         "cache_write_tokens": usage.cache_write_tokens,
         "reasoning_tokens": usage.reasoning_tokens,
     }
+    for name, value in reported.items():
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int) or value < 0
+        ):
+            raise _ProtocolViolation(f"usage {name} is not a nonnegative integer")
+    return reported
 
 
 class _ProtocolViolation(ValueError):
@@ -432,11 +441,25 @@ def _convert_answer(question: DecisionQuestionSpec, answer: DecisionAnswer) -> d
         if answer.value not in values:
             raise _ProtocolViolation(f"{label} picked an option that was not offered")
         converted["value"] = answer.value
-        converted["probabilities"] = _distribution(answer.probabilities, values, "value", label)
+        probabilities = _distribution(answer.probabilities, values, "value", label)
+        converted["probabilities"] = probabilities
+        winner = max(probabilities, key=probabilities.__getitem__)
+        if answer.value != winner:
+            raise _ProtocolViolation(f"{label} did not pick the first most probable option")
+        maximum = probabilities[winner]
         if answer.confidence is not None:
-            converted["confidence"] = _probability(answer.confidence, f"{label} confidence")
+            confidence = _probability(answer.confidence, f"{label} confidence")
+            expected_confidence = (maximum - 1 / len(values)) / (1 - 1 / len(values))
+            if not math.isclose(
+                confidence, expected_confidence, abs_tol=_PROBABILITY_SUM_TOLERANCE
+            ):
+                raise _ProtocolViolation(f"{label} confidence does not match its probabilities")
+            converted["confidence"] = confidence
         if answer.tied is not None:
-            converted["tied"] = bool(answer.tied)
+            tied = sum(value == maximum for value in probabilities.values()) > 1
+            if not isinstance(answer.tied, bool) or answer.tied != tied:
+                raise _ProtocolViolation(f"{label} tied does not match its probabilities")
+            converted["tied"] = answer.tied
     else:
         labels = [level for level, _ in question.levels]
         if answer.level not in labels:
@@ -448,9 +471,22 @@ def _convert_answer(question: DecisionQuestionSpec, answer: DecisionAnswer) -> d
             raise _ProtocolViolation(f"{label} score is outside the level range")
         converted["level"] = answer.level
         converted["score"] = float(score)
-        converted["probabilities"] = _distribution(answer.probabilities, labels, "label", label)
+        probabilities = _distribution(answer.probabilities, labels, "label", label)
+        converted["probabilities"] = probabilities
+        if answer.level != max(probabilities, key=probabilities.__getitem__):
+            raise _ProtocolViolation(f"{label} did not pick the first most probable level")
+        expected_score = sum(index * probabilities[level] for index, level in enumerate(labels))
+        if not math.isclose(score, expected_score, abs_tol=_PROBABILITY_SUM_TOLERANCE):
+            raise _ProtocolViolation(f"{label} score does not match its probabilities")
     if answer.vendor_confidence is not None:
-        converted["vendor_confidence"] = answer.vendor_confidence
+        confidence = answer.vendor_confidence
+        if (
+            isinstance(confidence, bool)
+            or not isinstance(confidence, int | float)
+            or not math.isfinite(confidence)
+        ):
+            raise _ProtocolViolation(f"{label} vendor confidence is not a finite number")
+        converted["vendor_confidence"] = confidence
     return converted
 
 
@@ -461,10 +497,11 @@ def outcome_from_result(request: PreparedDecision, result: DecisionsAskResult) -
     ``error_kind: refused``; every returned answer and the reported usage are
     preserved. Malformed answers become ``upstreamProtocol`` with no answers.
     """
-    usage = usage_dict(result.usage)
+    usage = None
     model = result.model if isinstance(result.model, str) and result.model else request.model
     answers: dict[str, dict[str, Any]] = {}
     try:
+        usage = usage_dict(result.usage)
         if len(result.answers) != len(request.questions):
             raise _ProtocolViolation(
                 f"{len(result.answers)} answers were returned for "

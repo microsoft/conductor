@@ -283,3 +283,26 @@ class TestRevalidation:
         bad = step.questions["q"].model_copy(update={"options": {"a": "A"}})
         with pytest.raises(PydanticValidationError, match="at least two"):
             self._config(step.model_copy(update={"questions": {"q": bad}}))
+
+    @pytest.mark.parametrize(
+        "question",
+        [
+            {"kind": "boolean", "instructions": "x"},
+            {"kind": "choice", "instructions": "x", "options": {"a": "A", "b": "B"}},
+            {
+                "kind": "score",
+                "instructions": "x",
+                "levels": [
+                    {"label": "low", "description": "L"},
+                    {"label": "high", "description": "H"},
+                ],
+            },
+        ],
+    )
+    def test_copied_question_discriminator_rejected(self, question: dict[str, Any]) -> None:
+        step = DecisionStepDef.model_validate(_question(**question))
+        bad = step.questions["q"].model_copy(
+            update={"kind": "choice" if question["kind"] == "boolean" else "boolean"}
+        )
+        with pytest.raises(PydanticValidationError, match="kind must be"):
+            self._config(step.model_copy(update={"questions": {"q": bad}}))
