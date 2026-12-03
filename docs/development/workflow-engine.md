@@ -117,6 +117,22 @@ human-in-the-loop surfaces (gates and the Esc/Ctrl+G interrupt listener).
 - `parse_json_output` wraps JSON syntax errors in `ValidationError`, so callers cannot tell
   syntax from schema failures by exception type alone; split them by which call failed.
 
+### Agent lifecycle events
+
+- Every `agent_started` for a sequential LLM agent MUST be closed by exactly one `agent_completed`
+  or `agent_failed`. `WorkflowEngine._execute_loop` wraps primary dispatch (executor acquisition,
+  guidance/callback preparation and `_execute_primary_agent`) in a narrow `except Exception` that
+  emits `agent_failed` (`agent_name`, `elapsed`, `error_type`, `message`) through `_emit`, then
+  re-raises with a bare `raise`. The original exception (type, traceback, `TemplateError`
+  metadata, suggestion and cause) reaches the outer handlers unchanged, and they still own
+  `workflow_failed` and the failure checkpoint.
+- Failures after `agent_completed` (routing conditions, `$end` output rendering, limits, budget)
+  MUST NOT be attributed to the completed agent, and failures before `agent_started` (such as an
+  exhausted iteration budget) MUST NOT fabricate an `agent_failed`. Keep those phases outside the
+  dispatch boundary. `asyncio.CancelledError` and other `BaseException`s bypass it.
+- Executor-level code (`AgentExecutor.execute`) does not emit lifecycle events: parallel,
+  for-each, script, terminate and retry callers own their own `*_failed` events.
+
 ### Checkpoints
 
 - Failure checkpoints are written from the engine's exception handlers
@@ -388,6 +404,13 @@ Tests: `tests/test_engine/test_periodic_checkpoint.py`, `tests/test_engine/test_
 `asyncio.CancelledError` arm, which by design saves nothing. Without `handle_dashboard_stop` a
 Stop/Kill lost all progress. The dedicated idempotence flag exists because
 `_last_checkpoint_path` is also set by periodic saves.
+
+**Agent failure lifecycle (#680).** A prompt, system-prompt or model `TemplateError` raised
+inside `AgentExecutor.execute` used to reach only the outer handler, so the dashboard and JSONL
+log showed the agent as started and never finished. The boundary sits in the engine, not the
+executor, because parallel, for-each and retry callers own their lifecycle events. Tests:
+`tests/test_engine/test_event_emission.py::TestAgentFailureLifecycle`,
+`tests/test_engine/test_resume.py::TestFullRoundTrip`.
 
 **Terminate.** A failed terminate is an intended outcome, so a failure checkpoint would invite
 resuming something the author ended on purpose. Converting it at the sub-workflow boundary keeps

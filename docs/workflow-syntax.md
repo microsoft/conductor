@@ -205,6 +205,14 @@ agents:
         when: "{{ condition }}"     # Optional: Route condition
 ```
 
+If an agent's `prompt`, `system_prompt` or `model` template fails to render
+when the agent runs (for example, `{{ workflow.input.payload.summary }}` when
+`payload` has no `summary` key), no provider call is made. The run emits
+`agent_failed` for that agent and then `workflow_failed`, and both events keep
+the full template diagnostic, including its suggestion. Errors in routes or
+the workflow `output` that occur after an agent completes are reported only as
+`workflow_failed`, and cancelling a run does not produce `agent_failed`.
+
 ### Copilot Routing Tiers
 
 `fusion_tier` and `auto_tier` ask the Copilot runtime to route an agent's

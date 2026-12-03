@@ -32,7 +32,8 @@ from conductor.engine.context import WorkflowContext
 from conductor.engine.limits import LimitEnforcer
 from conductor.engine.usage import UsageTracker
 from conductor.engine.workflow import WorkflowEngine
-from conductor.exceptions import CheckpointError, ProviderError
+from conductor.events import WorkflowEvent, WorkflowEventEmitter
+from conductor.exceptions import CheckpointError, ProviderError, TemplateError
 from conductor.providers.copilot import CopilotProvider
 
 # ---------------------------------------------------------------------------
@@ -84,6 +85,12 @@ def _multi_agent_config() -> WorkflowConfig:
             "summary": "{{ synthesizer.output.summary }}",
         },
     )
+
+
+def _failure_lifecycle(events: list[WorkflowEvent]) -> list[tuple[str, str]]:
+    """Return ordered (type, agent_name) pairs for completion/failure events."""
+    tracked = {"agent_completed", "agent_failed", "workflow_failed"}
+    return [(e.type, e.data["agent_name"]) for e in events if e.type in tracked]
 
 
 # ---------------------------------------------------------------------------
@@ -245,8 +252,6 @@ class TestHandleDashboardStop:
 
     @staticmethod
     def _engine_with_emitter(config, provider, *, workflow_path=None):
-        from conductor.events import WorkflowEvent, WorkflowEventEmitter
-
         emitter = WorkflowEventEmitter()
         events: list[WorkflowEvent] = []
         emitter.subscribe(events.append)
@@ -585,6 +590,115 @@ output:
         assert not checkpoint_path.exists()
 
     @pytest.mark.asyncio
+    async def test_template_error_checkpoint_and_resume_emit_agent_failed(
+        self, tmp_path: Path
+    ) -> None:
+        # Given an agent whose prompt references a missing key, when the run
+        # and its resume both fail rendering, then each emits agent_failed
+        # before workflow_failed and the checkpoint keeps upstream outputs.
+        wf_path = _write_workflow(tmp_path, "name: template-fail\n")
+        config = WorkflowConfig(
+            workflow=WorkflowDef(
+                name="template-fail",
+                entry_point="planner",
+                runtime=RuntimeConfig(provider="copilot"),
+                context=ContextConfig(mode="accumulate"),
+                limits=LimitsConfig(max_iterations=10),
+            ),
+            agents=[
+                AgentDef(
+                    name="planner",
+                    model="gpt-4",
+                    prompt="Plan: {{ workflow.input.topic }}",
+                    output={"plan": OutputField(type="string")},
+                    routes=[RouteDef(to="summarizer")],
+                ),
+                AgentDef(
+                    name="summarizer",
+                    model="gpt-4",
+                    prompt="Summarize: {{ workflow.input.payload.summary }}",
+                    output={"summary": OutputField(type="string")},
+                    routes=[RouteDef(to="$end")],
+                ),
+            ],
+            output={"summary": "{{ summarizer.output.summary }}"},
+        )
+        provider_calls: list[str] = []
+
+        def handler(agent, prompt, context):
+            provider_calls.append(agent.name)
+            return {"plan": "research AI"}
+
+        provider = CopilotProvider(mock_handler=handler)
+        first_events: list[WorkflowEvent] = []
+        first_emitter = WorkflowEventEmitter()
+        first_emitter.subscribe(first_events.append)
+        engine = WorkflowEngine(
+            config, provider, workflow_path=wf_path, event_emitter=first_emitter
+        )
+
+        with (
+            patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path),
+            pytest.raises(TemplateError) as first_exc,
+        ):
+            await engine.run({"topic": "AI", "payload": {}})
+
+        assert provider_calls == ["planner"]
+        checkpoint_path = engine._last_checkpoint_path
+        assert checkpoint_path is not None
+        assert checkpoint_path.parent == tmp_path
+        cp = CheckpointManager.load_checkpoint(checkpoint_path)
+        assert cp.current_agent == "summarizer"
+        assert cp.failure["agent"] == "summarizer"
+        assert cp.failure["error_type"] == "TemplateError"
+        assert cp.failure["message"] == str(first_exc.value).split("\n")[0]
+        assert "summary" in cp.failure["message"]
+        assert cp.context["agent_outputs"]["planner"] == {"plan": "research AI"}
+        assert _failure_lifecycle(first_events) == [
+            ("agent_completed", "planner"),
+            ("agent_failed", "summarizer"),
+            ("workflow_failed", "summarizer"),
+        ]
+
+        resume_events: list[WorkflowEvent] = []
+        resume_emitter = WorkflowEventEmitter()
+        resume_emitter.subscribe(resume_events.append)
+        engine2 = WorkflowEngine(
+            config, provider, workflow_path=wf_path, event_emitter=resume_emitter
+        )
+        engine2.set_context(WorkflowContext.from_dict(cp.context))
+        engine2.set_limits(
+            LimitEnforcer.from_dict(
+                cp.limits,
+                timeout_seconds=config.workflow.limits.timeout_seconds,
+                budget_usd=config.workflow.limits.budget_usd,
+                budget_mode=config.workflow.limits.budget_mode,
+            )
+        )
+
+        with (
+            patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path),
+            pytest.raises(TemplateError) as resume_exc,
+        ):
+            await engine2.resume(cp.current_agent)
+
+        assert provider_calls == ["planner"]
+        assert [e.data["agent_name"] for e in resume_events if e.type == "agent_started"] == [
+            "summarizer"
+        ]
+        assert _failure_lifecycle(resume_events) == [
+            ("agent_failed", "summarizer"),
+            ("workflow_failed", "summarizer"),
+        ]
+        failed = [e for e in resume_events if e.type == "agent_failed"][0]
+        assert failed.data["error_type"] == "TemplateError"
+        assert failed.data["message"] == str(resume_exc.value)
+        assert engine2._last_checkpoint_path is not None
+        resumed_cp = CheckpointManager.load_checkpoint(engine2._last_checkpoint_path)
+        assert resumed_cp.current_agent == "summarizer"
+        assert resumed_cp.context["agent_outputs"]["planner"] == {"plan": "research AI"}
+
+    @pytest.mark.asyncio
     async def test_resume_saves_checkpoint_on_second_failure(self, tmp_path: Path) -> None:
         """If resume also fails, a new checkpoint is saved."""
         wf_path = _write_workflow(tmp_path, "name: multi-agent\n")
@@ -898,8 +1012,6 @@ class TestBuildAndSuppressWorkflowStarted:
     @pytest.mark.asyncio
     async def test_suppress_workflow_started_emit_skips_emit(self, tmp_path: Path) -> None:
         """When suppressed, engine.resume() does not emit ``workflow_started``."""
-        from conductor.events import WorkflowEvent, WorkflowEventEmitter
-
         wf_path = _write_workflow(tmp_path)
         config = _multi_agent_config()
 

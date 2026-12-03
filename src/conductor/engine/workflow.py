@@ -8143,19 +8143,37 @@ class WorkflowEngine:
                                 "executed as a provider-backed agent"
                             )
                         _agent_start = _time.time()
-                        executor = await self._get_executor_for_agent(resolved_agent, agent_realm)
-                        guidance_section = self.context.get_guidance_prompt_section()
-                        event_callback = self._make_event_callback(agent.name)
-                        output, validated = await self._execute_primary_agent(
-                            resolved_agent,
-                            executor,
-                            agent_context,
-                            guidance_section,
-                            event_callback,
-                            agent_realm,
-                            started_at=_agent_start,
-                            interrupt_signal=self._interrupt_event,
-                        )
+                        # Close the lifecycle opened by agent_started when
+                        # primary dispatch fails (e.g. a prompt TemplateError).
+                        # Post-completion failures (routing, final output) stay
+                        # outside so a completed agent is never marked failed.
+                        try:
+                            executor = await self._get_executor_for_agent(
+                                resolved_agent, agent_realm
+                            )
+                            guidance_section = self.context.get_guidance_prompt_section()
+                            event_callback = self._make_event_callback(agent.name)
+                            output, validated = await self._execute_primary_agent(
+                                resolved_agent,
+                                executor,
+                                agent_context,
+                                guidance_section,
+                                event_callback,
+                                agent_realm,
+                                started_at=_agent_start,
+                                interrupt_signal=self._interrupt_event,
+                            )
+                        except Exception as exc:
+                            self._emit(
+                                "agent_failed",
+                                {
+                                    "agent_name": agent.name,
+                                    "elapsed": _time.time() - _agent_start,
+                                    "error_type": type(exc).__name__,
+                                    "message": str(exc),
+                                },
+                            )
+                            raise
                         _agent_elapsed = _time.time() - _agent_start
 
                         # Handle mid-agent interrupt (partial output)
