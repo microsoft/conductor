@@ -51,6 +51,20 @@ from conductor.providers.base import (
 )
 from conductor.providers.capabilities import ProviderCapabilities
 from conductor.providers.context_tier import ContextTier, resolve_context_tier
+from conductor.providers.copilot_decisions import (
+    ERROR_NO_MODEL,
+    ERROR_TIMEOUT,
+    ERROR_UNAVAILABLE,
+    ERROR_UPSTREAM_PROTOCOL,
+    DecisionOutcome,
+    PreparedDecision,
+    build_ask_request,
+    decision_failure,
+    limit_violations,
+    outcome_from_result,
+    outcome_from_rpc_error,
+    select_model_info,
+)
 from conductor.providers.copilot_routing import (
     COPILOT_FALLBACK_MODEL,
     RoutingPreference,
@@ -384,6 +398,13 @@ class RetryConfig:
 # ``list_models``, ``_validate_reasoning_effort_for_model``) can increment the
 # counter without resetting it on success.
 _MAX_CONSECUTIVE_RUNTIME_RESTARTS = 2
+
+# Local bounds for a decision step. Startup covers a cold spawned runtime;
+# the RPC itself is bounded by the step's own deadline (also sent to the
+# runtime as ``timeoutMs``) plus a small transport grace.
+_DECISION_STARTUP_TIMEOUT_SECONDS = 120.0
+_DECISION_DISCOVERY_TIMEOUT_SECONDS = 30.0
+_DECISION_RPC_GRACE_SECONDS = 2.0
 
 
 def _is_broken_pipe_error(exc: BaseException) -> bool:
@@ -819,6 +840,12 @@ class CopilotProvider(AgentProvider):
         # pattern in engine/workflow.py: "a debug-only record would never
         # reach an operator."
         self._tool_suppression_warned = False
+        # Decision-model catalog discovered on ``_decision_catalog_client``;
+        # only a non-empty catalog is cached, and it is dropped whenever the
+        # client is replaced, closed or reset (see ``_invalidate_decision_catalog``).
+        self._decision_catalog: list[Any] | None = None
+        self._decision_catalog_client: Any = None
+        self._decision_discovery_lock = asyncio.Lock()
         self._warn_custom_routing_default_model()
 
     @staticmethod
@@ -3586,6 +3613,7 @@ class CopilotProvider(AgentProvider):
         # recovery on the next call.
         self._client = None
         self._started = False
+        self._invalidate_decision_catalog()
 
         new_client = self._build_client()
         await _start_sdk_client(new_client)
@@ -4269,6 +4297,168 @@ class CopilotProvider(AgentProvider):
                 with contextlib.suppress(Exception):
                     await session.destroy()
 
+    # ------------------------------------------------------------------
+    # Decision models (``type: decision``)
+    # ------------------------------------------------------------------
+
+    def decision_refusal(self) -> str | None:
+        """Return why this provider cannot run decision steps, without I/O.
+
+        Custom BYOK routing is refused: ``decisions.ask`` is sessionless and
+        cannot honor the per-session BYOK endpoint, so context would otherwise
+        reach Copilot's own backend instead of the configured endpoint.
+        """
+        settings = self._provider_settings
+        if settings is not None and settings.has_custom_routing():
+            return (
+                "Decision steps cannot run with custom BYOK routing "
+                "(runtime.provider base_url/api_key/...): the sessionless decisions API "
+                "cannot use the configured endpoint. Remove the decision steps or the "
+                "custom routing."
+            )
+        return None
+
+    def _decision_github_token(self) -> str | None:
+        """The in-memory GitHub credential, forwarded exactly as for sessions."""
+        if not self._github_token or self._resolve_runtime_connection() is not None:
+            return None
+        return self._github_token
+
+    def _invalidate_decision_catalog(self) -> None:
+        self._decision_catalog = None
+        self._decision_catalog_client = None
+
+    async def _discover_decision_models(self, client: Any, token: str | None) -> list[Any] | None:
+        """Return the decision-model catalog, or ``None`` when it is unknown.
+
+        A non-empty catalog is cached for ``client``; an absent or empty one,
+        and any discovery failure, is never cached so a later step re-asks.
+        Missing metadata is not proof that the feature is off, so a failure
+        here leaves the runtime's ``decisions.ask`` answer authoritative.
+        """
+        if self._decision_catalog is not None and self._decision_catalog_client is client:
+            return self._decision_catalog
+        from copilot.rpc import ModelsListRequest
+
+        async with self._decision_discovery_lock:
+            if self._decision_catalog is not None and self._decision_catalog_client is client:
+                return self._decision_catalog
+            try:
+                listing = await client.rpc.models.list(
+                    ModelsListRequest(git_hub_token=token),
+                    timeout=_DECISION_DISCOVERY_TIMEOUT_SECONDS,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - discovery is advisory
+                logger.debug("Copilot decision-model discovery failed: %s", exc)
+                return None
+            catalog = getattr(listing, "decision_models", None)
+            if catalog is None:
+                return None
+            catalog = list(catalog)
+            if catalog and client is self._session_client():
+                self._decision_catalog = catalog
+                self._decision_catalog_client = client
+            return catalog
+
+    async def ask_decisions(self, request: PreparedDecision) -> DecisionOutcome:
+        """Answer one decision request through the sessionless decisions RPC.
+
+        Reuses the provider's owned or attached client; no session is created
+        and nothing is retried. Startup, discovery and invocation are bounded
+        locally, and the step deadline is also sent as ``timeoutMs``.
+        Operational failures are returned as ``ok: false`` outcomes.
+        Cancellation propagates unchanged.
+
+        Raises:
+            ProviderError: Custom BYOK routing is configured (checked before I/O).
+        """
+        if (refusal := self.decision_refusal()) is not None:
+            raise ProviderError(refusal, is_retryable=False)
+        if self._mock_handler is not None or not COPILOT_SDK_AVAILABLE:
+            return decision_failure(
+                request,
+                ERROR_UNAVAILABLE,
+                "The Copilot SDK client is not available (mock or missing SDK).",
+            )
+        try:
+            async with asyncio.timeout(_DECISION_STARTUP_TIMEOUT_SECONDS) as startup:
+                await self._ensure_client_started()
+        except TimeoutError as exc:
+            # Outer deadlines arrive here as cancellation, so a timeout is
+            # either this startup bound or one raised by startup itself.
+            detail = (
+                f"The Copilot runtime did not start within {_DECISION_STARTUP_TIMEOUT_SECONDS:g}s."
+                if startup.expired()
+                else f"The Copilot runtime could not start: {exc or 'timed out'}"
+            )
+            return decision_failure(request, ERROR_UNAVAILABLE, detail)
+        except Exception as exc:  # noqa: BLE001 - startup failure is routable
+            return decision_failure(
+                request, ERROR_UNAVAILABLE, f"The Copilot runtime could not start: {exc}"
+            )
+
+        from copilot import JsonRpcError
+
+        client = self._session_client()
+        token = self._decision_github_token()
+        ask_request = build_ask_request(request, github_token=token)
+        catalog = await self._discover_decision_models(client, token)
+        if catalog is not None:
+            if not catalog:
+                return decision_failure(
+                    request,
+                    ERROR_NO_MODEL,
+                    "The runtime advertises no decision models for this account.",
+                )
+            info = select_model_info(catalog, request.model)
+            if request.model is not None and info is None:
+                return decision_failure(
+                    request,
+                    ERROR_NO_MODEL,
+                    f"Model {request.model!r} is not in the runtime's decision-model catalog.",
+                )
+            if info is not None:
+                violated = limit_violations(request, ask_request, info.limits)
+                if violated is not None:
+                    kind, violations = violated
+                    return decision_failure(
+                        request,
+                        kind,
+                        f"Model {info.id!r}: {'; '.join(violations)}.",
+                        model=info.id if request.model is not None else None,
+                    )
+
+        deadline = request.timeout_ms / 1000 + _DECISION_RPC_GRACE_SECONDS
+        try:
+            result = await client.rpc.decisions.ask(ask_request, timeout=deadline)
+        except asyncio.CancelledError:
+            raise
+        except TimeoutError:
+            return decision_failure(
+                request,
+                ERROR_TIMEOUT,
+                f"No response within {request.timeout_ms} ms (local bound {deadline:g}s).",
+            )
+        except JsonRpcError as exc:
+            return outcome_from_rpc_error(request, exc)
+        except (ValueError, TypeError, KeyError, AssertionError) as exc:
+            # The SDK parses the result eagerly; a malformed payload lands here.
+            return decision_failure(
+                request,
+                ERROR_UPSTREAM_PROTOCOL,
+                f"The result could not be parsed ({type(exc).__name__}).",
+            )
+        except Exception as exc:  # noqa: BLE001 - transport failure is routable
+            return decision_failure(
+                request,
+                ERROR_UNAVAILABLE,
+                f"The Copilot runtime connection failed ({type(exc).__name__}).",
+            )
+        self._consecutive_runtime_restarts = 0
+        return outcome_from_result(request, result)
+
     async def close(self) -> None:
         """Close Copilot SDK client.
 
@@ -4280,6 +4470,7 @@ class CopilotProvider(AgentProvider):
         self._client = None
         self._started = False
         self._consecutive_runtime_restarts = 0
+        self._invalidate_decision_catalog()
         self._call_history.clear()
         self._retry_history.clear()
 
@@ -4325,6 +4516,7 @@ class CopilotProvider(AgentProvider):
             self._session_cwds.clear()
             self._resume_session_cwds.clear()
             self._fusion_session_ids.clear()
+            self._invalidate_decision_catalog()
             # The live SDK session (if any) was closed by client.stop() above.
             self._interrupted_session = None
             raise_reset_failures("copilot", "stopping the owned Copilot runtime failed", errors)

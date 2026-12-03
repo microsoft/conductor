@@ -866,6 +866,70 @@ an estimate. Plain Auto reports the concrete model when every call in the turn
 used the same model, and the selector name when calls used different models.
 Because these costs are unknown, a `budget_usd` limit does not count them.
 
+## Decision Steps
+
+[`type: decision` steps](workflow-syntax.md#decision-steps) ask a Copilot
+decision model typed questions through the Copilot runtime's sessionless
+decisions API. They always run on the workflow's **root** provider:
+
+- The effective root provider must be `copilot`. That includes a
+  `conductor run --provider` override, and sub-workflows always use the root
+  workflow's provider, whatever their own `runtime.provider` says. A workflow
+  whose root is another provider is refused before any step runs, by both
+  `conductor validate` and `conductor run`/`resume`.
+- Agents keep their own `provider:` overrides. A common pattern routes an
+  `ok: false` decision to a fallback agent on another provider:
+
+  ```yaml
+  workflow:
+    runtime:
+      provider: copilot          # decisions run here
+  agents:
+    - name: triage
+      type: decision
+      # ...
+      routes:
+        - to: fallback
+          when: "{{ not output.ok }}"
+        - to: $end
+    - name: fallback
+      provider: claude           # any provider works for agents
+      model: claude-sonnet-4.5
+      prompt: "Classify: {{ workflow.input.ticket }}"
+  ```
+
+- **Custom BYOK routing is refused.** Decision requests are sessionless and
+  cannot use the per-session endpoint configured by `runtime.provider`
+  `base_url`, `api_key`, `bearer_token`, `model_limits` and the other custom
+  routing fields, so the context would otherwise reach Copilot's own backend.
+  The check happens before any context is sent. Connecting to an existing
+  runtime with `runtime_url` is supported.
+- The decision model is chosen by `model:` on the step, or by the runtime's
+  default decision model. `runtime.default_model` (a chat model) is never used.
+- The decisions API is experimental. When the runtime reports it disabled, the
+  step returns `ok: false` with `error_kind: notEnabled`; enable the runtime's
+  `DECISIONS_API` feature flag yourself, since Conductor never changes flags on
+  a runtime. A runtime that does not implement the API at all returns
+  `error_kind: unsupported` instead. A decision-model catalog missing from
+  `models.list` is not treated as proof that the flag is off: Conductor still
+  asks and reports what the runtime answers.
+- The same GitHub credential Conductor forwards in memory for agent sessions is
+  forwarded to decision discovery and requests.
+
+### Decision model pricing
+
+Decision models publish no prices, so reported decision usage is counted in
+token totals but shown as unpriced, and a `budget_usd` limit does not count
+it. Add a `cost.pricing` entry keyed by the decision model id the runtime
+reports (the step output's `model`) to estimate its cost:
+
+```yaml
+workflow:
+  cost:
+    pricing:
+      my-decision-model: {input_per_mtok: 0.10, output_per_mtok: 0.40}
+```
+
 ## MCP Servers
 
 Configure [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) servers for tool access. Both the Copilot and Claude providers support MCP tools.

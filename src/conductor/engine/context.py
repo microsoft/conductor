@@ -30,8 +30,10 @@ CHARS_PER_TOKEN = 4
 # validator's explicit-mode warning exclusion covers mcp arguments
 # (``workflow.input.*`` references pass validation), so the runtime context
 # must make those references renderable in every mode — a reference that
-# passes ``conductor validate`` must render at ``conductor run``.
-_LOCAL_RENDER_AGENT_TYPES = frozenset({"script", "set", "wait", "workflow", "mcp"})
+# passes ``conductor validate`` must render at ``conductor run``. ``decision``
+# renders its context and questions locally too; only the rendered result
+# reaches the decision model.
+_LOCAL_RENDER_AGENT_TYPES = frozenset({"script", "set", "wait", "workflow", "mcp", "decision"})
 
 
 def estimate_tokens(text: str) -> int:

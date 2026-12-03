@@ -174,6 +174,22 @@ class ProviderRegistry:
             )
         return await self._get_or_create_provider(provider_type)
 
+    async def get_root_provider(self) -> AgentProvider:
+        """Get the workflow's root (default) provider, creating it if necessary.
+
+        Used by steps that run on the root runtime rather than as an agent
+        (``type: decision``). Resolution is by the root provider type only, so
+        a per-agent override can never be selected; construction goes through
+        the same serialized, cached path as :meth:`get_provider`.
+
+        Returns:
+            The root provider instance shared with agents that use it.
+
+        Raises:
+            ProviderError: If provider creation fails.
+        """
+        return await self._get_or_create_provider(self._default_provider_type)
+
     async def _get_or_create_provider(
         self,
         provider_type: ProviderType,

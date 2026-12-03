@@ -1491,6 +1491,134 @@ Per-key typing on multi `values:` is not supported.
 
 **Events** — set steps emit `set_started` / `set_completed` / `set_failed` (mirroring the script-step lifecycle) in all three positions: linear main loop, parallel group member, and for-each iteration. The `set_completed` payload carries `output_type`, `output_keys` (sorted, empty for scalars), and `value_repr` (a JSON-safe preview, truncated at 512 chars).
 
+### Decision Steps
+
+Decision steps ask a Copilot **decision model** typed questions about one shared context and store calibrated answers you can route on. They are sessionless: no agent session, system prompt, tools, skills, workflow instructions or conversation history are involved, and nothing is parsed out of generated text. The model sees only the rendered context and questions.
+
+```yaml
+agents:
+  - name: triage
+    type: decision
+    context: |
+      Title: {{ workflow.input.title }}
+      Body: {{ workflow.input.body }}
+    questions:
+      urgent:
+        kind: boolean
+        instructions: Does this ticket describe a production outage?
+        when_true: Users cannot complete a core task right now.
+        when_false: Cosmetic issues, questions and feature requests.
+      area:
+        kind: choice
+        instructions: Which team owns this ticket?
+        options:
+          billing: Payments, invoices and refunds.
+          auth: Sign-in, sessions and accounts.
+          other: Anything else.
+      severity:
+        kind: score
+        instructions: How severe is the user impact?
+        levels:
+          - {label: Low, description: Minor inconvenience.}
+          - {label: Medium, description: A feature is degraded.}
+          - {label: High, description: A core flow is broken.}
+    routes:
+      - to: page_oncall
+        when: "{{ output.ok and output.urgent.probability >= 0.8 }}"
+      - to: classify_with_agent        # fallback for any ok: false outcome
+        when: "{{ not output.ok }}"
+      - to: queue
+```
+
+Decision steps require the root workflow's provider to be Copilot (see [Configuration: decision steps](configuration.md#decision-steps)).
+
+**Fields**
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `context` | Yes | Shared context every question sees. A string is a Jinja2 template sent as text; a literal object or array of objects is sent as JSON (see below). |
+| `questions` | Yes | Ordered mapping of question name to question. Names are identifiers of at most 64 characters. |
+| `model` | No | Decision model id (may be a template). Omitted means the runtime's **default decision model** — never `runtime.default_model`, which names a chat model. |
+| `timeout_ms` | No | End-to-end decision deadline, an integer from `250` to `30000` (default `5000`). |
+| `input`, `routes`, `description` | No | As for other steps. |
+
+Agent-only fields (`prompt`, `provider`, `tools`, `output`, `skills`, `execution`, ...) are rejected. Decision steps are engine-local and have no `execution:` profile.
+
+**Question kinds**
+
+| `kind` | Extra fields | Answer fields |
+|--------|--------------|---------------|
+| `boolean` | Optional `when_true` / `when_false` descriptions | `probability` — probability that the answer is yes |
+| `choice` | `options`: ordered mapping of option value to description (values are 1-64 letters, digits or `._:/@-`) | `value` (most probable option; on a tie, the first listed), `probabilities` (option value → probability, in request order), `confidence`, `tied` |
+| `score` | `levels`: ordered list of `{label, description}`, lowest first | `level` (most probable level; on a tie, the lower), `score` (expected zero-based level position), `probabilities` (label → probability) |
+
+Every answer carries `kind`. `instructions`, `when_true`, `when_false` and every description are Jinja2 templates; option values and level labels are never rendered. Each choice and score needs at least two options or levels; per-model maxima come from the runtime's decision-model catalog and are checked before the request is sent. A choice `confidence` measures how peaked the distribution is, `(p_max - 1/n) / (1 - 1/n)` — it is **not** the probability that the answer is correct. Check `tied` as well as `confidence`. Some backends add a diagnostic `vendor_confidence`.
+
+**Output**
+
+```yaml
+ok: true                 # false on any failure or refusal
+error_kind: null         # stable failure category when ok is false
+error: "..."             # present only when ok is false; a safe diagnostic message
+model: dm-1              # the model that answered (authoritative), else the requested model
+usage:                   # null when the backend reports none
+  input_tokens: 412      # includes cached and cache-write tokens
+  output_tokens: 3       # includes reasoning tokens
+  cached_input_tokens: 256
+  cache_write_tokens: null
+  reasoning_tokens: null
+urgent: {kind: boolean, probability: 0.93}
+area: {kind: choice, value: billing, probabilities: {billing: 0.81, auth: 0.12, other: 0.07}, confidence: 0.72, tied: false}
+severity: {kind: score, level: High, score: 1.74, probabilities: {Low: 0.05, Medium: 0.16, High: 0.79}}
+```
+
+`ok`, `error_kind`, `error`, `model`, `usage`, `outputs` and `errors` are reserved and cannot name a question. Answers are stored exactly as returned: Conductor validates their names, kinds and probability shapes but never repairs or renormalizes them, and never invents an answer or probability.
+
+**Refusals and failures route; they do not fail the workflow.** If the model refuses **any** question, the whole step is `ok: false` with `error_kind: refused`; every returned answer (including the `{kind: refused}` markers) and the reported usage are kept. Operational failures are also ordinary outputs with `ok: false`:
+
+| `error_kind` | Meaning |
+|--------------|---------|
+| `refused` | At least one question was refused. |
+| `notEnabled` | The runtime reports the decisions API disabled. Enable the runtime's `DECISIONS_API` experimental feature flag; Conductor never changes runtime flags. |
+| `unsupported` | The connected runtime does not implement the decisions API (update the Copilot CLI). |
+| `noModel` | No usable decision model (unknown id, not entitled, or none advertised for the account). |
+| `invalidRequest` / `tooLarge` | The request breaks a model limit (question, option or level counts, JSON depth, request size). `error` lists the violations. |
+| `timeout` | No answer within `timeout_ms`. |
+| `rateLimited` / `overloaded` / `unauthenticated` / `unavailable` | Backend or connection problems, including a runtime that failed to start. |
+| `upstreamProtocol` | The backend returned answers that break the answer rules. |
+
+Route on `output.ok` (or `error_kind`) to a fallback, for example an ordinary agent that can use any provider. Only authoring errors — a template that fails to render, a context that renders to an invalid shape, or a non-Copilot/BYOK root — fail the step. Workflow `limits.timeout_seconds` and cancellation stop the run as usual; they never become a routable `timeout`.
+
+**Context serialization**
+
+- A string `context` is rendered and sent as **text**, verbatim. If the whole rendered text is a JSON object or a non-empty JSON array of objects, it is sent as **JSON** instead; use the `tojson` filter to build one from structured values: `context: "{{ ticket | tojson }}"`. Any other text — including other JSON values such as `[1, 2]` — stays text.
+- A literal object, or array of objects, is sent as JSON. Its string leaves are rendered; a leaf that is a template rendering to a JSON object or array (`"{{ labels | tojson }}"`) becomes that container, and every other leaf keeps its rendered text (`"007"` stays a string).
+- The decisions API accepts only an object or an array of objects as JSON context; a literal context of any other shape is rejected when the workflow loads.
+
+**Batching** — use a [`for_each`](#dynamic-parallel-for-each-groups) group with a decision step as its inline agent. Each item sends one request with that item's context and every question; `max_concurrent`, ordering, `key_by` and the `outputs`/`errors` group shape work as for other inline steps. An item whose result is `ok: false` is an ordinary item output, not a group error, so `failure_mode` only reacts to authoring errors.
+
+```yaml
+for_each:
+  - name: classify_all
+    type: for_each
+    source: fetch.output.tickets
+    as: ticket
+    max_concurrent: 5
+    key_by: id
+    agent:
+      name: classify
+      type: decision
+      context: "{{ ticket | tojson }}"
+      questions:
+        spam: {kind: boolean, instructions: Is this ticket spam?}
+    routes:
+      - to: $end
+```
+
+**Composition** — decision steps can be parallel-group members (their templates cannot reference sibling members) and for-each inline agents. In `explicit` context mode, `workflow.input` is always available; prior step outputs must be declared in `input:`.
+
+**Events and usage** — decision steps reuse the agent lifecycle events (`agent_started` / `agent_completed`, `parallel_agent_started` / `parallel_agent_completed`, `for_each_item_completed`) with `agent_type: decision`, plus `ok` and `error_kind`. An `ok: false` result completes the step normally. Reported usage is recorded once per request (including refused responses). Decision models publish no prices, so their cost is unpriced unless a [`cost.pricing`](#model-pricing--cost-reporting) entry names the decision model id; a step whose backend reports no usage records none and shows no cost.
+
 ### MCP Steps
 
 MCP steps call a tool on a configured MCP server directly without invoking an LLM. There is no model call, no prompt tokens are spent, and execution is deterministic. Use them to fetch files, query databases, invoke APIs, or perform external tool operations where the exact tool and arguments are known in advance.
@@ -3590,6 +3718,7 @@ Engine-local step types do not execute on a runner backend. They reject the `exe
 - Terminate steps (`type: terminate`)
 - Human gates (`type: human_gate`)
 - Questions steps (`type: questions`)
+- Decision steps (`type: decision`)
 
 ### Execution Environment Documents
 

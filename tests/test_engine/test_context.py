@@ -320,6 +320,24 @@ class TestWorkflowContextExplicitMode:
         assert "planner" not in agent_ctx
         assert agent_ctx["workflow"]["input"] == {"a": 1}
 
+    def test_explicit_mode_decision_gets_workflow_input_not_outputs(self) -> None:
+        """Decision steps render locally: workflow.input is available, outputs stay declared."""
+        ctx = WorkflowContext()
+        ctx.set_workflow_inputs({"ticket": "outage"})
+        ctx.store("planner", {"plan": "do stuff"})
+        ctx.store("reader", {"text": "body"})
+
+        agent_ctx = ctx.build_for_agent(
+            "triage",
+            ["reader.output.text"],
+            mode="explicit",
+            agent_type="decision",
+        )
+
+        assert agent_ctx["workflow"]["input"] == {"ticket": "outage"}
+        assert "planner" not in agent_ctx
+        assert agent_ctx["reader"]["output"] == {"text": "body"}
+
     def test_explicit_mode_llm_agent_unchanged(self) -> None:
         """LLM agents (default agent_type) keep filtered workflow.input in explicit mode.
 

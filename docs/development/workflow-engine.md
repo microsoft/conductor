@@ -14,6 +14,7 @@ human-in-the-loop surfaces (gates and the Esc/Ctrl+G interrupt listener).
   `src/conductor/engine/checkpoint.py`, `src/conductor/engine/validator.py` or
   `src/conductor/engine/guidance.py`.
 - Editing `src/conductor/executor/output.py`, `src/conductor/executor/set_step.py`,
+  `src/conductor/executor/decision.py`,
   `src/conductor/executor/wait.py`, `src/conductor/executor/template.py` or
   `src/conductor/executor/template_values.py`.
 - Adding a field to `LimitEnforcer` or to the checkpoint payload.
@@ -106,6 +107,42 @@ human-in-the-loop surfaces (gates and the Esc/Ctrl+G interrupt listener).
     `SubworkflowTerminatedError` carrying `terminated_output` / `terminated_reason` /
     `terminated_by`; the parent treats it as an ordinary sub-workflow failure and its own
     `workflow_failed` does NOT inherit `is_explicit`.
+
+### Decision steps
+
+- `type: decision` (`src/conductor/config/schema.py::DecisionStepDef`, renderer
+  `src/conductor/executor/decision.py::DecisionExecutor`, engine helper
+  `WorkflowEngine._run_decision_step`) asks a Copilot decision model typed questions through the
+  root provider's sessionless RPC ([Copilot](providers/copilot.md#decision-models)). It is
+  dispatched from three sites: `_execute_loop`, `_execute_parallel_group` and
+  `_execute_for_each_group` (whose upfront inline-type guard admits it). Keep them in sync.
+- Eligibility: the effective root provider (registry `default_provider_type`, which reflects
+  `--provider` and is shared by sub-workflows; in single-provider mode the instance must satisfy
+  `DecisionProvider`) must be Copilot without custom routing.
+  `_enforce_decision_eligibility` runs in both `run()` and `resume()` and again per invocation;
+  `src/conductor/config/validator.py::_validate_decision_steps` is the static half, checked
+  against `_root_runtime`. `_continuation_scope_errors` and `_continuation_placement_errors`
+  include decision-only workflows (the root provider must support generation reset).
+- Failure boundary: template, rendered-shape and eligibility errors raise (`agent_failed` /
+  member / item failure). Provider acquisition (bounded locally) and every operational failure
+  become a routable output with `ok: false` and a stable `error_kind`; an `ok: false` result
+  completes the step normally and is never a parallel/for-each error. Workflow timeout and task
+  cancellation propagate unchanged.
+- Refusal invariant: any refused question makes the whole step `ok: false`, `error_kind: refused`,
+  keeping every returned answer and the reported usage. Never manufacture answers or
+  probabilities.
+- Output keys `ok`, `error_kind`, `error`, `model`, `usage`, `outputs`, `errors` are reserved
+  (`DECISION_RESERVED_OUTPUT_KEYS`); `outputs`/`errors` would make `WorkflowContext` mistake the
+  output for a group output.
+- Accounting: reported usage is recorded exactly once through `UsageTracker.record` under the
+  step name (for-each: `<group>[<key>]`) with an empty `PricingSource`, so only `cost.pricing` or
+  the static table can price it; no usage reported means no row and a null cost. No chat-model
+  context-window lookup is made.
+- Events, checkpoints and continuation use the existing conventions: agent/member/item lifecycle
+  events tagged `agent_type: decision` (plus `ok`, `error_kind`), outputs stored in context and
+  checkpointed like any step, routing through `_follow_route`. No new event family.
+- `decision` is in `_LOCAL_RENDER_AGENT_TYPES`: explicit mode exposes `workflow.input`, while prior
+  outputs still require `input:` declarations.
 
 ### Output parsing and validation
 
@@ -359,6 +396,9 @@ A root route to `$continue` starts a new generation of the same run
 - [ ] Guidance change routes through `add_user_guidance`; bounds stay in
       `validate_guidance_text`.
 - [ ] Wait output contract unchanged (`{"waited_seconds": float}`).
+- [ ] Decision-step change keeps the three dispatch sites, run/resume eligibility, the routable
+      failure boundary and the refusal invariant in sync
+      (`tests/test_engine/test_decision_workflow.py`).
 - [ ] Run `uv run pytest tests/test_engine tests/test_executor tests/test_config tests/test_gates`.
 
 ## Rationale and evidence
@@ -410,6 +450,15 @@ workspaces, remote placements and externally owned sessions cannot be proven res
 `TestCeilingAndSafeguards`, `TestInterruptOrdering`), `tests/test_config/test_continue_as_new.py`,
 `tests/test_executor/test_template_values.py`.
 
+**Decision steps (#682).** Decision models answer with calibrated probabilities in one cheap,
+sessionless call, so routing does not depend on parsing generated text. The API is experimental
+and per-account, so every operational outcome is routable to a fallback rather than fatal; the
+whole-step refusal rule keeps a partially answered step from passing a threshold route. Running on
+the root provider only (and refusing BYOK) keeps context from reaching an endpoint the author did
+not configure. Tests: `tests/test_engine/test_decision_workflow.py`,
+`tests/test_config/test_decision_step_schema.py`,
+`tests/test_config/test_decision_step_validation.py`, `tests/test_executor/test_decision.py`.
+
 **Validator (#220).** One retry is the cap by design: beyond that the problem is prompt design.
 Fail-open keeps a flaky grader from blocking a valid run. The grader runs with
 `suppress_mcp_servers=True` because `tools=[]` alone does not stop MCP servers attaching on
@@ -432,6 +481,7 @@ stripped-text guards close that and the Ctrl-D-as-submission trap
   [routes](../workflow-syntax.md#routes), [wait steps](../workflow-syntax.md#wait-steps),
   [set steps](../workflow-syntax.md#set-steps),
   [terminate steps](../workflow-syntax.md#terminate-steps),
+  [decision steps](../workflow-syntax.md#decision-steps),
   [validator](../workflow-syntax.md#validator),
   [periodic checkpoints](../workflow-syntax.md#periodic-checkpoints),
   [continue-as-new](../workflow-syntax.md#continue-as-new)

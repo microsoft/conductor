@@ -1,0 +1,153 @@
+# Decision-Model Triage Workflow
+#
+# This example classifies a support ticket with a Copilot decision model
+# (`type: decision`) and routes on calibrated probabilities instead of parsing
+# generated text. It shows:
+# - Boolean, choice and score questions about one shared context
+# - Threshold routing on `output.<question>.probability`
+# - A guarded fallback: any `ok: false` outcome (decisions API disabled, no
+#   decision model, timeout, a refused question, ...) routes to an ordinary
+#   agent instead of failing the run
+#
+# Decision steps require the root provider to be Copilot (set explicitly
+# below) and are refused with custom BYOK routing. The decisions API is
+# experimental: when the runtime reports it disabled, the step returns
+# `error_kind: notEnabled` and the fallback agent runs. Enable the runtime's
+# DECISIONS_API feature flag to use decision models; Conductor never changes
+# runtime flags. The fallback agent may use any provider via `provider:`.
+#
+# To classify many tickets, use the decision step as a for_each inline agent;
+# see docs/workflow-syntax.md#decision-steps.
+#
+# Usage:
+#   conductor run examples/decision-triage.yaml \
+#     --input title="Checkout returns 500" \
+#     --input body="Every customer gets an error when paying since 09:00."
+
+workflow:
+  name: decision-triage
+  description: Triage a support ticket with a decision model, falling back to an agent
+  version: "1.0.0"
+  entry_point: triage
+
+  runtime:
+    provider: copilot
+
+  input:
+    title:
+      type: string
+      required: true
+      description: Ticket title
+    body:
+      type: string
+      required: true
+      description: Ticket body
+
+  limits:
+    max_iterations: 5
+
+agents:
+  - name: triage
+    type: decision
+    description: Classifies the ticket with a Copilot decision model
+    context: |
+      Title: {{ workflow.input.title }}
+      Body: {{ workflow.input.body }}
+    timeout_ms: 5000
+    questions:
+      urgent:
+        kind: boolean
+        instructions: Does this ticket describe a production outage that needs a page?
+        when_true: Customers cannot complete a core task right now.
+        when_false: Cosmetic issues, questions, and feature requests.
+      area:
+        kind: choice
+        instructions: Which team owns this ticket?
+        options:
+          billing: Payments, invoices, refunds, and checkout.
+          auth: Sign-in, sessions, and account access.
+          other: Anything else.
+      severity:
+        kind: score
+        instructions: How severe is the customer impact?
+        levels:
+          - label: Low
+            description: Minor inconvenience with an easy workaround.
+          - label: Medium
+            description: A feature is degraded for some customers.
+          - label: High
+            description: A core flow is broken for many customers.
+    routes:
+      - to: fallback
+        when: "{{ not output.ok }}"
+      - to: page
+        when: "{{ output.urgent.probability >= 0.8 }}"
+      - to: queue
+
+  - name: page
+    type: set
+    description: Records a page decision
+    values:
+      action: page
+      team: "{{ triage.output.area.value }}"
+      severity: "{{ triage.output.severity.level }}"
+      reason: "Outage probability {{ '%.2f' | format(triage.output.urgent.probability) }}"
+    routes:
+      - to: report
+
+  - name: queue
+    type: set
+    description: Records a queue decision
+    values:
+      action: queue
+      team: "{{ triage.output.area.value }}"
+      severity: "{{ triage.output.severity.level }}"
+      reason: "Outage probability {{ '%.2f' | format(triage.output.urgent.probability) }}"
+    routes:
+      - to: report
+
+  - name: fallback
+    description: Classifies the ticket with an ordinary agent when the decision step cannot
+    tools: []
+    prompt: |
+      The decision model could not classify this ticket
+      ({{ triage.output.error_kind }}). Classify it yourself.
+
+      Title: {{ workflow.input.title }}
+      Body: {{ workflow.input.body }}
+
+      Choose `action` "page" only for a production outage. Choose `team` from
+      billing, auth, or other, and `severity` from Low, Medium, or High.
+    output:
+      action:
+        type: string
+        description: Either "page" or "queue"
+      team:
+        type: string
+        description: billing, auth, or other
+      severity:
+        type: string
+        description: Low, Medium, or High
+      reason:
+        type: string
+        description: One sentence explaining the classification
+    routes:
+      - to: report
+
+  - name: report
+    type: set
+    description: Collects whichever branch ran into one result
+    values:
+      decided_by: "{{ 'agent' if fallback is defined else 'decision model' }}"
+      result: >-
+        {{ (fallback if fallback is defined else (page if page is defined else queue)).output
+        | tojson }}
+    routes:
+      - to: $end
+
+output:
+  decided_by: "{{ report.output.decided_by }}"
+  action: "{{ report.output.result.action }}"
+  team: "{{ report.output.result.team }}"
+  severity: "{{ report.output.result.severity }}"
+  reason: "{{ report.output.result.reason }}"

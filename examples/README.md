@@ -75,6 +75,28 @@ conductor run examples/set-step.yaml \
   --input model=claude-haiku-4.5
 ```
 
+## Decision Step Examples
+
+### decision-triage.yaml
+
+Classify a ticket with a Copilot decision model and route on calibrated
+probabilities. Demonstrates:
+
+- `type: decision` with boolean, choice, and score questions
+- Threshold routing on `output.urgent.probability`
+- A guarded fallback agent for any `ok: false` outcome (for example a runtime
+  without the `DECISIONS_API` flag enabled)
+- An explicit Copilot root provider, which decision steps require
+
+```bash
+conductor run examples/decision-triage.yaml \
+  --input title="Checkout returns 500" \
+  --input body="Every customer gets an error when paying since 09:00."
+```
+
+To classify many contexts, use a decision step as a `for_each` inline agent;
+see [Decision Steps: batching](../docs/workflow-syntax.md#decision-steps).
+
 ## MCP Step Examples
 
 ### mcp-step.yaml

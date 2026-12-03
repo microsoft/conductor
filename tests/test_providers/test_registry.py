@@ -1113,3 +1113,81 @@ class TestConcurrentProviderCreation:
         assert copilot_provider is built["copilot"]
         assert claude_provider is built["claude"]
         assert len(registry.get_active_providers()) == 2
+
+
+class TestRootProvider:
+    """``get_root_provider`` resolves the workflow default through the shared cache."""
+
+    @pytest.mark.asyncio
+    async def test_root_provider_shares_agent_cache(self) -> None:
+        # Requirement: a decision step and a default-provider agent share one instance.
+        registry = ProviderRegistry(create_test_config(default_provider="copilot"))
+        built: list[tuple[str, MockProvider]] = []
+
+        async def create(**kwargs: Any) -> MockProvider:
+            provider = MockProvider(kwargs["provider_type"])
+            built.append((kwargs["provider_type"], provider))
+            return provider
+
+        with patch("conductor.providers.registry.create_provider", side_effect=create):
+            root = await registry.get_root_provider()
+            agent_provider = await registry.get_provider(AgentDef(name="a", prompt="x"))
+
+        assert root is agent_provider
+        assert [kind for kind, _ in built] == ["copilot"]
+
+    @pytest.mark.asyncio
+    async def test_cached_override_is_never_selected(self) -> None:
+        # Requirement: a cached per-agent override cannot stand in for the root.
+        registry = ProviderRegistry(create_test_config(default_provider="copilot"))
+
+        async def create(**kwargs: Any) -> MockProvider:
+            return MockProvider(kwargs["provider_type"])
+
+        with patch("conductor.providers.registry.create_provider", side_effect=create) as factory:
+            override = await registry.get_provider(
+                AgentDef(name="a", prompt="x", provider="claude")
+            )
+            root = await registry.get_root_provider()
+
+        assert override.provider_type == "claude"  # type: ignore[attr-defined]
+        assert root.provider_type == "copilot"  # type: ignore[attr-defined]
+        assert root is not override
+        assert [call.kwargs["provider_type"] for call in factory.call_args_list] == [
+            "claude",
+            "copilot",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_root_settings_forwarded(self) -> None:
+        # Requirement: the root provider is built with the root runtime settings.
+        registry = ProviderRegistry(create_test_config(default_provider="copilot"))
+        with patch(
+            "conductor.providers.registry.create_provider", return_value=MockProvider()
+        ) as factory:
+            await registry.get_root_provider()
+        kwargs = factory.call_args.kwargs
+        assert kwargs["provider_type"] == "copilot"
+        assert kwargs["provider_settings"] is registry.runtime.provider
+        assert kwargs["validate"] is True
+
+    @pytest.mark.asyncio
+    async def test_concurrent_root_and_agent_resolution_is_serialized(self) -> None:
+        # Requirement: root resolution goes through the same creation lock.
+        registry = ProviderRegistry(create_test_config(default_provider="copilot"))
+        lock = _ObservableLock()
+        registry._provider_lock = lock  # type: ignore[assignment]
+        seam = _ConstructionSeam(expected=2)
+
+        with patch("conductor.providers.registry.create_provider", seam):
+            root_task = asyncio.ensure_future(registry.get_root_provider())
+            await asyncio.wait_for(seam.first_arrived.wait(), _HANG_GUARD_SECONDS)
+            agent_task = asyncio.ensure_future(
+                registry.get_provider(AgentDef(name="a", prompt="x"))
+            )
+            await lock.wait_until_contended(1)
+            seam.release.set()
+            root, agent_provider = await asyncio.gather(root_task, agent_task)
+
+        assert root is agent_provider
+        assert seam.calls == 1
