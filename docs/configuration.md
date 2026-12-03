@@ -856,8 +856,9 @@ workflow:
 **max_generations**:
 - Optional lifetime ceiling (`>= 1`) on generations of a run that routes to
   `$continue`, counting the first generation
-- Reaching it fails the run with `MaxGenerationsError`: no failure checkpoint is
-  written, the run's recovery checkpoints are deleted, and it is not resumable
+- Attempting to continue beyond it fails with `MaxGenerationsError`: no new
+  failure checkpoint is written, and the run's continuation and periodic
+  checkpoints are deleted. Older failure checkpoints remain selectable
 - Ignored by workflows that never route to `$continue`
 
 **timeout_seconds**:
@@ -878,9 +879,9 @@ workflow:
   and stops the workflow with a `BudgetExceededError`. Resuming with
   `conductor resume` starts a fresh budget window (cumulative spend resets
   to $0), so raising the budget first is optional
-- A workflow that routes to `$continue` keeps cumulative spend across
-  generations and resumes (its checkpoints carry the run's usage), so resuming
-  it after an enforced stop needs a higher `budget_usd`. Use `enforce` for a
+- A workflow that routes to `$continue` restores cumulative spend from the
+  selected checkpoint on resume; spending after that snapshot is not recovered.
+  Resuming an enforced budget-stop checkpoint needs a higher `budget_usd`. Use `enforce` for a
   hard lifetime stop; `audit` only warns
 - Sub-workflow spend is merged into the parent budget, so a parent-level
   budget accounts for delegated `type: workflow` cost

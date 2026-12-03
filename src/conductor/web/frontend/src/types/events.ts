@@ -9,6 +9,7 @@ export interface WorkflowEvent {
 export type EventType =
   | 'workflow_started'
   | 'run_continued'
+  | 'accounting_restored'
   | 'agent_started'
   | 'agent_completed'
   | 'agent_failed'
@@ -90,9 +91,8 @@ export interface BillingAggregate {
 }
 
 /**
- * Lifetime usage THROUGH THE END of the preceding generation, carried by
- * `run_continued`. Authoritative: consumers REPLACE their running totals with
- * these figures (never add them), then keep summing later completion events.
+ * Authoritative lifetime totals through a continuation boundary or resume
+ * checkpoint. Replace running totals, then sum later completions.
  */
 export interface LifetimeUsage {
   input_tokens?: number;
@@ -106,6 +106,10 @@ export interface LifetimeUsage {
   execution_count?: number;
   unpriced_count?: number;
   billing?: BillingAggregate | null;
+}
+
+export interface AccountingRestoredData extends GenerationAnnotation {
+  lifetime_usage: LifetimeUsage;
 }
 
 /**

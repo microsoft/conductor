@@ -2270,4 +2270,121 @@ class TestContinuationResumeSeeding:
         assert order.index("accounting") < order.index("replay")
         assert replay_calls[0]["generation"] == 2
         assert replay_calls[0]["until_timestamp"] is not None
+        assert replay_calls[0]["checkpoint_path"] == cp_path
         assert engine_cls.call_args.kwargs["run_context"].run_id == "keepme01"
+
+    @pytest.mark.parametrize("archive", ["missing", "no_marker", "mid_generation"])
+    async def test_checkpoint_accounting_and_new_guidance_follow_historical_replay(
+        self, tmp_path: Path, archive: str
+    ) -> None:
+        from conductor.cli.run import resume_workflow_async
+        from conductor.engine.checkpoint import ACCOUNTING_VERSION
+        from conductor.engine.usage import UsageTracker
+        from conductor.engine.workflow import WorkflowEngine as RealEngine
+        from conductor.providers.base import AgentOutput
+        from conductor.web.server import WebDashboard as RealDashboard
+
+        wf_path = tmp_path / "cont.yaml"
+        wf_path.write_text(
+            "workflow: {name: cont, entry_point: s, cost: {show_summary: false}}\n"
+            "agents:\n  - name: s\n    type: set\n    value: '1'\n"
+            "    routes: [{to: $continue}]\n"
+        )
+        log_path = tmp_path / "prior.events.jsonl"
+        events = []
+        if archive == "mid_generation":
+            events.append(
+                {
+                    "type": "run_continued",
+                    "timestamp": 1.0,
+                    "data": {"generation": 2, "lifetime_usage": {"total_tokens": 10}},
+                }
+            )
+        events.append(
+            {
+                "type": "agent_completed",
+                "timestamp": 2.0,
+                "data": {"generation": 2, "agent_name": "s", "tokens": 7, "cost_usd": 0.1},
+            }
+        )
+        if archive != "missing":
+            log_path.write_text("".join(json.dumps(e) + "\n" for e in events))
+
+        usage = UsageTracker()
+        usage.record(
+            "s", AgentOutput(content={}, raw_response="", input_tokens=10, output_tokens=5), 1.0
+        )
+        usage.compact_generation()
+        usage.record(
+            "s", AgentOutput(content={}, raw_response="", input_tokens=4, output_tokens=3), 1.0
+        )
+        cp_path = _write_checkpoint(
+            tmp_path,
+            wf_path,
+            current_agent="s",
+            event_log_path=str(log_path),
+            run_id="keepme01",
+            execution_history=["s"],
+            agent_outputs={"s": 1},
+        )
+        payload = json.loads(cp_path.read_text())
+        payload["generation"] = payload["context"]["generation"] = 2
+        payload["accounting"] = {
+            "version": ACCOUNTING_VERSION,
+            "usage": usage.to_dict(),
+            "limits": {"budget_last_emitted_usd": None},
+        }
+        cp_path.write_text(json.dumps(payload))
+        captured: dict[str, Any] = {}
+
+        def make_engine(*args: Any, **kwargs: Any) -> RealEngine:
+            engine = RealEngine(*args, **kwargs)
+            engine.resume = AsyncMock(return_value={})
+            engine.build_workflow_started_data = AsyncMock(
+                return_value={"name": "cont", "generation": 2, "agents": [{"name": "s"}]}
+            )
+            captured["engine"] = engine
+            return engine
+
+        def make_dashboard(*args: Any, **kwargs: Any) -> RealDashboard:
+            dashboard = RealDashboard(*args, **kwargs)
+            dashboard.start = AsyncMock(
+                side_effect=lambda: captured.update(snapshot=list(dashboard._event_history))
+            )
+            dashboard.stop = AsyncMock()
+            dashboard.wait_for_clients_disconnect = AsyncMock()
+            captured["dashboard"] = dashboard
+            return dashboard
+
+        registry = AsyncMock()
+        registry.__aenter__.return_value = registry
+        with (
+            patch("conductor.cli.run.ProviderRegistry", return_value=registry),
+            patch("conductor.cli.run.WorkflowEngine", side_effect=make_engine),
+            patch("conductor.web.server.WebDashboard", side_effect=make_dashboard),
+            patch("conductor.cli.run._write_terminal_record_for_current_process"),
+        ):
+            await resume_workflow_async(
+                checkpoint_path=cp_path,
+                web=True,
+                web_bg=True,
+                no_interactive=True,
+                guidance=["new instruction"],
+            )
+
+        snapshot = captured["snapshot"]
+        types = [e["type"] for e in snapshot]
+        assert types[-2:] == ["accounting_restored", "guidance_applied"]
+        assert types.count("accounting_restored") == 1
+        assert types.count("guidance_applied") == 1
+        completed_type = "set_completed" if archive == "missing" else "agent_completed"
+        assert types.index(completed_type) < types.index("accounting_restored")
+        accounting = snapshot[-2]["data"]["lifetime_usage"]
+        assert accounting["total_tokens"] == 22
+        assert accounting["unpriced_count"] == 2
+        assert accounting["execution_count"] == 2
+        assert captured["engine"].context.user_guidance == ["new instruction"]
+        persisted = [
+            json.loads(line) for line in Path(captured["engine"]._log_file).read_text().splitlines()
+        ]
+        assert sum(e["type"] == "guidance_applied" for e in persisted) == 1

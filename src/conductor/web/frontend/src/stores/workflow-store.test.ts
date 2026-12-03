@@ -2025,6 +2025,54 @@ describe('workflow-store — continue-as-new generations (#669)', () => {
     expect(s.nodes.worker?.status).toBe('running');
   });
 
+  it.each(['missing archive', 'missing boundary', 'mid-generation'])(
+    'reconciles checkpoint accounting after %s reconstruction without clearing nodes',
+    (scenario) => {
+      const historical: WorkflowEvent[] = [
+        event('workflow_started', { ...topology, generation: 2 }, 100),
+      ];
+      if (scenario === 'mid-generation') historical.push(marker(2));
+      historical.push(
+        event('agent_started', { agent_name: 'worker', iteration: 1, generation: 2 }, 201),
+        event('agent_completed', {
+          agent_name: 'worker', output: { n: 1 }, tokens: scenario === 'missing archive' ? 0 : 50,
+          cost_usd: scenario === 'missing archive' ? null : 0.25, generation: 2,
+        }, 202),
+        event('accounting_restored', {
+          generation: 2,
+          lifetime_usage: {
+            total_tokens: 1050, cost_usd: 0.75, unpriced_count: 2,
+            execution_count: 4, billing: { state: 'metered_api', breakdown: { metered_api: 3 } },
+          },
+        }, 203),
+        event('guidance_applied', { text: 'resume instruction', source: 'cli', generation: 2 }, 204),
+      );
+      const { replayState, processEvent } = useWorkflowStore.getState();
+      replayState(historical);
+      let s = useWorkflowStore.getState();
+      expect(s.totalTokens).toBe(1050);
+      expect(s.totalCost).toBeCloseTo(0.75);
+      expect(s.unpricedCount).toBe(2);
+      expect(s.billingCounts).toEqual({ subscription: 0, metered_api: 3, unknown: 0, unstated: 1 });
+      expect(s.nodes.worker?.status).toBe('completed');
+      expect(s.nodes.worker?.output).toEqual({ n: 1 });
+      expect(s.routes).toEqual(topology.routes);
+      expect(s.wfDepth).toBe(1);
+      expect(s.agentsCompleted).toBe(1);
+      expect(s.userGuidance).toHaveLength(1);
+
+      processEvent(event('agent_completed', {
+        agent_name: 'judge', tokens: 10, cost_usd: 0.1, billing_mode: 'subscription', generation: 2,
+      }, 205));
+      s = useWorkflowStore.getState();
+      expect(s.totalTokens).toBe(1060);
+      expect(s.totalCost).toBeCloseTo(0.85);
+      expect(s.billingCounts.subscription).toBe(1);
+      replayState(historical);
+      expect(useWorkflowStore.getState().totalTokens).toBe(1050);
+    },
+  );
+
   it('keeps wfDepth balanced so the root completion after a continuation finishes the run', () => {
     const { processEvent } = useWorkflowStore.getState();
     for (const e of generationOne()) processEvent(e);

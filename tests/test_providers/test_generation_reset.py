@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator, Iterable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -17,6 +19,7 @@ from conductor.config.schema import (
     WorkflowDef,
 )
 from conductor.exceptions import ProviderError
+from conductor.mcp.manager import MCPManager
 from conductor.providers.base import AgentOutput, AgentProvider
 from conductor.providers.capabilities import generation_reset_supported, get_capabilities
 from conductor.providers.claude import ClaudeProvider
@@ -76,15 +79,55 @@ def _config(provider: str | ProviderSettings = "copilot") -> WorkflowConfig:
     )
 
 
-class _FakeManager:
-    def __init__(self, failure: Exception | None = None) -> None:
-        self.failure = failure
-        self.closed = False
+class _MCPTransport:
+    def __init__(self) -> None:
+        self.exit_started = asyncio.Event()
+        self.exit_blocker = asyncio.Event()
+        self.exit_blocker.set()
+        self.exit_error: Exception | None = None
+        self.exit_finished = False
 
-    async def close(self) -> None:
-        if self.failure is not None:
-            raise self.failure
-        self.closed = True
+    @asynccontextmanager
+    async def stdio(self) -> AsyncIterator[tuple[_MCPTransport, _MCPTransport]]:
+        try:
+            yield self, self
+        finally:
+            self.exit_started.set()
+            await self.exit_blocker.wait()
+            self.exit_finished = True
+            if self.exit_error is not None:
+                raise self.exit_error
+
+    @asynccontextmanager
+    async def session(self) -> AsyncIterator[AsyncMock]:
+        session = AsyncMock()
+        session.list_tools.return_value = MagicMock(tools=[])
+        yield session
+
+
+@pytest.fixture
+def mcp_transports(monkeypatch: pytest.MonkeyPatch) -> dict[str, _MCPTransport]:
+    transports = {name: _MCPTransport() for name in ("bad", "good", "last")}
+    monkeypatch.setattr(
+        "conductor.mcp.manager.stdio_client", lambda params: transports[params.command].stdio()
+    )
+    monkeypatch.setattr("conductor.mcp.manager.ClientSession", lambda read, write: read.session())
+    return transports
+
+
+@pytest.fixture
+def owner_waits(monkeypatch: pytest.MonkeyPatch) -> asyncio.Queue[None]:
+    original_wait = asyncio.wait
+    entries: asyncio.Queue[None] = asyncio.Queue()
+
+    async def observed_wait(
+        tasks: Iterable[asyncio.Task[None]], *, timeout: float | None = None
+    ) -> tuple[set[asyncio.Task[None]], set[asyncio.Task[None]]]:
+        entries.put_nowait(None)
+        return await original_wait(tasks, timeout=timeout)
+
+    monkeypatch.setattr("conductor.mcp.manager.asyncio.wait", observed_wait)
+    return entries
 
 
 async def test_base_provider_refuses_reset_with_its_refusal() -> None:
@@ -285,7 +328,7 @@ class TestPydanticAiProviders:
     async def test_clears_diagnostics_and_closes_mcp_pool(self, factory: Any) -> None:
         provider = factory()
         client = provider._client
-        manager = _FakeManager()
+        manager = MCPManager()
         provider._retry_history.append({"attempt": 1})
         provider._mcp_managers["/w"] = manager
         provider._mcp_manager_locks["/w"] = asyncio.Lock()
@@ -293,24 +336,81 @@ class TestPydanticAiProviders:
 
         await provider.reset_for_generation()
 
-        assert manager.closed
+        assert manager._strict_closed
         assert provider._retry_history == []
         assert provider._mcp_managers == {} and provider._mcp_manager_locks == {}
         assert provider._client is client
 
-    async def test_mcp_close_failure_surfaces_after_attempting_all(self, factory: Any) -> None:
+    @pytest.mark.parametrize("legacy_closed", [False, True])
+    async def test_mcp_close_failure_surfaces_after_attempting_all(
+        self, factory: Any, mcp_transports: dict[str, _MCPTransport], legacy_closed: bool
+    ) -> None:
         provider = factory()
-        bad, good = _FakeManager(RuntimeError("stdio wedged")), _FakeManager()
+        bad, good = MCPManager(), MCPManager()
+        await bad.connect_server(name="bad", command="bad")
+        await good.connect_server(name="good", command="good")
+        mcp_transports["bad"].exit_error = RuntimeError("stdio wedged")
+        if legacy_closed:
+            await bad.close()
         provider._mcp_managers.update({"/bad": bad, "/good": good})
         provider._mcp_manager_locks.update({"/bad": asyncio.Lock(), "/good": asyncio.Lock()})
 
-        with pytest.raises(ProviderError, match="stdio wedged") as caught:
+        with pytest.raises(ProviderError, match="MCP cleanup is unconfirmed") as caught:
             await provider.reset_for_generation()
 
         assert caught.value.is_retryable is False
-        assert good.closed
+        assert bad._cleanup_uncertain
+        assert all(task.done() for manager in (bad, good) for task in manager._owners)
+        assert all(mcp_transports[name].exit_finished for name in ("bad", "good"))
+        assert good._strict_closed
         assert provider._mcp_managers == {"/bad": bad}
         assert set(provider._mcp_manager_locks) == {"/bad"}
+        with pytest.raises(ProviderError, match="MCP cleanup is unconfirmed"):
+            await provider.reset_for_generation()
+        with patch.object(bad, "close", wraps=bad.close) as terminal_close:
+            await provider.close()
+        terminal_close.assert_awaited_once_with()
+
+    async def test_cancelled_mcp_close_drains_remaining_managers(
+        self,
+        factory: Any,
+        mcp_transports: dict[str, _MCPTransport],
+        owner_waits: asyncio.Queue[None],
+    ) -> None:
+        provider = factory()
+        managers = {f"/{name}": MCPManager() for name in mcp_transports}
+        for cwd, manager in managers.items():
+            await manager.connect_server(name=cwd[1:], command=cwd[1:])
+        provider._mcp_managers.update(managers)
+        provider._mcp_manager_locks.update({cwd: asyncio.Lock() for cwd in managers})
+        provider._mcp_manager_locks["/unpooled"] = asyncio.Lock()
+        for name in ("bad", "good"):
+            mcp_transports[name].exit_blocker.clear()
+        resetting = asyncio.create_task(provider.reset_for_generation())
+        try:
+            for name in ("bad", "good"):
+                await mcp_transports[name].exit_started.wait()
+                await owner_waits.get()
+                assert not resetting.done()
+                resetting.cancel()
+                await owner_waits.get()
+                mcp_transports[name].exit_blocker.set()
+            with pytest.raises(asyncio.CancelledError):
+                await resetting
+        finally:
+            for transport in mcp_transports.values():
+                transport.exit_blocker.set()
+            await asyncio.gather(resetting, return_exceptions=True)
+            for manager in managers.values():
+                await manager.close()
+
+        assert all(task.done() for manager in managers.values() for task in manager._owners)
+        assert all(transport.exit_finished for transport in mcp_transports.values())
+        assert all(manager._strict_closed for manager in managers.values())
+        assert provider._mcp_managers == {
+            cwd: manager for cwd, manager in managers.items() if cwd != "/last"
+        }
+        assert set(provider._mcp_manager_locks) == {"/bad", "/good"}
 
     async def test_in_flight_connect_is_refused(self, factory: Any) -> None:
         provider = factory()

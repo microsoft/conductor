@@ -220,18 +220,24 @@ A root route to `$continue` starts a new generation of the same run
   continuation-enabled roots: top-level `generation` and `accounting`
   (`{version: ACCOUNTING_VERSION, usage, limits: {budget_last_emitted_usd}}`), context
   `generation` and `original_inputs`, limits `lifetime_iterations`. All are in
-  `_CHECKPOINT_PROTOCOL_KEYS`. A legacy checkpoint loads as generation 1 with no accounting
-  (fresh-window defaults); a malformed new field is rejected as corrupt
-  (`_validate_continuation_blocks`), never silently reset.
+  `_CHECKPOINT_PROTOCOL_KEYS`. Loading normalizes a generation recorded at either level into both
+  checkpoint metadata and context; conflicting values are rejected. Accounting-v1 requires
+  `usage.agents`, `usage.lifetime`, every serialized row and totals field, and a `limits` object
+  containing `budget_last_emitted_usd`; monetary values and durations must be finite and
+  nonnegative (nullable fields may be null). Only an absent legacy accounting block gets
+  fresh-window defaults; malformed present state is rejected as corrupt before installation
+  (`_validate_continuation_blocks`), never silently reset. A legacy generation defaults to 1.
 - **Boundary checkpoint.** The `continuation` checkpoint is mandatory, independent of
   `runtime.checkpoint`, has empty provider session maps and `current_agent` = entry point, and
   does not emit `checkpoint_saved`. `CheckpointManager.retain_latest_continuation` keeps only the
   newest one per exact run id, after `run_continued` is emitted. The periodic iteration-zero skip
   also applies at the first boundary of a new generation.
 - **Terminal cleanup.** Success, an explicit failed terminate and `MaxGenerationsError` delete the
-  run's continuation and periodic checkpoints. `MaxGenerationsError` is an intentional terminal
-  failure: `workflow_failed` with `generation` / `max_generations`, no failure checkpoint, not
-  resumable.
+  run's continuation and periodic checkpoints, preserving older failure checkpoints.
+  `MaxGenerationsError` occurs only on an attempt to continue beyond the configured ceiling:
+  `workflow_failed` with `generation` / `max_generations`, no new failure checkpoint.
+  Older failure checkpoints remain selectable; successful resume also deletes the selected
+  checkpoint, regardless of trigger.
 - **Scope enforcement.** `_enforce_continuation_scope` runs in `run()` and `resume()` before
   dispatch, because `conductor run` skips the static validator; it uses resolved placements and
   effective providers (`supports_generation_reset`, which refuses an external Copilot runtime).
@@ -243,8 +249,10 @@ A root route to `$continue` starts a new generation of the same run
   `$continue` with a target from the old generation.
 - **Resume.** `resume()` restores (never increments) the generation, backfills
   `original_inputs` for pre-continuation checkpoints, and calls `restore_accounting` when the
-  caller has not. Delivery is at-least-once: a stop during the boundary recovers the previous
-  checkpoint.
+  caller has not. Current inputs include carries; original default-applied inputs remain a
+  separate base for future generations. Accounting restores only the selected snapshot, not
+  later spending. Delivery is at-least-once: recovery uses the latest successfully written
+  checkpoint unless another is selected; resource resets already performed are not rolled back.
 - **Events.** For continuation-enabled roots, `WorkflowEventEmitter.set_generation` annotates
   every event with `data.generation` before redaction; legacy runs get no key. `run_continued`
   is not terminal and not a second `workflow_started`.
@@ -383,8 +391,9 @@ silently disable the budget on resume; they are now keyword-only and required
 **Continue-as-new (#669).** Long-lived loops hit `max_iterations` and grow context and
 conversations without bound; a generation boundary bounds per-generation state while keeping one
 run identity. The candidate is built before any reset so a failed reset or checkpoint save
-leaves the completed generation intact, and the synchronous install means no task can observe a
-half-installed generation. The mandatory boundary checkpoint is what makes an indefinite run
+leaves its context, limits and usage intact, but does not roll back resource resets already
+performed. The synchronous install means no task can observe a half-installed generation.
+The mandatory boundary checkpoint is what makes an indefinite run
 recoverable at all. Accounting is persisted because resetting cost on resume would silently
 disarm `budget_usd` for a run meant to live forever. Scope is local-only because retained
 workspaces, remote placements and externally owned sessions cannot be proven reset. Tests:

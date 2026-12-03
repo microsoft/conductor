@@ -2221,10 +2221,12 @@ inputs, not in mid-run guidance.
 - `max_iterations` (1-500) applies **per generation**. Continuing is a route,
   not an iteration.
 - `max_generations` (optional, `>= 1`, counts the first generation) bounds the
-  run. Reaching it is an intentional terminal failure: `workflow_failed` carries
-  `generation` and `max_generations`, no failure checkpoint is written, the
-  run's recovery checkpoints are deleted, and the run is not resumable.
-- `budget_usd` is cumulative across generations and across resumes. The default
+  run. Attempting to continue beyond it is an intentional terminal failure:
+  `workflow_failed` carries `generation` and `max_generations`, no new failure
+  checkpoint is written, and the run's continuation and periodic checkpoints
+  are deleted. Older failure checkpoints remain selectable.
+- `budget_usd` is cumulative across generations; resume restores spending only
+  from the selected checkpoint, not later spending. The default
   `budget_mode: audit` only warns; use `budget_mode: enforce` for a hard stop.
 - `timeout_seconds` is cumulative across generations within one process; a
   resumed run still gets a fresh timeout window.
@@ -2253,13 +2255,18 @@ clean boundary with no step in flight that points at the entry point. If it
 cannot be saved the run stops before the entry point. Only the latest
 continuation checkpoint per run is kept; on success, an explicit failed
 terminate, or the generation ceiling, the run's continuation and periodic
-checkpoints are deleted (failure checkpoints never are).
+checkpoints are deleted. This cleanup preserves older failure checkpoints;
+successful resume also deletes the selected checkpoint, regardless of trigger.
 
 `conductor resume` restores the checkpoint's generation (it does not increment
-it), original inputs, and cumulative usage and budget state, and keeps the same
-run id. Resuming a continuation checkpoint starts that generation at its entry
-point. Delivery is at-least-once: a stop during the boundary recovers the
-previous checkpoint, so external side effects of the last steps may repeat.
+it), current inputs (including carries), separately preserved original
+default-applied inputs, and the snapshot's cumulative usage and budget state,
+and keeps the same run id. Spending after the selected snapshot is not recovered.
+Resuming a continuation checkpoint starts that generation at its entry point.
+Delivery is at-least-once: recovery uses the latest successfully written
+checkpoint unless another is selected, so external side effects after it may
+repeat. Resource resets already performed during a failed boundary are not
+rolled back.
 
 ### Events and Output
 
@@ -2409,9 +2416,8 @@ workflow:
   `conductor resume <workflow.yaml>` starts a fresh budget window (cumulative
   spend resets to $0); raising `budget_usd` first is optional. Checkpoints of
   a workflow that routes to `$continue` are the exception: they carry the
-  run's cumulative usage, so the budget stays cumulative across generations and
-  resumes, and resuming a run stopped by an enforced budget needs a higher
-  `budget_usd`.
+  run's cumulative usage as of the selected snapshot; later spending is not
+  recovered. Resuming an enforced budget-stop checkpoint needs a higher `budget_usd`.
 - Sub-workflow (`type: workflow`) spend is merged into the parent's budget, so
   a parent-level budget accounts for cost incurred by delegated workflows.
 - Recommended graduation path:

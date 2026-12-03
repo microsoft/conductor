@@ -9,7 +9,7 @@ import pytest
 from pydantic import ValidationError as PydanticValidationError
 
 from conductor.config import load_config_string
-from conductor.config.schema import LimitsConfig, RouteDef
+from conductor.config.schema import LimitsConfig, RouteDef, WorkflowConfig
 from conductor.config.validator import validate_workflow_config
 from conductor.exceptions import ConfigurationError
 
@@ -218,6 +218,90 @@ class TestStaticValidation:
         )
         with pytest.raises(ConfigurationError, match="remote 'aca' provider"):
             validate_workflow_config(config)
+
+    @pytest.mark.parametrize(
+        ("provider", "agent_provider", "inline", "external_env"),
+        [
+            ({"name": "copilot", "runtime_url": "localhost:3000"}, None, False, False),
+            ("copilot", None, False, True),
+            ("claude", "copilot", False, True),
+            ({"name": "copilot", "runtime_url": "localhost:3000"}, None, True, False),
+            ("copilot", "aca", True, False),
+            ({"name": "aca", "pool_endpoint": "https://pool.invalid"}, None, True, False),
+        ],
+        ids=[
+            "external-copilot-settings",
+            "external-copilot-environment",
+            "external-copilot-agent-override",
+            "inline-external-copilot",
+            "inline-aca-override",
+            "inline-aca-default",
+        ],
+    )
+    async def test_provider_reset_refusal_matches_runtime(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        provider: str | dict[str, str],
+        agent_provider: str | None,
+        inline: bool,
+        external_env: bool,
+    ) -> None:
+        from unittest.mock import AsyncMock
+
+        from conductor.engine.workflow import WorkflowEngine
+        from conductor.providers.registry import ProviderRegistry
+
+        monkeypatch.delenv("COPILOT_PROVIDER_RUNTIME_URL", raising=False)
+        if external_env:
+            monkeypatch.setenv("COPILOT_PROVIDER_RUNTIME_URL", "localhost:3000")
+        worker = {"name": "worker", "prompt": "hi"}
+        if agent_provider is not None:
+            worker["provider"] = agent_provider
+        config = WorkflowConfig.model_validate(
+            {
+                "workflow": {
+                    "name": "provider-reset",
+                    "entry_point": "seed" if inline else "worker",
+                    "runtime": {"provider": provider},
+                },
+                "agents": (
+                    [
+                        {
+                            "name": "seed",
+                            "type": "set",
+                            "values": {"items": "[1]"},
+                            "routes": [{"to": "batch"}],
+                        }
+                    ]
+                    if inline
+                    else [{**worker, "routes": [{"to": "$continue"}]}]
+                ),
+                "for_each": (
+                    [
+                        {
+                            "name": "batch",
+                            "type": "for_each",
+                            "source": "seed.output.items",
+                            "as": "item",
+                            "agent": worker,
+                            "routes": [{"to": "$continue"}],
+                        }
+                    ]
+                    if inline
+                    else []
+                ),
+            }
+        )
+        with pytest.raises(ConfigurationError, match="cannot reset its sessions"):
+            validate_workflow_config(config)
+
+        registry = ProviderRegistry(config)
+        get_provider = AsyncMock(side_effect=AssertionError("Provider must not be instantiated"))
+        monkeypatch.setattr(registry, "get_provider", get_provider)
+        engine = WorkflowEngine(config, registry=registry)
+        with pytest.raises(ConfigurationError, match="cannot reset its sessions"):
+            await engine.run({})
+        get_provider.assert_not_awaited()
 
     def test_nested_continuation_rejected(self, tmp_path: Path) -> None:
         (tmp_path / "child.yaml").write_text(

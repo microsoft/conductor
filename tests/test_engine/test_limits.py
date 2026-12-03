@@ -1039,3 +1039,19 @@ class TestGenerationReset:
                 budget_usd=None,
                 budget_mode="audit",
             )
+
+    @pytest.mark.parametrize("value", [-1.0, float("nan"), float("inf"), float("-inf")])
+    def test_invalid_budget_accounting_rejected_without_installing(self, value: float) -> None:
+        limits = LimitEnforcer()
+        limits.restore_accounting_state({"budget_last_emitted_usd": 2.0})
+        with pytest.raises(ValueError, match="budget_last_emitted_usd"):
+            limits.restore_accounting_state({"budget_last_emitted_usd": value})
+        assert limits.accounting_state() == {"budget_last_emitted_usd": 2.0}
+
+    @pytest.mark.parametrize("data", [None, [], [1], "", "bad", 0, 1, False, {}])
+    def test_malformed_budget_accounting_rejected_without_installing(self, data) -> None:
+        limits = LimitEnforcer()
+        limits.restore_accounting_state({"budget_last_emitted_usd": 2.0})
+        with pytest.raises(ValueError):
+            limits.restore_accounting_state(data)
+        assert limits.accounting_state() == {"budget_last_emitted_usd": 2.0}

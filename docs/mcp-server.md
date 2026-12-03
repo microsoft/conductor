@@ -195,16 +195,19 @@ the same `run_id`, all appended to the same event log. Each event carries
 `generation` to select one:
 
 - a positive integer returns only that generation's events;
-- `"latest"` returns only the newest generation in the log, which is what
-  you usually want for a long-lived run;
+- `"latest"` returns events since the most recent root `workflow_started`
+  or `run_continued`, even when resuming an older checkpoint rolls the
+  generation back; without root markers, it uses the highest observed generation;
 - omitting it returns every generation, oldest first.
 
 A response read from a log reports `latest_generation`; a selected response also reports
 the `generation` it returned. An event withheld for size keeps its
-`data.generation`. `conductor_run_status` and `conductor_list_runs` add a
-`generation` field (the current generation) for a run that can continue;
-their status, current step, and gate describe the current generation, while
-token and cost totals cover the whole run. `conductor_plan_tree` describes a
+`data.generation`. `conductor_run_status` includes `generation` when available
+from live or event-log data; terminal-record responses omit it.
+`conductor_list_runs` includes it only for live entries when available.
+Detailed current-step, gate, token and cost fields belong to
+`conductor_run_status`, not the list: live step and gate fields describe the
+current generation, while totals cover the whole run. `conductor_plan_tree` describes a
 `$continue` route as `{"to": "$continue", "when": ..., "continues_as_new": true,
 "restarts_at": <entry point>, "carries": [<input names>]}`.
 

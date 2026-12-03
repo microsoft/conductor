@@ -34,6 +34,7 @@ from conductor.plugins.manifest import PluginFlavor
 from conductor.plugins.registry import describe_dropped_components, resolve_plugins
 from conductor.providers.capabilities import (
     ProviderCapabilities,
+    generation_reset_supported,
     get_capabilities,
     requires_plugin_root_for_skills,
     uses_native_skills,
@@ -48,6 +49,7 @@ from conductor.providers.resolution import (
     effective_mcp_consumer_providers,
     format_claude_agent_sdk_remote_env_error,
     format_remote_mcp_stdio_only_error,
+    iter_provider_backed_agents,
     provider_type_for_agent,
 )
 from conductor.skills import (
@@ -705,11 +707,16 @@ def _continuation_placement_errors(
                     f"backend in environment '{environment_name}'; continue-as-new requires "
                     "ordinary local execution"
                 )
-    for agent in config.agents:
-        provider = getattr(agent, "provider", None) or config.workflow.runtime.provider.name
-        if getattr(agent, "type", "agent") == "agent" and provider == "aca":
+    settings = config.workflow.runtime.provider
+    for agent in iter_provider_backed_agents(config):
+        provider = provider_type_for_agent(agent, settings.name)
+        if not generation_reset_supported(provider, settings):
+            provider_label = (
+                "the remote 'aca' provider" if provider == "aca" else f"provider '{provider}'"
+            )
             errors.append(
-                f"{prefix} but agent '{agent.name}' uses the remote 'aca' provider; "
+                f"{prefix} but agent '{agent.name}' uses {provider_label}, which cannot "
+                "reset its sessions for a new generation; "
                 "continue-as-new requires ordinary local execution"
             )
     return errors

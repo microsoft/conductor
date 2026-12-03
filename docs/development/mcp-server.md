@@ -105,9 +105,10 @@ user sees them, read the [MCP server user guide](../mcp-server.md). The MCP *cli
   (`read_failed`) answers with the same empty result as an unreadable log, never a partial prefix.
   `conductor_run_events` filters and counts in one pass and retains at most `limit` events. Its
   `generation` selector (a positive integer or `"latest"`; an unannotated event is generation 1)
-  is the only generation input; `"latest"` discards what it retained whenever a higher generation
-  appears, and an `event_types` prefilter always keeps `workflow_started`/`run_continued` so a new
-  generation is noticed (`tests/test_mcp/test_serve_introspect.py::TestConductorRunEventsGenerations`). `conductor_run_logs` and the
+  is the only generation input; `"latest"` discards retained events at each root
+  `workflow_started`/`run_continued`, even after a checkpoint rollback. Without root markers it
+  uses the highest observed generation. An `event_types` prefilter always keeps those markers
+  (`tests/test_mcp/test_serve_introspect.py::TestConductorRunEventsGenerations`). `conductor_run_logs` and the
   other diagnose tools return `ResourceLink`s and bounded metadata only, never file contents
   (DD12, `src/conductor/mcp/serve/diagnose.py`).
 

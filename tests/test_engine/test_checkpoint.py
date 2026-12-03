@@ -1506,6 +1506,28 @@ class TestContinuationCheckpoints:
         cp = CheckpointManager.load_checkpoint(path)
         assert (cp.generation, cp.accounting, cp.original_inputs) == (1, None, None)
 
+    @pytest.mark.parametrize("location", ["top", "context"])
+    def test_single_generation_field_populates_metadata_and_context(
+        self, tmp_path: Path, location: str
+    ) -> None:
+        path = self._save(tmp_path, generation=3)
+        data = json.loads(path.read_text())
+        if location == "top":
+            del data["context"]["generation"]
+        else:
+            del data["generation"]
+        path.write_text(json.dumps(data))
+
+        checkpoint = CheckpointManager.load_checkpoint(path)
+        assert checkpoint.generation == 3
+        assert checkpoint.context["generation"] == 3
+        assert WorkflowContext.from_dict(checkpoint.context).generation == 3
+
+    def test_conflicting_generations_rejected(self, tmp_path: Path) -> None:
+        path = self._save(tmp_path, generation=4)
+        with pytest.raises(CheckpointError, match="generation disagrees with context.generation"):
+            CheckpointManager.load_checkpoint(path)
+
     @pytest.mark.parametrize(
         "mutate",
         [
@@ -1524,6 +1546,95 @@ class TestContinuationCheckpoints:
         path.write_text(json.dumps(data))
         with pytest.raises(CheckpointError, match="corrupt"):
             CheckpointManager.load_checkpoint(path)
+
+    @pytest.mark.parametrize(
+        "usage",
+        [
+            {},
+            {"agents": []},
+            {"lifetime": {}},
+            {"agents": [], "lifetime": {}},
+        ],
+    )
+    def test_incomplete_accounting_usage_rejected(self, tmp_path: Path, usage: Any) -> None:
+        path = self._save(
+            tmp_path,
+            accounting={
+                "version": 1,
+                "usage": usage,
+                "limits": {"budget_last_emitted_usd": None},
+            },
+        )
+        with pytest.raises(CheckpointError, match="corrupt: accounting"):
+            CheckpointManager.load_checkpoint(path)
+
+    @pytest.mark.parametrize("version", [True, 1.0, "1"])
+    def test_malformed_accounting_version_rejected(self, tmp_path: Path, version: Any) -> None:
+        from conductor.engine.usage import UsageTracker
+
+        path = self._save(
+            tmp_path,
+            accounting={
+                "version": version,
+                "usage": UsageTracker().to_dict(),
+                "limits": {"budget_last_emitted_usd": None},
+            },
+        )
+        with pytest.raises(CheckpointError, match="corrupt: unsupported accounting version"):
+            CheckpointManager.load_checkpoint(path)
+
+    @pytest.mark.parametrize("limits", [None, [], [1], "", "bad", 0, 1, False, {}])
+    def test_malformed_accounting_limits_raise_checkpoint_error(
+        self, tmp_path: Path, limits: Any
+    ) -> None:
+        from conductor.engine.usage import UsageTracker
+
+        path = self._save(
+            tmp_path,
+            accounting={"version": 1, "usage": UsageTracker().to_dict(), "limits": limits},
+        )
+        with pytest.raises(CheckpointError, match="corrupt: accounting"):
+            CheckpointManager.load_checkpoint(path)
+
+    def test_missing_accounting_limits_raise_checkpoint_error(self, tmp_path: Path) -> None:
+        from conductor.engine.usage import UsageTracker
+
+        path = self._save(
+            tmp_path,
+            accounting={"version": 1, "usage": UsageTracker().to_dict()},
+        )
+        with pytest.raises(CheckpointError, match="corrupt: accounting"):
+            CheckpointManager.load_checkpoint(path)
+
+    @pytest.mark.parametrize("trigger", [[], {}, None, 1, "", "future-trigger"])
+    def test_unknown_trigger_types_keep_failure_fallback(
+        self, tmp_path: Path, trigger: Any
+    ) -> None:
+        path = self._save(tmp_path)
+        data = json.loads(path.read_text())
+        data["trigger"] = trigger
+        path.write_text(json.dumps(data))
+        assert CheckpointManager.load_checkpoint(path).trigger == "failure"
+
+    def test_listing_keeps_valid_checkpoint_beside_malformed_accounting(
+        self, tmp_path: Path
+    ) -> None:
+        from conductor.engine.usage import UsageTracker
+
+        valid = self._save(tmp_path, trigger="continuation", run_id="mine")
+        for index, limits in enumerate([None, [], [1], "", "bad", 0, 1, False, {}]):
+            data = json.loads(valid.read_text())
+            data["accounting"] = {
+                "version": 1,
+                "usage": UsageTracker().to_dict(),
+                "limits": limits,
+            }
+            (tmp_path / f"wf-malformed-{index}.json").write_text(json.dumps(data))
+
+        with patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path):
+            checkpoints = CheckpointManager.list_checkpoints(tmp_path / "wf.yaml")
+            assert [checkpoint.file_path for checkpoint in checkpoints] == [valid]
+            assert CheckpointManager.find_latest_checkpoint(tmp_path / "wf.yaml") == valid
 
     def test_retention_is_run_scoped_and_spares_failures(self, tmp_path: Path) -> None:
         mine_old = self._save(tmp_path, trigger="continuation", run_id="mine")

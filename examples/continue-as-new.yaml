@@ -12,9 +12,9 @@
 # - `$continue` with carried progress (`cursor`, a numeric-looking string that
 #   stays a string because the input is declared `type: string`)
 # - `{{ workflow.generation }}` in templates
-# - `limits.max_generations` bounding this demonstration (remove it to let the
-#   run continue indefinitely; keep `limits.timeout_seconds` / `budget_usd`
-#   with `budget_mode: enforce` for hard lifetime stops)
+# - For unlimited generations, remove `max_generations` and make `$continue` unconditional.
+# - Keep `timeout_seconds` for a per-process stop (fresh on resume), or `budget_usd`
+#   with `budget_mode: enforce` for a cumulative spending stop.
 #
 # Usage:
 #   conductor run examples/continue-as-new.yaml

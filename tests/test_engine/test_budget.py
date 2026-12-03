@@ -602,8 +602,11 @@ class TestContinuationBudget:
     async def test_restored_accounting_trips_enforced_budget_on_resume(self) -> None:
         provider = CopilotProvider(mock_handler=lambda *_a, **_kw: {})
         engine = WorkflowEngine(self._config(), provider)
+        calls = 0
 
         async def cheap(*_a, **_kw):
+            nonlocal calls
+            calls += 1
             return _make_cheap_output()
 
         provider.execute = cheap  # type: ignore[assignment]
@@ -611,11 +614,19 @@ class TestContinuationBudget:
         snapshot = engine._accounting_payload()
         assert snapshot is not None
 
-        resumed = WorkflowEngine(self._config(), provider)
-        resumed.restore_accounting(snapshot)
-        with pytest.raises(BudgetExceededError):
-            await resumed.run({})
-        assert resumed.context.generation == 1
+        for _ in range(2):
+            emitter = WorkflowEventEmitter()
+            events: list = []
+            emitter.subscribe(events.append)
+            resumed = WorkflowEngine(self._config(), provider, event_emitter=emitter)
+            resumed.restore_accounting(snapshot)
+            before = resumed.usage_tracker.to_dict()
+            with pytest.raises(BudgetExceededError):
+                await resumed.resume("agent1")
+            assert calls == 0
+            assert resumed.usage_tracker.to_dict() == before
+            assert resumed.context.generation == 1
+            assert any(event.type == "workflow_failed" for event in events)
 
     @pytest.mark.asyncio
     async def test_audit_warning_state_does_not_rearm_at_continuation(self) -> None:

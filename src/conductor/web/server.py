@@ -902,12 +902,30 @@ class WebDashboard:
         if new_generation > self._generation:
             self._generation = new_generation
 
+    def seed_accounting(self, lifetime_usage: dict[str, Any], *, generation: int) -> None:
+        """Replace replay-derived totals without changing reconstructed node state.
+
+        Call after historical replay and before starting live delivery.
+        """
+        import time
+
+        self._record_history(
+            self._scrub_replay_event(
+                {
+                    "type": "accounting_restored",
+                    "timestamp": time.time(),
+                    "data": {"generation": generation, "lifetime_usage": lifetime_usage},
+                }
+            )
+        )
+
     def replay_events_from_jsonl(
         self,
         path: Path,
         *,
         generation: int | None = None,
         until_timestamp: float | None = None,
+        checkpoint_path: Path | None = None,
     ) -> int:
         """Seed the dashboard's history from an existing JSONL event log.
 
@@ -936,8 +954,9 @@ class WebDashboard:
                 (an event without ``data.generation`` is generation 1).
             until_timestamp: Skip events stamped after this Unix time, e.g. the
                 checkpoint's creation time, so work the checkpoint does not
-                contain is not shown as done. With ``generation``, that
-                generation's root ``run_continued`` marker is always kept.
+                contain is not shown as done.
+            checkpoint_path: Only the root ``run_continued`` marker naming this
+                checkpoint may bypass ``until_timestamp``.
 
         Returns:
             Number of events appended to ``_event_history``.
@@ -960,13 +979,16 @@ class WebDashboard:
             for event_dict in iter_events(path, errors=errors):
                 if generation is not None and event_generation(event_dict) != generation:
                     continue
-                # The requested generation's own boundary marker carries its
-                # lifetime baseline and is emitted just after the continuation
-                # checkpoint, so it is kept even when stamped after it.
+                marker_path = (event_dict.get("data") or {}).get("checkpoint_path")
+                # The selected boundary's marker is emitted just after its checkpoint.
                 is_own_marker = (
                     generation is not None
                     and event_dict.get("type") == "run_continued"
                     and self._is_root_event(event_dict)
+                    and checkpoint_path is not None
+                    and isinstance(marker_path, str)
+                    and bool(marker_path)
+                    and Path(marker_path).resolve() == checkpoint_path.resolve()
                 )
                 if until_timestamp is not None and not is_own_marker:
                     timestamp = event_dict.get("timestamp")

@@ -188,7 +188,8 @@ _RUNS_TOOLS: tuple[Tool, ...] = (
         description=(
             "Look up a run's current status by run_id -- live, finished, or recovered "
             "from its event log if the process crashed. At a gate, includes the gate's "
-            "prompt, options, and a dashboard approval_url."
+            "prompt, options, and a dashboard approval_url. Includes generation when "
+            "available from live or event-log data; terminal records omit it."
         ),
         inputSchema={
             "type": "object",
@@ -233,7 +234,11 @@ _RUNS_TOOLS: tuple[Tool, ...] = (
     ),
     Tool(
         name="conductor_list_runs",
-        description="List live and recently finished runs, optionally filtered by status/workflow.",
+        description=(
+            "List live and recently finished runs, optionally filtered by status/workflow. "
+            "Generation is included only for live entries when available; use "
+            "conductor_run_status for current-step, gate, token and cost details."
+        ),
         inputSchema={
             "type": "object",
             "properties": {

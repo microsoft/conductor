@@ -2362,15 +2362,52 @@ class TestGenerationReplaySeeding:
         """The boundary checkpoint is written just before its marker is emitted."""
         _, dashboard = _make_dashboard()
         log = tmp_path / "run.events.jsonl"
-        self._write(log, self._log())
+        checkpoint = tmp_path / "boundary.json"
+        events = self._log()
+        events[3]["data"]["checkpoint_path"] = str(checkpoint)
+        self._write(log, events)
         dashboard.prepend_workflow_started({"name": "wf", "generation": 2})
 
-        count = dashboard.replay_events_from_jsonl(log, generation=2, until_timestamp=3.5)
+        count = dashboard.replay_events_from_jsonl(
+            log, generation=2, until_timestamp=3.5, checkpoint_path=checkpoint
+        )
 
         assert count == 1
         (seeded,) = dashboard._event_history[1:]
         assert seeded["type"] == "run_continued"
         assert seeded["data"]["lifetime_usage"]["total_tokens"] == 10
+
+    @pytest.mark.parametrize("selected", ["original", "resumed", None])
+    def test_only_selected_checkpoint_marker_can_bypass_cutoff(
+        self, tmp_path: Path, selected: str | None
+    ) -> None:
+        _, dashboard = _make_dashboard()
+        log = tmp_path / "run.events.jsonl"
+        events = [
+            _gen_event(
+                "run_continued",
+                2,
+                timestamp,
+                checkpoint_path=str(tmp_path / f"{name}.json"),
+                lifetime_usage={"total_tokens": tokens},
+            )
+            for name, timestamp, tokens in [("original", 4.0, 10), ("resumed", 20.0, 90)]
+        ]
+        events.append(_gen_event("agent_completed", 2, 21.0, agent_name="future"))
+        self._write(log, events)
+        dashboard.prepend_workflow_started({"name": "wf", "generation": 2})
+
+        count = dashboard.replay_events_from_jsonl(
+            log,
+            generation=2,
+            until_timestamp=3.5,
+            checkpoint_path=tmp_path / f"{selected}.json" if selected else None,
+        )
+
+        assert count == (1 if selected else 0)
+        assert dashboard._event_history[1:] == (
+            [events[0 if selected == "original" else 1]] if selected else []
+        )
 
     def test_generation_one_seeding_treats_missing_generation_as_one(self, tmp_path: Path) -> None:
         _, dashboard = _make_dashboard()

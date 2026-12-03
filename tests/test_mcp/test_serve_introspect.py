@@ -530,7 +530,7 @@ class TestConductorRunEventsGenerations:
         assert [e["data"]["content"] for e in second["events"]] == ["g2", "g2b"]
         assert second["total"] == 2
 
-    def test_latest_selects_the_highest_generation(
+    def test_latest_selects_the_current_generation(
         self, conductor_home: Path, tmp_path: Path
     ) -> None:
         self._log(tmp_path, "gen00003")
@@ -540,6 +540,62 @@ class TestConductorRunEventsGenerations:
         assert [e["type"] for e in result["events"]] == ["run_continued", "agent_started"]
         assert result["generation"] == 3
         assert result["total"] == 2
+
+    @pytest.mark.parametrize("resumed_generation", [1, 2, 3])
+    @pytest.mark.parametrize("event_types", [None, ("agent_message",), ("agent_completed",)])
+    def test_latest_selects_only_the_current_attempt_after_resume(
+        self,
+        conductor_home: Path,
+        tmp_path: Path,
+        resumed_generation: int,
+        event_types: tuple[str, ...] | None,
+    ) -> None:
+        resumed = [
+            _event("workflow_started", {"generation": resumed_generation}),
+            _event("agent_message", {"generation": resumed_generation, "content": "resumed"}),
+        ]
+        self._log(tmp_path, "rollback1", _generation_lines() + resumed)
+
+        result = conductor_run_events("rollback1", generation="latest", event_types=event_types)
+
+        expected = [json.loads(line) for line in resumed]
+        if event_types is not None:
+            expected = [event for event in expected if event["type"] in event_types]
+        assert result["events"] == expected
+        assert result["total"] == len(expected)
+        assert result["generation"] == resumed_generation
+        assert result["latest_generation"] == resumed_generation
+        assert result["truncated"] is False
+
+        unfiltered = conductor_run_events("rollback1")
+        assert unfiltered["total"] == 9
+        assert unfiltered["latest_generation"] == resumed_generation
+
+    def test_latest_follows_continuation_after_rollback_and_ignores_child_markers(
+        self, conductor_home: Path, tmp_path: Path
+    ) -> None:
+        self._log(
+            tmp_path,
+            "rollback2",
+            _generation_lines()
+            + [
+                _event("workflow_started", {"generation": 1}),
+                _event("agent_message", {"generation": 1, "content": "resumed"}),
+                _event("run_continued", {"generation": 2}),
+                _event("agent_message", {"generation": 2, "content": "continued"}),
+                _event("workflow_started", {"generation": 3, "subworkflow_path": ["child"]}),
+                _event("run_continued", {"generation": 4, "subworkflow_path": ["child"]}),
+            ],
+        )
+
+        result = conductor_run_events(
+            "rollback2", generation="latest", event_types=("agent_message",)
+        )
+
+        assert [event["data"]["content"] for event in result["events"]] == ["continued"]
+        assert result["total"] == 1
+        assert result["generation"] == 2
+        assert result["latest_generation"] == 2
 
     def test_latest_with_a_filter_has_no_events_until_the_newest_generation_matches(
         self, conductor_home: Path, tmp_path: Path

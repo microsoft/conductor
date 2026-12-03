@@ -30,8 +30,9 @@ from conductor.config.schema import (
 from conductor.engine.checkpoint import CheckpointManager
 from conductor.engine.context import WorkflowContext
 from conductor.engine.limits import LimitEnforcer
+from conductor.engine.usage import UsageTracker
 from conductor.engine.workflow import WorkflowEngine
-from conductor.exceptions import ProviderError
+from conductor.exceptions import CheckpointError, ProviderError
 from conductor.providers.copilot import CopilotProvider
 
 # ---------------------------------------------------------------------------
@@ -1043,3 +1044,44 @@ class TestResumeLaterGeneration:
         assert resumed.context.generation == 3
         assert resumed.context.workflow_inputs["note"] == "gen2"
         assert resumed.context.original_inputs == {"note": "orig"}
+
+
+class TestRestoreAccounting:
+    def test_absent_accounting_keeps_legacy_defaults(self) -> None:
+        engine = WorkflowEngine(_multi_agent_config())
+        tracker = engine.usage_tracker
+        engine.restore_accounting(None)
+        assert engine.usage_tracker is tracker
+        assert engine.limits.accounting_state() == {"budget_last_emitted_usd": None}
+
+    @pytest.mark.parametrize(
+        ("section", "value"),
+        [
+            ("usage", {}),
+            ("usage", {"agents": []}),
+            ("limits", {"budget_last_emitted_usd": float("nan")}),
+            ("limits", {"budget_last_emitted_usd": float("inf")}),
+            ("limits", {"budget_last_emitted_usd": -1}),
+            ("limits", None),
+            ("limits", []),
+            ("limits", [1]),
+            ("limits", "bad"),
+            ("limits", 1),
+            ("limits", {}),
+        ],
+    )
+    def test_malformed_accounting_rejected_before_installing(self, section, value) -> None:
+        engine = WorkflowEngine(_multi_agent_config())
+        tracker = engine.usage_tracker
+        engine.limits.restore_accounting_state({"budget_last_emitted_usd": 2.0})
+        accounting = {
+            "version": 1,
+            "usage": UsageTracker().to_dict(),
+            "limits": {"budget_last_emitted_usd": 3.0},
+        }
+        accounting[section] = value
+        with pytest.raises(CheckpointError, match="accounting block is malformed"):
+            engine.restore_accounting(accounting)
+        assert engine.usage_tracker is tracker
+        assert engine.limits.accounting_state() == {"budget_last_emitted_usd": 2.0}
+        assert engine._accounting_restored is False

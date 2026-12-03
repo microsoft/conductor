@@ -130,8 +130,13 @@ Implementation parity:
   so lifetime cost and budget-warning state never reset. Malformed restored state raises
   `CheckpointError`. For a continuation-enabled workflow, dashboard seeding replays only the
   checkpoint's generation up to the checkpoint timestamp
-  (`replay_events_from_jsonl(..., generation=cp.generation, until_timestamp=...)`); see
-  [dashboard](dashboard.md).
+  (`replay_events_from_jsonl(..., generation=cp.generation, until_timestamp=...,
+  checkpoint_path=cp.file_path)`). Only the root boundary marker naming that exact checkpoint
+  may bypass the timestamp cutoff, not other markers of the same generation. After historical
+  reconstruction, seed checkpoint lifetime totals through `dashboard.seed_accounting` before
+  live delivery; replace accounting without clearing topology or counting replayed completions
+  twice. Apply new `--guidance` after replay and accounting seeding, exactly once, before
+  `dashboard.start()`. See [dashboard](dashboard.md).
 - Dashboard seeding and replay filtering on resume are specified in [dashboard](dashboard.md).
 - Both synchronous paths use `src/conductor/cli/async_runner.py::run_owned`. When managed cleanup
   is quarantined, one additional 30-second episode covers remaining tasks, async generators, and

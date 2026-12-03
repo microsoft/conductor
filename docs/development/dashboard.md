@@ -96,13 +96,24 @@ exists.
   synthesizes `*_started`/`*_completed` pairs from the restored context
   (`replay_synthetic_from_context`). The engine's own emit is suppressed
   (`suppress_workflow_started_emit`) so there is exactly one root `workflow_started`.
-- `replay_events_from_jsonl(path, *, generation=None, until_timestamp=None)` streams the log line by
-  line (`src/conductor/web/replay.py::iter_events`; malformed or half-written lines are skipped
-  with a warning). For a continue-as-new run, pass the checkpoint's `generation` so only that
-  generation's events (missing `data.generation` means 1) are seeded, and `until_timestamp` to drop
-  events after the checkpoint. That generation's own root `run_continued` marker is always kept: it
-  carries the lifetime baseline and is emitted just after a continuation checkpoint. Without a filter, a root `run_continued` still applies live
+- `replay_events_from_jsonl(path, *, generation=None, until_timestamp=None, checkpoint_path=None)`
+  streams the log line by line (`src/conductor/web/replay.py::iter_events`; malformed or
+  half-written lines are skipped with a warning). For a continue-as-new run, pass the checkpoint's
+  `generation` so only that generation's events (missing `data.generation` means 1) are seeded,
+  and `until_timestamp` to drop events after the checkpoint. Only a root `run_continued` marker
+  naming the selected `checkpoint_path` may bypass that cutoff: it is emitted just after its
+  continuation checkpoint. A matching generation alone is insufficient because older-checkpoint
+  resumes can repeat generations. Without a filter, a root `run_continued` still applies live
   retention, so only the last generation is seeded.
+- After historical or synthetic reconstruction, `WebDashboard.seed_accounting` appends an
+  `accounting_restored` snapshot from the checkpoint's authoritative lifetime accounting, before
+  live delivery starts. The store REPLACES cost, token, unpriced and billing totals without
+  clearing reconstructed topology or node results; subsequent completions add to that baseline.
+  This applies even when the archive or generation boundary marker is missing, and avoids
+  double-counting completions already represented in a mid-generation checkpoint.
+- Apply new `resume --guidance` only after historical reconstruction and accounting seeding,
+  before starting the dashboard, so historical markers cannot clear it and replay cannot
+  duplicate its newly persisted `guidance_applied` event.
 - Two DISJOINT skip sets on `WebDashboard` (disjointness is asserted by
   `tests/test_web/test_server.py`):
   - `_REPLAY_ROOT_SKIP_TYPES` (`workflow_started`, `workflow_completed`, `workflow_failed`,

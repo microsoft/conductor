@@ -7,6 +7,7 @@ across workflow agent executions.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from math import isfinite
 from typing import TYPE_CHECKING, Any
 
 from conductor.billing import (
@@ -80,17 +81,23 @@ def _consumed_tokens(row: AgentUsage) -> bool:
 
 
 def _non_negative_int(data: dict[str, Any], key: str) -> int:
-    value = data.get(key, 0)
+    value = data.get(key)
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(f"usage totals {key} must be a non-negative integer")
     return value
 
 
 def _non_negative_float(data: dict[str, Any], key: str) -> float:
-    value = data.get(key, 0.0)
+    value = data.get(key)
     if isinstance(value, bool) or not isinstance(value, int | float) or value < 0:
-        raise ValueError(f"usage totals {key} must be a non-negative number")
-    return float(value)
+        raise ValueError(f"usage totals {key} must be a finite non-negative number")
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"usage totals {key} must be a finite non-negative number") from exc
+    if not isfinite(number):
+        raise ValueError(f"usage totals {key} must be a finite non-negative number")
+    return number
 
 
 @dataclass
@@ -199,14 +206,14 @@ class UsageTotals:
         """
         if not isinstance(data, dict):
             raise ValueError("usage totals must be an object")
-        billing = data.get("billing_counts", {})
+        billing = data.get("billing_counts")
         if not isinstance(billing, dict):
             raise ValueError("usage totals billing_counts must be an object")
         try:
             validated = AggregateBilling(billing)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"usage totals billing_counts invalid: {exc}") from exc
-        samples = data.get("unpriced_model_samples", [])
+        samples = data.get("unpriced_model_samples")
         if not isinstance(samples, list) or any(not isinstance(m, str) for m in samples):
             raise ValueError("usage totals unpriced_model_samples must be a list of strings")
         totals = cls(
@@ -243,6 +250,19 @@ def _row_to_dict(row: AgentUsage) -> dict[str, Any]:
 def _row_from_dict(data: Any) -> AgentUsage:
     if not isinstance(data, dict):
         raise ValueError("usage row must be an object")
+    required = {
+        "agent_name",
+        "model",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "cost_usd",
+        "elapsed_seconds",
+        "billing_mode",
+    }
+    if missing := required - data.keys():
+        raise ValueError(f"usage row missing fields: {', '.join(sorted(missing))}")
     name = data.get("agent_name")
     model = data.get("model")
     cost = data.get("cost_usd")
@@ -250,8 +270,6 @@ def _row_from_dict(data: Any) -> AgentUsage:
         raise ValueError("usage row agent_name must be a string")
     if model is not None and not isinstance(model, str):
         raise ValueError("usage row model must be a string or null")
-    if cost is not None and (isinstance(cost, bool) or not isinstance(cost, int | float)):
-        raise ValueError("usage row cost_usd must be a number or null")
     return AgentUsage(
         agent_name=name,
         model=model,
@@ -259,7 +277,7 @@ def _row_from_dict(data: Any) -> AgentUsage:
         output_tokens=_non_negative_int(data, "output_tokens"),
         cache_read_tokens=_non_negative_int(data, "cache_read_tokens"),
         cache_write_tokens=_non_negative_int(data, "cache_write_tokens"),
-        cost_usd=float(cost) if cost is not None else None,
+        cost_usd=_non_negative_float(data, "cost_usd") if cost is not None else None,
         elapsed_seconds=_non_negative_float(data, "elapsed_seconds"),
         billing_mode=coerce_billing_mode(data.get("billing_mode")),
     )
@@ -595,10 +613,10 @@ class UsageTracker:
         """
         if not isinstance(data, dict):
             raise ValueError("usage state must be an object")
-        rows = data.get("agents", [])
+        rows = data.get("agents")
         if not isinstance(rows, list):
             raise ValueError("usage state agents must be a list")
-        lifetime = UsageTotals.from_dict(data.get("lifetime", {}))
+        lifetime = UsageTotals.from_dict(data.get("lifetime"))
         parsed = [_row_from_dict(row) for row in rows]
         self._lifetime = lifetime
         self._agents = parsed

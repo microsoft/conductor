@@ -286,13 +286,11 @@ def conductor_run_events(
     retained, so a long-lived run's log is never materialized. ``total``
     still counts every matching event.
 
-    **Generations (issue #669):** a continue-as-new run appends every
-    generation to the same log, each event stamped with ``data.generation``
-    (an unstamped event is generation 1). ``generation`` selects one: a
-    positive integer picks that generation; ``"latest"`` picks the highest
-    generation in the log, by discarding what it has retained whenever a
-    higher generation appears. Omitted, events of every generation are
-    returned oldest first, as before.
+    A positive ``generation`` selects that generation across attempts.
+    ``"latest"`` selects events since the most recent root ``workflow_started``
+    or ``run_continued``, including after a checkpoint rollback. Without root
+    markers it selects the highest observed generation. Unstamped events are
+    generation 1; omitting the selector returns every generation oldest first.
 
     **R4:** a tool-call event's payload (``agent_tool_start.arguments`` /
     ``agent_tool_complete.result``) is replaced with a
@@ -345,13 +343,19 @@ def conductor_run_events(
     selected: list[dict[str, Any]] = []
     total = 0
     latest = 0
+    saw_root_marker = False
     for evt in stream:
         evt_generation = event_generation(evt)
-        if evt_generation > latest:
+        data = evt.get("data")
+        is_root_marker = evt.get("type") in _GENERATION_MARKER_TYPES and not (
+            isinstance(data, dict) and data.get("subworkflow_path")
+        )
+        if is_root_marker or (not saw_root_marker and evt_generation > latest):
             latest = evt_generation
             if selector == "latest":
                 selected.clear()
                 total = 0
+        saw_root_marker = saw_root_marker or is_root_marker
         if wanted is not None and evt.get("type") not in wanted:
             continue
         target = latest if selector == "latest" else selector

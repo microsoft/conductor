@@ -766,6 +766,82 @@ class TestGenerationCompaction:
         with pytest.raises(ValueError):
             UsageTracker().restore({"agents": "nope"})
 
+    @pytest.mark.parametrize("section", ["agents", "lifetime"])
+    def test_missing_usage_section_rejected(self, section: str) -> None:
+        tracker = self._tracker()
+        state = tracker.to_dict()
+        del state[section]
+        with pytest.raises(ValueError):
+            tracker.restore(state)
+        assert tracker.to_dict() == self._tracker().to_dict()
+
+    @pytest.mark.parametrize(
+        "field",
+        [
+            "input_tokens",
+            "output_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+            "priced_cost_usd",
+            "priced_count",
+            "unpriced_count",
+            "row_count",
+            "elapsed_seconds",
+            "billing_counts",
+            "unpriced_model_samples",
+        ],
+    )
+    def test_missing_lifetime_field_rejected(self, field: str) -> None:
+        tracker = self._tracker()
+        state = tracker.to_dict()
+        del state["lifetime"][field]
+        with pytest.raises(ValueError):
+            tracker.restore(state)
+        assert tracker.to_dict() == self._tracker().to_dict()
+
+    @pytest.mark.parametrize(
+        "field",
+        [
+            "agent_name",
+            "model",
+            "input_tokens",
+            "output_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+            "cost_usd",
+            "elapsed_seconds",
+            "billing_mode",
+        ],
+    )
+    def test_missing_row_field_rejected(self, field: str) -> None:
+        tracker = self._tracker()
+        state = tracker.to_dict()
+        del state["agents"][0][field]
+        with pytest.raises(ValueError):
+            tracker.restore(state)
+        assert tracker.to_dict() == self._tracker().to_dict()
+
+    @pytest.mark.parametrize(
+        ("section", "field"),
+        [
+            ("lifetime", "priced_cost_usd"),
+            ("lifetime", "elapsed_seconds"),
+            ("agents", "cost_usd"),
+            ("agents", "elapsed_seconds"),
+        ],
+    )
+    @pytest.mark.parametrize("value", [-1.0, float("nan"), float("inf"), float("-inf")])
+    def test_invalid_money_and_duration_rejected(
+        self, section: str, field: str, value: float
+    ) -> None:
+        tracker = self._tracker()
+        state = tracker.to_dict()
+        target = state["agents"][0] if section == "agents" else state["lifetime"]
+        target[field] = value
+        with pytest.raises(ValueError, match="finite non-negative"):
+            tracker.restore(state)
+        assert tracker.to_dict() == self._tracker().to_dict()
+
     def test_unpriced_model_samples_are_bounded(self) -> None:
         from conductor.engine.usage import MAX_UNPRICED_MODEL_SAMPLES
 

@@ -438,16 +438,23 @@ On resume, the engine evaluates the step's `restart:` policy:
 ### Resuming a Continue-as-New Run
 
 For a workflow that routes to [`$continue`](workflow-syntax.md#continue-as-new),
-resume restores the checkpoint's generation (it does not start a new one), the
-run's original inputs, and its cumulative usage and budget state, so lifetime
-cost and `budget_usd` keep accumulating. A `continuation` checkpoint starts its
+resume restores the checkpoint's generation (it does not start a new one), its
+current inputs (including carries), and the separately preserved original,
+default-applied inputs used as the base for future carries. Usage and budget
+state come only from the selected checkpoint; spending after that snapshot is
+not recovered. A `continuation` checkpoint starts its
 generation at `workflow.entry_point`. The resumed run keeps the checkpoint's run
 id even when the original event log is missing (a replacement log is created
 under the same id), and the dashboard replays only the checkpoint's generation
-up to the checkpoint time. Because the latest boundary is recovered, external
-side effects of steps after it may repeat (at-least-once).
+up to the checkpoint time. Recovery uses the latest successfully written
+checkpoint unless `--from` selects another; external side effects after that
+snapshot may repeat (at-least-once). Resource resets already performed during
+an interrupted continuation boundary are not rolled back.
 
-A run stopped by `limits.max_generations` is not resumable.
+Attempting to continue beyond `limits.max_generations` fails without a new
+failure checkpoint and deletes the run's continuation and periodic checkpoints.
+Older failure checkpoints remain selectable; successful resume deletes the
+selected checkpoint too, even if it is a failure checkpoint.
 
 ### Examples
 

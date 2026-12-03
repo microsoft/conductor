@@ -3707,13 +3707,6 @@ async def resume_workflow_async(
             # cost and budget safeguards never reset on resume.
             engine.restore_accounting(cp.accounting)
 
-            # Apply any --guidance flags to the restored context before the
-            # dashboard is seeded, so the prepended workflow_started (which
-            # inserts at index 0) ends up before these guidance_applied
-            # events in history order (issue #400).
-            for guidance_text in guidance or []:
-                engine.add_user_guidance(guidance_text, source="cli")
-
             # Seed the dashboard with the original timeline so previously
             # completed agents remain visible. Order matters:
             #   1. Prepend a fresh ``workflow_started`` built from the
@@ -3774,7 +3767,10 @@ async def resume_workflow_async(
                         # events must not be summed on top of the lifetime
                         # baseline carried by that generation's run_continued.
                         replayed = dashboard.replay_events_from_jsonl(
-                            existing_log_path, generation=cp.generation, until_timestamp=cp_ts
+                            existing_log_path,
+                            generation=cp.generation,
+                            until_timestamp=cp_ts,
+                            checkpoint_path=cp.file_path,
                         )
                     else:
                         replayed = dashboard.replay_events_from_jsonl(existing_log_path)
@@ -3785,6 +3781,17 @@ async def resume_workflow_async(
                 verbose_log(f"Seeded dashboard with {replayed} prior event(s)")
                 engine.suppress_workflow_started_emit()
 
+                if cp.accounting is not None:
+                    dashboard.seed_accounting(
+                        engine._lifetime_usage_fields(engine.usage_tracker.get_summary()),
+                        generation=cp.generation,
+                    )
+
+            # Resume guidance belongs after historical markers, which clear guidance.
+            for guidance_text in guidance or []:
+                engine.add_user_guidance(guidance_text, source="cli")
+
+            if dashboard is not None:
                 try:
                     await dashboard.start()
                     from conductor.cli.app import is_verbose

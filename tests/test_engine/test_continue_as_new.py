@@ -8,12 +8,13 @@ deadline persist; boundaries are checkpointed and bounded.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import textwrap
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -69,6 +70,62 @@ output:
 
 
 class TestGenerations:
+    async def test_boundary_cleanup_drains_pool_before_propagating_cancellation(self) -> None:
+        engine = WorkflowEngine(_config(POLL))
+        first = AsyncMock()
+        second = AsyncMock()
+        closing = asyncio.Event()
+
+        async def close_first(*, strict: bool) -> None:
+            assert strict
+            closing.set()
+            await asyncio.Event().wait()
+
+        first.close.side_effect = close_first
+        keys = [("first",), ("second",)]
+        engine._mcp_step_managers.update(zip(keys, [first, second], strict=True))
+        engine._mcp_step_locks.update({key[0]: asyncio.Lock() for key in keys})
+
+        cleanup = asyncio.create_task(engine._close_mcp_step_managers_strict())
+        await closing.wait()
+        cleanup.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cleanup
+
+        first.close.assert_awaited_once_with(strict=True)
+        second.close.assert_awaited_once_with(strict=True)
+        assert engine._mcp_step_managers == {keys[0]: first}
+        assert set(engine._mcp_step_locks) == {keys[0][0]}
+
+    async def test_provider_free_generations_allow_heartbeat_progress(self) -> None:
+        engine = WorkflowEngine(_config(POLL))
+        observed: list[int] = []
+
+        async def heartbeat() -> None:
+            while engine.context.generation < 100:
+                observed.append(engine.context.generation)
+                await asyncio.sleep(0)
+
+        task = asyncio.create_task(heartbeat())
+        try:
+            await engine.run({"stop_at": 100})
+            await task
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        assert any(1 < generation < 100 for generation in observed)
+
+    async def test_provider_free_generations_accept_scheduled_cancellation(self) -> None:
+        engine = WorkflowEngine(_config(POLL))
+        task = asyncio.create_task(engine.run({"stop_at": 500}))
+        asyncio.get_running_loop().call_later(0.01, task.cancel)
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert engine.context.generation < 500
+
     @pytest.mark.asyncio
     async def test_generations_restart_entry_point_with_carried_inputs(self) -> None:
         emitter = WorkflowEventEmitter()

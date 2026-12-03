@@ -68,6 +68,7 @@ import type {
   GuidanceReceivedData,
   GuidanceAppliedData,
   RunContinuedData,
+  AccountingRestoredData,
   LifetimeUsage,
 } from '@/types/events';
 import { mergeGuidance, type GuidanceEntry } from '@/lib/guidance';
@@ -1758,6 +1759,16 @@ const eventHandlers: Record<string, (state: MutableState, data: Record<string, u
       const { contextPath, name } = parseNodeKey(state.selectedNode);
       if (contextPath.length > 0 || !state.nodes[name]) state.selectedNode = null;
     }
+  },
+
+  accounting_restored: (state, _data) => {
+    const data = _data as unknown as AccountingRestoredData;
+    if (data.generation != null && data.generation !== state.generation) return;
+    const usage = data.lifetime_usage;
+    state.totalTokens = nonNegativeNumber(usage.total_tokens) ?? 0;
+    state.totalCost = nonNegativeNumber(usage.cost_usd) ?? 0;
+    state.unpricedCount = nonNegativeNumber(usage.unpriced_count) ?? 0;
+    state.billingCounts = lifetimeBillingCounts(usage);
   },
 
   agent_started: (state, _data, timestamp) => {

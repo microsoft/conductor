@@ -333,14 +333,14 @@ def _validate_continuation_blocks(checkpoint: dict[str, Any]) -> None:
     accounting = checkpoint["accounting"]
     if not isinstance(accounting, dict):
         raise CheckpointError("corrupt: accounting must be an object")
-    if accounting.get("version") != ACCOUNTING_VERSION:
+    if type(accounting.get("version")) is not int or accounting["version"] != ACCOUNTING_VERSION:
         version = accounting.get("version")
         raise CheckpointError(f"corrupt: unsupported accounting version {version!r}")
     from conductor.engine.usage import UsageTracker
 
     try:
         UsageTracker().restore(accounting.get("usage"))
-        LimitEnforcer().restore_accounting_state(accounting.get("limits") or {})
+        LimitEnforcer().restore_accounting_state(accounting.get("limits"))
     except ValueError as exc:
         raise CheckpointError(f"corrupt: accounting {exc}") from exc
 
@@ -678,6 +678,11 @@ class CheckpointManager:
         context_generation = (
             data["context"].get("generation", 1) if isinstance(data["context"], dict) else 1
         )
+        generation = data.get("generation", context_generation)
+        if isinstance(data["context"], dict) and (
+            "generation" in data or "generation" in data["context"]
+        ):
+            data["context"]["generation"] = generation
         trigger = data.get("trigger")
 
         return CheckpointData(
@@ -701,11 +706,13 @@ class CheckpointManager:
             # Normalize to the known set so the CheckpointTrigger type stays
             # honest: anything unrecognized (missing, None, empty, a value from
             # a newer Conductor) loads as "failure".
-            trigger=trigger if trigger in _KNOWN_TRIGGERS else "failure",
+            trigger=(
+                trigger if isinstance(trigger, str) and trigger in _KNOWN_TRIGGERS else "failure"
+            ),
             workspace=data.get("workspace"),
             resume_contract=data.get("resume_contract"),
             interrupted_step=data.get("interrupted_step"),
-            generation=data.get("generation", context_generation),
+            generation=generation,
             accounting=data.get("accounting"),
         )
 

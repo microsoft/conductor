@@ -53,6 +53,7 @@ async def close_mcp_managers_for_generation(
 
     Raises:
         ProviderError: A connect is still in flight, or a manager failed to close.
+        asyncio.CancelledError: Cancellation occurred; all managers are attempted first.
     """
     if any(lock.locked() for lock in locks.values()):
         raise ProviderError(
@@ -61,9 +62,13 @@ async def close_mcp_managers_for_generation(
             is_retryable=False,
         )
     errors: list[BaseException] = []
+    cancelled: asyncio.CancelledError | None = None
     for cwd, manager in tuple(managers.items()):
         try:
-            await manager.close()
+            await manager.close(strict=True)
+        except asyncio.CancelledError as error:
+            cancelled = cancelled or error
+            continue
         except Exception as error:
             errors.append(error)
             continue
@@ -72,4 +77,8 @@ async def close_mcp_managers_for_generation(
     for cwd in tuple(locks):
         if cwd not in managers:
             del locks[cwd]
+    if cancelled is not None:
+        for error in errors:
+            cancelled.add_note(f"Additional reset failure: {type(error).__name__}: {error}")
+        raise cancelled
     raise_reset_failures(provider_name, "closing pooled MCP servers failed", errors)

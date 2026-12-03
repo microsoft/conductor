@@ -5109,12 +5109,16 @@ class WorkflowEngine:
         """
         if accounting is None:
             return
-        if not isinstance(accounting, dict) or accounting.get("version") != ACCOUNTING_VERSION:
+        if (
+            not isinstance(accounting, dict)
+            or type(accounting.get("version")) is not int
+            or accounting["version"] != ACCOUNTING_VERSION
+        ):
             raise CheckpointError("Checkpoint accounting block is malformed or unsupported.")
         candidate = UsageTracker(pricing_overrides=self._build_pricing_overrides())
         try:
             candidate.restore(accounting.get("usage"))
-            self.limits.restore_accounting_state(accounting.get("limits") or {})
+            self.limits.restore_accounting_state(accounting.get("limits"))
         except ValueError as exc:
             raise CheckpointError(f"Checkpoint accounting block is malformed: {exc}") from exc
         self.usage_tracker = candidate
@@ -5153,17 +5157,26 @@ class WorkflowEngine:
     async def _close_mcp_step_managers_strict(self) -> None:
         """Close pooled MCP step servers at a generation boundary, raising on failure."""
         managers = list(self._mcp_step_managers.items())
-        self._mcp_step_managers.clear()
-        self._mcp_step_locks.clear()
         failures: list[tuple[_McpStepPoolKey, BaseException]] = []
+        cancellation: asyncio.CancelledError | None = None
         for key, manager in managers:
             try:
                 if isinstance(manager, McpStepEntry):
                     await manager.aclose()
                 else:
                     await manager.close(strict=True)
+            except asyncio.CancelledError as exc:
+                cancellation = exc
             except Exception as exc:  # noqa: BLE001 - collected and re-raised below
                 failures.append((key, exc))
+            else:
+                self._mcp_step_managers.pop(key, None)
+        remaining_servers = {key[0] for key in self._mcp_step_managers}
+        for server_name in tuple(self._mcp_step_locks):
+            if server_name not in remaining_servers:
+                self._mcp_step_locks.pop(server_name)
+        if cancellation is not None:
+            raise cancellation
         if failures:
             names = ", ".join(sorted({key[0] for key, _ in failures}))
             raise ExecutionError(
@@ -5327,6 +5340,7 @@ class WorkflowEngine:
             CheckpointManager.retain_latest_continuation(
                 self.workflow_path, self._run_id, checkpoint_path
             )
+        await asyncio.sleep(0)
         return entry_point
 
     def handle_dashboard_stop(self, message: str) -> Path | None:
@@ -7023,6 +7037,9 @@ class WorkflowEngine:
                     self._emit("workflow_started", await self.build_workflow_started_data())
 
                 _workflow_start = _time.time()
+
+                self._current_agent_name = current_agent_name
+                self._check_budget()
 
                 while True:
                     if self._execution_session.sealed:

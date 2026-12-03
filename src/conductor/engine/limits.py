@@ -11,6 +11,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from math import isfinite
 from typing import Any, NamedTuple
 
 from conductor.config.schema import BudgetMode
@@ -201,7 +202,7 @@ class LimitEnforcer:
         """
         return {"budget_last_emitted_usd": self._budget_last_emitted_usd}
 
-    def restore_accounting_state(self, data: dict[str, Any]) -> None:
+    def restore_accounting_state(self, data: Any) -> None:
         """Restore state produced by :meth:`accounting_state`.
 
         Args:
@@ -210,12 +211,22 @@ class LimitEnforcer:
         Raises:
             ValueError: If the state is malformed.
         """
-        value = data.get("budget_last_emitted_usd")
+        if not isinstance(data, dict):
+            raise ValueError("limits accounting state must be an object")
+        if "budget_last_emitted_usd" not in data:
+            raise ValueError("missing budget_last_emitted_usd")
+        value = data["budget_last_emitted_usd"]
         if value is not None and (
             isinstance(value, bool) or not isinstance(value, int | float) or value < 0
         ):
             raise ValueError(f"invalid budget_last_emitted_usd: {value!r}")
-        self._budget_last_emitted_usd = float(value) if value is not None else None
+        try:
+            number = float(value) if value is not None else None
+        except OverflowError as exc:
+            raise ValueError(f"invalid budget_last_emitted_usd: {value!r}") from exc
+        if number is not None and not isfinite(number):
+            raise ValueError(f"invalid budget_last_emitted_usd: {value!r}")
+        self._budget_last_emitted_usd = number
 
     def start(self) -> None:
         """Mark workflow start for timeout tracking.
