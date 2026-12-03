@@ -1036,6 +1036,35 @@ async def test_windows_managed_mcp_staged_bytes_and_targeted_sibling_close(
     )
 
 
+class _PatientAnyio:
+    """`anyio` with a generous `fail_after`, for the SDK transport module only.
+
+    claude_agent_sdk runs its `claude -v` probe under `anyio.fail_after(2)` and
+    silently skips it on timeout. Spawning the native peer through the Windows
+    launch wrapper can exceed 2 s on a loaded runner, so the probe vanished and
+    these tests failed on its receipt or COMMAND_STARTED count. The tests verify
+    Conductor's launch context, not the SDK's time budget, so the budget is
+    lifted here. Every other `anyio` attribute is the real one.
+    """
+
+    def __getattr__(self, name: str) -> object:
+        import anyio
+
+        return getattr(anyio, name)
+
+    @staticmethod
+    def fail_after(delay: float | None, *args: object, **kwargs: object) -> object:
+        import anyio
+
+        return anyio.fail_after(None if delay is None else max(delay, 60), *args, **kwargs)
+
+
+def _patient_sdk_version_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    from claude_agent_sdk._internal.transport import subprocess_cli
+
+    monkeypatch.setattr(subprocess_cli, "anyio", _PatientAnyio())
+
+
 @WINDOWS
 @pytest.mark.parametrize("extension", [".exe", ".cmd", ".bat"])
 async def test_windows_real_claude_sdk_probe_auth_and_main_final_contexts(
@@ -1054,6 +1083,7 @@ async def test_windows_real_claude_sdk_probe_auth_and_main_final_contexts(
     for key, value in parent_env.items():
         monkeypatch.setenv(key, value)
     monkeypatch.chdir(probe_cwd)
+    _patient_sdk_version_probe(monkeypatch)
     main_env = {**parent_env, "WINDOWS_PEER_MARKER": "main"}
     target = (
         (str(native.image), "-B", str(native.peer))
@@ -1126,6 +1156,7 @@ async def test_windows_real_sdk_json_schema_is_preserved_or_refused_without_drop
     for key, value in native.env.items():
         monkeypatch.setenv(key, value)
     monkeypatch.delenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", raising=False)
+    _patient_sdk_version_probe(monkeypatch)
     monkeypatch.setenv("WINDOWS_PEER_MODE", "claude")
     monkeypatch.chdir(native.work)
     schema = {"type": "object", "properties": {"answer": {"type": "string"}}}
