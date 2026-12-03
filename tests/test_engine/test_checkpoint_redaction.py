@@ -80,6 +80,7 @@ def _save(tmp_path: Path, *, redactor: RunRedactor | None = None, **overrides: A
             system_metadata=system_metadata,
             instructions_preamble=instructions_preamble,
             redactor=redactor,
+            **overrides,
         )
     assert path is not None
     return path
@@ -489,3 +490,44 @@ class TestLifecycleProtocolKeysRedaction:
         assert data["interrupted_step"]["attempt_id"] == REDACTED_MARKER
         assert data["context"]["workflow_inputs"]["digest"] == REDACTED_MARKER
         assert secret not in path.read_text()
+
+
+class TestContinuationRedaction:
+    """New continuation protocol keys survive key scrubbing (#669)."""
+
+    def test_original_inputs_and_accounting_keys_preserved(self, tmp_path: Path) -> None:
+        from conductor.engine.checkpoint import ACCOUNTING_VERSION
+        from conductor.engine.usage import AgentUsage, UsageTracker
+
+        redactor = RunRedactor()
+        redactor.register(["generation", "accounting", "lifetime", "s3cr3t-value"])
+        ctx = _make_context({"token": "s3cr3t-value"})
+        ctx.set_original_inputs({"token": "s3cr3t-value"})
+        ctx.generation = 2
+        tracker = UsageTracker()
+        tracker._agents.append(AgentUsage("agent_a", "m", 1, 1, 0, 0, None, 1.0))
+        accounting = {
+            "version": ACCOUNTING_VERSION,
+            "usage": tracker.to_dict(),
+            "limits": {"budget_last_emitted_usd": None},
+        }
+        limits = _make_limits()
+        limits.lifetime_iterations = 4
+        path = _save(
+            tmp_path,
+            redactor=redactor,
+            context=ctx,
+            limits=limits,
+            generation=2,
+            accounting=accounting,
+        )
+        raw = path.read_text()
+        assert "s3cr3t-value" not in raw
+        cp = CheckpointManager.load_checkpoint(path)
+        assert cp.generation == 2
+        assert cp.accounting is not None
+        assert set(cp.accounting["usage"]["lifetime"]) == set(tracker.to_dict()["lifetime"])
+        assert cp.original_inputs == {"token": REDACTED_MARKER}
+        assert cp.limits["lifetime_iterations"] == 4
+        # Live state is never mutated by the scrub.
+        assert ctx.original_inputs == {"token": "s3cr3t-value"}

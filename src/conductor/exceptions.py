@@ -549,6 +549,47 @@ class BudgetExceededError(ExecutionError):
         self.current_agent = current_agent
 
 
+class MaxGenerationsError(ExecutionError):
+    """Raised when a ``$continue`` route would exceed ``limits.max_generations``.
+
+    An intentional terminal failure: the run reached its configured lifetime
+    ceiling. It is not offered as another human gate, not retried, and not
+    checkpointed for resume.
+
+    Attributes:
+        generation: The generation that completed and requested continuation.
+        max_generations: The configured ceiling (counting the first generation).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        generation: int,
+        max_generations: int,
+        current_agent: str | None = None,
+        suggestion: str | None = None,
+    ) -> None:
+        """Initialize a MaxGenerationsError.
+
+        Args:
+            message: The error message.
+            generation: The generation that requested continuation.
+            max_generations: The configured ceiling.
+            current_agent: The step or group whose route selected ``$continue``.
+            suggestion: Optional advice; an actionable default is generated.
+        """
+        self.generation = generation
+        self.max_generations = max_generations
+        self.current_agent = current_agent
+        if suggestion is None:
+            suggestion = (
+                f"Increase workflow.limits.max_generations (currently {max_generations}) "
+                "or remove it to allow the run to continue indefinitely"
+            )
+        super().__init__(message, suggestion, agent_name=current_agent)
+
+
 class HumanGateError(ExecutionError):
     """Raised when a human gate encounters an error.
 
@@ -793,4 +834,59 @@ class RetryableError(ConductorError):
         if attempt >= max_attempts:
             suggestion = f"All {max_attempts} retry attempts have been exhausted"
 
+        super().__init__(message, suggestion)
+
+
+class BackgroundLaunchUnconfirmedError(ConductorError, RuntimeError):
+    """Raised when a background launch handoff ends without a confirmed result.
+
+    The run ID and port identify the attempted launch, not a confirmed record.
+    Records and capture logs may appear later; an absent status entry does not
+    prove the workflow stopped. The workflow is never retried, and constructing
+    this exception terminates nothing. Timeout, communication failure and
+    interruption trigger cleanup attempts, targeting the remaining helper tree
+    on Windows; invalid results after helper exit do not. UNRESOLVED identifies
+    an observed cleanup failure, but its absence does not prove termination.
+    Treat every unconfirmed launch as potentially running, even without a record.
+
+    Also a ``RuntimeError`` so callers that already treat a failed
+    background launch as ``RuntimeError`` keep catching it.
+
+    Attributes:
+        run_id: The run ID allocated for the launch.
+        web_port: The dashboard port allocated for the launch.
+        reason: Why the handoff could not be confirmed.
+        log_pattern: Glob naming the run's captured stdout/stderr logs.
+    """
+
+    def __init__(
+        self,
+        *,
+        run_id: str,
+        web_port: int,
+        reason: str,
+        log_pattern: str,
+    ) -> None:
+        """Initialize a BackgroundLaunchUnconfirmedError.
+
+        Args:
+            run_id: The run ID allocated for the launch.
+            web_port: The dashboard port allocated for the launch.
+            reason: Why the handoff could not be confirmed.
+            log_pattern: Glob naming the run's captured stdout/stderr logs.
+        """
+        self.run_id = run_id
+        self.web_port = web_port
+        self.reason = reason
+        self.log_pattern = log_pattern
+        message = (
+            f"Could not confirm the background launch of run {run_id} "
+            f"(port {web_port}): {reason}. The workflow may still be running."
+        )
+        suggestion = (
+            f"Check `conductor status` for run {run_id}; stop it if needed with "
+            f"`conductor stop --run-id {run_id}` or `conductor stop --port {web_port}`. "
+            f"Records and captured output may appear later; an absent status entry does not "
+            f"prove the workflow stopped. Its captured output, if any, is in {log_pattern}."
+        )
         super().__init__(message, suggestion)

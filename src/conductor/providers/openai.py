@@ -32,6 +32,7 @@ from conductor.config.schema import AgentDef, ToolOutputConfig
 from conductor.exceptions import ProviderError, ValidationError
 from conductor.execution.types import ManagedWorkspaceContext
 from conductor.mcp.manager import MCPManager
+from conductor.providers._generation_reset import close_mcp_managers_for_generation
 from conductor.providers._pydantic_ai.model_listing import (
     ModelTokenLimits,
     extract_model_token_limits,
@@ -154,6 +155,9 @@ class OpenAIProvider(AgentProvider):
         # OpenAI's API is stateless per-request — no session state to persist across
         # ``conductor resume``.
         checkpoint_resume=False,
+        # ``reset_for_generation`` clears diagnostics and strictly closes the per-cwd MCP
+        # pool while keeping the HTTP client.
+        generation_reset=True,
         # Token counts and model identifier are populated on every AgentOutput.
         usage_tracking=True,
         # No global mutable state — safe to run N parallel agents.
@@ -895,6 +899,20 @@ class OpenAIProvider(AgentProvider):
         if workspace is None:
             raise ProviderError("Unknown managed Pydantic AI workspace", is_retryable=False)
         await workspace.release()
+
+    async def reset_for_generation(self) -> None:
+        """Clear generation-local diagnostics and the per-cwd MCP pool.
+
+        The HTTP client, model caches and configuration are kept; retained
+        managed workspaces are not released.
+
+        Raises:
+            ProviderError: An MCP connect is in flight or a manager failed to close.
+        """
+        self._retry_history.clear()
+        await close_mcp_managers_for_generation(
+            "openai", self._mcp_managers, self._mcp_manager_locks
+        )
 
     async def _execute_dialog_turn(
         self,

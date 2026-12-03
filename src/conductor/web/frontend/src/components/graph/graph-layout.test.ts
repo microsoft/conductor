@@ -976,3 +976,59 @@ describe('graph-layout parallel group node types', () => {
     expect(scriptNode.data.type).toBe('script');
   });
 });
+
+describe('buildGraphElements — continue-as-new routes (#669)', () => {
+  it('draws a $continue route as a labelled restart edge into $start', () => {
+    useWorkflowStore.getState().processEvent(
+      event('workflow_started', {
+        name: 'forever',
+        agents: [{ name: 'worker' }, { name: 'judge' }],
+        routes: [
+          { from: 'worker', to: 'judge' },
+          { from: 'judge', to: 'worker', when: 'retry' },
+          { from: 'judge', to: '$continue', when: 'more' },
+          { from: 'judge', to: '$end' },
+        ],
+        parallel_groups: [],
+        for_each_groups: [],
+        entry_point: 'worker',
+        generation: 1,
+      }),
+    );
+    const { nodes, edges } = buildGraphElements(rootBase(), [], new Set());
+
+    expect(nodes.some((n) => parseNodeKey(n.id).name === '$continue')).toBe(false);
+    const fromJudge = edges.filter((e) => e.source === nodeKey([], 'judge'));
+    const restart = fromJudge.filter((e) => (e.data as Record<string, unknown>).continuation === true);
+    expect(restart).toHaveLength(1);
+    expect(restart[0]!.target).toBe(nodeKey([], '$start'));
+    expect(restart[0]!.data).toMatchObject({ when: 'more', routeTarget: '$continue' });
+
+    const loopBack = fromJudge.find((e) => e.target === nodeKey([], 'worker'))!;
+    const toEnd = fromJudge.find((e) => e.target === nodeKey([], '$end'))!;
+    for (const plain of [loopBack, toEnd]) {
+      expect((plain.data as Record<string, unknown>).continuation).toBeUndefined();
+      expect(plain.id).not.toBe(restart[0]!.id);
+    }
+  });
+
+  it('keeps the restart marker when duplicate $continue routes collapse', () => {
+    useWorkflowStore.getState().processEvent(
+      event('workflow_started', {
+        name: 'forever',
+        agents: [{ name: 'worker' }],
+        routes: [
+          { from: 'worker', to: '$continue', when: 'a' },
+          { from: 'worker', to: '$continue' },
+        ],
+        parallel_groups: [],
+        for_each_groups: [],
+        entry_point: 'worker',
+      }),
+    );
+    const { edges } = buildGraphElements(rootBase(), [], new Set());
+    const restart = edges.filter((e) => (e.data as Record<string, unknown>).continuation === true);
+    expect(restart).toHaveLength(1);
+    expect((restart[0]!.data as Record<string, unknown>).when).toBeUndefined();
+  });
+});

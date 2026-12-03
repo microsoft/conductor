@@ -182,6 +182,35 @@ enable them explicitly with
 (the option is repeatable, one toolset name per occurrence) when you need
 failure diagnosis from the same MCP connection that started the run.
 
+### Querying a long-lived run's events
+
+`conductor_run_events(run_id, event_types?, limit=200, generation?)` streams
+the run's event log in one pass and keeps at most `limit` events in memory,
+so querying a run with a very large log is safe. Events are returned oldest
+first and `total` still counts every match.
+
+A workflow that routes to `$continue` keeps running as new generations of
+the same `run_id`, all appended to the same event log. Each event carries
+`data.generation`; an event without one counts as generation 1. Pass
+`generation` to select one:
+
+- a positive integer returns only that generation's events;
+- `"latest"` returns events since the most recent root `workflow_started`
+  or `run_continued`, even when resuming an older checkpoint rolls the
+  generation back; without root markers, it uses the highest observed generation;
+- omitting it returns every generation, oldest first.
+
+A response read from a log reports `latest_generation`; a selected response also reports
+the `generation` it returned. An event withheld for size keeps its
+`data.generation`. `conductor_run_status` includes `generation` when available
+from live or event-log data; terminal-record responses omit it.
+`conductor_list_runs` includes it only for live entries when available.
+Detailed current-step, gate, token and cost fields belong to
+`conductor_run_status`, not the list: live step and gate fields describe the
+current generation, while totals cover the whole run. `conductor_plan_tree` describes a
+`$continue` route as `{"to": "$continue", "when": ..., "continues_as_new": true,
+"restarts_at": <entry point>, "carries": [<input names>]}`.
+
 ## Discovery Mode
 
 Above `--max-direct-tools` (default 25) exposed workflows, the server
@@ -255,6 +284,39 @@ returning (G3, G4):
 - **`conductor_list_runs(status?, workflow?, limit=20)`** — over live and
   completed runs alike; `status="at-gate"` is the query that surfaces every
   parked run.
+
+After a successful helper handoff, the run is protected from ordinary
+live-descendant traversal during server teardown. POSIX adopts the orphaned
+workflow; Windows does not reparent it, but the helper is no longer live.
+An ancestor Linux subreaper can adopt it within the host's tree, and host-wide
+containment such as cgroups or Windows jobs can still reach it. Stop runs
+explicitly with `conductor_cancel_run` or `conductor stop`.
+
+If the helper fails, times out, or its communication fails, the server reports
+an unconfirmed launch with the attempted `run_id`, port and recovery instructions;
+it does not retry. Interruption of the launcher itself (including cancellation)
+preserves the interruption and emits recovery diagnostics instead. Records and
+capture logs may appear later: an absent status entry does not prove a workflow
+stopped or that `conductor stop` can yet find it.
+
+After a handoff timeout, communication failure or interruption, the server
+attempts bounded helper cleanup. On Windows it attempts to kill the helper's
+whole remaining process tree, potentially terminating a workflow without a
+checkpoint or terminal record. On POSIX it targets only the helper, not a
+workflow it already spawned. An invalid result from an already-exited helper
+does not trigger this cleanup. `cleanup UNRESOLVED` or
+`process tree kill UNRESOLVED` identifies an observed cleanup failure; its
+absence does not prove every descendant terminated, even if `taskkill` succeeded.
+Treat every unconfirmed launch as potentially running, including when status
+has no record.
+
+Unconfirmed launches reserve a `--max-concurrent-runs` slot even without a run
+record. A later terminal record or a run record with a confirmed dead process
+releases the reservation; missing records alone never do. If a reservation
+cannot be resolved automatically, inspect the capture logs and processes and
+verify that the attempted workflow has terminated, then restart the MCP server
+to clear its in-process reservations. Do not restart merely to bypass the cap
+while a workflow's outcome remains unknown.
 
 A `run_id` is answerable through this lifecycle **before, during, at a
 gate, and after** the run — including once the launching process has long

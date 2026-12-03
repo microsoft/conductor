@@ -2120,3 +2120,390 @@ class TestSyntheticReplayMcpGroups:
                 assert data["truncated"] is False
                 assert data["spill_path"] is None
             assert "/tmp/server-chosen.txt" not in json.dumps(events)
+
+
+# ---------------------------------------------------------------------------
+# Continue-as-new generations (issue #669)
+# ---------------------------------------------------------------------------
+
+
+def _gen_event(event_type: str, generation: int, timestamp: float, **data: object) -> dict:
+    return {"type": event_type, "timestamp": timestamp, "data": {"generation": generation, **data}}
+
+
+def _marker_data(generation: int, **overrides: object) -> dict:
+    data: dict = {
+        "generation": generation,
+        "previous_generation": generation - 1,
+        "from_agent": "b",
+        "entry_point": "a",
+        "carried_inputs": [],
+        "max_generations": None,
+        "lifetime_iterations": 2 * (generation - 1),
+        "elapsed": 1.0,
+        "checkpoint_path": None,
+        "lifetime_usage": {"total_tokens": 10 * (generation - 1), "cost_usd": 0.1},
+    }
+    data.update(overrides)
+    return data
+
+
+def _emit_generation(emitter: WorkflowEventEmitter, generation: int) -> None:
+    """Emit one generation: its marker (after the first) and two agent events."""
+    if generation > 1:
+        emitter.emit(_make_event("run_continued", **_marker_data(generation)))
+    emitter.emit(_make_event("agent_started", agent_name="a", generation=generation))
+    emitter.emit(_make_event("agent_completed", agent_name="a", generation=generation))
+
+
+class TestGenerationBoundedHistory:
+    """Live history keeps the bootstrap, the latest marker and the current generation."""
+
+    def _start(self, emitter: WorkflowEventEmitter, **extra: object) -> None:
+        emitter.emit(
+            _make_event("workflow_started", name="wf", run_id="run-1", generation=1, **extra)
+        )
+
+    def test_continuation_drops_previous_generation_but_keeps_bootstrap(self) -> None:
+        emitter, dashboard = _make_dashboard()
+        self._start(emitter)
+        for generation in (1, 2, 3):
+            _emit_generation(emitter, generation)
+
+        with make_client(dashboard) as client:
+            events = client.get("/api/state").json()
+
+        assert [(e["type"], e["data"].get("generation")) for e in events] == [
+            ("workflow_started", 1),
+            ("run_continued", 3),
+            ("agent_started", 3),
+            ("agent_completed", 3),
+        ]
+
+    def test_history_stays_bounded_across_many_generations(self) -> None:
+        emitter, dashboard = _make_dashboard()
+        self._start(emitter)
+        for generation in range(1, 201):
+            _emit_generation(emitter, generation)
+
+        assert len(dashboard._event_history) == 4
+        assert dashboard.generation == 200
+
+    def test_subworkflow_run_continued_does_not_trim(self) -> None:
+        emitter, dashboard = _make_dashboard()
+        self._start(emitter)
+        _emit_generation(emitter, 1)
+        emitter.emit(_make_event("run_continued", generation=2, subworkflow_path=["child"]))
+
+        assert len(dashboard._event_history) == 4
+
+    def test_api_info_reports_generation_with_stable_identity(self) -> None:
+        emitter, dashboard = _make_dashboard()
+        with make_client(dashboard) as client:
+            assert client.get("/api/info").json()["generation"] == 1
+            self._start(emitter)
+            before = client.get("/api/info").json()
+            _emit_generation(emitter, 1)
+            _emit_generation(emitter, 2)
+            after = client.get("/api/info").json()
+
+        assert after["generation"] == 2
+        for key in ("pid", "run_id", "workflow_name", "started_at"):
+            assert after[key] == before[key]
+
+    def test_legacy_events_without_generation_stay_generation_one(self) -> None:
+        emitter, dashboard = _make_dashboard()
+        emitter.emit(_make_event("workflow_started", name="wf"))
+        emitter.emit(_make_event("agent_started", agent_name="a"))
+
+        assert dashboard.generation == 1
+        assert len(dashboard._event_history) == 2
+
+    def test_controls_and_token_survive_continuation(self) -> None:
+        emitter, dashboard = _make_dashboard()
+        interrupt = asyncio.Event()
+        dashboard.set_interrupt_event(interrupt)
+        received: list[str] = []
+
+        def sink(text: str) -> int:
+            received.append(text)
+            return len(received)
+
+        dashboard.set_guidance_sink(sink)
+        token = dashboard.token
+        self._start(emitter)
+        _emit_generation(emitter, 1)
+        _emit_generation(emitter, 2)
+
+        with make_client(dashboard) as client:
+            assert client.post("/api/stop").json()["status"] == "stopping"
+            guidance = client.post("/api/guidance", json={"text": "keep going"})
+
+        assert interrupt.is_set()
+        assert guidance.status_code == 200
+        assert received == ["keep going"]
+        assert dashboard.token == token
+
+
+class TestContinuationIsNotTerminal:
+    @pytest.mark.asyncio
+    async def test_run_continued_does_not_arm_grace_timer(self) -> None:
+        emitter, dashboard = _make_dashboard(bg=True)
+        emitter.emit(_make_event("workflow_started", name="wf", generation=1))
+        emitter.emit(_make_event("run_continued", **_marker_data(2)))
+
+        assert dashboard._workflow_completed is False
+        assert dashboard._grace_task is None
+
+    @pytest.mark.asyncio
+    async def test_run_continued_cancels_an_armed_grace_timer(self) -> None:
+        emitter, dashboard = _make_dashboard(bg=True)
+        emitter.emit(_make_event("workflow_completed", elapsed=1.0))
+        grace = dashboard._grace_task
+        assert grace is not None
+
+        emitter.emit(_make_event("run_continued", **_marker_data(2)))
+
+        assert dashboard._grace_task is None
+        assert dashboard._workflow_completed is False
+        with pytest.raises(asyncio.CancelledError):
+            await grace
+
+
+class TestSlowClient:
+    """A client whose backlog overflows is closed so it reconnects and reseeds."""
+
+    @pytest.mark.asyncio
+    async def test_overflowing_client_is_closed_and_others_keep_receiving(self) -> None:
+        emitter, dashboard = _make_dashboard()
+        dashboard._client_queue_max = 3
+
+        blocked = asyncio.Event()
+
+        async def never_drains(_event: dict) -> None:
+            await blocked.wait()
+
+        slow = MagicMock()
+        slow.send_json = AsyncMock(side_effect=never_drains)
+        slow.close = AsyncMock()
+        fast = MagicMock()
+        received: list[dict] = []
+        fast.send_json = AsyncMock(side_effect=lambda e: received.append(e))
+        dashboard._connections.update({slow, fast})
+
+        broadcaster = asyncio.create_task(dashboard._broadcaster())
+        try:
+            for index in range(10):
+                emitter.emit(_make_event("agent_started", agent_name=f"a{index}"))
+                await asyncio.sleep(0)
+            for _ in range(20):
+                await asyncio.sleep(0)
+        finally:
+            broadcaster.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await broadcaster
+
+        slow.close.assert_awaited_once()
+        assert slow.close.await_args.kwargs["code"] == 1013
+        assert slow not in dashboard._connections
+        assert slow not in dashboard._client_queues
+        assert fast in dashboard._connections
+        assert [e["data"]["agent_name"] for e in received] == [f"a{i}" for i in range(10)]
+        # The snapshot a reconnecting client fetches is complete.
+        assert len(dashboard._event_history) == 10
+        for task in dashboard._client_tasks.values():
+            task.cancel()
+
+    def test_real_client_still_receives_live_events(self) -> None:
+        emitter, dashboard = _make_dashboard()
+        with make_client(dashboard) as client, ws_connect(client, dashboard) as ws:
+            emitter.emit(_make_event("run_continued", **_marker_data(2)))
+            assert ws.receive_json()["type"] == "run_continued"
+
+
+class TestGenerationReplaySeeding:
+    """``replay_events_from_jsonl(generation=..., until_timestamp=...)`` for resume."""
+
+    def _write(self, path: Path, events: list[dict], tail: str = "") -> None:
+        with path.open("w", encoding="utf-8") as f:
+            for ev in events:
+                f.write(json.dumps(ev) + "\n")
+            f.write(tail)
+
+    def _log(self) -> list[dict]:
+        return [
+            _gen_event("workflow_started", 1, 1.0, name="wf"),
+            _gen_event("agent_started", 1, 2.0, agent_name="a"),
+            _gen_event("agent_completed", 1, 3.0, agent_name="a"),
+            {"type": "run_continued", "timestamp": 4.0, "data": _marker_data(2)},
+            _gen_event("agent_started", 2, 5.0, agent_name="a"),
+            _gen_event("agent_completed", 2, 6.0, agent_name="a"),
+            _gen_event("agent_started", 2, 8.0, agent_name="b"),
+        ]
+
+    def test_seeds_only_the_checkpoint_generation_up_to_its_timestamp(self, tmp_path: Path) -> None:
+        _, dashboard = _make_dashboard()
+        log = tmp_path / "run.events.jsonl"
+        self._write(log, self._log(), tail='{"type": "agent_comp')
+        dashboard.prepend_workflow_started({"name": "wf", "generation": 2})
+
+        count = dashboard.replay_events_from_jsonl(log, generation=2, until_timestamp=7.0)
+
+        assert count == 3
+        assert [(e["type"], e["timestamp"]) for e in dashboard._event_history[1:]] == [
+            ("run_continued", 4.0),
+            ("agent_started", 5.0),
+            ("agent_completed", 6.0),
+        ]
+        assert dashboard._event_history[0]["type"] == "workflow_started"
+        assert dashboard.generation == 2
+
+    def test_keeps_own_marker_stamped_after_continuation_checkpoint(self, tmp_path: Path) -> None:
+        """The boundary checkpoint is written just before its marker is emitted."""
+        _, dashboard = _make_dashboard()
+        log = tmp_path / "run.events.jsonl"
+        checkpoint = tmp_path / "boundary.json"
+        events = self._log()
+        events[3]["data"]["checkpoint_path"] = str(checkpoint)
+        self._write(log, events)
+        dashboard.prepend_workflow_started({"name": "wf", "generation": 2})
+
+        count = dashboard.replay_events_from_jsonl(
+            log, generation=2, until_timestamp=3.5, checkpoint_path=checkpoint
+        )
+
+        assert count == 1
+        (seeded,) = dashboard._event_history[1:]
+        assert seeded["type"] == "run_continued"
+        assert seeded["data"]["lifetime_usage"]["total_tokens"] == 10
+
+    @pytest.mark.parametrize("selected", ["original", "resumed", None])
+    def test_only_selected_checkpoint_marker_can_bypass_cutoff(
+        self, tmp_path: Path, selected: str | None
+    ) -> None:
+        _, dashboard = _make_dashboard()
+        log = tmp_path / "run.events.jsonl"
+        events = [
+            _gen_event(
+                "run_continued",
+                2,
+                timestamp,
+                checkpoint_path=str(tmp_path / f"{name}.json"),
+                lifetime_usage={"total_tokens": tokens},
+            )
+            for name, timestamp, tokens in [("original", 4.0, 10), ("resumed", 20.0, 90)]
+        ]
+        events.append(_gen_event("agent_completed", 2, 21.0, agent_name="future"))
+        self._write(log, events)
+        dashboard.prepend_workflow_started({"name": "wf", "generation": 2})
+
+        count = dashboard.replay_events_from_jsonl(
+            log,
+            generation=2,
+            until_timestamp=3.5,
+            checkpoint_path=tmp_path / f"{selected}.json" if selected else None,
+        )
+
+        assert count == (1 if selected else 0)
+        assert dashboard._event_history[1:] == (
+            [events[0 if selected == "original" else 1]] if selected else []
+        )
+
+    def test_generation_one_seeding_treats_missing_generation_as_one(self, tmp_path: Path) -> None:
+        _, dashboard = _make_dashboard()
+        log = tmp_path / "run.events.jsonl"
+        self._write(
+            log,
+            [
+                {"type": "agent_started", "timestamp": 1.0, "data": {"agent_name": "a"}},
+                *self._log()[3:],
+            ],
+        )
+
+        assert dashboard.replay_events_from_jsonl(log, generation=1) == 1
+        assert [e["data"]["agent_name"] for e in dashboard._event_history] == ["a"]
+
+    def test_unfiltered_multi_generation_log_keeps_only_the_last_generation(
+        self, tmp_path: Path
+    ) -> None:
+        _, dashboard = _make_dashboard()
+        log = tmp_path / "run.events.jsonl"
+        self._write(log, self._log())
+        dashboard.prepend_workflow_started({"name": "wf"})
+
+        count = dashboard.replay_events_from_jsonl(log)
+
+        assert count == 4
+        assert [e["type"] for e in dashboard._event_history] == [
+            "workflow_started",
+            "run_continued",
+            "agent_started",
+            "agent_completed",
+            "agent_started",
+        ]
+
+
+class TestArchiveLogDownload:
+    """``GET /api/logs`` streams every generation from the JSONL archive."""
+
+    def _archive(self, path: Path, events: list[dict], tail: str = "") -> Path:
+        path.write_text("".join(json.dumps(e) + "\n" for e in events) + tail, encoding="utf-8")
+        return path
+
+    def test_streams_all_generations_from_archive(self, tmp_path: Path) -> None:
+        emitter, dashboard = _make_dashboard()
+        emitter.emit(_make_event("workflow_started", name="wf", generation=1))
+        _emit_generation(emitter, 1)
+        _emit_generation(emitter, 2)
+        archived = list(dashboard._event_history)
+        archive = self._archive(
+            tmp_path / "run.events.jsonl",
+            [_gen_event("agent_started", 1, 1.0, agent_name="old"), *archived],
+            tail='{"type": "partial',
+        )
+        dashboard.set_event_log_path(archive)
+
+        with make_client(dashboard) as client:
+            resp = client.get("/api/logs")
+
+        assert resp.status_code == 200
+        assert "conductor-logs.json" in resp.headers["content-disposition"]
+        body = resp.json()
+        assert body[0]["data"]["agent_name"] == "old"
+        assert len(body) == 1 + len(archived)
+
+    def test_discovers_archive_from_root_workflow_started(self, tmp_path: Path) -> None:
+        emitter, dashboard = _make_dashboard()
+        archive = self._archive(
+            tmp_path / "run.events.jsonl",
+            [_gen_event("agent_started", 1, 1.0, agent_name="archived")],
+        )
+        emitter.emit(_make_event("workflow_started", name="wf", log_file=str(archive)))
+
+        with make_client(dashboard) as client:
+            body = client.get("/api/logs").json()
+
+        assert [e["data"]["agent_name"] for e in body] == ["archived"]
+
+    def test_stream_stops_at_size_seen_when_request_arrived(self, tmp_path: Path) -> None:
+        _, dashboard = _make_dashboard()
+        archive = self._archive(
+            tmp_path / "run.events.jsonl", [_gen_event("agent_started", 1, 1.0, agent_name="a")]
+        )
+        size = archive.stat().st_size
+        with archive.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(_gen_event("agent_started", 1, 2.0, agent_name="late")) + "\n")
+
+        body = b"".join(dashboard._iter_archive_json(archive, size))
+
+        assert [e["data"]["agent_name"] for e in json.loads(body)] == ["a"]
+
+    def test_falls_back_to_history_without_archive(self, tmp_path: Path) -> None:
+        emitter, dashboard = _make_dashboard()
+        dashboard.set_event_log_path(tmp_path / "missing.jsonl")
+        emitter.emit(_make_event("agent_started", agent_name="a"))
+
+        with make_client(dashboard) as client:
+            body = client.get("/api/logs").json()
+
+        assert [e["type"] for e in body] == ["agent_started"]

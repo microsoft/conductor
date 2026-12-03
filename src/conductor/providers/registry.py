@@ -16,6 +16,7 @@ from conductor import redaction
 from conductor.config.schema import ProviderName
 from conductor.exceptions import ProviderError
 from conductor.providers.base import AgentProvider
+from conductor.providers.capabilities import generation_reset_supported
 from conductor.providers.factory import create_provider
 from conductor.providers.resolution import provider_type_for_agent
 
@@ -540,3 +541,77 @@ class ProviderRegistry:
         for provider in self._providers.values():
             if hasattr(provider, "set_resume_session_cwds"):
                 provider.set_resume_session_cwds(cwds)  # type: ignore[union-attr]
+
+    def supports_generation_reset(self, provider_type: str) -> bool:
+        """Return whether ``provider_type`` can reset for a continue-as-new boundary.
+
+        Never instantiates a provider. An already-active instance must report no
+        ``generation_reset_refusal()``; the answer then also comes from
+        :func:`~conductor.providers.capabilities.generation_reset_supported`
+        with the settings this registry builds that provider with.
+
+        Args:
+            provider_type: Provider name as it appears in workflow YAML.
+
+        Returns:
+            ``True`` only when the provider is expected to reset successfully.
+        """
+        active = self._providers.get(cast(ProviderType, provider_type))
+        if active is not None and active.generation_reset_refusal() is not None:
+            return False
+        return generation_reset_supported(provider_type, self.provider_settings_for(provider_type))
+
+    def generation_reset_refusals(self) -> dict[str, str]:
+        """Return why each ACTIVE provider cannot reset for a new generation.
+
+        Never instantiates a provider; a provider created later is checked
+        when it becomes active (or statically via :meth:`supports_generation_reset`).
+
+        Returns:
+            Mapping of provider type to refusal reason; empty when every
+            active provider can honor ``reset_for_generation``.
+        """
+        refusals: dict[str, str] = {}
+        for provider_type, provider in self._providers.items():
+            refusal = provider.generation_reset_refusal()
+            if refusal is not None:
+                refusals[provider_type] = refusal
+        return refusals
+
+    async def reset_for_generation(self) -> None:
+        """Reset every active provider and drop restored resume seeds for a new generation.
+
+        Holds the creation lock throughout, so no provider is constructed with
+        stale seeds mid-reset. The pending resume id and cwd maps are cleared,
+        including seeds meant for providers not yet created. Only already-active
+        providers are reset; none is instantiated, and none is closed. Every
+        provider is attempted before the first failure is raised, with the
+        others attached as notes.
+
+        Raises:
+            Exception: The first provider reset failure.
+        """
+        async with self._provider_lock:
+            self._resume_session_ids = {}
+            self._resume_session_cwds = {}
+            active = list(self._providers.items())
+            seen: set[int] = set()
+            errors: list[tuple[str, Exception]] = []
+            for provider_type, provider in active:
+                if id(provider) in seen:
+                    continue
+                seen.add(id(provider))
+                try:
+                    await provider.reset_for_generation()
+                except Exception as error:
+                    errors.append((provider_type, error))
+        if not errors:
+            return
+        first_type, first = errors[0]
+        first.add_note(f"Generation reset failed for provider {first_type!r}.")
+        for provider_type, error in errors[1:]:
+            first.add_note(
+                f"Generation reset also failed for provider {provider_type!r}: "
+                f"{type(error).__name__}: {error}"
+            )
+        raise first

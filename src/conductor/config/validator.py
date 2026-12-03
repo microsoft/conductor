@@ -34,6 +34,7 @@ from conductor.plugins.manifest import PluginFlavor
 from conductor.plugins.registry import describe_dropped_components, resolve_plugins
 from conductor.providers.capabilities import (
     ProviderCapabilities,
+    generation_reset_supported,
     get_capabilities,
     requires_plugin_root_for_skills,
     uses_native_skills,
@@ -49,6 +50,7 @@ from conductor.providers.resolution import (
     effective_mcp_consumer_providers,
     format_claude_agent_sdk_remote_env_error,
     format_remote_mcp_stdio_only_error,
+    iter_provider_backed_agents,
     provider_type_for_agent,
 )
 from conductor.skills import (
@@ -80,6 +82,7 @@ class _EnvironmentValidationContext(TypedDict):
     warned_no_environments: bool
     warned_no_secret_environments: bool
     preflights: NotRequired[dict[str, RunPreflight]]
+    continuation_root: NotRequired[bool]
 
 
 # Shared Jinja2 environment used purely for AST parsing of template strings.
@@ -343,6 +346,10 @@ def validate_workflow_config(
             "warned_no_secret_environments": False,
         }
 
+    if _subworkflow_depth == 0 and config.uses_continuation:
+        # Children validated below inherit the root's local-only restriction.
+        _environment_context["continuation_root"] = True
+
     if _environment_context["explicit"] and _subworkflow_depth == 0:
         preflights = _environment_context.setdefault("preflights", {})
         for name, preflight in preflights.items():
@@ -541,6 +548,14 @@ def validate_workflow_config(
     errors.extend(tmpl_errors)
     warnings.extend(tmpl_warnings)
 
+    # Continue-as-new routes: carried inputs, scope, and placement. The engine
+    # enforces the scope rules again at run time.
+    cont_errors, cont_warnings = _validate_continuation(
+        config, _environment_context, _subworkflow_depth
+    )
+    errors.extend(cont_errors)
+    warnings.extend(cont_warnings)
+
     # Cross-check workflow features against each provider's declared
     # ProviderCapabilities (issue #241). Surfaces silent capability
     # mismatches at validate time rather than at runtime.
@@ -597,14 +612,129 @@ def _validate_agent_routes(
     errors: list[str] = []
 
     for i, route in enumerate(routes):
-        if route.to != "$end" and route.to not in valid_targets:
+        if route.to not in ("$end", "$continue") and route.to not in valid_targets:
             errors.append(
                 f"Agent '{agent_name}' route {i} targets unknown agent, "
                 f"parallel group, or for-each group '{route.to}'. "
-                f"Use '$end' to terminate or one of: "
-                f"{', '.join(sorted(valid_targets))}"
+                f"Use '$end' to terminate, '$continue' to start a new generation, "
+                f"or one of: {', '.join(sorted(valid_targets))}"
             )
 
+    return errors
+
+
+def _validate_continuation(
+    config: WorkflowConfig,
+    environment_context: _EnvironmentValidationContext | None,
+    subworkflow_depth: int,
+) -> tuple[list[str], list[str]]:
+    """Validate ``$continue`` routes and the scope that may use them.
+
+    Carried names must be declared inputs when the workflow declares any, and
+    carry templates may only reference known steps and declared inputs. A
+    sub-workflow may never continue, and a continuing root may not retain
+    workspaces or place steps on Docker/ACA. Continuation is not a final-output
+    path, so it never contributes to output-coverage analysis.
+
+    Args:
+        config: The workflow configuration.
+        environment_context: Shared environment-discovery context of the root.
+        subworkflow_depth: Recursion depth (0 for the root).
+
+    Returns:
+        Tuple of (error messages, warning messages).
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+    routes = config.continuation_routes
+    if subworkflow_depth and routes:
+        sources = ", ".join(sorted({source for source, _ in routes}))
+        errors.append(
+            f"Sub-workflow routes to '$continue' from {sources}; continue-as-new is "
+            "supported only in the root workflow"
+        )
+        return errors, warnings
+    if subworkflow_depth and environment_context is not None:
+        if environment_context.get("continuation_root"):
+            errors.extend(_continuation_placement_errors(config, environment_context, child=True))
+        return errors, warnings
+    if not routes:
+        return errors, warnings
+
+    declared = config.workflow.input
+    all_names = (
+        {a.name for a in config.agents}
+        | {p.name for p in config.parallel}
+        | {f.name for f in config.for_each}
+    )
+    for source, route in routes:
+        for key, value in (route.with_ or {}).items():
+            label = f"'{source}' route to '$continue' carried input '{key}'"
+            if declared and key not in declared:
+                errors.append(
+                    f"{label} is not a declared workflow input. "
+                    f"Declared: {', '.join(sorted(declared)) or '(none)'}"
+                )
+            for location, template in _collect_argument_strings(label, {key: value}):
+                refs = _extract_template_refs(template)
+                for ref in sorted(refs.agent_output_fields) + sorted(refs.group_error_refs):
+                    if ref not in all_names:
+                        errors.append(f"{location} references unknown agent '{ref}'")
+                for name in sorted(refs.workflow_inputs):
+                    if declared and name not in declared:
+                        errors.append(f"{location} references undeclared input '{name}'")
+    errors.extend(_continuation_placement_errors(config, environment_context, child=False))
+    return errors, warnings
+
+
+def _continuation_placement_errors(
+    config: WorkflowConfig,
+    environment_context: _EnvironmentValidationContext | None,
+    *,
+    child: bool,
+) -> list[str]:
+    """Report retained workspaces and non-local placements in a continuing run."""
+    prefix = "Sub-workflow of a continuing workflow" if child else "Workflow routes to '$continue'"
+    errors: list[str] = []
+    if not child and config.workflow.workspace is not None:
+        errors.append(
+            f"{prefix} but declares workflow.workspace; retained workspaces cannot be combined "
+            "with continue-as-new"
+        )
+    environments = (environment_context or {}).get("environments") or {}
+    workflow_profile = (
+        config.workflow.defaults.execution.profile
+        if config.workflow.defaults.execution is not None
+        else None
+    )
+    for environment_name in sorted(environments):
+        environment = environments[environment_name]
+        if environment is None:
+            continue
+        for key, step in _executable_steps(config):
+            step_profile = step.execution.profile if step.execution is not None else None
+            profile_name = step_profile or workflow_profile or environment.document.default
+            if profile_name is None:
+                continue
+            definition = environment.document.profiles.get(profile_name)
+            if definition is not None and definition.backend != "local":
+                errors.append(
+                    f"{prefix} but step '{key}' resolves to the '{definition.backend}' "
+                    f"backend in environment '{environment_name}'; continue-as-new requires "
+                    "ordinary local execution"
+                )
+    settings = config.workflow.runtime.provider
+    for agent in iter_provider_backed_agents(config):
+        provider = provider_type_for_agent(agent, settings.name)
+        if not generation_reset_supported(provider, settings):
+            provider_label = (
+                "the remote 'aca' provider" if provider == "aca" else f"provider '{provider}'"
+            )
+            errors.append(
+                f"{prefix} but agent '{agent.name}' uses {provider_label}, which cannot "
+                "reset its sessions for a new generation; "
+                "continue-as-new requires ordinary local execution"
+            )
     return errors
 
 

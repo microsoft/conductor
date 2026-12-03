@@ -10,6 +10,7 @@ import os
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
@@ -478,6 +479,219 @@ class TestConductorRunEvents:
         assert huge_content not in json.dumps(result)
 
 
+def _generation_lines() -> list[str]:
+    """Generation 1 (one unstamped legacy-shaped event), 2 and 3, oldest first."""
+    return [
+        _event("workflow_started", {"name": "wf", "generation": 1}),
+        _event("agent_message", {"agent_name": "a", "content": "g1"}),
+        _event("run_continued", {"generation": 2, "previous_generation": 1}),
+        _event("agent_message", {"agent_name": "a", "content": "g2", "generation": 2}),
+        _event("agent_message", {"agent_name": "a", "content": "g2b", "generation": 2}),
+        _event("run_continued", {"generation": 3, "previous_generation": 2}),
+        _event("agent_started", {"agent_name": "a", "generation": 3}),
+    ]
+
+
+class TestConductorRunEventsGenerations:
+    def _log(self, tmp_path: Path, run_id: str, lines: list[str] | None = None) -> None:
+        log = _write_event_log(
+            tmp_path,
+            name="wf",
+            ts="20260101-120000",
+            run_id=run_id,
+            lines=lines if lines is not None else _generation_lines(),
+        )
+        write_run_record(_live_record(run_id, event_log_path=str(log)))
+
+    def test_default_returns_every_generation_oldest_first(
+        self, conductor_home: Path, tmp_path: Path
+    ) -> None:
+        self._log(tmp_path, "gen00001")
+
+        result = conductor_run_events("gen00001")
+
+        assert [e["type"] for e in result["events"]] == [
+            json.loads(line)["type"] for line in _generation_lines()
+        ]
+        assert result["total"] == 7
+        assert result["latest_generation"] == 3
+        assert "generation" not in result
+
+    def test_explicit_generation_treats_unstamped_events_as_generation_one(
+        self, conductor_home: Path, tmp_path: Path
+    ) -> None:
+        self._log(tmp_path, "gen00002")
+
+        first = conductor_run_events("gen00002", generation=1)
+        second = conductor_run_events("gen00002", generation=2, event_types=("agent_message",))
+
+        assert [e["type"] for e in first["events"]] == ["workflow_started", "agent_message"]
+        assert first["generation"] == 1
+        assert [e["data"]["content"] for e in second["events"]] == ["g2", "g2b"]
+        assert second["total"] == 2
+
+    def test_latest_selects_the_current_generation(
+        self, conductor_home: Path, tmp_path: Path
+    ) -> None:
+        self._log(tmp_path, "gen00003")
+
+        result = conductor_run_events("gen00003", generation="latest")
+
+        assert [e["type"] for e in result["events"]] == ["run_continued", "agent_started"]
+        assert result["generation"] == 3
+        assert result["total"] == 2
+
+    @pytest.mark.parametrize("resumed_generation", [1, 2, 3])
+    @pytest.mark.parametrize("event_types", [None, ("agent_message",), ("agent_completed",)])
+    def test_latest_selects_only_the_current_attempt_after_resume(
+        self,
+        conductor_home: Path,
+        tmp_path: Path,
+        resumed_generation: int,
+        event_types: tuple[str, ...] | None,
+    ) -> None:
+        resumed = [
+            _event("workflow_started", {"generation": resumed_generation}),
+            _event("agent_message", {"generation": resumed_generation, "content": "resumed"}),
+        ]
+        self._log(tmp_path, "rollback1", _generation_lines() + resumed)
+
+        result = conductor_run_events("rollback1", generation="latest", event_types=event_types)
+
+        expected = [json.loads(line) for line in resumed]
+        if event_types is not None:
+            expected = [event for event in expected if event["type"] in event_types]
+        assert result["events"] == expected
+        assert result["total"] == len(expected)
+        assert result["generation"] == resumed_generation
+        assert result["latest_generation"] == resumed_generation
+        assert result["truncated"] is False
+
+        unfiltered = conductor_run_events("rollback1")
+        assert unfiltered["total"] == 9
+        assert unfiltered["latest_generation"] == resumed_generation
+
+    def test_latest_follows_continuation_after_rollback_and_ignores_child_markers(
+        self, conductor_home: Path, tmp_path: Path
+    ) -> None:
+        self._log(
+            tmp_path,
+            "rollback2",
+            _generation_lines()
+            + [
+                _event("workflow_started", {"generation": 1}),
+                _event("agent_message", {"generation": 1, "content": "resumed"}),
+                _event("run_continued", {"generation": 2}),
+                _event("agent_message", {"generation": 2, "content": "continued"}),
+                _event("workflow_started", {"generation": 3, "subworkflow_path": ["child"]}),
+                _event("run_continued", {"generation": 4, "subworkflow_path": ["child"]}),
+            ],
+        )
+
+        result = conductor_run_events(
+            "rollback2", generation="latest", event_types=("agent_message",)
+        )
+
+        assert [event["data"]["content"] for event in result["events"]] == ["continued"]
+        assert result["total"] == 1
+        assert result["generation"] == 2
+        assert result["latest_generation"] == 2
+
+    def test_latest_with_a_filter_has_no_events_until_the_newest_generation_matches(
+        self, conductor_home: Path, tmp_path: Path
+    ) -> None:
+        """Generation 3 has no `agent_message` yet; the older generations' must not leak."""
+        self._log(tmp_path, "gen00004")
+
+        result = conductor_run_events(
+            "gen00004", generation="latest", event_types=("agent_message",)
+        )
+
+        assert result["events"] == []
+        assert result["total"] == 0
+        assert result["generation"] == 3
+
+    def test_a_legacy_log_is_entirely_generation_one(
+        self, conductor_home: Path, tmp_path: Path
+    ) -> None:
+        self._log(tmp_path, "gen00005", [_event("agent_started", {"agent_name": "a"})] * 3)
+
+        latest = conductor_run_events("gen00005", generation="latest")
+        second = conductor_run_events("gen00005", generation=2)
+
+        assert latest["total"] == 3
+        assert latest["generation"] == 1
+        assert second["events"] == []
+
+    def test_selection_retains_at_most_limit_in_one_pass(
+        self, conductor_home: Path, tmp_path: Path
+    ) -> None:
+        lines = [_event("workflow_started", {"generation": 1})]
+        lines += [_event("agent_message", {"generation": 1, "content": str(i)}) for i in range(50)]
+        lines += [_event("run_continued", {"generation": 2})]
+        lines += [_event("agent_message", {"generation": 2, "content": str(i)}) for i in range(50)]
+        self._log(tmp_path, "gen00006", lines)
+        from conductor.mcp.serve import runs as runs_module
+
+        calls = 0
+        real_stream = runs_module.stream_event_log
+
+        def _counting_stream(path: Path, *, keep_types: Any = None) -> Any:
+            nonlocal calls
+            calls += 1
+            return real_stream(path, keep_types=keep_types)
+
+        with patch.object(runs_module, "stream_event_log", _counting_stream):
+            result = conductor_run_events(
+                "gen00006", generation="latest", event_types=("agent_message",), limit=3
+            )
+
+        assert calls == 1
+        assert [e["data"]["content"] for e in result["events"]] == ["0", "1", "2"]
+        assert result["returned"] == 3
+        assert result["total"] == 50
+        assert result["truncated"] is True
+
+    def test_a_withheld_event_keeps_its_generation(
+        self, conductor_home: Path, tmp_path: Path
+    ) -> None:
+        from conductor.mcp.serve.introspect import MAX_FIELD_BYTES
+
+        huge = "x" * (MAX_FIELD_BYTES + 1)
+        self._log(
+            tmp_path,
+            "gen00007",
+            [_event("agent_message", {"content": huge, "generation": 4})],
+        )
+
+        [evt] = conductor_run_events("gen00007", generation=4)["events"]
+
+        assert evt["truncated"] is True
+        assert evt["data"] == {"generation": 4}
+
+    def test_a_read_failure_returns_no_events(self, conductor_home: Path, tmp_path: Path) -> None:
+        self._log(tmp_path, "gen00008")
+
+        def _failing_stream(path: Path, *, keep_types: Any = None) -> Any:
+            yield {"type": "workflow_started", "data": {"generation": 1}}
+            raise OSError("gone")
+
+        with patch("conductor.mcp.serve.runs.stream_event_log", _failing_stream):
+            result = conductor_run_events("gen00008", generation="latest")
+
+        assert result["events"] == []
+        assert result["total"] == 0
+
+    @pytest.mark.parametrize("bad", [0, -1, True, "newest", "2", 1.5])
+    def test_an_invalid_generation_is_rejected(
+        self, conductor_home: Path, tmp_path: Path, bad: Any
+    ) -> None:
+        self._log(tmp_path, "gen00009")
+
+        with pytest.raises(ValueError, match="generation"):
+            conductor_run_events("gen00009", generation=bad)
+
+
 # ---------------------------------------------------------------------------
 # E11-T2 / E11-T5: conductor_node_detail
 # ---------------------------------------------------------------------------
@@ -711,6 +925,64 @@ agents:
             conductor_plan_tree(
                 str(tmp_path / "wfdir" / "plan-demo.yaml"), catalogue=catalogue, options=options
             )
+
+
+_CONTINUE_YAML = """\
+workflow:
+  name: plan-continue
+  entry_point: work
+  input:
+    topic:
+      type: string
+      required: false
+    round:
+      type: string
+      required: false
+agents:
+  - name: work
+    prompt: "Work on {{ workflow.input.topic }}"
+    output:
+      next:
+        type: string
+    routes:
+      - to: $continue
+        when: "work.output.next != ''"
+        with:
+          topic: "{{ work.output.next }}"
+          round: "again"
+      - to: $end
+output:
+  result: "{{ work.output.next }}"
+"""
+
+
+class TestPlanTreeContinuation:
+    def test_a_continue_route_is_described_as_a_restart_at_the_entry_point(
+        self, tmp_path: Path
+    ) -> None:
+        directory = tmp_path / "wfdir"
+        directory.mkdir()
+        (directory / "plan-continue.yaml").write_text(_CONTINUE_YAML, encoding="utf-8")
+        options = ServeOptions(workflow_dirs=(directory,))
+        catalogue = build_catalogue(
+            options, registries_config=RegistriesConfig(), allow_network=False
+        )
+
+        tree = conductor_plan_tree(
+            catalogue.entries[0].tool_name, catalogue=catalogue, options=options
+        )
+
+        [work] = tree["nodes"]
+        assert work["routes"] == [
+            {
+                "to": "$continue",
+                "when": "work.output.next != ''",
+                "continues_as_new": True,
+                "restarts_at": "work",
+                "carries": ["round", "topic"],
+            },
+            {"to": "$end", "when": None},
+        ]
 
 
 class TestPlanTreeCatalogueIdentityDisambiguation:

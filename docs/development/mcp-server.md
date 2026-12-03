@@ -22,8 +22,20 @@ user sees them, read the [MCP server user guide](../mcp-server.md). The MCP *cli
   invocation forks a real detached `conductor run`; NEVER execute a workflow in-process), and
   `src/conductor/fleet/` (every status/event/log query reads the same run records, terminal
   records, and event logs as the TUI).
+- Every invocation MUST pass `reparent=True` to `launch_background` (#668) to protect the workflow
+  from ordinary live-descendant traversal after successful handoff through the short-lived helper in
+  `src/conductor/cli/bg_launcher.py`; see [CLI and runs](cli-and-runs.md#background-launch---web-bg).
+  The call returns only after the helper has exited, so `_wait_seconds` polling starts only after
+  the handoff completes. Pinned by
+  `tests/test_mcp/test_serve_invoke.py::TestAlwaysDetached::test_every_invocation_requests_the_reparenting_handoff`
+  and the ancestry-teardown regression
+  `tests/test_mcp/test_serve_detach_integration.py`.
 - `src/conductor/mcp/serve/invoke.py::LaunchTracker` enforces `--max-concurrent-runs` in-process
-  and resets on restart; that is intended, not a gap.
+  and resets on restart; that is intended, not a gap. A
+  `src/conductor/exceptions.py::BackgroundLaunchUnconfirmedError` registers its preallocated run ID
+  before it propagates as a separate unconfirmed reservation. Missing records never release that
+  reservation, even after a live record has appeared. A terminal record or a confirmed dead PID
+  releases it; manual recovery requires verifying termination before restarting the server.
 - `src/conductor/mcp/serve/runs.py::resolve_run` answers a `run_id` from exactly three sources in
   order, and reports which one answered: live run record, else
   `src/conductor/fleet/records.py::TerminalRunRecord`, else an event-log fallback for a crashed
@@ -99,7 +111,16 @@ user sees them, read the [MCP server user guide](../mcp-server.md). The MCP *cli
   MUST exist in the real CLI
   (`tests/test_mcp/test_serve_invoke.py::test_every_observe_command_actually_exists_in_the_cli`).
 - `conductor_run_events` reduces tool payloads to `{name, status, byte_size}` unless
-  `--introspect-full` (R4, `src/conductor/mcp/serve/introspect.py`). `conductor_run_logs` and the
+  `--introspect-full` (R4, `src/conductor/mcp/serve/introspect.py`).
+- Event-log reads stream through `src/conductor/mcp/serve/runs.py::GuardedEventLog`, never a
+  materialized list: memory is bounded by the longest line, and a read that fails midway
+  (`read_failed`) answers with the same empty result as an unreadable log, never a partial prefix.
+  `conductor_run_events` filters and counts in one pass and retains at most `limit` events. Its
+  `generation` selector (a positive integer or `"latest"`; an unannotated event is generation 1)
+  is the only generation input; `"latest"` discards retained events at each root
+  `workflow_started`/`run_continued`, even after a checkpoint rollback. Without root markers it
+  uses the highest observed generation. An `event_types` prefilter always keeps those markers
+  (`tests/test_mcp/test_serve_introspect.py::TestConductorRunEventsGenerations`). `conductor_run_logs` and the
   other diagnose tools return `ResourceLink`s and bounded metadata only, never file contents
   (DD12, `src/conductor/mcp/serve/diagnose.py`).
 
@@ -147,6 +168,10 @@ reads to a user as "the MCP server runs workflows in the foreground".
 
 **Real `observe` commands.** A plausible invented command (`conductor fleet list --json`) shipped
 in a draft and would have failed in front of the user exactly when told how to watch a run.
+
+**Reparenting handoff (#668).** Some hosts stop an MCP server by terminating its whole
+descendant tree. A run that stayed the server's child, even in its own session, died with it, which
+contradicts "the run is detached in every mode".
 
 **Never skip gates (DD11).** A gate is a control the author placed in the path; auto-selecting it
 on the caller's behalf is one parameter away from rubber-stamping every gate.

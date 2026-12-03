@@ -235,6 +235,43 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
   and MUST never be serialized to checkpoints or event logs. The executor refuses state from a
   provider without support: `src/conductor/executor/agent.py`.
 
+### Generation reset (continue-as-new, #669)
+
+- A root `$continue` route starts a new generation of the same run. At that boundary the engine
+  calls `src/conductor/providers/registry.py::ProviderRegistry.reset_for_generation`, which, under
+  the creation lock, clears the pending resume id and cwd seeds (including seeds for providers not
+  yet created) and calls `AgentProvider.reset_for_generation()` on every active provider once. It
+  never instantiates or `close()`s a provider; it attempts every provider, then raises the first
+  failure with the others attached as notes.
+- The hook runs only while the provider is quiescent. It MUST clear all generation-local state
+  (session and conversation maps, restored resume maps, diagnostic histories, per-cwd MCP
+  managers), raise on any failure (never a best-effort swallow like `close()`), keep configuration
+  and reusable HTTP clients, never delete user or shared transcripts, and never release retained
+  workspaces. The base implementation refuses with a non-retryable `ProviderError`.
+- `ProviderCapabilities.generation_reset` (default `False`) declares support: `copilot`, `claude`,
+  `openai`, `claude-agent-sdk`, `hermes`. `aca` keeps the refusing default.
+- Preflight, so a continue-as-new run is refused before its first step: the synchronous
+  `AgentProvider.generation_reset_refusal()` returns `None` or a reason (default: derived from the
+  capability; Copilot adds external-runtime and injected-client reasons), and
+  `reset_for_generation()` raises `ProviderError` with that same reason.
+  `ProviderRegistry.generation_reset_refusals()` maps ACTIVE provider types to reasons; for providers
+  not yet created use `capabilities.py::generation_reset_supported` or
+  `ProviderRegistry.supports_generation_reset`, which read settings without instantiating.
+- Per provider: Copilot clears histories, session and cwd maps, `_fusion_session_ids` and the
+  interrupted session, then strictly stops an owned spawned runtime so the next call spawns a fresh
+  one lazily; it refuses an external `runtime_url`/`COPILOT_PROVIDER_RUNTIME_URL` and an injected
+  client (one that is not `_owned_legacy_client`), and keeps `mock_handler`. `claude`/`openai`
+  clear `_retry_history` and strictly close the per-cwd MCP pool via
+  `src/conductor/providers/_generation_reset.py::close_mcp_managers_for_generation` (refusing an
+  in-flight connect; a manager whose close failed stays pooled for terminal `close()`).
+  `claude-agent-sdk` clears current and restored `session_key` maps and the `settings_dir` warning
+  latch, refusing while a keyed session is in flight. `hermes` drops current and restored
+  conversation references but never calls `cleanup_sessions()` (the directory is shared).
+- Distinct from in-memory continuation (`supports_continuation`, one execution's validator retry),
+  session continuity and checkpoint resume (which deliberately carry sessions forward), and
+  terminal `close()` (end of run, best effort for some providers). Tests:
+  `tests/test_providers/test_generation_reset.py`.
+
 ### MCP-free executions
 
 - `execute(suppress_mcp_servers=True)` (keyword-only, default `False`) runs with no MCP servers at
@@ -396,6 +433,8 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
 
 - [ ] Applied the change to every provider it concerns, or declared the carve-out in `CAPABILITIES`.
 - [ ] New capability-gated feature has both a validator check and a run-time refusal.
+- [ ] New run-owned provider state (session maps, histories, pools) is cleared by
+      `reset_for_generation`, or the provider declares `generation_reset=False`.
 - [ ] New `execute()` kwarg added to every provider (unused ones `del` it with an "Ignored." note)
       and to `tests/test_providers/test_base.py` contract tests where applicable.
 - [ ] New provider: `ProviderName`, `create_provider`, `_CREDENTIAL_SPECS`, `_PROVIDER_CLASS_PATHS`,

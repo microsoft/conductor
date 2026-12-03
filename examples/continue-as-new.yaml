@@ -1,0 +1,84 @@
+# Continue-as-new: an indefinitely running poller
+#
+# A long-lived workflow (a poller, a queue drainer, a babysitter) would hit
+# `limits.max_iterations` if it looped back forever. Routing to `$continue`
+# instead starts a new *generation* of the same run: the run id, event log and
+# dashboard stay the same, but outputs, iteration counters, conversations and
+# applied guidance start fresh. Values you need across generations are carried
+# explicitly with `with:` and arrive as workflow inputs.
+#
+# It shows:
+# - a provider-free polling loop built from `set` and `wait` steps
+# - `$continue` with carried progress (`cursor`, a numeric-looking string that
+#   stays a string because the input is declared `type: string`)
+# - `{{ workflow.generation }}` in templates
+# - For unlimited generations, remove `max_generations` and make `$continue` unconditional.
+# - Keep `timeout_seconds` for a per-process stop (fresh on resume), or `budget_usd`
+#   with `budget_mode: enforce` for a cumulative spending stop.
+#
+# Usage:
+#   conductor run examples/continue-as-new.yaml
+#   conductor run examples/continue-as-new.yaml --input batches=3
+#
+# Continuation is supported only for the root workflow on ordinary local
+# execution (no workflow.workspace, Docker or ACA placements).
+
+workflow:
+  name: continue-as-new
+  description: Poll for work in bounded generations, carrying a cursor forward
+  version: "1.0.0"
+  entry_point: fetch
+
+  input:
+    cursor:
+      type: string
+      required: false
+      default: "0000"
+      description: Opaque position of the last processed item
+    batches:
+      type: number
+      required: false
+      default: 5
+      description: Generations to run before stopping (demonstration bound)
+
+  limits:
+    # Per generation: fetch -> process -> pause is three iterations.
+    max_iterations: 3
+    # Lifetime ceiling, counting the first generation.
+    max_generations: 10
+    timeout_seconds: 300
+
+agents:
+  - name: fetch
+    type: set
+    description: Pretend to fetch the batch after the current cursor
+    values:
+      batch: "{{ workflow.generation }}"
+    routes:
+      - to: process
+
+  - name: process
+    type: set
+    description: Pretend to process the batch
+    values:
+      processed: "batch {{ fetch.output.batch }} after cursor {{ workflow.input.cursor }}"
+    routes:
+      - to: pause
+
+  - name: pause
+    type: wait
+    duration: 1s
+    reason: "Generation {{ workflow.generation }}: waiting before the next poll"
+    routes:
+      - to: $continue
+        when: "{{ workflow.generation < workflow.input.batches }}"
+        with:
+          # Rendered verbatim because `cursor` is declared `type: string`,
+          # so the zero padding survives into the next generation.
+          cursor: "{{ '%04d' | format(workflow.input.cursor | int + 1) }}"
+      - to: $end
+
+output:
+  generations: "{{ workflow.generation }}"
+  position: "cursor {{ workflow.input.cursor }}"
+  last: "{{ process.output.processed }}"

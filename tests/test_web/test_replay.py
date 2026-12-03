@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from conductor.web.replay import ReplayDashboard, _load_events
+from conductor.web.replay import ReplayDashboard, _load_events, iter_events
 from tests.test_web.conftest import make_replay_client
 
 # ---------------------------------------------------------------------------
@@ -113,6 +113,90 @@ class TestLoadEvents:
         loaded = _load_events(path)
         assert len(loaded) == 1
         assert loaded[0]["type"] == "workflow_started"
+
+
+class TestIterEvents:
+    """The streaming reader used for resume seeding and archive downloads."""
+
+    def test_yields_lazily_line_by_line(self, tmp_path: Path) -> None:
+        path = _write_jsonl(tmp_path / "log.jsonl", _make_events(3))
+        stream = iter_events(path)
+        first = next(stream)
+        # Appending after the reader started is visible: the file is not slurped.
+        with path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "late", "timestamp": 9.0, "data": {}}) + "\n")
+        rest = list(stream)
+        assert first["type"] == "workflow_started"
+        assert [e["type"] for e in rest][-1] == "late"
+
+    def test_skips_malformed_and_partial_tail_lines(self, tmp_path: Path) -> None:
+        path = tmp_path / "log.jsonl"
+        good = [json.dumps(e) for e in _make_events(2)]
+        path.write_bytes(
+            (good[0] + "\nnot json\n" + good[1] + "\n").encode() + b'{"type": "agent_\xe2\x82'
+        )
+        errors: list[str] = []
+        loaded = list(iter_events(path, errors=errors))
+        assert [e["type"] for e in loaded] == ["workflow_started", "agent_started"]
+        assert len(errors) == 2
+
+    def test_max_bytes_excludes_a_line_still_being_written(self, tmp_path: Path) -> None:
+        path = _write_jsonl(tmp_path / "log.jsonl", _make_events(3))
+        first_line_len = len(path.read_bytes().split(b"\n")[0]) + 1
+        loaded = list(iter_events(path, max_bytes=first_line_len + 5))
+        assert len(loaded) == 1
+
+    def test_legacy_json_array(self, tmp_path: Path) -> None:
+        path = _write_json(tmp_path / "log.json", _make_events(3))
+        assert [e["type"] for e in iter_events(path)][0] == "workflow_started"
+        assert len(list(iter_events(path))) == 3
+
+
+def _multi_generation_events() -> list[dict]:
+    return [
+        {"type": "workflow_started", "timestamp": 1.0, "data": {"name": "wf", "generation": 1}},
+        {"type": "agent_started", "timestamp": 2.0, "data": {"agent_name": "a", "generation": 1}},
+        {
+            "type": "run_continued",
+            "timestamp": 3.0,
+            "data": {"generation": 2, "previous_generation": 1},
+        },
+        {"type": "agent_started", "timestamp": 4.0, "data": {"agent_name": "a", "generation": 2}},
+        {
+            "type": "run_continued",
+            "timestamp": 5.0,
+            "data": {"generation": 3, "previous_generation": 2},
+        },
+        {"type": "agent_started", "timestamp": 6.0, "data": {"agent_name": "a", "generation": 3}},
+    ]
+
+
+class TestMultiGenerationReplay:
+    """Historical replay keeps one timeline across continue-as-new generations."""
+
+    def test_replay_info_marks_generations_on_one_timeline(self, tmp_path: Path) -> None:
+        events = _multi_generation_events()
+        dashboard = ReplayDashboard(_write_jsonl(tmp_path / "log.jsonl", events))
+        with make_replay_client(dashboard) as client:
+            info = client.get("/api/replay/info").json()
+            state = client.get("/api/state").json()
+
+        assert info["totalEvents"] == len(events) == len(state)
+        assert info["startTime"] == 1.0
+        assert info["endTime"] == 6.0
+        assert info["workflowName"] == "wf"
+        assert info["generations"] == 3
+        assert info["generationMarkers"] == [
+            {"generation": 2, "index": 2, "timestamp": 3.0},
+            {"generation": 3, "index": 4, "timestamp": 5.0},
+        ]
+
+    def test_single_generation_log_reports_one_generation(self, tmp_path: Path) -> None:
+        dashboard = ReplayDashboard(_write_jsonl(tmp_path / "log.jsonl", _make_events(3)))
+        with make_replay_client(dashboard) as client:
+            info = client.get("/api/replay/info").json()
+        assert info["generations"] == 1
+        assert info["generationMarkers"] == []
 
 
 # ---------------------------------------------------------------------------

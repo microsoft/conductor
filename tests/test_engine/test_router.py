@@ -542,3 +542,45 @@ class TestRouterEdgeCases:
 
         result = router.evaluate(routes, {"value": ""}, {})
         assert result.target == "empty"
+
+
+class TestContinuationCarries:
+    """``$continue`` routes render ``with:`` only when selected (issue #669)."""
+
+    def test_first_match_renders_carries(self) -> None:
+        from conductor.config.schema import InputDef
+
+        router = Router()
+        routes = [
+            RouteDef.model_validate(
+                {
+                    "to": "$continue",
+                    "when": "{{ output.more }}",
+                    "with": {"cursor": "{{ output.c }}"},
+                }
+            ),
+            RouteDef(to="$end"),
+        ]
+        schema = {"cursor": InputDef(type="string", required=False, default="")}
+        result = router.evaluate(routes, {"more": True, "c": "010"}, {}, input_schema=schema)
+        assert result.is_continuation
+        assert result.carried_inputs == {"cursor": "010"}
+        assert result.output_transform is None
+
+    def test_unselected_invalid_carry_is_not_rendered(self) -> None:
+        router = Router()
+        routes = [
+            RouteDef.model_validate(
+                {"to": "$continue", "when": "{{ False }}", "with": {"x": "{{ broken. }}"}}
+            ),
+            RouteDef(to="$end"),
+        ]
+        assert router.evaluate(routes, {}, {}).target == "$end"
+
+    def test_carry_errors_name_source_and_diagnostics(self) -> None:
+        from conductor.exceptions import TemplateError
+
+        router = Router()
+        routes = [RouteDef.model_validate({"to": "$continue", "with": {"x": "{{ nope.y }}"}})]
+        with pytest.raises(TemplateError, match="Route from 'poll' to '\\$continue'.*exit 0"):
+            router.evaluate(routes, {}, {}, source_name="poll", diagnostic_context="exit 0")

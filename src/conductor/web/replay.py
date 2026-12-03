@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import json
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -32,11 +33,82 @@ logger = logging.getLogger(__name__)
 _STATIC_DIR = Path(__file__).parent / "static"
 
 
-def _load_events(log_path: Path) -> list[dict[str, Any]]:
-    """Load events from a JSON array or JSONL file.
+def _first_significant_byte(log_path: Path) -> bytes:
+    """Return the first non-whitespace byte of *log_path* (``b""`` when none)."""
+    with log_path.open("rb") as fh:
+        while chunk := fh.read(4096):
+            stripped = chunk.lstrip()
+            if stripped:
+                return stripped[:1]
+    return b""
 
-    Tries JSON array first; if that fails, falls back to JSONL
-    (one JSON object per line, blank lines skipped).
+
+def iter_events(
+    log_path: Path,
+    *,
+    max_bytes: int | None = None,
+    errors: list[str] | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Yield events from a JSONL log one line at a time, or from a legacy JSON array.
+
+    JSONL is read and decoded line by line so a long-running (continued) run's
+    archive never has to fit in memory. A malformed line, including a partially
+    written tail line, is skipped and recorded in *errors* instead of aborting the
+    read. A file whose first non-whitespace byte is ``[`` is treated as a legacy
+    JSON-array download and loaded whole; if it does not parse as an array it is
+    read as JSONL.
+
+    Args:
+        log_path: Path to the event log file.
+        max_bytes: Stop at this byte offset; a line that crosses it is still being
+            written and is not yielded. ``None`` reads to end of file.
+        errors: Optional list that collects a description of each skipped line.
+
+    Yields:
+        Event dicts in file order.
+
+    Raises:
+        OSError: If the file cannot be opened or read.
+    """
+    sink = errors if errors is not None else []
+    if _first_significant_byte(log_path) == b"[":
+        raw = log_path.read_bytes()
+        if max_bytes is not None:
+            raw = raw[:max_bytes]
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            data = None
+        if isinstance(data, list):
+            for index, item in enumerate(data):
+                if isinstance(item, dict):
+                    yield item
+                else:
+                    sink.append(f"item {index}: expected object, got {type(item).__name__}")
+            return
+
+    consumed = 0
+    with log_path.open("rb") as fh:
+        for lineno, raw_line in enumerate(fh, start=1):
+            consumed += len(raw_line)
+            if max_bytes is not None and consumed > max_bytes:
+                break
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                sink.append(f"line {lineno}: {exc}")
+                continue
+            if isinstance(obj, dict):
+                yield obj
+            else:
+                sink.append(f"line {lineno}: expected object, got {type(obj).__name__}")
+
+
+def _load_events(log_path: Path) -> list[dict[str, Any]]:
+    """Load every event from a JSON array or JSONL file.
 
     Args:
         log_path: Path to the event log file.
@@ -45,33 +117,10 @@ def _load_events(log_path: Path) -> list[dict[str, Any]]:
         List of event dicts.
 
     Raises:
-        ValueError: If the file cannot be parsed as JSON or JSONL.
+        ValueError: If the file contains no parseable event.
     """
-    text = log_path.read_text(encoding="utf-8")
-
-    # Try JSON array first
-    try:
-        data = json.loads(text)
-        if isinstance(data, list):
-            return data
-    except json.JSONDecodeError:
-        pass
-
-    # Try JSONL
-    events: list[dict[str, Any]] = []
     errors: list[str] = []
-    for lineno, line in enumerate(text.splitlines(), start=1):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            obj = json.loads(stripped)
-            if isinstance(obj, dict):
-                events.append(obj)
-            else:
-                errors.append(f"line {lineno}: expected object, got {type(obj).__name__}")
-        except json.JSONDecodeError as exc:
-            errors.append(f"line {lineno}: {exc}")
+    events = list(iter_events(log_path, errors=errors))
 
     if events:
         if errors:
@@ -82,6 +131,42 @@ def _load_events(log_path: Path) -> list[dict[str, Any]]:
         f"Cannot parse {log_path} as JSON array or JSONL. "
         f"First error: {errors[0] if errors else 'file is empty'}"
     )
+
+
+def event_generation(event: dict[str, Any]) -> int:
+    """Return the continue-as-new generation an event belongs to (missing means 1)."""
+    data = event.get("data")
+    generation = data.get("generation") if isinstance(data, dict) else None
+    if isinstance(generation, int) and not isinstance(generation, bool) and generation >= 1:
+        return generation
+    return 1
+
+
+def generation_markers(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Locate each ``run_continued`` marker on a replay's single, unbroken timeline.
+
+    Args:
+        events: Every event in the recorded log, in order.
+
+    Returns:
+        One entry per root continuation marker with the new ``generation``, its
+        ``index`` in *events* and its ``timestamp``.
+    """
+    markers: list[dict[str, Any]] = []
+    for index, event in enumerate(events):
+        if event.get("type") != "run_continued":
+            continue
+        data = event.get("data")
+        if isinstance(data, dict) and data.get("subworkflow_path"):
+            continue
+        markers.append(
+            {
+                "generation": event_generation(event),
+                "index": index,
+                "timestamp": event.get("timestamp"),
+            }
+        )
+    return markers
 
 
 class ReplayDashboard:
@@ -177,6 +262,9 @@ class ReplayDashboard:
                     workflow_name = data.get("workflow_name") or data.get("name")
                     break
 
+            # Continuation markers are positions on the one timeline; the
+            # index and start time never restart at a generation boundary.
+            markers = generation_markers(events)
             return JSONResponse(
                 content={
                     "mode": "replay",
@@ -184,6 +272,8 @@ class ReplayDashboard:
                     "startTime": start_time,
                     "endTime": end_time,
                     "workflowName": workflow_name,
+                    "generations": markers[-1]["generation"] if markers else 1,
+                    "generationMarkers": markers,
                 }
             )
 

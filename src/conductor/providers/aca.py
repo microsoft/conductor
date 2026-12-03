@@ -264,6 +264,9 @@ class AcaRuntimeProvider(AgentProvider):
         # Sessions are ephemeral with no volume mount; `conductor resume`
         # re-runs the agent rather than restoring in-sandbox state.
         checkpoint_resume=False,
+        # Remote sandbox state cannot be proven reset from the host, so
+        # continue-as-new refuses it (the base ``reset_for_generation`` raises).
+        generation_reset=False,
         # The runner returns token counts on the terminal result frame.
         usage_tracking=True,
         # Honest via the mandatory concurrency discriminator in the

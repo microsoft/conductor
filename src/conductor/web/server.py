@@ -23,13 +23,13 @@ import contextlib
 import json
 import logging
 import os
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from conductor.engine.guidance import validate_guidance_text
@@ -44,6 +44,7 @@ from conductor.web.auth import (
     resolve_expected_token,
     write_token_file,
 )
+from conductor.web.replay import event_generation, iter_events
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +55,17 @@ _BG_GRACE_SECONDS = 30
 
 # File API: max file size (extension allowlist is LINKABLE_EXTENSIONS from linkify)
 _FILE_MAX_SIZE = 1 * 1024 * 1024  # 1 MB
+
+# Per-client broadcast backlog. A client that falls this many events behind is
+# disconnected so its reconnect re-seeds from a fresh /api/state snapshot.
+_CLIENT_QUEUE_MAX = 2000
+
+# WebSocket close code for a client dropped for falling behind (RFC 6455
+# "Try Again Later"); the frontend treats any close as "reconnect and reseed".
+_SLOW_CLIENT_CLOSE_CODE = 1013
+
+# Target size of each chunk streamed by GET /api/logs from the JSONL archive.
+_LOG_STREAM_CHUNK_BYTES = 64 * 1024
 
 
 class WebDashboard:
@@ -86,11 +98,26 @@ class WebDashboard:
         self._bg = bg
         self._workflow_root = workflow_root.resolve() if workflow_root else None
 
-        # State
+        # State. ``_event_history`` holds the root ``workflow_started``
+        # (``_bootstrap_event``) plus the CURRENT continue-as-new generation
+        # only: a ``run_continued`` marker drops the previous generation's
+        # events, so a run that continues forever keeps bounded live history.
+        # The full record stays in the JSONL archive (see ``_archive_path``).
         self._event_history: list[dict[str, Any]] = []
+        self._bootstrap_event: dict[str, Any] | None = None
+        self._generation = 1
+        self._event_log_path: Path | None = None
         self._connections: set[WebSocket] = set()
         self._workflow_completed = False
         self._queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+        # Per-client bounded send queues, each drained by its own sender task,
+        # so one slow browser cannot stall the others or grow memory without
+        # bound (see ``_enqueue_for_client``).
+        self._client_queue_max = _CLIENT_QUEUE_MAX
+        self._client_queues: dict[WebSocket, asyncio.Queue[dict[str, Any]]] = {}
+        self._client_tasks: dict[WebSocket, asyncio.Task[None]] = {}
+        self._closing_tasks: set[asyncio.Task[None]] = set()
 
         # Gate response channel (web client → engine)
         self._gate_response_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
@@ -284,34 +311,47 @@ class WebDashboard:
             unconditionally, unlike the ``workflow_started``-derived fields
             below, which are empty until the workflow actually starts.
             """
-            info: dict[str, Any] = {"pid": os.getpid()}
-            # Remaining fields come from the first workflow_started event.
-            for event in self._event_history:
-                if event.get("type") == "workflow_started":
-                    data = event.get("data", {})
-                    info.update(
-                        {
-                            "run_id": data.get("run_id", ""),
-                            "workflow_name": data.get("name", ""),
-                            "started_at": event.get("timestamp", 0),
-                            "metadata": data.get("metadata", {}),
-                            "conductor_version": data.get("system", {}).get(
-                                "conductor_version", ""
-                            ),
-                        }
-                    )
-                    break
+            info: dict[str, Any] = {"pid": os.getpid(), "generation": self._generation}
+            # Remaining fields come from the root workflow_started event, which
+            # survives every continue-as-new generation boundary.
+            started = self._bootstrap_event or next(
+                (e for e in self._event_history if e.get("type") == "workflow_started"), None
+            )
+            if started is not None:
+                data = started.get("data", {})
+                info.update(
+                    {
+                        "run_id": data.get("run_id", ""),
+                        "workflow_name": data.get("name", ""),
+                        "started_at": started.get("timestamp", 0),
+                        "metadata": data.get("metadata", {}),
+                        "conductor_version": data.get("system", {}).get("conductor_version", ""),
+                    }
+                )
             return JSONResponse(content=info)
 
         @app.get("/api/logs")
-        async def download_logs() -> JSONResponse:
-            """Download the full event history as a JSON file."""
-            return JSONResponse(
-                content=self._event_history,
-                headers={
-                    "Content-Disposition": 'attachment; filename="conductor-logs.json"',
-                },
-            )
+        async def download_logs() -> Response:
+            """Download the full event log as a JSON array.
+
+            Streamed from the run's JSONL archive when one is known, so every
+            generation of a continued run is included without holding it in
+            memory. Falls back to the in-memory live history otherwise.
+            """
+            headers = {"Content-Disposition": 'attachment; filename="conductor-logs.json"'}
+            archive = self._archive_path()
+            if archive is not None:
+                try:
+                    size = archive.stat().st_size
+                except OSError as exc:
+                    logger.warning("Cannot read event log archive %s: %s", archive, exc)
+                else:
+                    return StreamingResponse(
+                        self._iter_archive_json(archive, size),
+                        media_type="application/json",
+                        headers=headers,
+                    )
+            return JSONResponse(content=self._event_history, headers=headers)
 
         @app.post("/api/stop")
         async def stop_workflow() -> JSONResponse:
@@ -554,6 +594,7 @@ class WebDashboard:
         async def websocket_endpoint(ws: WebSocket) -> None:
             await ws.accept()
             self._connections.add(ws)
+            self._register_client(ws)
             self._disconnect_event.clear()
             # Cancel any pending grace timer on new connection
             if self._grace_task is not None:
@@ -593,10 +634,7 @@ class WebDashboard:
             except WebSocketDisconnect:
                 pass
             finally:
-                self._connections.discard(ws)
-                if not self._connections:
-                    self._disconnect_event.set()
-                self._maybe_start_grace_timer()
+                self._drop_client(ws)
 
         # Mount static assets (Vite build output: hashed JS/CSS bundles)
         assets_dir = _STATIC_DIR / "assets"
@@ -623,7 +661,7 @@ class WebDashboard:
             ``loop.call_soon_threadsafe(queue.put_nowait, event_dict)``.
         """
         event_dict = event.to_dict()
-        self._event_history.append(event_dict)
+        self._record_history(event_dict)
         self._queue.put_nowait(event_dict)
 
         # Track paused-ness so POST /api/guidance can report whether a
@@ -642,6 +680,114 @@ class WebDashboard:
         if is_terminal_event and self._is_root_event(event_dict):
             self._workflow_completed = True
             self._maybe_start_grace_timer()
+        elif event.type == "run_continued" and self._is_root_event(event_dict):
+            # A continuation is never terminal: the same run keeps going, so it
+            # must not leave the --web-bg shutdown countdown armed.
+            self._workflow_completed = False
+            self._agent_paused = False
+            if self._grace_task is not None and not self._bg_event.is_set():
+                self._grace_task.cancel()
+                self._grace_task = None
+
+    # ------------------------------------------------------------------
+    # Generation-bounded live history
+    # ------------------------------------------------------------------
+
+    def _record_history(self, event_dict: dict[str, Any]) -> None:
+        """Append one event to the live history, applying generation retention.
+
+        The first root ``workflow_started`` becomes the run's immutable
+        bootstrap (topology and identity). A root ``run_continued`` marker
+        starts a new generation: everything older than it, except the
+        bootstrap, is dropped, so late joiners and reconnecting clients get
+        the bootstrap, the latest marker (lifetime accounting baseline) and
+        the current generation's events.
+        """
+        new_generation = event_generation(event_dict)
+        if new_generation > self._generation:
+            self._generation = new_generation
+        event_type = event_dict.get("type")
+        if (
+            event_type == "workflow_started"
+            and self._bootstrap_event is None
+            and self._is_root_event(event_dict)
+        ):
+            self._bootstrap_event = event_dict
+        if event_type == "run_continued" and self._is_root_event(event_dict):
+            kept: list[dict[str, Any]] = []
+            if self._bootstrap_event is not None:
+                kept.append(self._bootstrap_event)
+            for existing in self._event_history:
+                if existing is self._bootstrap_event or existing.get("type") == "run_continued":
+                    continue
+                if event_generation(existing) >= new_generation:
+                    kept.append(existing)
+            kept.append(event_dict)
+            self._event_history = kept
+            return
+        self._event_history.append(event_dict)
+
+    @property
+    def generation(self) -> int:
+        """Current continue-as-new generation of the run (1 until a continuation)."""
+        return self._generation
+
+    def set_event_log_path(self, path: Path | None) -> None:
+        """Point ``GET /api/logs`` at the run's JSONL event archive.
+
+        Optional: without it the archive path is taken from the root
+        ``workflow_started`` event's ``log_file``. When neither names a regular
+        file the download falls back to the in-memory (current-generation)
+        history.
+
+        Args:
+            path: The ``EventLogSubscriber`` path, or None to clear it.
+        """
+        self._event_log_path = path
+
+    def _archive_path(self) -> Path | None:
+        """Return the JSONL archive to stream for downloads, if one exists."""
+        candidate = self._event_log_path
+        if candidate is None and self._bootstrap_event is not None:
+            data = self._bootstrap_event.get("data")
+            log_file = data.get("log_file") if isinstance(data, dict) else None
+            if isinstance(log_file, str) and log_file:
+                candidate = Path(log_file)
+        if candidate is None:
+            return None
+        try:
+            return candidate if candidate.is_file() else None
+        except OSError:
+            return None
+
+    def _iter_archive_json(self, path: Path, size: int) -> Iterator[bytes]:
+        """Stream the archive as one JSON array, in bounded chunks.
+
+        Reads only up to *size* (the file size when the request arrived) so a
+        line the engine is still appending is never emitted half-written.
+        Each event's data passes through the run redactor, as replay seeding
+        does, because pre-redaction logs are never rewritten on disk.
+        """
+        errors: list[str] = []
+        buffer: list[bytes] = [b"["]
+        buffered = 1
+        first = True
+        try:
+            for event_dict in iter_events(path, max_bytes=size, errors=errors):
+                encoded = json.dumps(self._scrub_replay_event(event_dict)).encode("utf-8")
+                piece = encoded if first else b",\n" + encoded
+                first = False
+                buffer.append(piece)
+                buffered += len(piece)
+                if buffered >= _LOG_STREAM_CHUNK_BYTES:
+                    yield b"".join(buffer)
+                    buffer, buffered = [], 0
+        except OSError as exc:
+            logger.warning("Event log archive %s became unreadable mid-download: %s", path, exc)
+        if errors:
+            logger.warning("Skipped %d malformed line(s) streaming %s", len(errors), path)
+        buffer.append(b"]")
+        yield b"".join(buffer)
 
     # ------------------------------------------------------------------
     # Replay support (used by ``resume_workflow_async``)
@@ -749,15 +895,42 @@ class WebDashboard:
             )
         import time as _time
 
-        self._event_history.insert(
-            0, {"type": "workflow_started", "timestamp": _time.time(), "data": data}
+        event_dict = {"type": "workflow_started", "timestamp": _time.time(), "data": data}
+        self._event_history.insert(0, event_dict)
+        self._bootstrap_event = event_dict
+        new_generation = event_generation(event_dict)
+        if new_generation > self._generation:
+            self._generation = new_generation
+
+    def seed_accounting(self, lifetime_usage: dict[str, Any], *, generation: int) -> None:
+        """Replace replay-derived totals without changing reconstructed node state.
+
+        Call after historical replay and before starting live delivery.
+        """
+        import time
+
+        self._record_history(
+            self._scrub_replay_event(
+                {
+                    "type": "accounting_restored",
+                    "timestamp": time.time(),
+                    "data": {"generation": generation, "lifetime_usage": lifetime_usage},
+                }
+            )
         )
 
-    def replay_events_from_jsonl(self, path: Path) -> int:
+    def replay_events_from_jsonl(
+        self,
+        path: Path,
+        *,
+        generation: int | None = None,
+        until_timestamp: float | None = None,
+        checkpoint_path: Path | None = None,
+    ) -> int:
         """Seed the dashboard's history from an existing JSONL event log.
 
         Used by ``resume_workflow_async`` so the dashboard can display
-        the full timeline of agents that completed before the checkpoint
+        the timeline of agents that completed before the checkpoint
         was written.
 
         Events are appended directly to ``_event_history`` — they are
@@ -767,14 +940,23 @@ class WebDashboard:
         should invoke this method **before** :meth:`start` so the very
         first ``/api/state`` request returns the populated history.
 
-        Root-level lifecycle events listed in
+        The log is read line by line. Root-level lifecycle events listed in
         ``_REPLAY_ROOT_SKIP_TYPES`` are filtered out, as are the
         interaction events listed in ``_REPLAY_INTERACTIVE_SKIP_TYPES``
         (at every depth) — see the comments on those constants for the
-        rationale.
+        rationale. A root ``run_continued`` marker applies the same
+        generation retention as live events, so an unfiltered multi-generation
+        log still seeds only its last generation.
 
         Args:
             path: Path to the original JSONL log file.
+            generation: Replay only events of this continue-as-new generation
+                (an event without ``data.generation`` is generation 1).
+            until_timestamp: Skip events stamped after this Unix time, e.g. the
+                checkpoint's creation time, so work the checkpoint does not
+                contain is not shown as done.
+            checkpoint_path: Only the root ``run_continued`` marker naming this
+                checkpoint may bypass ``until_timestamp``.
 
         Returns:
             Number of events appended to ``_event_history``.
@@ -791,26 +973,45 @@ class WebDashboard:
             logger.warning("Replay log path is not a regular file: %s", path)
             return 0
 
-        try:
-            from conductor.web.replay import _load_events
-
-            events = _load_events(path)
-        except (OSError, ValueError) as exc:
-            logger.warning("Failed to load replay log %s: %s", path, exc)
-            return 0
-
+        errors: list[str] = []
         count = 0
-        for event_dict in events:
-            if not isinstance(event_dict, dict):
-                continue
-            event_type = event_dict.get("type")
-            if isinstance(event_type, str):
-                if event_type in self._REPLAY_INTERACTIVE_SKIP_TYPES:
+        try:
+            for event_dict in iter_events(path, errors=errors):
+                if generation is not None and event_generation(event_dict) != generation:
                     continue
-                if event_type in self._REPLAY_ROOT_SKIP_TYPES and self._is_root_event(event_dict):
-                    continue
-            self._event_history.append(self._scrub_replay_event(event_dict))
-            count += 1
+                marker_path = (event_dict.get("data") or {}).get("checkpoint_path")
+                # The selected boundary's marker is emitted just after its checkpoint.
+                is_own_marker = (
+                    generation is not None
+                    and event_dict.get("type") == "run_continued"
+                    and self._is_root_event(event_dict)
+                    and checkpoint_path is not None
+                    and isinstance(marker_path, str)
+                    and bool(marker_path)
+                    and Path(marker_path).resolve() == checkpoint_path.resolve()
+                )
+                if until_timestamp is not None and not is_own_marker:
+                    timestamp = event_dict.get("timestamp")
+                    if isinstance(timestamp, (int, float)) and timestamp > until_timestamp:
+                        continue
+                event_type = event_dict.get("type")
+                if isinstance(event_type, str):
+                    if event_type in self._REPLAY_INTERACTIVE_SKIP_TYPES:
+                        continue
+                    if event_type in self._REPLAY_ROOT_SKIP_TYPES and self._is_root_event(
+                        event_dict
+                    ):
+                        continue
+                if event_type == "run_continued" and self._is_root_event(event_dict):
+                    # The marker restarts retention, so only events after it count.
+                    count = 0
+                self._record_history(self._scrub_replay_event(event_dict))
+                count += 1
+        except OSError as exc:
+            logger.warning("Failed to load replay log %s: %s", path, exc)
+            return count
+        if errors:
+            logger.warning("Skipped %d malformed line(s) in %s", len(errors), path)
 
         logger.info("Replayed %d events from %s", count, path)
         return count
@@ -1226,18 +1427,80 @@ class WebDashboard:
     # ------------------------------------------------------------------
 
     async def _broadcaster(self) -> None:
-        """Read events from the queue and broadcast to all WebSocket clients."""
+        """Fan events out from the shared queue to every client's own send queue."""
         while True:
             event_dict = await self._queue.get()
-            failed: list[WebSocket] = []
             for ws in list(self._connections):
-                try:
-                    await ws.send_json(event_dict)
-                except Exception:
-                    failed.append(ws)
-            for ws in failed:
-                self._connections.discard(ws)
-                self._maybe_start_grace_timer()
+                self._enqueue_for_client(ws, event_dict)
+
+    def _register_client(self, ws: WebSocket) -> asyncio.Queue[dict[str, Any]]:
+        """Create *ws*'s bounded send queue and the task that drains it."""
+        queue = self._client_queues.get(ws)
+        if queue is not None:
+            return queue
+        queue = asyncio.Queue(maxsize=self._client_queue_max)
+        self._client_queues[ws] = queue
+        self._client_tasks[ws] = asyncio.create_task(self._client_sender(ws, queue))
+        return queue
+
+    def _enqueue_for_client(self, ws: WebSocket, event_dict: dict[str, Any]) -> None:
+        """Queue one event for *ws*, disconnecting it if its backlog is full.
+
+        Dropping events for a lagging client would silently lose lifecycle
+        state (a missed ``run_continued`` or ``workflow_completed`` leaves the
+        page wrong forever). Closing it instead makes the browser reconnect and
+        re-seed from ``GET /api/state``, which is always current.
+        """
+        queue = self._client_queues.get(ws)
+        if queue is None:
+            queue = self._register_client(ws)
+        try:
+            queue.put_nowait(event_dict)
+        except asyncio.QueueFull:
+            logger.warning(
+                "Dashboard client fell %d events behind; disconnecting it so it "
+                "reconnects with a fresh snapshot",
+                queue.maxsize,
+            )
+            self._drop_client(
+                ws,
+                close_code=_SLOW_CLIENT_CLOSE_CODE,
+                reason="client fell behind; reconnect for a fresh snapshot",
+            )
+
+    async def _client_sender(self, ws: WebSocket, queue: asyncio.Queue[dict[str, Any]]) -> None:
+        """Send *ws*'s queued events in order until it fails or is dropped."""
+        while True:
+            event_dict = await queue.get()
+            try:
+                await ws.send_json(event_dict)
+            except Exception as exc:
+                logger.debug("Dropping dashboard client after failed send: %s", exc)
+                self._drop_client(ws)
+                return
+
+    def _drop_client(
+        self, ws: WebSocket, *, close_code: int | None = None, reason: str = ""
+    ) -> None:
+        """Forget *ws*, stop its sender and optionally close the socket."""
+        self._connections.discard(ws)
+        self._client_queues.pop(ws, None)
+        task = self._client_tasks.pop(ws, None)
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+        if close_code is not None:
+            closing = asyncio.create_task(self._close_quietly(ws, close_code, reason))
+            self._closing_tasks.add(closing)
+            closing.add_done_callback(self._closing_tasks.discard)
+        if not self._connections:
+            self._disconnect_event.set()
+        self._maybe_start_grace_timer()
+
+    @staticmethod
+    async def _close_quietly(ws: WebSocket, code: int, reason: str) -> None:
+        """Close *ws*, ignoring a peer that is already gone or not reading."""
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(ws.close(code=code, reason=reason), timeout=5)
 
     # ------------------------------------------------------------------
     # Gate response channel (web client → engine)
@@ -1679,6 +1942,10 @@ class WebDashboard:
                 logger.warning("Failed to remove dashboard token file: %s", exc)
 
         # Close remaining WebSocket connections
+        for task in list(self._client_tasks.values()):
+            task.cancel()
+        self._client_tasks.clear()
+        self._client_queues.clear()
         for ws in list(self._connections):
             with contextlib.suppress(Exception):
                 await ws.close()

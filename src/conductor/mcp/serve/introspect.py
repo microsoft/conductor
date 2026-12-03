@@ -3,7 +3,7 @@
 ``server.py``'s startup summary (E11-T1).
 
 Every function here is a thin adapter over machinery the Fleet Manager
-already built: :func:`conductor.mcp.serve.runs.read_event_log_events` for
+already built: :class:`conductor.mcp.serve.runs.GuardedEventLog` for
 :func:`conductor_run_events`, :func:`conductor.fleet.summary.derive_step_detail`
 for :func:`conductor_node_detail`, and a parsed
 :class:`conductor.config.schema.WorkflowConfig` for :func:`conductor_plan_tree`.
@@ -17,8 +17,8 @@ None of this module re-derives run status, activity, or topology -- see
 default" posture by construction -- ``tests/test_mcp/test_serve_introspect.py``
 asserts this directly (rather than assuming it) so a future change to
 ``ActivityLine`` cannot silently reopen the exposure. The payloads *do* still
-live in the raw event records :func:`conductor.mcp.serve.runs.read_event_log_events`
-returns (``agent_tool_start.arguments`` / ``agent_tool_complete.result``,
+live in the raw event records :class:`conductor.mcp.serve.runs.GuardedEventLog`
+streams (``agent_tool_start.arguments`` / ``agent_tool_complete.result``,
 ``providers/copilot.py:2066``, ``:2079``), so :func:`conductor_run_events` is
 where the reduction is actually applied, gated by ``--introspect-full``.
 """
@@ -27,13 +27,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from conductor.config.loader import load_config
-from conductor.config.schema import RoutableStepBase
+from conductor.config.schema import CONTINUE_TARGET, RoutableStepBase
 from conductor.fleet.records import RunRecord
-from conductor.fleet.summary import derive_step_detail
-from conductor.mcp.serve.runs import RunLookup, read_event_log_events, resolve_run
+from conductor.fleet.summary import annotated_generation, derive_step_detail, event_generation
+from conductor.mcp.serve.runs import GuardedEventLog, RunLookup, resolve_run
 
 if TYPE_CHECKING:
     from conductor.config.schema import WorkflowConfig
@@ -171,13 +171,19 @@ def _bound_event(evt: dict[str, Any], *, max_bytes: int = MAX_FIELD_BYTES) -> di
     size = _byte_size(evt)
     if size <= max_bytes:
         return evt
-    return {
+    bounded: dict[str, Any] = {
         "type": evt.get("type"),
         "timestamp": evt.get("timestamp"),
         "truncated": True,
         "byte_size": size,
         "note": f"Event exceeded {max_bytes} bytes and was withheld (NFR6).",
     }
+    generation = annotated_generation(evt.get("data"))
+    if generation is not None:
+        # Keep the generation annotation so a withheld event still says
+        # which generation of a continued run it belongs to.
+        bounded["data"] = {"generation": generation}
+    return bounded
 
 
 def _reduce_tool_payload_field(data: dict[str, Any], field: str, *, full: bool) -> dict[str, Any]:
@@ -210,8 +216,7 @@ def _reduce_tool_payload_field(data: dict[str, Any], field: str, *, full: bool) 
 
 def _reduce_event(evt: dict[str, Any], *, full: bool) -> dict[str, Any]:
     """Apply R4's reduction to one parsed event, never mutating the
-    original (``read_event_log_events``'s result may be read again by
-    another caller)."""
+    original parsed event."""
     data = evt.get("data")
     if not isinstance(data, dict):
         return dict(evt)
@@ -240,20 +245,52 @@ def _event_log_path_for(lookup: RunLookup) -> Path | None:
     return None
 
 
+GenerationSelector = int | Literal["latest"]
+"""A ``conductor_run_events`` generation selector: a positive integer or ``"latest"``."""
+
+_GENERATION_MARKER_TYPES = frozenset({"workflow_started", "run_continued"})
+"""Events that open a generation. Always parsed, even under an ``event_types``
+prefilter, so ``"latest"`` notices a new generation that has no matching event yet."""
+
+
+def _validate_generation(generation: Any) -> GenerationSelector | None:
+    """Return ``generation`` if it is ``None``, ``"latest"`` or a positive integer.
+
+    Raises:
+        ValueError: For any other value (including ``bool`` and ``0``).
+    """
+    if generation is None or generation == "latest":
+        return generation
+    if isinstance(generation, bool) or not isinstance(generation, int) or generation < 1:
+        raise ValueError(f"generation must be a positive integer or 'latest', got {generation!r}.")
+    return generation
+
+
 def conductor_run_events(
     run_id: str,
     *,
     event_types: tuple[str, ...] | None = None,
     limit: int = DEFAULT_EVENTS_LIMIT,
     introspect_full: bool = False,
+    generation: GenerationSelector | None = None,
 ) -> dict[str, Any]:
-    """``conductor_run_events(run_id, event_types?, limit=200)`` (E11-T2, FR8).
+    """``conductor_run_events(run_id, event_types?, limit=200, generation?)`` (E11-T2, FR8).
 
     Reads ``run_id``'s event log (resolved through the same three-source
     ladder ``runs.py::resolve_run`` uses, so a live, cleanly-finished, or
     crashed run are all queryable) and returns its parsed events, oldest
     first, optionally filtered to ``event_types`` and always bounded by
     ``limit`` (itself capped at :data:`MAX_EVENTS_LIMIT`).
+
+    The log is streamed in one forward pass and at most ``limit`` events are
+    retained, so a long-lived run's log is never materialized. ``total``
+    still counts every matching event.
+
+    A positive ``generation`` selects that generation across attempts.
+    ``"latest"`` selects events since the most recent root ``workflow_started``
+    or ``run_continued``, including after a checkpoint rollback. Without root
+    markers it selects the highest observed generation. Unstamped events are
+    generation 1; omitting the selector returns every generation oldest first.
 
     **R4:** a tool-call event's payload (``agent_tool_start.arguments`` /
     ``agent_tool_complete.result``) is replaced with a
@@ -270,12 +307,20 @@ def conductor_run_events(
             :data:`MAX_EVENTS_LIMIT` regardless of what is requested.
         introspect_full: Restore full tool-call payloads (the server's
             ``--introspect-full`` startup flag).
+        generation: A positive integer or ``"latest"``; ``None`` returns
+            every generation.
 
     Returns:
-        ``{"run_id", "source", "events", "returned", "total", "truncated"}``,
-        or the same shape with an ``"error"`` key and empty ``"events"``
-        when ``run_id`` has no resolvable event log at all.
+        ``{"run_id", "source", "events", "returned", "total", "truncated",
+        "latest_generation"}`` plus ``"generation"`` (the generation actually
+        selected; ``None`` for ``"latest"`` on an empty log) when a selector
+        was given, or the same shape with an ``"error"`` key and empty
+        ``"events"`` when ``run_id`` has no resolvable event log at all.
+
+    Raises:
+        ValueError: If ``generation`` is neither a positive integer nor ``"latest"``.
     """
+    selector = _validate_generation(generation)
     lookup = resolve_run(run_id)
     path = _event_log_path_for(lookup)
     if path is None:
@@ -289,23 +334,54 @@ def conductor_run_events(
             "error": f"No event log is known for run_id {run_id!r}.",
         }
 
-    events = read_event_log_events(path)
-    if event_types is not None:
-        wanted = set(event_types)
-        events = [evt for evt in events if evt.get("type") in wanted]
-
-    total = len(events)
+    wanted = frozenset(event_types) if event_types is not None else None
     bounded_limit = max(0, min(limit, MAX_EVENTS_LIMIT))
-    selected = events[:bounded_limit]
+    stream = GuardedEventLog(
+        path, keep_types=wanted | _GENERATION_MARKER_TYPES if wanted is not None else None
+    )
 
-    return {
+    selected: list[dict[str, Any]] = []
+    total = 0
+    latest = 0
+    saw_root_marker = False
+    for evt in stream:
+        evt_generation = event_generation(evt)
+        data = evt.get("data")
+        is_root_marker = evt.get("type") in _GENERATION_MARKER_TYPES and not (
+            isinstance(data, dict) and data.get("subworkflow_path")
+        )
+        if is_root_marker or (not saw_root_marker and evt_generation > latest):
+            latest = evt_generation
+            if selector == "latest":
+                selected.clear()
+                total = 0
+        saw_root_marker = saw_root_marker or is_root_marker
+        if wanted is not None and evt.get("type") not in wanted:
+            continue
+        target = latest if selector == "latest" else selector
+        if target is not None and evt_generation != target:
+            continue
+        total += 1
+        if len(selected) < bounded_limit:
+            selected.append(evt)
+
+    if stream.read_failed:
+        # An unreadable log answers with no events, as a failed whole-log
+        # read always did, rather than a partial prefix.
+        selected, total, latest = [], 0, 0
+
+    result: dict[str, Any] = {
         "run_id": run_id,
         "source": lookup.source,
         "events": [_bound_event(_reduce_event(evt, full=introspect_full)) for evt in selected],
         "returned": len(selected),
         "total": total,
         "truncated": total > len(selected),
+        "latest_generation": latest or None,
     }
+    if selector is not None:
+        result["generation"] = (latest or None) if selector == "latest" else selector
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -405,8 +481,19 @@ def conductor_node_detail(run_id: str, agent: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _route_dicts(routes: Any) -> list[dict[str, Any]]:
-    return [{"to": route.to, "when": route.when} for route in routes]
+def _route_dicts(routes: Any, entry_point: str) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    for route in routes:
+        item: dict[str, Any] = {"to": route.to, "when": route.when}
+        if route.to == CONTINUE_TARGET:
+            # `$continue` is not a node: it restarts this run as a new
+            # generation at the entry point, carrying only the `with` inputs.
+            carried = getattr(route, "with_", None) or {}
+            item["continues_as_new"] = True
+            item["restarts_at"] = entry_point
+            item["carries"] = sorted(carried)
+        result.append(item)
+    return result
 
 
 def _build_plan_tree(config: WorkflowConfig) -> dict[str, Any]:
@@ -416,13 +503,16 @@ def _build_plan_tree(config: WorkflowConfig) -> dict[str, Any]:
     point -- everything ``conductor validate`` and the Fleet TUI's own
     topology view already derive from the same model.
     """
+    entry_point = config.workflow.entry_point
     nodes: list[dict[str, Any]] = []
     for agent in config.agents:
         nodes.append(
             {
                 "name": agent.name,
                 "type": agent.type,
-                "routes": _route_dicts(agent.routes) if isinstance(agent, RoutableStepBase) else [],
+                "routes": _route_dicts(agent.routes, entry_point)
+                if isinstance(agent, RoutableStepBase)
+                else [],
             }
         )
     for group in config.parallel:
@@ -431,7 +521,7 @@ def _build_plan_tree(config: WorkflowConfig) -> dict[str, Any]:
                 "name": group.name,
                 "type": "parallel",
                 "agents": list(group.agents),
-                "routes": _route_dicts(group.routes),
+                "routes": _route_dicts(group.routes, entry_point),
             }
         )
     for group in config.for_each:
@@ -440,12 +530,12 @@ def _build_plan_tree(config: WorkflowConfig) -> dict[str, Any]:
                 "name": group.name,
                 "type": "for_each",
                 "agent": group.agent.name,
-                "routes": _route_dicts(group.routes),
+                "routes": _route_dicts(group.routes, entry_point),
             }
         )
     return {
         "workflow_name": config.workflow.name,
-        "entry_point": config.workflow.entry_point,
+        "entry_point": entry_point,
         "nodes": nodes,
     }
 

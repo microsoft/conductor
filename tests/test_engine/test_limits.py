@@ -997,3 +997,61 @@ class TestMaxIterationsWorkflowIntegration:
 
         error = exc_info.value
         assert error.iterations == 2
+
+
+class TestGenerationReset:
+    """Generation reset keeps the timeout clock and budget state (#669)."""
+
+    def test_reset_preserves_clock_and_budget_warning(self) -> None:
+        from conductor.engine.limits import LimitEnforcer
+
+        limits = LimitEnforcer(max_iterations=3, budget_usd=1.0)
+        limits.start()
+        start = limits.start_time
+        limits.record_execution("a")
+        limits.record_execution("b")
+        limits.increase_limit(5)
+        limits.check_budget(2.0)
+        limits.reset_for_generation(3)
+        assert limits.start_time == start
+        assert limits.current_iteration == 0
+        assert limits.execution_history == []
+        assert limits.max_iterations == 3
+        assert limits.lifetime_iterations == 2
+        assert limits.accounting_state() == {"budget_last_emitted_usd": 2.0}
+        # Same overshoot does not re-emit after the boundary.
+        assert limits.check_budget(2.5).should_emit is False
+
+    def test_lifetime_round_trip_and_legacy_default(self) -> None:
+        from conductor.engine.limits import LimitEnforcer
+
+        limits = LimitEnforcer()
+        assert "lifetime_iterations" not in limits.to_dict()
+        limits.lifetime_iterations = 7
+        restored = LimitEnforcer.from_dict(
+            limits.to_dict(), timeout_seconds=None, budget_usd=None, budget_mode="audit"
+        )
+        assert restored.lifetime_iterations == 7
+        with pytest.raises(ValueError):
+            LimitEnforcer.from_dict(
+                {"lifetime_iterations": -1},
+                timeout_seconds=None,
+                budget_usd=None,
+                budget_mode="audit",
+            )
+
+    @pytest.mark.parametrize("value", [-1.0, float("nan"), float("inf"), float("-inf")])
+    def test_invalid_budget_accounting_rejected_without_installing(self, value: float) -> None:
+        limits = LimitEnforcer()
+        limits.restore_accounting_state({"budget_last_emitted_usd": 2.0})
+        with pytest.raises(ValueError, match="budget_last_emitted_usd"):
+            limits.restore_accounting_state({"budget_last_emitted_usd": value})
+        assert limits.accounting_state() == {"budget_last_emitted_usd": 2.0}
+
+    @pytest.mark.parametrize("data", [None, [], [1], "", "bad", 0, 1, False, {}])
+    def test_malformed_budget_accounting_rejected_without_installing(self, data) -> None:
+        limits = LimitEnforcer()
+        limits.restore_accounting_state({"budget_last_emitted_usd": 2.0})
+        with pytest.raises(ValueError):
+            limits.restore_accounting_state(data)
+        assert limits.accounting_state() == {"budget_last_emitted_usd": 2.0}

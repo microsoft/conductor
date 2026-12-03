@@ -808,6 +808,125 @@ class TestResumedRunResetsTerminalState:
 
 
 # ---------------------------------------------------------------------------
+# Continue-as-new generations (issue #669)
+# ---------------------------------------------------------------------------
+
+
+def _run_continued(generation: int, *, ts: float) -> str:
+    """A `run_continued` marker whose lifetime totals restate earlier completions."""
+    return _event(
+        "run_continued",
+        {
+            "generation": generation,
+            "previous_generation": generation - 1,
+            "from_agent": "loop",
+            "entry_point": "work",
+            "carried_inputs": [],
+            "lifetime_usage": {"total_tokens": 999_999, "cost_usd": 999.0},
+        },
+        ts=ts,
+    )
+
+
+class TestContinuedRunGenerations:
+    def test_a_continuation_marker_is_not_terminal(self, temp_root: Path) -> None:
+        _write_log(
+            temp_root,
+            lines=[
+                _event("workflow_started", {"name": "wf", "generation": 1}, ts=1000.0),
+                _event("agent_completed", {"agent_name": "work", "generation": 1}, ts=1001.0),
+                _run_continued(2, ts=1002.0),
+                _event("agent_started", {"agent_name": "work", "generation": 2}, ts=1003.0),
+            ],
+        )
+
+        [entry] = build_history_entries()
+
+        assert entry.outcome == "unknown"
+        assert entry.ended_at is None
+        assert entry.generation == 2
+
+    def test_final_outcome_and_duration_span_every_in_process_generation(
+        self, temp_root: Path
+    ) -> None:
+        """`run_continued` is not a new process start, so the duration
+        fallback measures from the attempt's `workflow_started`, not from
+        the latest marker."""
+        _write_log(
+            temp_root,
+            lines=[
+                _event("workflow_started", {"name": "wf", "generation": 1}, ts=1000.0),
+                _run_continued(2, ts=1100.0),
+                _run_continued(3, ts=1200.0),
+                _event("workflow_failed", {"generation": 3}, ts=1300.0),
+            ],
+        )
+
+        [entry] = build_history_entries()
+
+        assert entry.outcome == "failed"
+        assert entry.started_at == 1000.0
+        assert entry.duration_seconds == pytest.approx(300.0)
+        assert entry.generation == 3
+
+    def test_a_resume_after_continuations_still_marks_a_new_attempt(self, temp_root: Path) -> None:
+        _write_log(
+            temp_root,
+            lines=[
+                _event("workflow_started", {"name": "wf", "generation": 1}, ts=1000.0),
+                _run_continued(2, ts=1100.0),
+                _event("workflow_failed", {"generation": 2}, ts=1200.0),
+                _event("workflow_started", {"name": "wf", "generation": 2}, ts=5000.0),
+                _event("workflow_completed", {"generation": 2}, ts=5010.0),
+            ],
+        )
+
+        [entry] = build_history_entries()
+
+        assert entry.outcome == "completed"
+        assert entry.started_at == 5000.0
+        assert entry.duration_seconds == pytest.approx(10.0)
+
+    def test_usage_is_summed_from_completions_never_from_the_marker(self, temp_root: Path) -> None:
+        _write_log(
+            temp_root,
+            lines=[
+                _event("workflow_started", {"name": "wf", "generation": 1}, ts=1000.0),
+                _event(
+                    "agent_completed",
+                    {"agent_name": "work", "tokens": 100, "cost_usd": 0.5, "generation": 1},
+                    ts=1001.0,
+                ),
+                _run_continued(2, ts=1002.0),
+                _event(
+                    "agent_completed",
+                    {"agent_name": "work", "tokens": 40, "cost_usd": 0.25, "generation": 2},
+                    ts=1003.0,
+                ),
+                _event("workflow_completed", {"generation": 2}, ts=1004.0),
+            ],
+        )
+
+        [entry] = build_history_entries()
+
+        assert entry.total_tokens == 140
+        assert entry.total_cost_usd == pytest.approx(0.75)
+
+    def test_a_legacy_log_has_no_generation(self, temp_root: Path) -> None:
+        _write_log(
+            temp_root,
+            lines=[
+                _event("workflow_started", {"name": "wf"}, ts=1000.0),
+                _event("workflow_completed", {}, ts=1001.0),
+            ],
+        )
+
+        [entry] = build_history_entries()
+
+        assert entry.generation is None
+
+
+# ---------------------------------------------------------------------------
 # HistoryEntry shape
 # ---------------------------------------------------------------------------
 

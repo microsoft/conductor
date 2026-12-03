@@ -37,6 +37,7 @@ from conductor.providers._event_format import (
     extract_tool_result_text,
     format_tool_arguments,
 )
+from conductor.providers._generation_reset import raise_reset_failures
 from conductor.providers._output_shape import normalize_agent_output
 from conductor.providers._recovery_prompt import build_parse_recovery_prompt
 from conductor.providers._schema import SchemaDepthError, build_prompt_schema_properties
@@ -609,6 +610,10 @@ class CopilotProvider(AgentProvider):
         # Copilot session IDs are persisted in checkpoints and re-applied
         # at ``conductor resume`` via ``set_resume_session_ids``.
         checkpoint_resume=True,
+        # ``reset_for_generation`` clears session maps and stops the owned
+        # spawned runtime; an external ``runtime_url`` or injected client is
+        # refused (see ``generation_reset_supported``).
+        generation_reset=True,
         # Token counts / model / usage are populated on every AgentOutput
         # (with the documented mock_handler exception in test contexts).
         usage_tracking=True,
@@ -4277,6 +4282,73 @@ class CopilotProvider(AgentProvider):
         self._consecutive_runtime_restarts = 0
         self._call_history.clear()
         self._retry_history.clear()
+
+    async def reset_for_generation(self) -> None:
+        """Forget every session and stop the owned runtime for a new generation.
+
+        Clears the call and retry histories, current and restored session and
+        cwd maps, Fusion session tracking and any interrupted session. A runtime
+        this provider spawned is stopped strictly (a stop failure raises) so its
+        native session state is not retained; the next call spawns a fresh one
+        lazily. Configuration and ``mock_handler`` are kept, and managed
+        retained-workspace invocations are not touched.
+
+        Raises:
+            ProviderError: The runtime is externally owned (``runtime_url``,
+                ``COPILOT_PROVIDER_RUNTIME_URL`` or an injected client), so its
+                session state cannot be proven reset; or stopping the owned
+                runtime failed.
+        """
+        if (refusal := self.generation_reset_refusal()) is not None:
+            raise ProviderError(refusal, is_retryable=False)
+        async with self._start_lock:
+            if (refusal := self.generation_reset_refusal()) is not None:
+                raise ProviderError(refusal, is_retryable=False)
+            errors: list[BaseException] = []
+            if self._client is not None:
+                if self._started:
+                    try:
+                        await self._client.stop()
+                    except Exception as error:
+                        errors.append(error)
+                if not errors:
+                    # Invalidate only after a confirmed stop; a failed stop
+                    # keeps the handle so terminal close() still owns it.
+                    self._client = None
+                    self._owned_legacy_client = None
+                    self._started = False
+                    self._consecutive_runtime_restarts = 0
+            self._call_history.clear()
+            self._retry_history.clear()
+            self._session_ids.clear()
+            self._resume_session_ids.clear()
+            self._session_cwds.clear()
+            self._resume_session_cwds.clear()
+            self._fusion_session_ids.clear()
+            # The live SDK session (if any) was closed by client.stop() above.
+            self._interrupted_session = None
+            raise_reset_failures("copilot", "stopping the owned Copilot runtime failed", errors)
+
+    def generation_reset_refusal(self) -> str | None:
+        """Refuse a reset when this provider does not own its Copilot runtime.
+
+        Returns:
+            A reason for an external runtime (``runtime_url`` or
+            ``COPILOT_PROVIDER_RUNTIME_URL``) or an injected SDK client, whose
+            native session state this provider cannot prove reset; else ``None``.
+        """
+        if self._resolve_runtime_connection() is not None:
+            return (
+                "provider 'copilot' cannot reset for a new workflow generation: it is "
+                "attached to an external Copilot runtime (runtime_url) whose sessions it "
+                "does not own; use a spawned runtime for workflows that use $continue"
+            )
+        if self._client is not None and self._client is not self._owned_legacy_client:
+            return (
+                "provider 'copilot' cannot reset for a new workflow generation: its SDK "
+                "client was injected rather than spawned by this provider"
+            )
+        return super().generation_reset_refusal()
 
     async def get_max_prompt_tokens(self, model: str) -> int | None:
         """Return the Copilot SDK's ``max_prompt_tokens`` for ``model``.

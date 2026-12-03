@@ -113,6 +113,10 @@ Conductor emits its own spans for MCP tool calls from the workflow's tool events
 
 When a workflow hits a human-in-the-loop gate, the active `invoke_agent` span for that gate agent ends immediately at presentation. Conductor then emits zero-duration event spans for `gate_presented` and `gate_resolved` to track the state transitions. This prevents the agent span from remaining active and showing a misleading duration while waiting for human input.
 
+### Continue-as-New Runs
+
+A workflow that routes to [`$continue`](workflow-syntax.md#continue-as-new) keeps one run, and one root workflow span, across every generation. The root span stays open until the run terminates, so for an indefinitely running workflow it may never end. Completed step spans are still exported as the run progresses. Spans are not yet segmented per generation.
+
 ## Privacy and Content Capture
 
 Prompt and response capture is disabled by default, but exception messages can contain input or response values — a failed output validation, for example, can embed the rejected value in the error message recorded on the span. Treat traces as potentially sensitive even with content capture disabled.
