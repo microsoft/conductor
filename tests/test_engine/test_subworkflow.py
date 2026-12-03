@@ -57,6 +57,95 @@ def _write_yaml(path: Path, content: str) -> Path:
     return path
 
 
+async def test_oci_preview_and_run_use_the_imported_file_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: preview reads packed topology without dispatch; execution reads packed prompts.
+    from conductor.bundle.collector import collect_bundle
+    from conductor.bundle.importer import import_bundle, prepare_bundle_push, verify_bundle
+    from conductor.bundle.oci_source import OciWorkflowFiles, OciWorkflowIdentity, OciWorkflowSource
+    from conductor.config.loader import ConfigLoader
+    from conductor.config.validator import validate_workflow_config
+
+    producer = tmp_path / "producer"
+    producer.mkdir()
+    root = _write_yaml(
+        producer / "root.yaml",
+        """
+        workflow: {name: root, entry_point: call}
+        agents:
+          - name: call
+            type: workflow
+            workflow: ./child@local.yaml
+            routes: [{to: '$end'}]
+        output: {result: '{{ call.output.result }}'}
+        """,
+    )
+    _write_yaml(
+        producer / "child@local.yaml",
+        """
+        workflow: {name: child, entry_point: step}
+        agents:
+          - name: step
+            prompt: !file prompt.txt
+            output: !yamlfile output.yaml
+            routes: [{to: '$end'}]
+        output: {result: '{{ step.output.result }}'}
+        """,
+    )
+    _write_yaml(producer / "output.yaml", "result: {type: string}")
+    _write_yaml(producer / "prompt.txt", '{% include "partial.txt" %}')
+    _write_yaml(producer / "partial.txt", "packed-${EXTRA:-text}")
+    monkeypatch.setenv("CONDUCTOR_HOME", str(tmp_path / "producer-home"))
+    collected = collect_bundle(
+        root, environment=None, allow_network=False, on_warning=lambda _: None, oci=True
+    )
+    with prepare_bundle_push(collected) as (config, _, layer):
+        producer.rename(tmp_path / "unavailable")
+        monkeypatch.setenv("CONDUCTOR_HOME", str(tmp_path / "consumer-home"))
+        store_path = import_bundle(layer, config)
+    pin = "oci://registry.example/repo@sha256:" + "f" * 64
+    files = OciWorkflowFiles(
+        OciWorkflowSource(
+            OciWorkflowIdentity(pin, pin, config.bundle_digest, config.entrypoint),
+            store_path,
+            config.bindings,
+        )
+    )
+    loaded = ConfigLoader(oci_files=files).load(files.entrypoint)
+    prompts: list[str] = []
+    written: list[Path] = []
+
+    def respond(agent: AgentDef, prompt: str, context: dict[str, Any]) -> dict[str, str]:
+        directory = Path(context["workflow"]["dir"])
+        assert Path(agent.working_dir or "") == directory
+        assert not directory.is_relative_to(store_path)
+        path = directory / "partial.txt"
+        path.write_text("changed by the provider", encoding="utf-8")
+        written.append(path)
+        prompts.append(prompt)
+        return {"result": prompt}
+
+    engine = WorkflowEngine(
+        loaded,
+        CopilotProvider(mock_handler=respond),
+        workflow_path=files.entrypoint,
+        oci_files=files,
+    )
+    validate_workflow_config(loaded, files.entrypoint, oci_files=files)
+    topology = await engine.build_workflow_started_data()
+    assert topology["agents"][0]["subworkflow"]["name"] == "child"
+    assert prompts == []
+
+    monkeypatch.setenv("EXTRA", "consumer")
+    assert await engine.run({}) == {"result": "packed-consumer"}
+    assert prompts == ["packed-consumer"]
+    assert len(written) == 1 and not written[0].exists()
+    assert verify_bundle(config.bundle_digest, bindings=config.bindings).bundle_digest == (
+        config.bundle_digest
+    )
+
+
 def _usage_provider(
     responses: dict[str, tuple[dict[str, Any], int, int, str]],
 ) -> CopilotProvider:

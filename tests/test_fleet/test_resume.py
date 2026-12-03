@@ -143,6 +143,21 @@ class TestNoInput:
         assert correlate_checkpoints([entry]) == {}
 
 
+def test_history_keeps_oci_identity_after_the_original_cas_path_is_gone(tmp_path: Path) -> None:
+    # Requirement: only a legacy checkpoint needs its original YAML path present in History.
+    from tests.oci_handoff_fixture import publish_artifact, save_checkpoint
+
+    source = publish_artifact("history-a").select()
+    entry = _entry(tmp_path, run_id="query")
+    checkpoint = save_checkpoint(source, entry.path, "query")
+    source.store_path.rename(source.store_path.with_name("relocated"))
+
+    match = correlate_checkpoints([entry])[entry.path]
+
+    assert match.checkpoint_path == checkpoint
+    assert match.oci_identity == source.identity
+
+
 class TestEventLogPathJoin:
     def test_primary_join_on_event_log_path(
         self, checkpoints_dir: Path, workflow_file: Path, tmp_path: Path

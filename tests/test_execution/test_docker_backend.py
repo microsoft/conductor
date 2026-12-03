@@ -1284,6 +1284,122 @@ def _stateful_bundle(tmp_path: Path, digest: str = "sha256:one") -> BundleRef:
     return BundleRef(digest, str(tmp_path / "bundle"))
 
 
+@pytest.mark.parametrize("reuse_for_native_skill", [False, True])
+async def test_oci_file_child_script_stages_existing_bundle_and_maps_cwd(
+    stateful_docker: tuple[DockerRunnerBackend, Path, Path, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reuse_for_native_skill: bool,
+) -> None:
+    # Requirement: the real Docker backend stages the imported CAS and uses the child's cwd.
+    from conductor.bundle.collector import _Collector, collect_bundle
+    from conductor.bundle.importer import import_bundle, prepare_bundle_push
+    from conductor.bundle.oci_source import OciWorkflowFiles, OciWorkflowIdentity, OciWorkflowSource
+    from conductor.config.environment import (
+        DockerProfileOptions,
+        EnvironmentDocument,
+        ProfileDefinition,
+        ResolvedEnvironment,
+    )
+    from conductor.config.loader import ConfigLoader
+    from conductor.engine.execution_resolution import BACKEND_FACTORIES
+    from conductor.engine.workflow import RunContext, WorkflowEngine
+    from conductor.exceptions import ConfigurationError
+
+    backend, log, daemon, _ = stateful_docker
+    producer = tmp_path / "producer"
+    (producer / "nested").mkdir(parents=True)
+    root = producer / "root.yaml"
+    root.write_text(
+        "workflow: {name: root, entry_point: call, workspace: {persistence: durable}}\n"
+        "agents:\n"
+        "  - {name: call, type: workflow, workflow: ./nested/child.yaml, routes: [{to: '$end'}]}\n",
+        encoding="utf-8",
+    )
+    next_step = "native" if reuse_for_native_skill else "$end"
+    native = ""
+    if reuse_for_native_skill:
+        skill = producer / "nested/review"
+        skill.mkdir()
+        (skill / "SKILL.md").write_text(
+            "---\nname: review\ndescription: A review skill.\n---\nReview.\n", encoding="utf-8"
+        )
+        native = (
+            "  - name: native\n"
+            "    prompt: Cannot get native paths from an unverified reused volume\n"
+            "    skills: [./review]\n"
+            "    execution: {profile: docker}\n"
+            "    routes: [{to: '$end'}]\n"
+        )
+    (producer / "nested/child.yaml").write_text(
+        "workflow: {name: docker-child, entry_point: step}\n"
+        "agents:\n"
+        "  - name: step\n"
+        "    type: script\n"
+        "    command: true-command\n"
+        "    args: ['{{ workflow.file }}']\n"
+        "    execution: {profile: docker}\n"
+        "    working_dir: '{{ workflow.dir }}'\n"
+        f"    routes: [{{to: '{next_step}'}}]\n" + native,
+        encoding="utf-8",
+    )
+    environment = ResolvedEnvironment(
+        document=EnvironmentDocument(
+            default="local",
+            profiles={
+                "local": ProfileDefinition(backend="local"),
+                "docker": ProfileDefinition(
+                    backend="docker",
+                    docker=DockerProfileOptions(image="alpine:test", runner_image="runner:test"),
+                ),
+            },
+        ),
+        name="qa",
+        source="builtin",
+        path=None,
+        digest="sha256:docker-test",
+    )
+    collected = collect_bundle(
+        root, environment=environment, allow_network=False, on_warning=lambda _: None, oci=True
+    )
+    with prepare_bundle_push(collected) as (config, _, layer):
+        producer.rename(tmp_path / "unavailable")
+        monkeypatch.setenv("CONDUCTOR_HOME", str(tmp_path / "consumer"))
+        store = import_bundle(layer, config)
+    pin = "oci://registry.example/repo@sha256:" + "f" * 64
+    files = OciWorkflowFiles(
+        OciWorkflowSource(
+            OciWorkflowIdentity(pin, pin, config.bundle_digest, config.entrypoint),
+            store,
+            config.bindings,
+        )
+    )
+    monkeypatch.setitem(BACKEND_FACTORIES, "docker", lambda: backend)
+    monkeypatch.setattr(_Collector, "collect", lambda _: pytest.fail("OCI recollected a bundle"))
+    engine = WorkflowEngine(
+        ConfigLoader(oci_files=files).load(files.entrypoint),
+        workflow_path=files.entrypoint,
+        oci_files=files,
+        run_context=RunContext(run_id="owned-oci-docker"),
+        execution_environment=environment,
+    )
+    if reuse_for_native_skill:
+        with pytest.raises(ConfigurationError, match="Cannot verify OCI native skills"):
+            await engine.run({})
+    else:
+        assert await engine.run({}) == {}
+    commands = _stateful_commands(log)
+    assert not any("runner:test" in argv for argv in commands)
+    launch = next(argv for argv in commands if argv[0] == "create" and "true-command" in argv)
+    assert launch[launch.index("-w") + 1] == "/workspace/main/nested"
+    assert launch[-1] == "/workspace/main/nested/child.yaml"
+    assert engine._run_bundle is not None and engine._run_bundle.store_path == str(store)
+    volume = daemon / "volumes/conductor-ws-owned-oci-docker"
+    assert (volume / "main/nested/child.yaml").read_bytes() == (
+        store / "tree/main/nested/child.yaml"
+    ).read_bytes()
+
+
 @pytest.mark.asyncio
 async def test_retain_attach_marker_across_backend_instances(
     stateful_docker: tuple[DockerRunnerBackend, Path, Path, str], tmp_path: Path

@@ -154,20 +154,24 @@ class LocalWorkspacePathMapper:
 
     def _live_directory(self, logical: PurePosixPath) -> str:
         """Check the mutable tree on every call, including resolved containment."""
-        if os.name == "nt":
-            _ = _host_path(logical.as_posix(), windows=True)
-        work = Path(self.binding.work_root)
-        if not work.is_absolute():
-            raise LocalWorkspacePathError("invalid_work_root")
-        try:
-            if work.is_symlink():
-                raise LocalWorkspacePathError("work_root_symlink")
-            root = work.resolve(strict=True)
-            candidate = root.joinpath(*logical.parts).resolve(strict=True)
-            if not candidate.is_relative_to(root):
-                raise LocalWorkspacePathError("symlink_escape")
-            if not stat.S_ISDIR(candidate.stat().st_mode):
-                raise LocalWorkspacePathError("not_directory")
-        except (OSError, ValueError, RuntimeError):
-            raise LocalWorkspacePathError("unavailable_directory") from None
-        return str(candidate)
+        return checked_live_directory(Path(self.binding.work_root), logical)
+
+
+def checked_live_directory(work: Path, logical: PurePosixPath) -> str:
+    """Translate a tree-relative directory and verify its physical containment."""
+    if os.name == "nt":
+        _ = _host_path(logical.as_posix(), windows=True)
+    if not work.is_absolute():
+        raise LocalWorkspacePathError("invalid_work_root")
+    try:
+        if work.is_symlink():
+            raise LocalWorkspacePathError("work_root_symlink")
+        root = work.resolve(strict=True)
+        candidate = root.joinpath(*logical.parts).resolve(strict=True)
+        if not candidate.is_relative_to(root):
+            raise LocalWorkspacePathError("symlink_escape")
+        if not stat.S_ISDIR(candidate.stat().st_mode):
+            raise LocalWorkspacePathError("not_directory")
+    except (OSError, ValueError, RuntimeError):
+        raise LocalWorkspacePathError("unavailable_directory") from None
+    return str(candidate)

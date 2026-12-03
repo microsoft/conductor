@@ -25,9 +25,11 @@ from rich.text import Text
 from conductor import __version__
 from conductor.billing import aggregate_label
 from conductor.console import clear_nonblocking_fd, make_console, styled
-from conductor.exceptions import WorkflowTerminated
+from conductor.exceptions import ConductorError, WorkflowTerminated
 
 if TYPE_CHECKING:
+    from conductor.bundle.oci_source import OciWorkflowFiles, OciWorkflowIdentity
+
     # Typing-only: ``stop()`` imports ``conductor.cli.self_run`` lazily at
     # runtime, matching the existing lazy import of ``conductor.cli.pid``.
     from conductor.cli.self_run import OwnRunPartition
@@ -377,7 +379,9 @@ def _format_terminal_cost(record: TerminalRunRecord) -> str:
     return text
 
 
-def _workflow_has_human_gate(workflow_path: Path) -> bool:
+def _workflow_has_human_gate(
+    workflow_path: Path, *, oci_files: OciWorkflowFiles | None = None
+) -> bool:
     """Return True if the workflow defines any step that waits on a human.
 
     Used to decide whether to print the ``--web-bg`` gate-resolution notice
@@ -390,9 +394,13 @@ def _workflow_has_human_gate(workflow_path: Path) -> bool:
     silently stalled workflow and no notice explaining why.
     """
     try:
-        from conductor.config.loader import load_config
+        from conductor.config.loader import ConfigLoader, load_config
 
-        config = load_config(workflow_path)
+        config = (
+            ConfigLoader(oci_files=oci_files).load(workflow_path)
+            if oci_files is not None
+            else load_config(workflow_path)
+        )
     except Exception:  # noqa: BLE001 — defer real validation to the loader path
         logger.debug("Best-effort human_gate probe failed to load %s", workflow_path, exc_info=True)
         return False
@@ -622,6 +630,7 @@ def run(
             ),
         ),
     ] = None,
+    oci_handoff: Annotated[str | None, typer.Option("--oci-handoff", hidden=True)] = None,
     raw_metadata: Annotated[
         list[str] | None,
         typer.Option(
@@ -753,12 +762,26 @@ def run(
     import json
 
     from conductor.registry.cache import resolve_and_fetch
-    from conductor.registry.errors import RegistryError
     from conductor.registry.resolver import resolve_ref
 
     try:
-        workflow_path = resolve_and_fetch(resolve_ref(workflow))
-    except RegistryError as e:
+        identity = _parse_oci_handoff(workflow, oci_handoff, web=web, web_port=web_port)
+        if identity is not None:
+            from conductor.bundle.oci import OciFormatError
+            from conductor.bundle.oci_source import OciWorkflowFiles, restore_oci_source
+
+            try:
+                oci_files = OciWorkflowFiles(restore_oci_source(identity))
+            except (OciFormatError, OSError) as exc:
+                raise ConductorError(str(exc)) from exc
+        else:
+            oci_files = _open_oci_workflow(workflow)
+        workflow_path = (
+            oci_files.entrypoint
+            if oci_files is not None
+            else resolve_and_fetch(resolve_ref(workflow))
+        )
+    except ConductorError as e:
         print_error(e)
         raise typer.Exit(code=1) from None
 
@@ -777,7 +800,7 @@ def run(
     # Handle dry-run mode
     if dry_run:
         try:
-            plan = build_dry_run_plan(workflow_path, environment=environment)
+            plan = build_dry_run_plan(workflow_path, environment=environment, oci_files=oci_files)
             display_execution_plan(plan, output_console)
             return
         except Exception as e:
@@ -822,7 +845,9 @@ def run(
         # Background human gates are now resolvable from the dashboard /
         # ``conductor gate respond`` (issue #286), so we no longer abort the
         # launch — we just note how to resolve them once the URL is known.
-        notify_gate = not skip_gates and _workflow_has_human_gate(workflow_path)
+        notify_gate = not skip_gates and _workflow_has_human_gate(
+            workflow_path, **({"oci_files": oci_files} if oci_files is not None else {})
+        )
         from conductor.cli.bg_runner import launch_background
 
         try:
@@ -839,6 +864,7 @@ def run(
                 cli_instructions=raw_instructions,
                 print_loaded_instructions=print_loaded_instructions,
                 environment=environment,
+                oci_identity=oci_files.source.identity if oci_files is not None else None,
             )
             if is_verbose():
                 if not launch.still_running:
@@ -887,6 +913,7 @@ def run(
                 cli_instructions=raw_instructions,
                 print_loaded_instructions=print_loaded_instructions,
                 environment=environment,
+                oci_files=oci_files,
             )
         )
 
@@ -920,6 +947,63 @@ def run(
         raise typer.Exit(code=1) from None
     except Exception as e:
         print_error(e)
+        raise typer.Exit(code=1) from None
+
+
+def _parse_oci_handoff(
+    workflow: str | None, encoded: str | None, *, web: bool, web_port: int
+) -> OciWorkflowIdentity | None:
+    """Require the portable identity before a tracked OCI child can resolve anything."""
+    if encoded is None and (workflow is None or not workflow.startswith("oci://")):
+        return None
+
+    import json
+
+    from conductor.cli.run import _matches_launcher_port
+
+    # This check precedes the async entry point that consumes the launcher state.
+    if not web or not _matches_launcher_port(
+        web_port, os.environ.get("CONDUCTOR_WEB_BG"), os.environ.get("CONDUCTOR_WEB_PORT")
+    ):
+        if encoded is not None:
+            raise ConductorError("OCI handoff is only valid for a background worker.")
+        return None
+    if encoded is None:
+        raise ConductorError("Missing OCI background workflow identity.")
+
+    from conductor.bundle.oci_source import OciWorkflowIdentity
+
+    try:
+        data = json.loads(encoded)
+    except (ValueError, RecursionError):
+        raise ConductorError("Invalid OCI background workflow identity.") from None
+    match data:
+        case {
+            "authored_ref": str(authored),
+            "pinned_ref": str(pin),
+            "bundle_digest": str(digest),
+            "entrypoint": str(entrypoint),
+            **extra,
+        } if not extra and all((authored, pin, digest, entrypoint)):
+            if workflow == pin:
+                return OciWorkflowIdentity(authored, pin, digest, entrypoint)
+            raise ConductorError("OCI background workflow does not match the recorded pin.")
+        case _:
+            raise ConductorError("Invalid OCI background workflow identity.")
+
+
+def _open_oci_workflow(selector: str, *, offline: bool = False) -> OciWorkflowFiles | None:
+    """Resolve OCI before file and registry heuristics."""
+    if not selector.startswith("oci://"):
+        return None
+
+    from conductor.bundle.oci import OciFormatError
+    from conductor.bundle.oci_source import OciWorkflowFiles, resolve_oci_source
+
+    try:
+        return OciWorkflowFiles(resolve_oci_source(selector, offline=offline))
+    except OciFormatError as exc:
+        print_error(exc)
         raise typer.Exit(code=1) from None
 
 
@@ -963,12 +1047,16 @@ def validate(
         conductor validate qa-bot@team@1.0.0
     """
     from conductor.registry.cache import resolve_and_fetch
-    from conductor.registry.errors import RegistryError
     from conductor.registry.resolver import resolve_ref
 
     try:
-        workflow_path = resolve_and_fetch(resolve_ref(workflow))
-    except RegistryError as e:
+        oci_files = _open_oci_workflow(workflow, offline=True)
+        workflow_path = (
+            oci_files.entrypoint
+            if oci_files is not None
+            else resolve_and_fetch(resolve_ref(workflow))
+        )
+    except ConductorError as e:
         print_error(e)
         raise typer.Exit(code=1) from None
 
@@ -977,7 +1065,9 @@ def validate(
         validate_workflow,
     )
 
-    is_valid, config = validate_workflow(workflow_path, output_console, environment=environment)
+    is_valid, config = validate_workflow(
+        workflow_path, output_console, environment=environment, oci_files=oci_files
+    )
 
     if is_valid and config is not None:
         display_validation_success(config, workflow_path, output_console)
@@ -1012,12 +1102,14 @@ def show(
         conductor show qa-bot@my-registry@1.0.0
     """
     from conductor.registry.cache import resolve_and_fetch
-    from conductor.registry.errors import RegistryError
     from conductor.registry.resolver import resolve_ref
 
     try:
-        ref = resolve_ref(workflow)
-        if ref.kind == "file":
+        oci_files = _open_oci_workflow(workflow)
+        ref = resolve_ref(workflow) if oci_files is None else None
+        if oci_files is not None:
+            workflow_path = oci_files.entrypoint
+        elif ref is not None and ref.kind == "file":
             assert ref.path is not None
             workflow_path = ref.path
             if not workflow_path.exists():
@@ -1026,16 +1118,22 @@ def show(
                 )
                 raise typer.Exit(code=1)
         else:
+            assert ref is not None
             workflow_path = resolve_and_fetch(ref)
-    except RegistryError as e:
+    except ConductorError as e:
         print_error(e)
         raise typer.Exit(code=1) from None
 
     try:
+        from conductor.config.loader import ConfigLoader
         from conductor.config.loader import load_config as load_workflow_config
         from conductor.config.schema import RoutableStepBase
 
-        config = load_workflow_config(workflow_path)
+        config = (
+            ConfigLoader(oci_files=oci_files).load(workflow_path)
+            if oci_files is not None
+            else load_workflow_config(workflow_path)
+        )
     except Exception as e:
         console.print(styled("[bold red]Error:[/bold red] Failed to parse workflow: {}", e))
         raise typer.Exit(code=1) from None
@@ -1045,9 +1143,12 @@ def show(
     if wf.description:
         output_console.print(styled("[bold]Description:[/bold] {}", wf.description))
     output_console.print(styled("[bold]Entry point:[/bold] {}", wf.entry_point))
-    output_console.print(styled("[bold]Source:[/bold]      {}", workflow_path))
+    source = oci_files.source.identity.pinned_ref if oci_files is not None else workflow_path
+    output_console.print(
+        styled("[bold]Source:[/bold]      {}", source), soft_wrap=oci_files is not None
+    )
 
-    if ref.kind == "registry":
+    if ref is not None and ref.kind == "registry":
         output_console.print(styled("[bold]Registry:[/bold]    {}", ref.registry_name))
         if ref.ref:
             output_console.print(styled("[bold]Version:[/bold]     {}", ref.ref))
@@ -1114,7 +1215,13 @@ def show(
         output_console.print(out_table)
 
     # Show example run command
-    ref_str = workflow if ref.kind == "registry" else str(workflow_path)
+    ref_str = (
+        oci_files.source.identity.pinned_ref
+        if oci_files is not None
+        else workflow
+        if ref is not None and ref.kind == "registry"
+        else str(workflow_path)
+    )
     if inputs:
         input_args = " ".join(f'--input {name}="..."' for name in inputs)
         output_console.print(styled("\n[dim]conductor run {} {}[/dim]", ref_str, input_args))
@@ -1142,6 +1249,7 @@ def resume(
             help="Path to a specific checkpoint file to resume from.",
         ),
     ] = None,
+    oci_handoff: Annotated[str | None, typer.Option("--oci-handoff", hidden=True)] = None,
     provider: Annotated[
         str | None,
         typer.Option(
@@ -1286,9 +1394,48 @@ def resume(
     if web and web_bg:
         raise typer.BadParameter("--web and --web-bg are mutually exclusive")
 
-    # Resolve workflow ref if provided
+    # Select an OCI checkpoint before resolving any workflow name or probing its config.
+    from conductor.engine.checkpoint import CheckpointManager, _load_oci_identity
+    from conductor.exceptions import CheckpointError
+
+    checkpoint_identity = None
+    resolved_checkpoint = from_checkpoint.resolve() if from_checkpoint is not None else None
+    oci_selector = workflow if workflow is not None and workflow.startswith("oci://") else None
+    try:
+        expected_identity = _parse_oci_handoff(workflow, oci_handoff, web=web, web_port=web_port)
+        if expected_identity is not None and resolved_checkpoint is None:
+            raise CheckpointError("OCI background resume requires an exact checkpoint.")
+        if web_bg:
+            if resolved_checkpoint is None and oci_selector is not None:
+                matches = CheckpointManager.list_checkpoints(oci_ref=oci_selector)
+                if not matches:
+                    raise CheckpointError(
+                        "No OCI checkpoints match the requested workflow selector."
+                    )
+                resolved_checkpoint = matches[0].file_path
+                checkpoint_identity = matches[0].workflow_source
+            elif resolved_checkpoint is not None:
+                try:
+                    checkpoint_identity = CheckpointManager.load_checkpoint(
+                        resolved_checkpoint
+                    ).workflow_source
+                except (CheckpointError, UnicodeError, RecursionError):
+                    logger.debug("Best-effort checkpoint inspection failed", exc_info=True)
+            if checkpoint_identity is None:
+                if oci_selector is not None:
+                    raise CheckpointError("Workflow selector does not match the OCI checkpoint.")
+            elif workflow is not None and workflow not in (
+                checkpoint_identity.authored_ref,
+                checkpoint_identity.pinned_ref,
+            ):
+                raise CheckpointError("Workflow selector does not match the OCI checkpoint.")
+    except ConductorError as e:
+        print_error(e)
+        raise typer.Exit(code=1) from None
+
+    # Resolve a legacy workflow ref if provided.
     resolved_workflow: Path | None = None
-    if workflow is not None:
+    if workflow is not None and oci_selector is None and (from_checkpoint is None or web_bg):
         from conductor.registry.cache import resolve_and_fetch
         from conductor.registry.errors import RegistryError
         from conductor.registry.resolver import resolve_ref
@@ -1310,14 +1457,11 @@ def resume(
             raise typer.Exit(code=1) from None
 
     # Resolve checkpoint path if provided
-    resolved_checkpoint: Path | None = None
-    if from_checkpoint is not None:
-        resolved_checkpoint = from_checkpoint.resolve()
-        if not resolved_checkpoint.exists():
-            console.print(
-                styled("[bold red]Error:[/bold red] Checkpoint file not found: {}", from_checkpoint)
-            )
-            raise typer.Exit(code=1)
+    if resolved_checkpoint is not None and not resolved_checkpoint.exists():
+        console.print(
+            styled("[bold red]Error:[/bold red] Checkpoint file not found: {}", from_checkpoint)
+        )
+        raise typer.Exit(code=1)
 
     # Parse --metadata key=value flags (no type coercion)
     cli_metadata: dict[str, str] = {}
@@ -1346,15 +1490,23 @@ def resume(
         # original workflow path. Read it so the human_gate notice can still
         # fire for the detached child (issue #286).
         gate_check_workflow: Path | None = resolved_workflow
-        if gate_check_workflow is None and resolved_checkpoint is not None:
+        if (
+            gate_check_workflow is None
+            and checkpoint_identity is None
+            and resolved_checkpoint is not None
+        ):
             try:
                 ckpt_data = json.loads(resolved_checkpoint.read_text(encoding="utf-8"))
-                ckpt_workflow = ckpt_data.get("workflow_path")
+                ckpt_workflow = (
+                    ckpt_data.get("workflow_path")
+                    if isinstance(ckpt_data, dict) and _load_oci_identity(ckpt_data) is None
+                    else None
+                )
                 if isinstance(ckpt_workflow, str):
                     candidate = Path(ckpt_workflow)
                     if candidate.exists():
                         gate_check_workflow = candidate
-            except (OSError, json.JSONDecodeError):
+            except (CheckpointError, OSError, ValueError, RecursionError):
                 # Checkpoint unreadable — let the normal resume path surface it.
                 pass
         # Background human gates are now resolvable from the dashboard /
@@ -1365,6 +1517,15 @@ def resume(
             and gate_check_workflow is not None
             and _workflow_has_human_gate(gate_check_workflow)
         )
+        if checkpoint_identity is not None and not skip_gates:
+            from conductor.bundle.oci import OciFormatError
+            from conductor.bundle.oci_source import OciWorkflowFiles, restore_oci_source
+
+            try:
+                files = OciWorkflowFiles(restore_oci_source(checkpoint_identity))
+                notify_gate = _workflow_has_human_gate(files.entrypoint, oci_files=files)
+            except (ConductorError, OciFormatError, OSError):
+                logger.debug("Best-effort OCI checkpoint probe failed", exc_info=True)
         from conductor.cli.bg_runner import launch_background_resume
 
         try:
@@ -1378,6 +1539,7 @@ def resume(
                 metadata=cli_metadata,
                 guidance=guidance,
                 environment=environment,
+                oci_identity=checkpoint_identity,
             )
             if is_verbose():
                 if not launch.still_running:
@@ -1424,6 +1586,14 @@ def resume(
                 metadata=cli_metadata,
                 guidance=guidance,
                 environment=environment,
+                expected_oci_identity=expected_identity,
+                **(
+                    {"workflow_selector": workflow}
+                    if resolved_workflow is None
+                    and workflow is not None
+                    and (oci_selector is not None or resolved_checkpoint is not None)
+                    else {}
+                ),
             )
         )
 

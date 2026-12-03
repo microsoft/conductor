@@ -26,13 +26,18 @@ from conductor.bundle.oci import (
     MAX_LAYER_BYTES,
     MAX_PATH_BYTES,
     MAX_TAR_BYTES,
+    OciBindings,
     OciConfig,
     OciFormatError,
+    OciReference,
     _load,
     _manifest_input,
+    binding_wire,
+    check_receipt_size,
     encode_oci_config,
     prepare_oci_config,
 )
+from conductor.filesystem import stat_or_none
 
 if TYPE_CHECKING:
     from conductor.bundle.collector import CollectedBundle
@@ -42,6 +47,7 @@ _CHUNK: Final = 64 * 1024
 _BLOCK: Final = tarfile.BLOCKSIZE
 _DEVICE: Final = re.compile(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]", re.I)
 _INVALID: Final = re.compile(r'[\x00-\x1f<>:"\\|?*]')
+_PLUGIN_MANIFEST_SUFFIXES: Final = ("/.claude-plugin/plugin.json", "/.github/plugin/plugin.json")
 
 
 class BundleImportError(BundleError):
@@ -52,6 +58,7 @@ class _Tree(NamedTuple):
     entries: dict[str, BundleEntry]
     directories: set[str]
     directory_links: set[str]
+    resolved_links: dict[str, str]
 
 
 def _components(path: str, *, link: bool = False) -> list[str]:
@@ -122,7 +129,142 @@ def _layout(manifest: BundleManifest) -> _Tree:
                 current = resolved.get(current, current)
             if current not in entries or entries[current].kind != "file":
                 raise BundleImportError(f"Bundle topology does not name a declared file: {path!r}")
-    return _Tree(entries, directories, directory_links)
+    return _Tree(entries, directories, directory_links, resolved)
+
+
+def _binding_file(tree: _Tree, path: str) -> BundleEntry:
+    parts = _components(path)
+    if len(parts) < 2 or parts[0] != "tree":
+        raise BundleImportError(f"OCI binding path is outside tree/: {path!r}")
+    current = "tree"
+    for part in parts[1:]:
+        if current not in tree.directories:
+            raise BundleImportError(f"Invalid OCI binding traversal: {path!r}")
+        current = f"{current}/{part}"
+        current = tree.resolved_links.get(current, current)
+    entry = tree.entries.get(current)
+    if entry is None or entry.kind != "file":
+        raise BundleImportError(f"OCI binding does not name a declared file: {path!r}")
+    return entry
+
+
+class OciDeclaredFiles:
+    """Resolve file aliases against the same declared layout as the importer."""
+
+    def __init__(self, store_path: Path, manifest: BundleManifest) -> None:
+        self.store_path = store_path
+        self.manifest = manifest
+        self._tree = _layout(manifest)
+
+    def file(self, logical_path: str) -> tuple[Path, BundleEntry]:
+        """Check the declared and physical targets before a consumer reads the file."""
+        entry = _binding_file(self._tree, logical_path)
+        physical = self.store_path / entry.logical_path
+        with _diagnose():
+            if (self.store_path / logical_path).resolve(strict=True) != physical:
+                raise BundleImportError(
+                    f"OCI file no longer maps to its declared target: {logical_path!r}"
+                )
+            _plain(physical)
+        return physical, entry
+
+    def plain_template(self, logical_path: str) -> Path | None:
+        """A missing template is ordinary only in the main, unaliased projection."""
+        path = self.store_path / logical_path
+        with _diagnose():
+            if path.resolve() != path:
+                raise BundleImportError(f"Cannot preserve Jinja route for {logical_path!r}")
+            if logical_path in self._tree.entries:
+                return self.file(logical_path)[0]
+            if (
+                logical_path.startswith("tree/main/")
+                and logical_path not in self._tree.directories
+                and not (self._tree.directories & {"tree/roots"})
+                and stat_or_none(path) is None
+            ):
+                return None
+        raise BundleImportError(f"Cannot prove an OCI Jinja template: {logical_path!r}")
+
+    def verify_projection(self, work: Path, logical: str) -> Path:
+        """Verify only the subtree a native provider will receive, not the live work tree."""
+        root = work / logical.removeprefix("tree/")
+        if logical not in self._tree.directories:
+            raise BundleImportError(f"OCI provider directory is not declared: {logical!r}")
+        prefix = f"{logical}/"
+        expected = {
+            path
+            for path in self._tree.directories | self._tree.entries.keys()
+            if path.startswith(prefix)
+        }
+        with _diagnose():
+            resolved_work = work.resolve(strict=True)
+            if root.resolve(strict=True) != resolved_work / logical.removeprefix("tree/"):
+                raise BundleImportError("OCI provider directory no longer has its selected mapping")
+            pending = [(root, logical)]
+            while pending:
+                directory, name = pending.pop()
+                _plain(directory, directory=True)
+                for child in directory.iterdir():
+                    address = f"{name}/{child.name}"
+                    if address not in expected:
+                        raise BundleImportError("OCI provider projection contains undeclared nodes")
+                    expected.remove(address)
+                    if address in self._tree.directories:
+                        pending.append((child, address))
+                    else:
+                        entry = self._tree.entries[address]
+                        _verify_entry(
+                            child, entry, directory_link=address in self._tree.directory_links
+                        )
+                        if entry.kind == "symlink" and not child.resolve(
+                            strict=True
+                        ).is_relative_to(root):
+                            raise BundleImportError("OCI provider projection has an escaping link")
+            if expected:
+                raise BundleImportError("OCI provider projection is missing selected nodes")
+        return root
+
+
+def _check_bindings(tree: _Tree, bindings: OciBindings) -> None:
+    workflow_origins = {"workflow", "subworkflow", "subworkflow_registry"}
+    for binding in bindings:
+        owner = _binding_file(tree, binding.owner)
+        match binding.kind:
+            case "plugin_mcp":
+                owner_ok = owner.origin_kind == "plugin" and binding.owner.endswith(
+                    _PLUGIN_MANIFEST_SUFFIXES
+                )
+            case "file" | "yamlfile":
+                owner_ok = owner.origin_kind in workflow_origins | {"include"}
+            case "workflow" | "plugin" | "skill":
+                owner_ok = owner.origin_kind in workflow_origins
+            case unreachable:
+                assert_never(unreachable)
+        if not owner_ok:
+            raise BundleImportError(f"Wrong owner kind for OCI {binding.kind} binding")
+        for path in binding.targets:
+            target = _binding_file(tree, path)
+            match binding.kind:
+                case "file" | "yamlfile":
+                    target_ok = True  # Tags may read any regular file.
+                case "workflow":
+                    target_ok = target.origin_kind in workflow_origins
+                case "plugin":
+                    target_ok = target.origin_kind == "plugin" and path.endswith(
+                        _PLUGIN_MANIFEST_SUFFIXES
+                    )
+                case "plugin_mcp":
+                    target_ok = target.origin_kind == "plugin" and not path.endswith(
+                        (*_PLUGIN_MANIFEST_SUFFIXES, "/SKILL.md")
+                    )
+                case "skill":
+                    target_ok = target.origin_kind in {"skill", "plugin"} and path.endswith(
+                        "/SKILL.md"
+                    )
+                case unreachable:
+                    assert_never(unreachable)
+            if not target_ok:
+                raise BundleImportError(f"Wrong target kind for OCI {binding.kind} binding")
 
 
 def _resolve_link(
@@ -334,9 +476,18 @@ def import_bundle(layer: Path, config: OciConfig) -> Path:
     """Check a layer against a parsed OCI config, then publish or verify its CAS entry."""
     with _diagnose():
         # A frozen config can still contain mutable topology dictionaries.
-        snapshot = OciConfig.model_validate(config.model_dump(mode="python"), strict=True)
+        snapshot = OciConfig.model_validate(
+            {
+                **config.model_dump(mode="python", exclude={"bindings"}),
+                "bindings": binding_wire(config.bindings),
+            },
+            strict=True,
+        )
         manifest = snapshot.manifest
-        return _import_checked(layer, manifest, _layout(manifest))
+        tree = _layout(manifest)
+        _check_bindings(tree, snapshot.bindings)
+        check_receipt_size(snapshot)
+        return _import_checked(layer, manifest, tree)
 
 
 def _import_checked(layer: Path, manifest: BundleManifest, tree: _Tree) -> Path:
@@ -365,18 +516,22 @@ def _import_checked(layer: Path, manifest: BundleManifest, tree: _Tree) -> Path:
 
 
 @contextmanager
-def prepare_bundle_push(collected: CollectedBundle) -> Generator[tuple[OciConfig, bytes, Path]]:
+def prepare_bundle_push(
+    collected: CollectedBundle, *, reference: OciReference | None = None
+) -> Generator[tuple[OciConfig, bytes, Path]]:
     """Yield a fresh upload only after its content and local CAS entry are verified."""
     if collected.descriptor.incomplete:
         incomplete = ", ".join(collected.descriptor.incomplete)
         raise OciFormatError(f"Cannot push an incomplete bundle: {incomplete}")
-    config, raw = prepare_oci_config(collected.manifest)
+    config, raw = prepare_oci_config(collected.manifest, collected.oci_bindings)
+    check_receipt_size(config, reference)
     with tempfile.TemporaryDirectory() as directory:
         artifact = Path(directory) / "artifact"
         layer = artifact / store._ARCHIVE_NAME
         with _diagnose():
             manifest = config.manifest
             tree = _layout(manifest)
+            _check_bindings(tree, config.bindings)
             store._stage_and_publish(
                 artifact,
                 manifest,
@@ -389,7 +544,7 @@ def prepare_bundle_push(collected: CollectedBundle) -> Generator[tuple[OciConfig
         yield config, raw, layer
 
 
-def verify_bundle(digest: str) -> BundleManifest:
+def verify_bundle(digest: str, *, bindings: OciBindings = ()) -> BundleManifest:
     """Verify the local CAS read-only, without a registry or the original OCI layer."""
     with _diagnose():
         root = store._checked_store_base() / store.bundle_store_key(digest)
@@ -401,5 +556,7 @@ def verify_bundle(digest: str) -> BundleManifest:
         if manifest.bundle_digest != digest:
             raise BundleImportError("Bundle store digest mismatch")
         encode_oci_config(manifest)  # Recompute B and apply the same resource limits as online.
-        _verify(root, manifest, _layout(manifest))
+        tree = _layout(manifest)
+        _check_bindings(tree, bindings)
+        _verify(root, manifest, tree)
         return manifest

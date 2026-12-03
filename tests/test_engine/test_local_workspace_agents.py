@@ -15,7 +15,7 @@ import pytest
 
 from conductor.bundle.collector import collect_bundle
 from conductor.bundle.store import publish_bundle
-from conductor.config.loader import load_config
+from conductor.config.loader import ConfigLoader, load_config
 from conductor.config.schema import AgentDef, DialogConfig, ValidatorConfig
 from conductor.engine.workflow import WorkflowEngine, _realm_kwargs
 from conductor.exceptions import ConfigurationError, ProviderError
@@ -128,6 +128,169 @@ for_each:
 output:
   result: '{{ worker.output.result }}'
 """
+
+
+@pytest.mark.parametrize("escape", [None, "cwd", "settings", "skill", "stale"])
+async def test_oci_retained_attach_reads_verified_definitions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, escape: str | None
+) -> None:
+    # Requirement: retained edits do not change definitions or grant escaping provider paths.
+    from dataclasses import asdict
+
+    from conductor.bundle.collector import _Collector
+    from conductor.bundle.importer import import_bundle, prepare_bundle_push, verify_bundle
+    from conductor.bundle.oci_source import OciWorkflowFiles, OciWorkflowIdentity, OciWorkflowSource
+    from conductor.engine.checkpoint import CheckpointData
+    from conductor.engine.workflow import RunContext
+    from conductor.execution.errors import WorkspaceAttachError
+    from conductor.execution.types import WorkspaceLease
+
+    producer = tmp_path / "producer"
+    producer.mkdir()
+    root = producer / "flow.yaml"
+    root.write_text(
+        """\
+workflow:
+  name: retained-oci
+  entry_point: step
+  workspace: {mode: shared, persistence: durable}
+  bundle: {assets: ['cwd/data', 'settings/data']}
+  runtime:
+    provider: copilot
+    plugins: [./plugin]
+    working_dir: cwd
+agents:
+  - name: step
+    provider: copilot
+    prompt: from snapshot
+    settings_dir: settings
+    routes: [{to: '$end'}]
+""",
+        encoding="utf-8",
+    )
+    for dirname in ("cwd", "settings"):
+        (producer / dirname).mkdir()
+        (producer / dirname / "data").write_text("staged", encoding="utf-8")
+    plugin = producer / "plugin"
+    (plugin / ".github/plugin").mkdir(parents=True)
+    (plugin / ".github/plugin/plugin.json").write_text('{"name":"plugin"}', encoding="utf-8")
+    (plugin / "agents").mkdir()
+    (plugin / "agents/packed.agent.md").write_text(
+        "---\nname: packed\ndescription: Packed agent.\n---\npacked\n", encoding="utf-8"
+    )
+    write_skill(plugin / "skills/review", "PACKED")
+    collected = collect_bundle(
+        root, environment=None, allow_network=False, on_warning=lambda _: None, oci=True
+    )
+    with prepare_bundle_push(collected) as (config, _, layer):
+        producer.rename(tmp_path / "unavailable")
+        monkeypatch.setenv("CONDUCTOR_HOME", str(tmp_path / "consumer"))
+        store = import_bundle(layer, config)
+    pin = "oci://registry.example/repo@sha256:" + "f" * 64
+    files = OciWorkflowFiles(
+        OciWorkflowSource(
+            OciWorkflowIdentity(pin, pin, config.bundle_digest, config.entrypoint),
+            store,
+            config.bindings,
+        )
+    )
+
+    specs: list[RunSpec] = []
+    leases: list[WorkspaceLease] = []
+
+    prepare = LocalRunnerBackend.prepare_run
+
+    async def observe_prepare(backend: LocalRunnerBackend, run: RunSpec) -> WorkspaceLease:
+        lease = await prepare(backend, run)
+        if lease.location is not None:
+            specs.append(run)
+            leases.append(lease)
+        return lease
+
+    monkeypatch.setattr(LocalRunnerBackend, "prepare_run", observe_prepare)
+    monkeypatch.setattr(_Collector, "collect", lambda _: pytest.fail("OCI recollected a bundle"))
+    caps = RecordingProvider.CAPABILITIES
+    assert caps is not None
+    monkeypatch.setattr(
+        RecordingProvider, "CAPABILITIES", caps.model_copy(update={"plugin_flavor": "copilot"})
+    )
+    loaded = ConfigLoader(oci_files=files).load(files.entrypoint)
+
+    def engine(provider: RecordingProvider) -> WorkflowEngine:
+        return WorkflowEngine(
+            loaded,
+            provider,
+            workflow_path=files.entrypoint,
+            oci_files=files,
+            run_context=RunContext(run_id="owned-oci-test"),
+        )
+
+    initial = engine(RecordingProvider(native=True))
+    await initial.run({})
+    assert len(specs) == 1 and specs[0].bundle is not None
+    assert specs[0].bundle.store_path == str(store)
+    identity = initial._execution_session.workspace_identities()["local"]
+    assert leases[0].location is not None
+    work = Path(leases[0].location) / "work"
+    assert (work / "main/cwd/data").read_text(encoding="utf-8") == "staged"
+    (work / "main/cwd/data").write_text("retained edit", encoding="utf-8")
+    (work / "plugins/plugin/agents/extra.agent.md").write_text(
+        "---\nname: extra\ndescription: Not packed.\n---\nuntrusted\n", encoding="utf-8"
+    )
+    if escape not in (None, "stale"):
+        path = (
+            work
+            / {
+                "cwd": "main/cwd",
+                "settings": "main/settings",
+                "skill": "plugins/plugin/skills/review",
+            }[escape]
+        )
+        path.rename(path.with_name(path.name + "-original"))
+        try:
+            path.symlink_to(tmp_path, target_is_directory=True)
+        except OSError:
+            pytest.skip("Symlink creation unavailable")
+    recorded = asdict(identity)
+    if escape == "stale":
+        recorded["incarnation"] = "stale"
+    checkpoint = CheckpointData(
+        version=1,
+        workflow_path=str(files.entrypoint),
+        workflow_hash="fixture",
+        created_at="2026-01-01T00:00:00Z",
+        failure={},
+        inputs={},
+        current_agent="step",
+        context={},
+        limits={},
+        run_id="owned-oci-test",
+        resume_contract=initial._resume_contract(specs[0].bundle),
+        workspace={
+            "policy": "durable",
+            "identities": {"local": recorded},
+            "executed_backends": ["local"],
+        },
+    )
+    provider = RecordingProvider(native=True)
+    resumed = engine(provider)
+    if escape is None:
+        await resumed.resume("step", checkpoint=checkpoint)
+        assert [item["name"] for item in provider.calls[0]["custom_agents"]] == ["plugin:packed"]
+        assert provider.calls[0]["skill_directories"] == [
+            str(work / "plugins/plugin/skills/review")
+        ]
+        assert (work / "main/cwd/data").read_text(encoding="utf-8") == "retained edit"
+    elif escape == "stale":
+        with pytest.raises(WorkspaceAttachError):
+            await resumed.resume("step", checkpoint=checkpoint)
+        assert provider.calls == []
+    else:
+        with pytest.raises(ConfigurationError, match="symlink_escape|selected mapping"):
+            await resumed.resume("step", checkpoint=checkpoint)
+        assert provider.calls == []
+    assert len(specs) == 1
+    assert verify_bundle(config.bundle_digest).bundle_digest == config.bundle_digest
 
 
 @asynccontextmanager

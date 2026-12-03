@@ -20,19 +20,21 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import Callable
-from pathlib import Path
+from collections.abc import Callable, Iterator
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
 
 from conductor.bundle.collector import (
     MAX_SUBWORKFLOW_DEPTH,
     CollectedAgentDependencies,
+    CollectedSkill,
     _Collector,
     collect_bundle,
 )
 from conductor.bundle.errors import BundleError
 from conductor.bundle.store import publish_bundle
 from conductor.config.environment import ResolvedEnvironment
-from conductor.config.loader import load_config
+from conductor.config.loader import ConfigLoader, load_config
 from conductor.config.schema import (
     AgentDef,
     ExecutableStepBase,
@@ -50,6 +52,10 @@ from conductor.engine.run_manifest import (
 from conductor.exceptions import ConfigurationError
 from conductor.execution import BundleRef
 from conductor.filesystem import stat_or_none
+
+if TYPE_CHECKING:
+    from conductor.bundle.oci_source import OciWorkflowFiles
+    from conductor.config.schema import ProviderName
 
 logger = logging.getLogger(__name__)
 
@@ -219,6 +225,7 @@ async def prepare_run_bundle(
     environment: ResolvedEnvironment,
     *,
     on_topology: Callable[[tuple[CollectedAgentDependencies, ...]], None] | None = None,
+    oci_files: OciWorkflowFiles | None = None,
 ) -> BundleRef | None:
     """Prepare a bundle when the closure may use managed files.
 
@@ -228,6 +235,9 @@ async def prepare_run_bundle(
     path with zero bundle I/O. A workflow step's technical local placement is
     not a filesystem consumer; only its child's actual placement can opt in.
     """
+    if oci_files is not None:
+        return oci_bundle_ref(oci_files)
+
     retained_local = manifest.workspace is not None and manifest.workspace.persistence in {
         "durable",
         "on-failure",
@@ -266,3 +276,123 @@ async def prepare_run_bundle(
     return await materialize_run_bundle(
         workflow_path, environment, on_topology=on_topology, _preflight=preflight
     )
+
+
+def oci_bundle_ref(files: OciWorkflowFiles) -> BundleRef:
+    """Translate the existing verified CAS tree into the existing backend contract."""
+    from conductor.plugins.manifest import PLUGIN_MANIFESTS
+
+    manifest = files.declared.manifest
+    store = files.source.store_path
+    root = PurePosixPath(files.source.identity.entrypoint).parent
+    workflow_dirs = {
+        PurePosixPath(entry.logical_path).parent
+        for entry in manifest.entries
+        if entry.origin_kind in {"workflow", "subworkflow", "subworkflow_registry"}
+    }
+    dependency_dirs = {
+        PurePosixPath(entry.logical_path).parent
+        for entry in manifest.entries
+        if entry.origin_kind in {"skill", "plugin"} and entry.logical_path.endswith("/SKILL.md")
+    }
+    dependency_dirs.update(PurePosixPath(path).parent for path in manifest.skills_topology.values())
+    dependency_dirs.update(
+        PurePosixPath(path).parents[len(relative.parts) - 1]
+        for path in manifest.plugins_topology.values()
+        for relative in PLUGIN_MANIFESTS
+        if path.endswith(f"/{relative.as_posix()}")
+    )
+    return BundleRef(
+        digest=manifest.bundle_digest,
+        store_path=str(store),
+        root=root.relative_to("tree").as_posix(),
+        source_roots=tuple(
+            (str(store / directory), directory.relative_to("tree").as_posix())
+            for directory in sorted(workflow_dirs)
+        ),
+        agent_paths=tuple(
+            (str(store / directory), directory.relative_to("tree").as_posix())
+            for directory in sorted(dependency_dirs)
+        ),
+    )
+
+
+def packed_workflows(
+    root: WorkflowConfig, path: Path, files: OciWorkflowFiles
+) -> Iterator[tuple[WorkflowConfig, Path]]:
+    """Walk only declared file children; explicit registry nodes stay external."""
+    visited: set[Path] = set()
+
+    def walk(
+        config: WorkflowConfig, owner: Path, depth: int
+    ) -> Iterator[tuple[WorkflowConfig, Path]]:
+        if owner in visited:
+            return
+        visited.add(owner)
+        yield config, owner
+        if depth >= MAX_SUBWORKFLOW_DEPTH:
+            return
+        for step in _workflow_steps(config):
+            child = files.child(owner, step.workflow)
+            if child is not None:
+                yield from walk(ConfigLoader(oci_files=files).load(child), child, depth + 1)
+
+    return walk(root, path, 0)
+
+
+def oci_local_dependencies(
+    files: OciWorkflowFiles, config: WorkflowConfig, path: Path, default: ProviderName
+) -> Iterator[CollectedAgentDependencies]:
+    """Build the existing run-local selection from verified inputs, not from the workspace."""
+    from conductor.plugins.registry import resolve_plugins
+    from conductor.providers.capabilities import plugin_flavor_for
+    from conductor.skills.frontmatter import read_skill_frontmatter
+    from conductor.skills.registry import resolve_skill_plugin
+
+    owner = files.owner(path)
+    runtime = config.workflow.runtime
+    steps: list[tuple[str | None, AgentDef]] = [
+        (None, step) for step in config.agents if isinstance(step, AgentDef)
+    ]
+    steps.extend(
+        (group.name, group.agent) for group in config.for_each if isinstance(group.agent, AgentDef)
+    )
+    for group_name, step in steps:
+        if step.skills is None and runtime.skill_discovery.is_enabled:
+            raise ConfigurationError(
+                "OCI workflows cannot use project or personal skill discovery."
+            )
+        declared = files.skills(owner, runtime.skills if step.skills is None else step.skills)
+        flavor = plugin_flavor_for(step.provider or default)
+        plugins = resolve_plugins(
+            runtime.plugins if step.plugins is None else step.plugins,
+            manifest_reader=files.plugin_reader(owner, flavor),
+        )
+        selected = {skill.name: skill for skill in declared}
+        for plugin in plugins:
+            for skill in plugin.skills:
+                selected.setdefault(skill.name, skill)
+        skills: list[CollectedSkill] = []
+        for skill in selected.values():
+            owning_plugin = resolve_skill_plugin(skill.directory) if flavor == "claude" else None
+            skills.append(
+                CollectedSkill(
+                    skill.name,
+                    files.owner(skill.directory).removeprefix("tree/"),
+                    False,
+                    read_skill_frontmatter(skill.directory).name,
+                    files.owner(owning_plugin.plugin_root).removeprefix("tree/")
+                    if owning_plugin is not None
+                    else None,
+                )
+            )
+        yield CollectedAgentDependencies(
+            owner.removeprefix("tree/"),
+            step.name,
+            tuple(skills),
+            tuple(
+                (plugin.source, files.owner(plugin.root).removeprefix("tree/"))
+                for plugin in plugins
+            ),
+            group_name,
+        )

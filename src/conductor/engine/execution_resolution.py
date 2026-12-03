@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import tempfile
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -58,6 +59,8 @@ from conductor.redaction import RunRedactor
 
 if TYPE_CHECKING:
     from conductor.bundle.collector import CollectedAgentDependencies
+    from conductor.bundle.oci_source import OciWorkflowFiles
+    from conductor.config.schema import ProviderSettings
     from conductor.engine.aca_execution import AcaGateway
     from conductor.providers.base import AgentProvider
     from conductor.providers.registry import ProviderRegistry
@@ -170,6 +173,9 @@ class ExecutionResolverSession:
         # Never serialize this view into BundleRef or a checkpoint.
         self.agent_dependencies: tuple[CollectedAgentDependencies, ...] | None = None
         self._preflights: list[RunPreflight] = []
+        self.oci_work_copy: tempfile.TemporaryDirectory[str] | None = None
+        self.oci_root: OciWorkflowFiles | None = None
+        self.oci_concurrent_work = False
         self._aca_profiles: dict[str, RunnerBackend] = {}
         self._root_run_spec: RunSpec | None = None
         self._root_workflow_path: Path | None = None
@@ -709,6 +715,8 @@ class ExecutionResolverSession:
                 run_spec = self._root_run_spec
                 if run_spec is not None and name != "local":
                     if run_spec.bundle is None and backend.capabilities().shared_workspace:
+                        if self.oci_root is not None:
+                            raise ConfigurationError("OCI run is missing its verified bundle.")
                         bundle = await materialize_run_bundle(
                             self._root_workflow_path,
                             self.environment,
@@ -756,6 +764,8 @@ class ExecutionResolverSession:
                 ):
                     raise ConfigurationError("Checkpoint is missing the required local identity.")
                 if run_spec.bundle is None:
+                    if self.oci_root is not None:
+                        raise ConfigurationError("OCI run is missing its verified bundle.")
                     bundle = await materialize_run_bundle(
                         self._root_workflow_path,
                         self.environment,
@@ -998,11 +1008,13 @@ class ExecutionResolver:
         workflow_path: Path | None,
         publish_manifest: bool,
         root_provider_settings: ProviderSettings | None = None,
+        oci_files: OciWorkflowFiles | None = None,
     ) -> None:
         """Compile this engine's step map immediately from its own config."""
         self._session = session
         self._config = config
         self._workflow_path = workflow_path
+        self._oci_files = oci_files
         self.publish_manifest = publish_manifest
         if session.root_provider_settings is None:
             session.root_provider_settings = (
@@ -1012,8 +1024,9 @@ class ExecutionResolver:
             config,
             workflow_path=workflow_path,
             environment=session.environment,
-            _preflight=session.preflight_for(config, workflow_path),
+            _preflight=session.preflight_for(config, workflow_path) if oci_files is None else None,
             root_provider_settings=session.root_provider_settings,
+            oci_files=oci_files,
         )
         self._secret_uses = index_config(config, session.secret_cache)
 
@@ -1046,8 +1059,11 @@ class ExecutionResolver:
             self._config,
             workflow_path=self._workflow_path,
             environment=self._session.environment,
-            _preflight=self._session.preflight_for(self._config, self._workflow_path),
+            _preflight=self._session.preflight_for(self._config, self._workflow_path)
+            if self._oci_files is None
+            else None,
             root_provider_settings=self._session.root_provider_settings,
+            oci_files=self._oci_files,
         )
 
     def inherit_env_for_step(

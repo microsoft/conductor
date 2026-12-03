@@ -96,6 +96,7 @@ from conductor.engine.checkpoint import CheckpointManager, CheckpointTrigger
 from conductor.fleet.retention import _live_event_log_paths
 
 if TYPE_CHECKING:
+    from conductor.bundle.oci_source import OciWorkflowIdentity
     from conductor.fleet.history import HistoryEntry
 
 
@@ -107,8 +108,7 @@ class ResumableCheckpoint:
     """What ``--from``/``launch_resume`` receives -- ``CheckpointData.file_path``."""
 
     workflow_path: Path
-    """``CheckpointData.workflow_path``, already existence-checked (see module
-    docstring's validity filter)."""
+    """The legacy workflow path, or the OCI logical entrypoint for display."""
 
     created_at: str
     """ISO-8601 timestamp the checkpoint was written -- shown for provenance
@@ -128,6 +128,8 @@ class ResumableCheckpoint:
     matched_by: Literal["event_log_path", "run_id"]
     """Which join key produced this correlation -- recorded so a support
     question about a surprising match is answerable."""
+
+    oci_identity: OciWorkflowIdentity | None = None
 
 
 def _normalize_log_path(raw: str | Path) -> str:
@@ -256,24 +258,24 @@ def correlate_checkpoints(entries: Sequence[HistoryEntry]) -> dict[Path, Resumab
             # which this check already resolves.
             continue
 
-        # Validity filter: the workflow file the checkpoint would resume
-        # must still exist (mirrors resume_workflow_async's own hard
-        # failure), and the checkpoint file itself must still be on disk
-        # (it may have been deleted -- e.g. by rotation -- between the
-        # `list_checkpoints` scan and this check).
-        if not Path(cp.workflow_path).exists():
+        # A legacy source must still exist at its original path. An OCI source is
+        # verified against the current local receipt by the worker at launch.
+        if cp.workflow_source is None and not Path(cp.workflow_path).exists():
             continue
         if not cp.file_path.exists():
             continue
 
         result[matched_entry_path] = ResumableCheckpoint(
             checkpoint_path=cp.file_path,
-            workflow_path=Path(cp.workflow_path),
+            workflow_path=Path(
+                cp.workflow_source.entrypoint if cp.workflow_source else cp.workflow_path
+            ),
             created_at=cp.created_at,
             run_id=cp.run_id,
             current_agent=cp.current_agent,
             trigger=cp.trigger,
             matched_by=matched_by,
+            oci_identity=cp.workflow_source,
         )
 
     return result

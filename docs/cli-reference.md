@@ -52,11 +52,14 @@ conductor run workflow.yaml --quiet
 
 ## `conductor run`
 
-Execute a workflow from a YAML file.
+Execute a workflow from a YAML file, a Git/path workflow registry reference,
+or a published OCI bundle.
 
 ```bash
-conductor run <workflow.yaml> [OPTIONS]
+conductor run <WORKFLOW> [OPTIONS]
 ```
+
+For an OCI source, see [Running workflows from OCI bundles](#running-workflows-from-oci-bundles).
 
 ### Options
 
@@ -387,6 +390,14 @@ conductor resume --from <CHECKPOINT_PATH> [OPTIONS]
 ```
 
 When called with a workflow file (`conductor resume workflow.yaml`) or without arguments, Conductor resolves the latest checkpoint for that workflow. Pass `--from` to resume from a specific checkpoint file path.
+
+For an OCI run, use `conductor resume --from <CHECKPOINT_PATH>` to select the
+exact checkpoint. A positional OCI reference alone selects the latest matching
+checkpoint; when combined with `--from`, it must match the selector or pin
+recorded in that checkpoint. Resume (including `--web-bg`) verifies the recorded
+pin in the local store. It does not resolve a moved tag or fetch a missing
+bundle. If the receipt is missing, pull the exact manifest reference from the
+diagnostic, then retry the same checkpoint.
 
 ### Options
 
@@ -1190,11 +1201,15 @@ restored context before the resumed agent runs — see
 
 ## `conductor validate`
 
-Validate a workflow file without executing it. Checks YAML syntax, schema compliance, cross-references (agent names, routes, parallel groups), Jinja2 template references, and execution profile references.
+Validate a workflow without executing it. Checks YAML syntax, schema compliance, cross-references (agent names, routes, parallel groups), Jinja2 template references, and execution profile references.
 
 ```bash
-conductor validate <workflow.yaml> [OPTIONS]
+conductor validate <WORKFLOW> [OPTIONS]
 ```
+
+For OCI sources, `validate` only verifies locally recorded content; it never
+fetches the OCI source. See [OCI selector behavior](#running-workflows-from-oci-bundles)
+for how to prime the cache for a tag or pin.
 
 ### Options
 
@@ -1414,6 +1429,60 @@ printed `conductor bundle pull` command online (without `--offline`) to record
 the receipt. You do not need to push again. If only the tag pointer update
 fails, the new immutable reference already works with `--offline`, but the tag
 still uses its previous local mapping, if any.
+
+### Running workflows from OCI bundles
+
+Pass an OCI reference as the workflow argument to `run` (including `--dry-run`
+and `--web-bg`), `show`, or `validate`. Existing file paths and Git/path
+workflow registry references work as before.
+
+```bash
+conductor show oci://registry.example.com/team/workflow:v1
+conductor run oci://registry.example.com/team/workflow:v1 --dry-run
+```
+
+`show` prints the selected manifest pin in `Source:`. For a reproducible run,
+pass that full reference, or copy it from `OCI manifest:` in `bundle push` or
+`bundle pull` output. The pin identifies the **OCI manifest**; `Bundle digest:`
+identifies bundle contents in the local store and cannot serve as the OCI pin.
+
+- A fresh `run`, `run --dry-run`, or `show` with a tag resolves it online,
+  without falling back to an older local mapping if the transfer fails. With
+  a pin, these commands use a verified local receipt if present, or pull the
+  exact manifest if the receipt is missing. A damaged local receipt or bundle
+  is not treated as a cache miss. To use a Basic-only registry, first use
+  `bundle pull --auth basic` and then pass the returned pin.
+- `validate` never refreshes a tag. With a tag it checks the last recorded
+  local mapping; if none exists, pull the tag online first or validate a known
+  pin instead. With a pin it checks that exact local receipt. On a cold miss,
+  follow the diagnostic's `conductor bundle pull` command without `--offline`.
+- `run --web-bg` resolves the source in the launcher. The worker reopens the
+  selected pin locally, without another tag lookup or pull. For a saved run,
+  use [resume from the checkpoint](#conductor-resume).
+
+Conductor opens the bundle's verified entrypoint. A default local OCI run uses
+a separate writable copy for execution, not the content-addressed store.
+This is not a sandbox: run only workflows you trust. Local OCI resolution
+does not make the run offline; providers, MCP servers, container images, or
+external workflow references can still require access.
+
+Inside an OCI workflow, packaged file dependencies must resolve to verified
+targets. Explicit Git/path workflow registry children (for example,
+`lint@owner/repo#main`, `lint@team#main`, or `lint@`) still resolve through the
+existing registry mechanism, not from an archive copy. An unqualified child
+without a verifiable file target is ambiguous: use a relative file path such
+as `./lint.yaml`, or qualify the registry reference with `@`. Nested `oci://`
+workflow references and environment-variable selection of a child via
+`workflow:` are not supported. For Jinja file includes, use static relative
+targets that preserve their lookup paths when packaged.
+
+Older OCI v1 bundles still pull without migration. Running one requires
+enough information to verify its dependency targets; Conductor does not guess
+missing targets from similarly named files or the operator's installation.
+If a target cannot be verified, follow the diagnostic: use an explicit
+portable path or registry reference where appropriate, and republish from
+source. Clients predating OCI dependency bindings may reject bundles that
+contain them.
 
 ### OCI authentication, trust and limits
 

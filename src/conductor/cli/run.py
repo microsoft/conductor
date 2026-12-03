@@ -11,10 +11,11 @@ import json
 import logging
 import os
 import re
+import shlex
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -34,7 +35,7 @@ from conductor.billing import (
     estimate_note,
     mode_label,
 )
-from conductor.config.loader import load_config
+from conductor.config.loader import ConfigLoader, load_config
 from conductor.config.schema import AgentDef
 from conductor.console import (
     MarkupFreeConsole,
@@ -56,9 +57,11 @@ from conductor.run_id import is_valid_run_id
 if TYPE_CHECKING:
     from contextvars import Token
 
+    from conductor.bundle.oci_source import OciWorkflowFiles, OciWorkflowIdentity
     from conductor.config.environment import ResolvedEnvironment
     from conductor.config.instructions import DiscoveredInstruction
     from conductor.config.schema import ProviderSettings, WorkflowConfig
+    from conductor.engine.checkpoint import CheckpointData
     from conductor.events import WorkflowEvent, WorkflowEventEmitter
     from conductor.execution.types import ManagedWorkspaceContext
     from conductor.fleet.records import RunMode
@@ -253,12 +256,15 @@ def _is_scoped_bg_child(web_bg: bool, web_port: int, handoff: _LauncherHandoff) 
     Matching launcher values do not prove process identity: a wrapper can
     re-export them and request the same port.
     """
-    if web_bg:
-        return True
-    if handoff.web_bg != "1":
+    return web_bg or _matches_launcher_port(web_port, handoff.web_bg, handoff.web_port)
+
+
+def _matches_launcher_port(web_port: int, marker: str | None, port: str | None) -> bool:
+    """Check launcher marker and port without reading or consuming either."""
+    if marker != "1":
         return False
     try:
-        inherited_port = int(handoff.web_port or "")
+        inherited_port = int(port or "")
     except ValueError:
         return False
     return inherited_port == web_port
@@ -2513,6 +2519,7 @@ async def run_workflow_async(
     cli_instructions: list[str] | None = None,
     print_loaded_instructions: bool = False,
     environment: str | None = None,
+    oci_files: OciWorkflowFiles | None = None,
 ) -> dict[str, Any]:
     """Execute a workflow asynchronously.
 
@@ -2607,7 +2614,11 @@ async def run_workflow_async(
 
         # Load configuration
         load_start = time.time()
-        config = load_config(workflow_path)
+        config = (
+            ConfigLoader(oci_files=oci_files).load(workflow_path)
+            if oci_files is not None
+            else load_config(workflow_path)
+        )
         verbose_log_timing("Configuration loaded", time.time() - load_start)
 
         # Merge CLI metadata on top of YAML-declared metadata
@@ -2726,7 +2737,8 @@ async def run_workflow_async(
             from conductor.config.environment import resolve_environment
 
             resolved_environment = resolve_environment(
-                environment, workflow_dir=workflow_path.parent
+                environment,
+                workflow_dir=Path.cwd() if oci_files is not None else workflow_path.parent,
             )
 
         secret_cache, secret_redactor, secret_uses = _prepare_run_secrets(
@@ -2793,7 +2805,9 @@ async def run_workflow_async(
 
         # Acquire declared plugin sources before anything runs, so a cold
         # cache costs a visible startup step rather than a stalled agent.
-        plugin_marketplaces = await _prefetch_plugin_sources(config, workflow_path)
+        plugin_marketplaces = (
+            await _prefetch_plugin_sources(config, workflow_path) if oci_files is None else {}
+        )
 
         # Check if workflow uses multiple providers (has per-agent provider overrides)
         uses_multi_provider = any(
@@ -2840,6 +2854,10 @@ async def run_workflow_async(
                 instructions_preamble=instructions_preamble,
                 plugin_marketplaces=plugin_marketplaces,
                 execution_environment=resolved_environment,
+                oci_files=oci_files,
+                oci_provider_override=(provider_override or None)
+                if oci_files is not None
+                else None,
                 secret_cache=secret_cache,
                 redactor=secret_redactor,
                 run_context=RunContext(
@@ -3237,7 +3255,12 @@ def display_execution_plan(plan: ExecutionPlan, console: Console | None = None) 
     output_console.print(join(" | ", summary_parts))
 
 
-def build_dry_run_plan(workflow_path: Path, *, environment: str | None = None) -> ExecutionPlan:
+def build_dry_run_plan(
+    workflow_path: Path,
+    *,
+    environment: str | None = None,
+    oci_files: OciWorkflowFiles | None = None,
+) -> ExecutionPlan:
     """Build an execution plan for dry-run mode.
 
     Loads the workflow configuration and builds an execution plan
@@ -3255,7 +3278,11 @@ def build_dry_run_plan(workflow_path: Path, *, environment: str | None = None) -
         ExecutionPlan showing the workflow structure.
     """
     # Load configuration
-    config = load_config(workflow_path)
+    config = (
+        ConfigLoader(oci_files=oci_files).load(workflow_path)
+        if oci_files is not None
+        else load_config(workflow_path)
+    )
 
     # Mirror the real run's up-front resolution so a bad ``--environment``
     # fails the dry run before any plan output is produced.
@@ -3266,7 +3293,9 @@ def build_dry_run_plan(workflow_path: Path, *, environment: str | None = None) -
     if environment is not None:
         from conductor.config.environment import resolve_environment
 
-        resolved_environment = resolve_environment(environment, workflow_dir=workflow_path.parent)
+        resolved_environment = resolve_environment(
+            environment, workflow_dir=Path.cwd() if oci_files is not None else workflow_path.parent
+        )
 
     # Create engine without provider (we won't execute anything)
     # We need a dummy provider for the constructor, but we won't use it
@@ -3334,6 +3363,7 @@ def build_dry_run_plan(workflow_path: Path, *, environment: str | None = None) -
         provider=_MockProvider(),
         workflow_path=workflow_path,
         execution_environment=resolved_environment,
+        oci_files=oci_files,
     )
     return engine.build_execution_plan()
 
@@ -3355,12 +3385,13 @@ def _print_resume_instructions(engine: WorkflowEngine) -> None:
     _verbose_console.print(
         styled("[bold yellow]Workflow state saved to:[/bold yellow] {}", checkpoint_path)
     )
+    identity = engine.oci_identity
+    quoted_path = shlex.quote(str(checkpoint_path)) if identity is not None else checkpoint_path
     _verbose_console.print(
-        styled(
-            "[bold yellow]Resume with:[/bold yellow] conductor resume --from {}", checkpoint_path
-        )
+        styled("[bold yellow]Resume with:[/bold yellow] conductor resume --from {}", quoted_path),
+        soft_wrap=identity is not None,
     )
-    if engine.workflow_path is not None:
+    if engine.workflow_path is not None and identity is None:
         _verbose_console.print(
             styled(
                 "[dim]Or resume latest checkpoint:[/dim] conductor resume {}", engine.workflow_path
@@ -3372,6 +3403,29 @@ def _print_resume_instructions(engine: WorkflowEngine) -> None:
         )
     )
     _verbose_console.print()
+
+
+def _restore_oci_environment(
+    checkpoint: CheckpointData, selection: str | None
+) -> ResolvedEnvironment:
+    """Resolve the operator's compatible environment and restore its original provenance."""
+    from conductor.config.environment import builtin_local_environment, resolve_environment
+    from conductor.exceptions import CheckpointError
+
+    contract = checkpoint.resume_contract
+    assert contract is not None  # Required when loading an OCI checkpoint.
+    selector = selection if selection is not None else contract["environment_path"]
+    environment = (
+        builtin_local_environment()
+        if selector is None
+        else resolve_environment(selector, workflow_dir=Path.cwd())
+    )
+    if (environment.name, environment.digest) != (
+        contract["environment_name"],
+        contract["environment_digest"],
+    ):
+        raise CheckpointError("OCI checkpoint environment name or digest does not match.")
+    return replace(environment, source=contract["environment_source"])
 
 
 async def resume_workflow_async(
@@ -3388,6 +3442,8 @@ async def resume_workflow_async(
     metadata: dict[str, str] | None = None,
     guidance: list[str] | None = None,
     environment: str | None = None,
+    workflow_selector: str | None = None,
+    expected_oci_identity: OciWorkflowIdentity | None = None,
 ) -> dict[str, Any]:
     """Resume a workflow from a checkpoint.
 
@@ -3493,6 +3549,11 @@ async def resume_workflow_async(
         if checkpoint_path is not None:
             verbose_log(f"Loading checkpoint: {checkpoint_path}")
             cp = CheckpointManager.load_checkpoint(checkpoint_path)
+        elif workflow_selector is not None and workflow_selector.startswith("oci://"):
+            matches = CheckpointManager.list_checkpoints(oci_ref=workflow_selector)
+            if not matches:
+                raise CheckpointError("No OCI checkpoints match the requested workflow selector.")
+            cp = matches[0]
         elif workflow_path is not None:
             verbose_log(f"Finding latest checkpoint for: {workflow_path}")
             latest = CheckpointManager.find_latest_checkpoint(workflow_path)
@@ -3510,8 +3571,43 @@ async def resume_workflow_async(
                 "or conductor resume --from <checkpoint.json>",
             )
 
-        # Resolve workflow path from checkpoint if not provided
-        resolved_workflow_path = workflow_path or Path(cp.workflow_path)
+        if expected_oci_identity is not None and cp.workflow_source != expected_oci_identity:
+            raise CheckpointError("OCI background identity does not match the checkpoint.")
+        if (
+            cp.workflow_source is not None
+            and expected_oci_identity is None
+            and web
+            and _is_scoped_bg_child(False, web_port, handoff)
+        ):
+            raise CheckpointError("Missing OCI background workflow identity.")
+
+        oci_files = None
+        if cp.workflow_source is not None:
+            from conductor.bundle.oci_source import OciWorkflowFiles, restore_oci_source
+
+            identity = cp.workflow_source
+            if workflow_path is not None or (
+                workflow_selector is not None
+                and workflow_selector not in (identity.authored_ref, identity.pinned_ref)
+            ):
+                raise CheckpointError("Workflow selector does not match the OCI checkpoint.")
+            oci_files = OciWorkflowFiles(restore_oci_source(identity))
+            resolved_workflow_path = oci_files.entrypoint
+            _, entry = oci_files.declared.file(identity.entrypoint)
+            if entry.digest != cp.workflow_hash:
+                raise CheckpointError("OCI checkpoint workflow hash does not match the entrypoint.")
+        else:
+            if workflow_selector is not None and workflow_selector.startswith("oci://"):
+                raise CheckpointError("Workflow selector does not match the legacy checkpoint.")
+            if workflow_path is None and workflow_selector is not None:
+                from conductor.registry.cache import resolve_and_fetch
+                from conductor.registry.resolver import resolve_ref
+
+                ref = resolve_ref(workflow_selector)
+                workflow_path = (
+                    ref.path.resolve() if ref.path is not None else resolve_and_fetch(ref)
+                )
+            resolved_workflow_path = workflow_path or Path(cp.workflow_path)
         if not resolved_workflow_path.exists():
             raise CheckpointError(
                 f"Workflow file not found: {resolved_workflow_path}",
@@ -3520,8 +3616,10 @@ async def resume_workflow_async(
             )
 
         # Compare workflow hashes — warn if different
-        current_hash = CheckpointManager.compute_workflow_hash(resolved_workflow_path)
-        if current_hash != cp.workflow_hash:
+        if (
+            oci_files is None
+            and CheckpointManager.compute_workflow_hash(resolved_workflow_path) != cp.workflow_hash
+        ):
             _verbose_console.print(
                 Text.from_markup(
                     "[bold yellow]⚠ Warning:[/bold yellow] "
@@ -3538,7 +3636,11 @@ async def resume_workflow_async(
 
         # Load workflow config first — needed both to construct the dashboard
         # (workflow_root) and to seed the synthetic replay fallback.
-        config = load_config(resolved_workflow_path)
+        config = (
+            ConfigLoader(oci_files=oci_files).load(resolved_workflow_path)
+            if oci_files is not None
+            else load_config(resolved_workflow_path)
+        )
 
         # Merge CLI metadata on top of YAML-declared metadata (parity with run)
         if metadata:
@@ -3546,6 +3648,12 @@ async def resume_workflow_async(
 
         # Apply provider override if specified (parity with run).
         # See ``run_workflow_async`` for why we re-validate via assignment.
+        if oci_files is not None:
+            assert cp.resume_contract is not None
+            recorded_override = cp.resume_contract["provider_override"]
+            if provider_override is not None and (provider_override or None) != recorded_override:
+                raise CheckpointError("Provider override does not match the OCI checkpoint.")
+            provider_override = recorded_override
         _apply_provider_override(config, provider_override)
 
         # Resolve the execution environment up front (parity with run): the
@@ -3556,7 +3664,9 @@ async def resume_workflow_async(
         # ``is not None``, not truthiness — parity with ``run_workflow_async``:
         # an explicitly empty selection must fail in ``resolve_environment``
         # rather than silently resolve against the built-in environment.
-        if environment is not None:
+        if oci_files is not None:
+            resolved_environment = _restore_oci_environment(cp, environment)
+        elif environment is not None:
             from conductor.config.environment import resolve_environment
 
             resolved_environment = resolve_environment(
@@ -3636,7 +3746,11 @@ async def resume_workflow_async(
         # state, so a resumed run resolves its sources exactly as a fresh
         # one does. A floating ref may therefore have moved since the
         # original run — pin a SHA if that matters.
-        plugin_marketplaces = await _prefetch_plugin_sources(config, resolved_workflow_path)
+        plugin_marketplaces = (
+            await _prefetch_plugin_sources(config, resolved_workflow_path)
+            if oci_files is None
+            else {}
+        )
 
         # Create engine and restore state
         async with ProviderRegistry(config, mcp_servers=mcp_servers) as registry:
@@ -3736,6 +3850,8 @@ async def resume_workflow_async(
                 instructions_preamble=cp.instructions_preamble,
                 plugin_marketplaces=plugin_marketplaces,
                 execution_environment=resolved_environment,
+                oci_files=oci_files,
+                oci_provider_override=provider_override if oci_files is not None else None,
                 secret_cache=secret_cache,
                 redactor=secret_redactor,
                 run_context=RunContext(

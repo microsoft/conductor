@@ -12,16 +12,19 @@ import os
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Literal, Protocol
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from ruamel.yaml import YAML
 from ruamel.yaml.constructor import RoundTripConstructor
 from ruamel.yaml.error import YAMLError
 
-from conductor.config.schema import WorkflowConfig
+from conductor.config.schema import AgentDef, HumanGateStepDef, QuestionsStepDef, WorkflowConfig
 from conductor.exceptions import ConfigurationError
 from conductor.file_string import FileString
+
+if TYPE_CHECKING:
+    from conductor.bundle.oci_source import OciWorkflowFiles
 
 # Pattern to match ${VAR} or ${VAR:-default}. The name excludes "{" so that
 # "${{ expr }}" (a literal "$" before a Jinja expression) is left for Jinja.
@@ -187,12 +190,37 @@ def _resolve_env_vars_recursive(data: Any) -> Any:
         return data
 
 
+def _raw_steps(data: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    for key in ("agents", "for_each"):
+        entries = data.get(key)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            step = entry.get("agent") if key == "for_each" else entry
+            if isinstance(step, dict):
+                yield step
+
+
+def _check_portable_workflow_refs(data: dict[str, Any], source: str) -> None:
+    """Inspect only dependency selectors, not arbitrary interpolated YAML text."""
+    for step in _raw_steps(data):
+        reference = step.get("workflow")
+        if isinstance(reference, str) and ENV_VAR_PATTERN.search(reference):
+            raise ConfigurationError(
+                f"OCI workflow selector in {source} cannot use environment substitution",
+                suggestion="Use a literal workflow: reference.",
+            )
+
+
 class _FileTagConstructorType(Protocol):
     """Protocol for the dynamically-created FileTagConstructor class."""
 
     _base_dir: Path
     _file_stack: list[str]
     _included_files: list[IncludedFile]
+    _oci_files: OciWorkflowFiles | None
 
 
 def _create_file_tag_constructor_class() -> type[RoundTripConstructor]:
@@ -214,6 +242,7 @@ def _create_file_tag_constructor_class() -> type[RoundTripConstructor]:
         _base_dir: Path = Path(".")
         _file_stack: list[str] = []
         _included_files: list[IncludedFile] = []
+        _oci_files: OciWorkflowFiles | None = None
 
         def _read_included_file(self, node: Any, tag: IncludedFileTag) -> tuple[str, Path]:
             """Resolve a !file/!yamlfile path against the current base dir and read it.
@@ -229,9 +258,15 @@ def _create_file_tag_constructor_class() -> type[RoundTripConstructor]:
             path_str = self.construct_scalar(node)
             cls = type(self)
 
-            # Resolve path relative to the current base directory
-            anchored_path = Path(os.path.abspath(os.path.normpath(cls._base_dir / path_str)))
-            file_path = anchored_path.resolve()
+            if cls._oci_files is not None and tag in ("file", "yamlfile"):
+                owner = cls._oci_files.owner(Path(cls._file_stack[-1]))
+                logical = cls._oci_files.relative_file(tag, owner, path_str)
+                anchored_path = cls._oci_files.source.store_path / logical
+                file_path, _ = cls._oci_files.declared.file(logical)
+            else:
+                # Resolve path relative to the current base directory.
+                anchored_path = Path(os.path.abspath(os.path.normpath(cls._base_dir / path_str)))
+                file_path = anchored_path.resolve()
             file_path_str = str(file_path)
 
             # Cycle detection (O(n) membership test, acceptable for small stacks)
@@ -329,12 +364,19 @@ class ConfigLoader:
     - Pydantic schema validation
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        portable_workflow_refs: bool = False,
+        oci_files: OciWorkflowFiles | None = None,
+    ) -> None:
         """Initialize the config loader with a ruamel.yaml parser."""
         self._yaml = YAML()
         self._yaml.preserve_quotes = True
         self._constructor_cls: _FileTagConstructorType = _create_file_tag_constructor_class()
         self._yaml.Constructor = self._constructor_cls
+        self._constructor_cls._oci_files = oci_files
+        self._portable_workflow_refs = portable_workflow_refs or oci_files is not None
 
     def load(self, path: str | Path) -> WorkflowConfig:
         """Load a workflow configuration from a YAML file.
@@ -372,6 +414,8 @@ class ConfigLoader:
                 YAML syntax, or fails schema validation.
         """
         path = Path(path)
+        if (oci_files := self._constructor_cls._oci_files) is not None:
+            path, _ = oci_files.declared.file(oci_files.owner(path))
 
         if not path.exists():
             raise ConfigurationError(
@@ -418,6 +462,8 @@ class ConfigLoader:
         try:
             config = self.load_string(content, source_path=path)
             graph = IncludedFilesGraph(tuple(cls._included_files))
+            if oci_files is not None:
+                _check_oci_prompts(config, graph, oci_files)
             return config, graph
         finally:
             cls._base_dir = Path(".")
@@ -441,6 +487,8 @@ class ConfigLoader:
 
         # Set !file resolution state if not already set by load()
         state_needs_reset = not self._constructor_cls._file_stack
+        if state_needs_reset and self._constructor_cls._oci_files is not None:
+            raise ConfigurationError("OCI workflows must be loaded from a declared file.")
         if state_needs_reset:
             self._constructor_cls._included_files = []
             if source_path is not None:
@@ -497,6 +545,11 @@ class ConfigLoader:
                     f"expected a mapping, got {type(data).__name__}",
                     suggestion="Ensure the YAML file contains a valid workflow configuration.",
                 )
+
+            if self._portable_workflow_refs:
+                _check_portable_workflow_refs(data, source)
+            if self._constructor_cls._oci_files is not None and source_path is not None:
+                _check_oci_inline_prompts(data, source_path)
 
             # Resolve environment variables
             try:
@@ -558,6 +611,124 @@ class ConfigLoader:
             ) from e
 
 
+def check_oci_template_routes(
+    raw: str, effective: str, path: Path
+) -> list[tuple[str, tuple[str, ...], bool]]:
+    """Compare ordered Jinja file declarations before and after env interpolation."""
+    from jinja2 import Environment, nodes
+
+    environment = Environment()
+
+    def declarations(text: str) -> list[tuple[str, tuple[str, ...], bool]]:
+        routes: list[tuple[str, tuple[str, ...], bool]] = []
+        for item in environment.parse(text).find_all(
+            (nodes.Extends, nodes.Import, nodes.FromImport, nodes.Include)
+        ):
+            expr = item.template
+            expressions = (
+                expr.items
+                if isinstance(item, nodes.Include) and isinstance(expr, (nodes.List, nodes.Tuple))
+                else [expr]
+            )
+            names: list[str] = []
+            for value in expressions:
+                if not isinstance(value, nodes.Const) or not isinstance(value.value, str):
+                    raise ConfigurationError(
+                        f"Dynamic OCI Jinja dependency in {path} at line {item.lineno}"
+                    )
+                names.append(value.value)
+            routes.append(
+                (
+                    type(item).__name__,
+                    tuple(names),
+                    isinstance(item, nodes.Include) and item.ignore_missing,
+                )
+            )
+        return routes
+
+    routes = declarations(raw)
+    if routes != declarations(effective):
+        raise ConfigurationError(f"Environment substitution changes Jinja routes in {path}")
+    for _, names, _ in routes:
+        for name in names:
+            if (
+                not name
+                or PurePosixPath(name).is_absolute()
+                or ".." in PurePosixPath(name).parts
+                or "\\" in name
+                or ":" in name
+            ):
+                raise ConfigurationError(f"Cannot preserve OCI Jinja route {name!r} in {path}")
+    return routes
+
+
+def _check_oci_prompts(
+    config: WorkflowConfig, graph: IncludedFilesGraph, files: OciWorkflowFiles
+) -> None:
+    from jinja2 import TemplateSyntaxError
+
+    prompt_files: dict[Path, FileString] = {}
+    for step in (*config.agents, *(group.agent for group in config.for_each)):
+        if isinstance(step, AgentDef):
+            for prompt in (step.prompt, step.system_prompt):
+                if isinstance(prompt, FileString):
+                    prompt_files[prompt.source_path] = prompt
+        elif isinstance(step, (HumanGateStepDef, QuestionsStepDef)) and isinstance(
+            step.prompt, FileString
+        ):
+            prompt_files[step.prompt.source_path] = step.prompt
+    for record in graph:
+        if (
+            record.tag == "file"
+            and record.path in prompt_files
+            and record.anchored_path is not None
+            and record.anchored_path.parent != record.path.parent
+        ):
+            raise ConfigurationError(f"Cannot preserve OCI Jinja search root for {record.path}")
+    for path, prompt in prompt_files.items():
+        try:
+            _check_oci_prompt_tree(prompt, files)
+        except (TemplateSyntaxError, UnicodeDecodeError) as exc:
+            raise ConfigurationError(f"Invalid OCI prompt {path}: {exc}") from exc
+
+
+def _check_oci_inline_prompts(data: dict[str, Any], path: Path) -> None:
+    from jinja2 import TemplateSyntaxError
+
+    for step in _raw_steps(data):
+        for field in ("prompt", "system_prompt"):
+            raw = step.get(field)
+            if not isinstance(raw, str) or isinstance(raw, FileString):
+                continue
+            try:
+                routes = check_oci_template_routes(raw, resolve_env_vars(raw), path)
+            except TemplateSyntaxError as exc:
+                raise ConfigurationError(f"Invalid OCI prompt in {path}: {exc}") from exc
+            if routes:
+                raise ConfigurationError(f"OCI Jinja dependencies in {path} require !file prompts.")
+
+
+def _check_oci_prompt_tree(prompt: FileString, files: OciWorkflowFiles) -> None:
+    path, _ = files.declared.file(files.owner(prompt.source_path))
+    pending = [(path, path.read_text(encoding="utf-8"), str(prompt))]
+    selected = {path}
+    while pending:
+        current, raw, effective = pending.pop()
+        for kind, targets, ignore_missing in check_oci_template_routes(raw, effective, current):
+            found = False
+            for target in targets:
+                candidate = files.declared.plain_template(files.owner(path.parent / target))
+                if candidate is None:
+                    continue
+                found = True
+                if candidate not in selected:
+                    selected.add(candidate)
+                    body = candidate.read_text(encoding="utf-8")
+                    pending.append((candidate, body, resolve_env_vars(body)))
+            if not found and not ignore_missing:
+                raise ConfigurationError(f"OCI Jinja {kind} in {current} has no declared target.")
+
+
 def load_config(path: str | Path) -> WorkflowConfig:
     """Convenience function to load a workflow configuration.
 
@@ -574,7 +745,9 @@ def load_config(path: str | Path) -> WorkflowConfig:
     return loader.load(path)
 
 
-def load_config_with_graph(path: str | Path) -> tuple[WorkflowConfig, IncludedFilesGraph]:
+def load_config_with_graph(
+    path: str | Path, *, portable_workflow_refs: bool = False
+) -> tuple[WorkflowConfig, IncludedFilesGraph]:
     """Load a workflow configuration and return its include provenance graph.
 
     Behaves exactly like :func:`load_config` — same file, error, and
@@ -584,6 +757,7 @@ def load_config_with_graph(path: str | Path) -> tuple[WorkflowConfig, IncludedFi
 
     Args:
         path: Path to the YAML configuration file.
+        portable_workflow_refs: Refuse environment-selected nested workflows for OCI.
 
     Returns:
         A tuple of the validated WorkflowConfig object and the include
@@ -592,7 +766,7 @@ def load_config_with_graph(path: str | Path) -> tuple[WorkflowConfig, IncludedFi
     Raises:
         ConfigurationError: If loading or validation fails.
     """
-    loader = ConfigLoader()
+    loader = ConfigLoader(portable_workflow_refs=portable_workflow_refs)
     return loader.load_with_graph(path)
 
 

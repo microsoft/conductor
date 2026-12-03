@@ -27,6 +27,73 @@ from conductor.engine.checkpoint import CheckpointManager
 runner = CliRunner()
 
 
+def test_exact_legacy_resume_fetches_registry_selector_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: foreground REF --from resumes the first registry selection without refetching.
+    from conductor.registry import cache, resolver
+    from conductor.registry.errors import RegistryError
+
+    selected = tmp_path / "selected.yaml"
+    selected.write_text(
+        "workflow: {name: selected, entry_point: greeter}\n"
+        "agents: [{name: greeter, type: set, value: done, routes: [{to: '$end'}]}]\n"
+        "output: {selection: first-registry-selection}\n",
+        encoding="utf-8",
+    )
+    checkpoint = _write_checkpoint(
+        tmp_path,
+        tmp_path / "previous.yaml",
+        workflow_hash=CheckpointManager.compute_workflow_hash(selected),
+    )
+    resolve_ref = resolver.resolve_ref
+    resolved: list[str] = []
+    fetched: list[resolver.ResolvedRef] = []
+
+    def resolve(selector: str) -> resolver.ResolvedRef:
+        if resolved:
+            raise RegistryError("fixture rejected a second registry lookup")
+        resolved.append(selector)
+        return resolve_ref(selector)
+
+    def fetch(ref: resolver.ResolvedRef) -> Path:
+        if fetched:
+            raise RegistryError("fixture rejected a second registry fetch")
+        fetched.append(ref)
+        return selected
+
+    monkeypatch.setattr(resolver, "resolve_ref", resolve)
+    monkeypatch.setattr(cache, "resolve_and_fetch", fetch)
+    selector = "selected@fixture/workflows#main"
+    result = runner.invoke(app, ["resume", selector, "--from", str(checkpoint), "--no-interactive"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"selection": "first-registry-selection"}
+    assert resolved == [selector]
+    assert len(fetched) == 1
+
+
+def test_explicit_oci_selector_does_not_open_an_exact_legacy_checkpoint_workflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: REF is a matching constraint for --from, not a workflow acquisition request.
+    from conductor.bundle.oci_remote import OciRemote
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("resume opened OCI transport")
+
+    monkeypatch.setattr(OciRemote, "__init__", forbidden)
+    workflow = _write_workflow(tmp_path)
+    checkpoint = _write_checkpoint(tmp_path, workflow)
+    workflow.rename(tmp_path / "unavailable")
+    result = runner.invoke(
+        app, ["resume", "oci://registry.example/team/run:live", "--from", str(checkpoint)]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "does not match the legacy checkpoint" in result.output
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

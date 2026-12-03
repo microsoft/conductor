@@ -20,6 +20,53 @@ from conductor.engine.context import WorkflowContext
 from conductor.engine.limits import LimitEnforcer
 from conductor.redaction import REDACTED_MARKER, RunRedactor
 
+
+def test_oci_periodic_trigger_redaction_refuses_save_and_keeps_predecessor(tmp_path: Path) -> None:
+    # Requirement: a scrubbed OCI trigger cannot create a misclassified recovery point.
+    from conductor.bundle.oci_source import OciWorkflowIdentity
+
+    entry = _write_workflow(tmp_path)
+    identity = OciWorkflowIdentity(
+        "oci://registry.example/repo:live",
+        "oci://registry.example/repo@sha256:" + "a" * 64,
+        "sha256:" + "b" * 64,
+        "tree/main/start.yaml",
+    )
+    contract = {
+        "workflow_digest": CheckpointManager.compute_workflow_hash(entry),
+        "bundle_digest": identity.bundle_digest,
+        "manifest_digest": "manifest",
+        "environment_digest": "environment",
+        "environment_name": "local/default",
+        "environment_source": "builtin",
+        "environment_path": None,
+        "provider_override": None,
+    }
+    redactor = RunRedactor()
+
+    def save() -> Path | None:
+        return CheckpointManager.save_checkpoint(
+            entry,
+            _make_context(),
+            _make_limits(),
+            "step",
+            None,
+            {},
+            trigger="periodic",
+            workflow_source=identity,
+            resume_contract=contract,
+            redactor=redactor,
+        )
+
+    predecessor = save()
+    assert predecessor is not None
+    redactor.register(["periodic"])
+
+    assert save() is None
+    assert set(predecessor.parent.iterdir()) == {predecessor}
+    assert CheckpointManager.load_checkpoint(predecessor).trigger == "periodic"
+
+
 # ---------------------------------------------------------------------------
 # Helpers (mirroring tests/test_engine/test_checkpoint.py conventions)
 # ---------------------------------------------------------------------------

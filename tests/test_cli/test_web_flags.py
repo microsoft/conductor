@@ -864,6 +864,67 @@ class TestWebBgHumanGateNotice:
     still auto-selects the first option, so no notice is shown in that mode.
     """
 
+    @pytest.mark.parametrize("verb", ["run", "resume"])
+    def test_oci_probe_reads_questions_from_a_bound_include(
+        self, verb: str, tmp_path: Path
+    ) -> None:
+        # Requirement: both parents detect questions through the recorded OCI binding.
+        from dataclasses import replace
+
+        from tests.oci_handoff_fixture import publish_artifact, save_checkpoint
+
+        a = publish_artifact("questions-a").select()
+        checkpoint = None
+        if verb == "run":
+            args = [verb, a.identity.pinned_ref, "--web-bg"]
+            launcher = "launch_background"
+            expected = replace(a.identity, authored_ref=a.identity.pinned_ref)
+        else:
+            checkpoint = save_checkpoint(a, tmp_path / "obsolete.events.jsonl", "query")
+            publish_artifact("moved-b", questions=False).select()
+            args = [verb, "--from", str(checkpoint), "--web-bg"]
+            launcher = "launch_background_resume"
+            expected = a.identity
+        with patch(f"conductor.cli.bg_runner.{launcher}", return_value=_fake_bg_launch()) as fork:
+            result = runner.invoke(app, args, env=_WIDE)
+
+        assert result.exit_code == 0, result.output
+        assert "gate respond" in result.output
+        assert fork.call_args.kwargs["oci_identity"] == expected
+        if checkpoint is not None:
+            assert fork.call_args.kwargs["checkpoint_path"] == checkpoint
+            assert fork.call_args.kwargs["workflow_path"] is None
+
+    def test_damaged_oci_checkpoint_does_not_probe_a_planted_legacy_path(
+        self, gate_workflow_file: Path, tmp_path: Path
+    ) -> None:
+        # Requirement: damaged OCI control metadata must not turn a path into a legacy source.
+        import json
+
+        from conductor.exceptions import CheckpointError
+        from tests.oci_handoff_fixture import publish_artifact, save_checkpoint
+
+        a = publish_artifact("questions-a").select()
+        checkpoint = save_checkpoint(a, tmp_path / "obsolete.events.jsonl", "query")
+        document = json.loads(checkpoint.read_text())
+        del document["workflow_source"]
+        document["workflow_path"] = str(gate_workflow_file)
+        checkpoint.write_text(json.dumps(document))
+        with (
+            patch("conductor.config.loader.load_config") as load,
+            patch(
+                "conductor.cli.bg_runner.launch_background_resume",
+                side_effect=CheckpointError("Corrupt OCI checkpoint"),
+            ),
+        ):
+            result = runner.invoke(
+                app, ["resume", "--from", str(checkpoint), "--web-bg"], env=_WIDE
+            )
+
+        assert result.exit_code == 1
+        assert "Corrupt OCI checkpoint" in result.output
+        load.assert_not_called()
+
     def test_run_web_bg_with_human_gate_proceeds_with_notice(
         self, gate_workflow_file: Path
     ) -> None:

@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from conductor.bundle import importer
+from conductor.bundle import importer, oci
 from conductor.bundle.importer import BundleImportError, import_bundle, verify_bundle
 from conductor.bundle.model import (
     BundleEntry,
@@ -22,7 +22,14 @@ from conductor.bundle.model import (
     compute_bundle_digest,
     serialize_manifest,
 )
-from conductor.bundle.oci import OciConfig, encode_oci_config, parse_oci_config
+from conductor.bundle.oci import (
+    OciBinding,
+    OciConfig,
+    OciFormatError,
+    encode_oci_config,
+    parse_oci_config,
+    prepare_oci_config,
+)
 from conductor.bundle.store import bundle_store_base, bundle_store_path, publish_bundle
 
 _ROOT = "tree/project/flow.yaml"
@@ -111,6 +118,60 @@ def _layer(path: Path, config: OciConfig, *, fault: str = "") -> Path:
         raw_tar = raw_tar[: end + 1024] + b"X" + raw_tar[end + 1025 :]
     path.write_bytes(gzip.compress(raw_tar, mtime=123))
     return path
+
+
+@pytest.mark.parametrize(
+    ("target", "error"),
+    [
+        ("synthetic/outside", "outside tree"),
+        ("tree/project/absent", "declared file"),
+        ("tree/project", "declared file"),
+        ("tree/project/../canary", "Non-portable bundle path"),
+        ("tree/project/asset.txt", "Wrong target kind"),
+    ],
+)
+def test_oci_import_rejects_bad_binding_before_cas(tmp_path: Path, target: str, error: str) -> None:
+    # Requirement: untrusted binding paths cannot publish a CAS entry on an invalid target.
+    base = _config(_file("tree/project/asset.txt"))
+    binding = OciBinding(
+        kind="workflow", owner=_ROOT, targets=(target,), ref_digest="sha256:" + "1" * 64
+    )
+    config, _ = prepare_oci_config(base.manifest, (binding,))
+    layer = _layer(tmp_path / "layer.gz", base)
+
+    with pytest.raises(BundleImportError, match=error):
+        import_bundle(layer, config)
+    assert not bundle_store_path(base.bundle_digest).exists()
+
+
+def test_oci_config_refuses_duplicate_binding_keys() -> None:
+    # Requirement: one lookup cannot encode two addresses under the same binding key.
+    binding = OciBinding(
+        kind="workflow", owner=_ROOT, targets=(_ROOT,), ref_digest="sha256:" + "1" * 64
+    )
+    conflict = binding.model_copy(update={"targets": ("tree/project/other.yaml",)})
+
+    with pytest.raises(OciFormatError, match="Invalid OCI RunBundle config") as exc:
+        prepare_oci_config(_config().manifest, (binding, conflict))
+    assert "Duplicate OCI dependency binding" in str(exc.value.__cause__)
+
+
+def test_oci_import_refuses_a_receipt_over_the_offline_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: a config that cannot fit in an offline receipt cannot publish.
+    base = _config()
+    binding = OciBinding(
+        kind="workflow", owner=_ROOT, targets=(_ROOT,), ref_digest="sha256:" + "1" * 64
+    )
+    config, _ = prepare_oci_config(base.manifest, (binding,))
+    layer = _layer(tmp_path / "layer.gz", base)
+    monkeypatch.setattr(oci, "_OFFLINE_LIMIT", 300)
+    oci.check_receipt_size(base)
+
+    with pytest.raises(BundleImportError, match="receipt exceeds its offline byte limit"):
+        import_bundle(layer, config)
+    assert not bundle_store_path(base.bundle_digest).exists()
 
 
 def test_imports_effective_pax_paths_and_publishes_ordinary_archive(tmp_path: Path) -> None:

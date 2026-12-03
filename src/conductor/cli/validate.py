@@ -15,13 +15,14 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from conductor.config.loader import load_config
+from conductor.config.loader import ConfigLoader, load_config
 from conductor.console import MarkupFreeConsole, make_console, styled
 from conductor.exceptions import ConductorError
 from conductor.install_hint import install_command
 from conductor.telemetry.guards import OTEL_SDK_AVAILABLE
 
 if TYPE_CHECKING:
+    from conductor.bundle.oci_source import OciWorkflowFiles
     from conductor.config.environment import ResolvedEnvironment
     from conductor.config.schema import StepSecretRef, WorkflowConfig
     from conductor.config.validator import _EnvironmentValidationContext
@@ -33,6 +34,7 @@ def validate_workflow(
     console: MarkupFreeConsole | None = None,
     *,
     environment: str | None = None,
+    oci_files: OciWorkflowFiles | None = None,
 ) -> tuple[bool, WorkflowConfig | None]:
     """Validate a workflow YAML file.
 
@@ -53,7 +55,11 @@ def validate_workflow(
     output_console = console if console is not None else make_console()
 
     try:
-        config = load_config(workflow_path)
+        config = (
+            ConfigLoader(oci_files=oci_files).load(workflow_path)
+            if oci_files is not None
+            else load_config(workflow_path)
+        )
     except ConductorError as e:
         # Display structured error
         display_validation_error(e, workflow_path, output_console)
@@ -73,23 +79,32 @@ def validate_workflow(
     manifest = None
     preflight = None
     collection_warnings: list[str] = []
-    if environment is not None:
+    if environment is not None or oci_files is not None:
         try:
-            from conductor.config.environment import resolve_environment
+            from conductor.config.environment import builtin_local_environment, resolve_environment
             from conductor.engine.run_manifest import RunPreflight, compile_run_manifest
 
-            resolved_environment = resolve_environment(
-                environment,
-                workflow_dir=workflow_path.parent,
+            resolved_environment = (
+                resolve_environment(
+                    environment,
+                    workflow_dir=Path.cwd() if oci_files is not None else workflow_path.parent,
+                )
+                if environment is not None
+                else builtin_local_environment()
             )
-            preflight = RunPreflight(
-                config, workflow_path, resolved_environment, on_warning=collection_warnings.append
-            )
+            if oci_files is None:
+                preflight = RunPreflight(
+                    config,
+                    workflow_path,
+                    resolved_environment,
+                    on_warning=collection_warnings.append,
+                )
             manifest = compile_run_manifest(
                 config,
                 workflow_path=workflow_path,
                 environment=resolved_environment,
                 _preflight=preflight,
+                oci_files=oci_files,
             )
         except ConductorError as e:
             for warning in collection_warnings:
@@ -102,20 +117,21 @@ def validate_workflow(
         from conductor.config.validator import _has_secret_references, validate_workflow_config
 
         environment_context: _EnvironmentValidationContext | None = None
-        if resolved_environment is not None and preflight is not None:
+        if resolved_environment is not None:
             environment_context = {
                 "refs_found": False,
                 "environments": {resolved_environment.name: resolved_environment},
                 "explicit": True,
-                "root_workflow_dir": workflow_path.parent,
+                "root_workflow_dir": Path.cwd() if oci_files is not None else workflow_path.parent,
                 "warned_no_environments": False,
                 "warned_no_secret_environments": False,
-                "preflights": {resolved_environment.name: preflight},
+                "preflights": {resolved_environment.name: preflight} if preflight else {},
             }
         warnings = validate_workflow_config(
             config,
             workflow_path=workflow_path,
             _environment_context=environment_context,
+            oci_files=oci_files,
         )
         if warnings:
             for warning in warnings:
@@ -127,11 +143,21 @@ def validate_workflow(
         return False, None
 
     try:
-        _report_skill_discovery(config, workflow_path, output_console, already_reported=warnings)
-        _report_plugins(config, workflow_path, output_console)
-        if manifest is not None and resolved_environment is not None and preflight is not None:
-            _report_execution_resolution(manifest, resolved_environment, output_console)
-            _report_bundle_closure(preflight, output_console)
+        if oci_files is None:
+            _report_skill_discovery(
+                config, workflow_path, output_console, already_reported=warnings
+            )
+        _report_plugins(config, workflow_path, output_console, oci_files=oci_files)
+        if manifest is not None and resolved_environment is not None:
+            _report_execution_resolution(
+                manifest, resolved_environment, output_console, imported=oci_files is not None
+            )
+            if oci_files is not None:
+                identity = oci_files.source.identity
+                output_console.print(styled("[dim]Verified OCI pin:[/dim] {}", identity.pinned_ref))
+                output_console.print(styled("[dim]Bundle digest:[/dim] {}", identity.bundle_digest))
+            elif preflight is not None:
+                _report_bundle_closure(preflight, output_console)
             collection_warnings.clear()
             if _has_secret_references(config):
                 _report_secret_bindings(config, resolved_environment, output_console)
@@ -152,6 +178,8 @@ def _report_execution_resolution(
     manifest: ResolvedRunManifest,
     environment: ResolvedEnvironment,
     console: MarkupFreeConsole,
+    *,
+    imported: bool = False,
 ) -> None:
     console.print(Text.from_markup("\n[bold]Execution Resolution[/bold]"))
 
@@ -193,12 +221,13 @@ def _report_execution_resolution(
     if not docker_profiles:
         return
 
-    console.print(
-        Text.from_markup(
-            "  [dim]Docker runs require a complete bundle closure; "
-            "conductor bundle build primes the cache.[/dim]"
+    if not imported:
+        console.print(
+            Text.from_markup(
+                "  [dim]Docker runs require a complete bundle closure; "
+                "conductor bundle build primes the cache.[/dim]"
+            )
         )
-    )
     for name, profile in sorted(docker_profiles.items()):
         docker = profile.docker
         assert docker is not None
@@ -391,6 +420,8 @@ def _report_plugins(
     config: WorkflowConfig,
     workflow_path: Path,
     console: MarkupFreeConsole,
+    *,
+    oci_files: OciWorkflowFiles | None = None,
 ) -> None:
     """Print what each enabled plugin actually contributes.
 
@@ -437,7 +468,7 @@ def _report_plugins(
     # workflow-level ``runtime.plugins`` list only (see the docstring) —
     # there is no single per-agent flavor to prefer here.
     flavor = plugin_flavor_for(config.workflow.runtime.provider.name)
-    if declared:
+    if declared and oci_files is None:
         # Cache-only, like everything else in ``conductor validate``: this
         # is a summary, and a summary must not clone. Resolved one at a
         # time so a single unfetched source degrades to one line rather
@@ -475,6 +506,11 @@ def _report_plugins(
     # are: ``resolve_plugins`` is all-or-nothing, so one entry whose source
     # is unfetched would erase the component counts for every healthy
     # plugin beside it — the listing this function exists to print.
+    manifest_reader = (
+        oci_files.plugin_reader(oci_files.owner(workflow_path), flavor)
+        if oci_files is not None
+        else None
+    )
     resolved = []
     for entry in entries:
         try:
@@ -488,9 +524,10 @@ def _report_plugins(
                         styled("  [yellow]⚠[/yellow] {}", message)
                     ),
                     flavor=flavor,
+                    manifest_reader=manifest_reader,
                 )
             )
-        except (PluginError, SkillError, OSError) as exc:
+        except (ConductorError, PluginError, SkillError, OSError) as exc:
             # Narrow: a genuine bug in the plugin layer (AttributeError,
             # KeyError) should surface as a crash, not as a soft yellow line
             # the reader scrolls past. This arm is reachable through ordinary
