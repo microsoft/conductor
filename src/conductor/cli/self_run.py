@@ -9,21 +9,26 @@ targeting by default.
 
 Three independent signals are tried, in order (first match wins per entry):
 
-1. **``CONDUCTOR_RUN_ID`` / ``CONDUCTOR_SELF_RUN_ID`` env var** matches the
+1. **``CONDUCTOR_SELF_RUN_ID`` / ``CONDUCTOR_RUN_ID`` env var** matches the
    record's ``run_id`` (case-insensitively, since a manually-exported env
    var could differ in case from the minted lowercase id).
-   ``cli/bg_runner.py::_build_bg_env`` sets the former on the detached
-   background child, and ``cli/run.py`` exports the latter from *every* run
-   into its own environment — so every descendant, including an agent's
-   ``bash`` tool and the ``conductor stop`` it spawns, inherits one of them.
-   The two are separate names because ``engine/event_log.py`` reads
-   ``CONDUCTOR_RUN_ID`` as "adopt this run id", which a nested
-   ``conductor run`` must not do.
+   ``cli/run.py`` exports ``CONDUCTOR_SELF_RUN_ID`` from *every* run into its
+   own environment, so every descendant, including an agent's ``bash`` tool
+   and the ``conductor stop`` it spawns, inherits it. This is the normal
+   signal for a modern workflow's descendants.
+   ``cli/bg_runner.py::_build_bg_env`` sets ``CONDUCTOR_RUN_ID`` on the
+   detached background child, but ``cli/run.py`` consumes it (with the other
+   launcher handoff variables) at entry, so descendants do not inherit it
+   (issue #671): ``engine/event_log.py`` treats it as "adopt this run id",
+   which a nested ``conductor run`` must not do. It is still honoured here
+   for processes started by older versions or by wrappers that export it.
 2. **``CONDUCTOR_WEB_BG=1`` + ``CONDUCTOR_WEB_PORT``** matching the entry's
    ``port``, used *only* when the entry records no ``run_id`` (i.e. ``""``).
-   This is the compatibility path for PID files written before #411. Limiting
-   it to entries with no recorded id means an entry whose id is present and
-   *different* from ours is never misidentified as self.
+   This is the compatibility path for PID files written before #411; like
+   ``CONDUCTOR_RUN_ID``, these are consumed by the bg child itself, so this
+   signal only fires for environments carried over from older versions.
+   Limiting it to entries with no recorded id means an entry whose id is
+   present and *different* from ours is never misidentified as self.
 3. **Process ancestry.** A Linux ``/proc/<pid>/status`` ``PPid:`` walk
    upward from ``os.getpid()``, plus a POSIX ``os.getsid(0)`` check. The
    session check is precise for background runs specifically because
@@ -37,10 +42,12 @@ very process running ``stop`` is definitionally self, and SIGTERM-ing
 yourself is never the right behaviour.
 
 **Windows caveat**: signal 3 (process ancestry) is POSIX-only. On Windows,
-self-identification relies solely on signals 1 and 2 (the env vars). This is
-a deliberate limitation rather than an implementation gap — a
-``CreateToolhelp32Snapshot``-based ancestry walk would be unexercised by
-conductor's ubuntu-only CI, so it is documented here instead: an agent on
+self-identification relies on the env vars — in practice
+``CONDUCTOR_SELF_RUN_ID`` (signal 1), with signal 2 only for legacy
+environments. This is a deliberate limitation rather than an implementation
+gap — a ``CreateToolhelp32Snapshot``-based ancestry walk would be
+unexercised by conductor's ubuntu-only CI, so it is documented here
+instead: an agent on
 Windows whose tool runner strips ``CONDUCTOR_*`` env vars before spawning
 its shell is still exposed to this issue. Signal 1 is what keeps that
 exposure narrow: a *foreground* run has no port for signal 2 and no
@@ -62,7 +69,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # Mirrors the names ``cli/bg_runner.py::_build_bg_env`` writes into the
-# background child's environment.
+# background child's environment. The child consumes them at entry
+# (``cli/run.py::_consume_launcher_handoff``), so they are read here only for
+# compatibility with environments that still carry them.
 RUN_ID_ENV = "CONDUCTOR_RUN_ID"
 WEB_BG_ENV = "CONDUCTOR_WEB_BG"
 WEB_PORT_ENV = "CONDUCTOR_WEB_PORT"
@@ -75,7 +84,7 @@ WEB_PORT_ENV = "CONDUCTOR_WEB_PORT"
 # ``engine/event_log.py`` treats ``CONDUCTOR_RUN_ID`` as "adopt this run id",
 # so exporting that one would make a nested ``conductor run`` reuse its
 # parent's id and write to the same ``.events.jsonl`` path. This variable is
-# read only here.
+# read only here; a nested run exports its own value for its descendants.
 SELF_RUN_ID_ENV = "CONDUCTOR_SELF_RUN_ID"
 
 # Bounds the ``/proc`` ancestry walk so a malformed or cyclic ``PPid`` chain

@@ -183,6 +183,10 @@ class RunContext:
     log_file: str = ""
     dashboard_port: int | None = None
     bg_mode: bool = False
+    bg_stderr_log: str | None = None
+    """Captured stderr log of a ``--web-bg`` child, from the launcher handoff."""
+    bg_stdout_log: str | None = None
+    """Captured stdout log of a ``--web-bg`` child, from the launcher handoff."""
 
 
 @dataclass(frozen=True)
@@ -628,6 +632,7 @@ class WorkflowEngine:
         plugin_marketplaces: Mapping[str, Marketplace] | None = None,
         _guidance_channel: GuidanceChannel | None = None,
         _inherited_bg_mode: bool = False,
+        _inherited_bg_log_paths: tuple[str | None, str | None] = (None, None),
         execution_backend: RunnerBackend | None = None,
         execution_environment: ResolvedEnvironment | None = None,
         secret_cache: SecretValueCache | None = None,
@@ -685,6 +690,10 @@ class WorkflowEngine:
                 CLI supplies a ``run_context``, so child engines must be told
                 explicitly that stdin cannot be prompted; otherwise a gate
                 inside a sub-workflow crashes on ``EOFError``.
+            _inherited_bg_log_paths: Parent engine's ``(stderr, stdout)``
+                background log paths, so a sub-workflow's ``workflow_started``
+                metadata names the same captured logs without inheriting the
+                root's run id or event-log identity.
             _guidance_channel: Shared mid-run guidance channel (issue #400).
                 When None, a fresh :class:`GuidanceChannel` is created. Child
                 engines inherit the parent's channel so a paused sub-workflow
@@ -949,6 +958,10 @@ class WorkflowEngine:
         # there. Interaction environment is a property of the process, not of
         # the nesting level.
         self._bg_mode = self._run_context.bg_mode or _inherited_bg_mode
+        # Never read from the environment: the CLI consumes the launcher handoff.
+        inherited_stderr_log, inherited_stdout_log = _inherited_bg_log_paths
+        self._bg_stderr_log = self._run_context.bg_stderr_log or inherited_stderr_log
+        self._bg_stdout_log = self._run_context.bg_stdout_log or inherited_stdout_log
         self._system_metadata: dict[str, Any] = {}
         self._run_bundle: BundleRef | None = None
 
@@ -1706,15 +1719,13 @@ class WorkflowEngine:
             system["parent_pid"] = os.getppid()
             # Surface the bg child's captured stderr/stdout log paths so a
             # user looking at the dashboard or replaying the events JSONL
-            # can find the matching console output. Set by
-            # ``conductor.cli.bg_runner`` when launching the child. See
-            # issue #116.
-            bg_stderr_log = os.environ.get("CONDUCTOR_BG_STDERR_LOG")
-            if bg_stderr_log:
-                system["bg_stderr_log"] = bg_stderr_log
-            bg_stdout_log = os.environ.get("CONDUCTOR_BG_STDOUT_LOG")
-            if bg_stdout_log:
-                system["bg_stdout_log"] = bg_stdout_log
+            # can find the matching console output. Supplied by the CLI via
+            # ``RunContext`` from the ``conductor.cli.bg_runner`` handoff.
+            # See issues #116 and #671.
+            if self._bg_stderr_log:
+                system["bg_stderr_log"] = self._bg_stderr_log
+            if self._bg_stdout_log:
+                system["bg_stdout_log"] = self._bg_stdout_log
 
         return system
 
@@ -3398,6 +3409,7 @@ class WorkflowEngine:
             plugin_marketplaces=child_marketplaces,
             _guidance_channel=self._guidance,
             _inherited_bg_mode=self._bg_mode,
+            _inherited_bg_log_paths=(self._bg_stderr_log, self._bg_stdout_log),
             _execution_session=self._execution_session,
         )
 
@@ -3506,6 +3518,7 @@ class WorkflowEngine:
             "_subworkflow_depth": self._subworkflow_depth + 1,
             "_guidance_channel": self._guidance,
             "_inherited_bg_mode": self._bg_mode,
+            "_inherited_bg_log_paths": (self._bg_stderr_log, self._bg_stdout_log),
             "_execution_session": self._execution_session,
         }
         # Thread the dashboard context path into the child engine when the
