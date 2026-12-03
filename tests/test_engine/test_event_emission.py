@@ -724,13 +724,33 @@ class TestAgentFailureLifecycle:
         assert types.index("script_completed") < types.index("agent_failed")
 
     @pytest.mark.asyncio
-    async def test_route_template_error_after_completion_not_agent_failed(self) -> None:
-        # Given an agent that completes, when its route condition fails to
-        # render, then the completed agent is not marked failed.
+    @pytest.mark.parametrize(
+        ("routes", "output_template", "message_match"),
+        [
+            pytest.param(
+                [
+                    RouteDef(to="$end", when="{{ workflow.input.payload.summary == 'x' }}"),
+                    RouteDef(to="$end"),
+                ],
+                "{{ a.output.x }}",
+                "condition",
+                id="route-condition",
+            ),
+            pytest.param(
+                [RouteDef(to="$end")],
+                _MISSING_SUMMARY,
+                "summary",
+                id="final-output",
+            ),
+        ],
+    )
+    async def test_template_error_after_completion_not_agent_failed(
+        self, routes: list[RouteDef], output_template: str, message_match: str
+    ) -> None:
         emitter, collector = _make_emitter_and_collector()
         config = WorkflowConfig(
             workflow=WorkflowDef(
-                name="route-fail",
+                name="post-completion-fail",
                 entry_point="a",
                 runtime=RuntimeConfig(provider="copilot"),
                 context=ContextConfig(mode="accumulate"),
@@ -742,54 +762,15 @@ class TestAgentFailureLifecycle:
                     model="gpt-4",
                     prompt="go",
                     output={"x": OutputField(type="string")},
-                    routes=[
-                        RouteDef(to="$end", when="{{ workflow.input.payload.summary == 'x' }}"),
-                        RouteDef(to="$end"),
-                    ],
+                    routes=routes,
                 ),
             ],
-            output={"x": "{{ a.output.x }}"},
+            output={"x": output_template},
         )
         provider = CopilotProvider(mock_handler=lambda a, p, c: {"x": "done"})
         engine = WorkflowEngine(config, provider, event_emitter=emitter)
 
-        with pytest.raises(TemplateError, match="condition"):
-            await engine.run({"payload": {}})
-
-        assert [e.data["agent_name"] for e in collector.of_type("agent_completed")] == ["a"]
-        assert not collector.of_type("agent_failed")
-        failed = collector.of_type("workflow_failed")
-        assert len(failed) == 1
-        assert failed[0].data["error_type"] == "TemplateError"
-
-    @pytest.mark.asyncio
-    async def test_final_output_template_error_not_agent_failed(self) -> None:
-        # Given an agent that completes, when the workflow output fails to
-        # render, then the completed agent is not marked failed.
-        emitter, collector = _make_emitter_and_collector()
-        config = WorkflowConfig(
-            workflow=WorkflowDef(
-                name="output-fail",
-                entry_point="a",
-                runtime=RuntimeConfig(provider="copilot"),
-                context=ContextConfig(mode="accumulate"),
-                limits=LimitsConfig(max_iterations=10),
-            ),
-            agents=[
-                AgentDef(
-                    name="a",
-                    model="gpt-4",
-                    prompt="go",
-                    output={"x": OutputField(type="string")},
-                    routes=[RouteDef(to="$end")],
-                ),
-            ],
-            output={"x": _MISSING_SUMMARY},
-        )
-        provider = CopilotProvider(mock_handler=lambda a, p, c: {"x": "done"})
-        engine = WorkflowEngine(config, provider, event_emitter=emitter)
-
-        with pytest.raises(TemplateError):
+        with pytest.raises(TemplateError, match=message_match):
             await engine.run({"payload": {}})
 
         assert [e.data["agent_name"] for e in collector.of_type("agent_completed")] == ["a"]
@@ -841,25 +822,36 @@ class TestAgentFailureLifecycle:
         assert collector.first("workflow_failed").data["error_type"] == "MaxIterationsError"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "dispatch_method", ["_execute_primary_agent", "_get_executor_for_agent"]
+    )
     async def test_unexpected_dispatch_exception_propagates_unchanged(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, dispatch_method: str
     ) -> None:
         # Given a non-Conductor exception during primary dispatch, when it
         # escapes, then agent_failed is emitted and the same object propagates.
         emitter, collector = _make_emitter_and_collector()
+        provider_call = MagicMock(return_value={"x": "unreachable"})
         engine = WorkflowEngine(
             _template_failure_config("prompt"),
-            CopilotProvider(mock_handler=lambda a, p, c: {"x": "unreachable"}),
+            CopilotProvider(mock_handler=provider_call),
             event_emitter=emitter,
         )
         boom = RuntimeError("dispatch exploded")
-        monkeypatch.setattr(engine, "_execute_primary_agent", AsyncMock(side_effect=boom))
+        monkeypatch.setattr(engine, dispatch_method, AsyncMock(side_effect=boom))
 
         with pytest.raises(RuntimeError) as exc_info:
             await engine.run({"payload": {}})
 
         assert exc_info.value is boom
         _assert_agent_then_workflow_failed(collector, "summarizer", boom)
+        lifecycle_types = {"agent_started", "agent_failed", "workflow_failed", "agent_completed"}
+        assert [event.type for event in collector.events if event.type in lifecycle_types] == [
+            "agent_started",
+            "agent_failed",
+            "workflow_failed",
+        ]
+        provider_call.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_unexpected_dispatch_exception_without_emitter(

@@ -119,13 +119,15 @@ human-in-the-loop surfaces (gates and the Esc/Ctrl+G interrupt listener).
 
 ### Agent lifecycle events
 
-- Every `agent_started` for a sequential LLM agent MUST be closed by exactly one `agent_completed`
-  or `agent_failed`. `WorkflowEngine._execute_loop` wraps primary dispatch (executor acquisition,
+- An `Exception` escaping sequential LLM primary dispatch emits one `agent_failed` before
+  propagation. `WorkflowEngine._execute_loop` wraps primary dispatch (executor acquisition,
   guidance/callback preparation and `_execute_primary_agent`) in a narrow `except Exception` that
   emits `agent_failed` (`agent_name`, `elapsed`, `error_type`, `message`) through `_emit`, then
   re-raises with a bare `raise`. The original exception (type, traceback, `TemplateError`
   metadata, suggestion and cause) reaches the outer handlers unchanged, and they still own
   `workflow_failed` and the failure checkpoint.
+- This boundary excludes cancellation and subsequent processing, including dialog and local
+  validation; it does not guarantee a terminal event for every `agent_started`.
 - Failures after `agent_completed` (routing conditions, `$end` output rendering, limits, budget)
   MUST NOT be attributed to the completed agent, and failures before `agent_started` (such as an
   exhausted iteration budget) MUST NOT fabricate an `agent_failed`. Keep those phases outside the
