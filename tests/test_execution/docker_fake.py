@@ -8,6 +8,8 @@ import shutil
 import socket
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -63,11 +65,16 @@ def _append_line(log_path: Path, line: str) -> None:
     On Windows, append mode is emulated (seek to EOF, then write), so two
     writers can land on the same offset, and a record larger than the write
     buffer -- each carries the whole environment -- is split across several
-    writes. Either tears a JSONL line. An OS lock serializes the appends and is
-    released by the kernel even if its holder is killed mid-test.
+    writes. Either tears a JSONL line.
     """
-    payload = line.encode("utf-8")
-    with log_path.with_name(log_path.name + ".lock").open("a+b") as lock:
+    with _exclusive(log_path.with_name(log_path.name + ".lock")), log_path.open("ab") as stream:
+        stream.write(line.encode("utf-8"))
+
+
+@contextmanager
+def _exclusive(lock_path: Path) -> Iterator[None]:
+    """Hold an OS lock on ``lock_path``; the kernel releases it if the holder is killed."""
+    with lock_path.open("a+b") as lock:
         if os.name == "nt":
             import msvcrt
 
@@ -78,12 +85,28 @@ def _append_line(log_path: Path, line: str) -> None:
 
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         try:
-            with log_path.open("ab") as stream:
-                stream.write(payload)
+            yield
         finally:
             if os.name == "nt":
                 lock.seek(0)
                 msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def state_lock(state_path: Path) -> AbstractContextManager[None]:
+    """Serialize ``state_path`` access across concurrent fake ``docker`` processes.
+
+    Without it, two concurrent commands (e.g. ``rm -f`` of two containers) each load,
+    mutate and save the whole file, so the later save resurrects what the earlier one
+    removed. On Windows, ``os.replace`` onto the file also fails while another process
+    is reading it, which turns a successful removal into a non-zero exit.
+    """
+    return _exclusive(state_path.with_name(state_path.name + ".lock"))
+
+
+def load_state(state_path: Path) -> dict[str, Any]:
+    """Read ``state_path`` consistently with concurrent writers."""
+    with state_lock(state_path):
+        return _load(state_path)
 
 
 def main() -> int:
@@ -93,7 +116,6 @@ def main() -> int:
     log_path = Path(os.environ["FAKE_DOCKER_LOG"])
     state_path = Path(os.environ["FAKE_DOCKER_STATE"])
     _record(log_path, argv, stdin)
-    state = _load(state_path)
     scenario = os.environ.get("FAKE_DOCKER_SCENARIO", "")
     delay_command = os.environ.get("FAKE_DOCKER_DELAY_COMMAND")
     if delay_command and delay_command in " ".join(argv):
@@ -108,6 +130,18 @@ def main() -> int:
         else:
             time.sleep(float(os.environ.get("FAKE_DOCKER_DELAY", "30")))
 
+    if argv and argv[0] == "exec":
+        # exec can block on a test's release socket and never writes state, so holding the
+        # lock through it would stall every concurrent command.
+        return _dispatch(argv, stdin, state_path, load_state(state_path), scenario)
+    with state_lock(state_path):
+        return _dispatch(argv, stdin, state_path, _load(state_path), scenario)
+
+
+def _dispatch(
+    argv: list[str], stdin: bytes, state_path: Path, state: dict[str, Any], scenario: str
+) -> int:
+    """Run one command against ``state``; the caller decides whether it holds the lock."""
     if argv[:2] == ["image", "inspect"]:
         if scenario in {"pull", "pullfail", "attach-pull-error"}:
             return 1
