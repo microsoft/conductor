@@ -93,7 +93,9 @@ class EventLogSubscriber:
                 resume generations.
             existing_run_id: The run identifier associated with
                 ``existing_path``. Reused (not regenerated) so log /
-                timeline correlation tools see one continuous run.
+                timeline correlation tools see one continuous run. A valid
+                id is reused even when ``existing_path`` is missing or not
+                writable; only the log file is replaced.
 
         When neither ``existing_path`` nor ``existing_run_id`` is
         provided, the run id is taken from the ``CONDUCTOR_RUN_ID``
@@ -137,8 +139,18 @@ class EventLogSubscriber:
         # or a parent (``bg_runner``) that predicts which branch a resumed
         # child will take (``_peek_resume_run_id``) could poll for a key
         # this branch would silently fold into a different one (issue #435).
+        # A resumed run whose original log is unavailable keeps its checkpoint
+        # run id in a replacement log: log-file availability must not change
+        # the run's identity (a continue-as-new run is one run across every
+        # generation and resume). ``bg_runner._peek_resume_run_id`` mirrors this.
         env_run_id = os.environ.get("CONDUCTOR_RUN_ID", "")
-        if env_run_id and is_valid_run_id(env_run_id):
+        if (
+            isinstance(existing_run_id, str)
+            and existing_run_id
+            and is_valid_run_id(existing_run_id)
+        ):
+            self._run_id = existing_run_id
+        elif env_run_id and is_valid_run_id(env_run_id):
             self._run_id = env_run_id
         else:
             if env_run_id:

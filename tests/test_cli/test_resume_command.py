@@ -1113,11 +1113,11 @@ class TestLaunchBackgroundResumeRunIdAdoption:
         assert re.fullmatch(r"[0-9a-f]{8}", launch.run_id)
 
     def test_malformed_run_id_falls_back_to_fresh_id(self, tmp_path: Path) -> None:
-        """A checkpoint whose ``run_id`` isn't 8 hex chars doesn't crash the launch."""
+        """A checkpoint whose ``run_id`` is not path-safe doesn't crash the launch."""
         from conductor.cli import bg_runner
 
         wf_path = _write_workflow(tmp_path)
-        cp_path = _write_checkpoint(tmp_path, wf_path, run_id="not-a-valid-run-id")
+        cp_path = _write_checkpoint(tmp_path, wf_path, run_id="not/a.valid run id")
 
         proc = MagicMock()
         proc.pid = 6005
@@ -2169,3 +2169,105 @@ class TestResumeReplaysIntoDashboard:
         assert types == ["workflow_started", "agent_started", "agent_completed"]
         assert dashboard._event_history[2]["data"]["agent_name"] == "greeter"
         assert dashboard._event_history[2]["data"]["synthetic"] is True
+
+
+class TestContinuationResumeSeeding:
+    """Continuation state is restored before dashboard seeding (#669)."""
+
+    @pytest.mark.asyncio
+    async def test_restore_precedes_seeding_and_keeps_run_identity(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from conductor.engine.checkpoint import ACCOUNTING_VERSION
+        from conductor.engine.usage import UsageTracker
+
+        wf_path = tmp_path / "cont.yaml"
+        wf_path.write_text(
+            "workflow: {name: cont, entry_point: s}\n"
+            "agents:\n  - name: s\n    type: set\n    value: '1'\n"
+            "    routes: [{to: $continue}]\n"
+        )
+        prior_log = tmp_path / "prior.events.jsonl"
+        prior_log.write_text("", encoding="utf-8")
+        cp_path = tmp_path / "cont-20260224-153000.json"
+        cp_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "workflow_path": str(wf_path.resolve()),
+                    "workflow_hash": CheckpointManager.compute_workflow_hash(wf_path),
+                    "created_at": "2026-02-24T15:30:00+00:00",
+                    "trigger": "continuation",
+                    "failure": {"error_type": None, "message": None, "agent": "s"},
+                    "inputs": {},
+                    "current_agent": "s",
+                    "context": {
+                        "workflow_inputs": {},
+                        "agent_outputs": {},
+                        "current_iteration": 0,
+                        "execution_history": [],
+                        "generation": 2,
+                        "original_inputs": {},
+                    },
+                    "limits": {"current_iteration": 0, "max_iterations": 10},
+                    "generation": 2,
+                    "accounting": {
+                        "version": ACCOUNTING_VERSION,
+                        "usage": UsageTracker().to_dict(),
+                        "limits": {"budget_last_emitted_usd": None},
+                    },
+                    "run_id": "keepme01",
+                    "event_log_path": str(prior_log),
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        order: list[str] = []
+        engine = MagicMock()
+        engine.set_context = MagicMock(
+            side_effect=lambda ctx: order.append(f"context:{ctx.generation}")
+        )
+        engine.restore_accounting = MagicMock(side_effect=lambda acc: order.append("accounting"))
+        engine.build_workflow_started_data = AsyncMock(return_value={"name": "cont"})
+        engine.resume = AsyncMock(return_value={})
+        engine.config.workflow.cost.show_summary = False
+
+        dashboard = MagicMock()
+        dashboard.port = 8080
+        dashboard.url = "http://127.0.0.1:8080"
+        dashboard.start = AsyncMock()
+        dashboard.stop = AsyncMock()
+        dashboard.wait_for_clients_disconnect = AsyncMock()
+        dashboard.wait_for_stop = AsyncMock()
+        dashboard.prepend_workflow_started = MagicMock(
+            side_effect=lambda *a, **k: order.append("prepend")
+        )
+        replay_calls: list[dict[str, Any]] = []
+
+        def replay(*args: Any, **kwargs: Any) -> int:
+            order.append("replay")
+            replay_calls.append(kwargs)
+            return 1
+
+        dashboard.replay_events_from_jsonl = MagicMock(side_effect=replay)
+        monkeypatch.setattr("conductor.web.server.WebDashboard", MagicMock(return_value=dashboard))
+
+        registry = AsyncMock()
+        registry.__aenter__ = AsyncMock(return_value=registry)
+        registry.__aexit__ = AsyncMock(return_value=False)
+
+        from conductor.cli.run import resume_workflow_async
+
+        with (
+            patch("conductor.cli.run.ProviderRegistry", return_value=registry),
+            patch("conductor.cli.run.WorkflowEngine", return_value=engine) as engine_cls,
+            patch("conductor.cli.run._write_terminal_record_for_current_process"),
+        ):
+            await resume_workflow_async(checkpoint_path=cp_path, web=True, web_bg=True)
+
+        assert order.index("context:2") < order.index("accounting") < order.index("prepend")
+        assert order.index("accounting") < order.index("replay")
+        assert replay_calls[0]["generation"] == 2
+        assert replay_calls[0]["until_timestamp"] is not None
+        assert engine_cls.call_args.kwargs["run_context"].run_id == "keepme01"

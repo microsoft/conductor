@@ -466,6 +466,10 @@ conductor run review.yaml                 # connects; spawns no nested runtime
   generic SDK error instead.
 - Runtime-spawn-only options (custom CLI path, injected env, etc.) do not
   apply when connecting to an existing runtime.
+- A workflow that routes to `$continue` cannot use an external runtime
+  (YAML or environment variables): Conductor cannot reset sessions it does not
+  own between generations, so the run is refused before any step executes. See
+  [Continue-as-New](workflow-syntax.md#continue-as-new).
 
 #### Example workflow
 
@@ -840,15 +844,27 @@ workflow:
     timeout_seconds: 600  # Default: None (unlimited)
     budget_usd: 5.00      # Default: None (no budget tracking)
     budget_mode: audit    # Default: audit. Options: audit, enforce
+    max_generations: 100  # Default: None (unlimited). Only for $continue runs
 ```
 
 **max_iterations**:
 - Prevents infinite loops
 - Counts agent executions in routing cycles
+- Applies per generation in a [continue-as-new](workflow-syntax.md#continue-as-new)
+  run; routing to `$continue` is not an iteration
+
+**max_generations**:
+- Optional lifetime ceiling (`>= 1`) on generations of a run that routes to
+  `$continue`, counting the first generation
+- Reaching it fails the run with `MaxGenerationsError`: no failure checkpoint is
+  written, the run's recovery checkpoints are deleted, and it is not resumable
+- Ignored by workflows that never route to `$continue`
 
 **timeout_seconds**:
 - Total workflow timeout
 - Includes all agent executions
+- Spans every generation of a continue-as-new run within one process; a
+  resumed run gets a fresh timeout window
 
 **budget_usd** and **budget_mode**:
 - Tracks cumulative cost and acts when the budget is exceeded
@@ -862,6 +878,10 @@ workflow:
   and stops the workflow with a `BudgetExceededError`. Resuming with
   `conductor resume` starts a fresh budget window (cumulative spend resets
   to $0), so raising the budget first is optional
+- A workflow that routes to `$continue` keeps cumulative spend across
+  generations and resumes (its checkpoints carry the run's usage), so resuming
+  it after an enforced stop needs a higher `budget_usd`. Use `enforce` for a
+  hard lifetime stop; `audit` only warns
 - Sub-workflow spend is merged into the parent budget, so a parent-level
   budget accounts for delegated `type: workflow` cost
 - When `budget_usd` is not set, no budget tracking occurs

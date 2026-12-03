@@ -119,6 +119,68 @@ class WorkflowContext:
     user_guidance: list[str] = field(default_factory=list)
     """Accumulated user guidance from interrupts."""
 
+    generation: int = 1
+    """Generation of a continue-as-new run, starting at 1.
+
+    Available in templates as ``{{ workflow.generation }}``.
+    """
+
+    original_inputs: dict[str, Any] | None = None
+    """Default-applied inputs of the first generation, or ``None``.
+
+    Set only for workflows that route to ``$continue``: each new generation's
+    inputs are a deep copy of these overlaid with the selected route's carries.
+    Treat as immutable; :meth:`for_next_generation` copies it.
+    """
+
+    def set_original_inputs(self, inputs: dict[str, Any]) -> None:
+        """Record the run's original, default-applied inputs (deep-copied).
+
+        Args:
+            inputs: The first generation's merged inputs.
+        """
+        self.original_inputs = copy.deepcopy(inputs)
+
+    def next_generation_inputs(self, carried: dict[str, Any] | None) -> dict[str, Any]:
+        """Build the next generation's inputs from the original inputs and carries.
+
+        The base is the run's original inputs, not the completed generation's
+        inputs, so a value carried once does not persist unless carried again.
+
+        Args:
+            carried: Rendered ``with:`` values of the selected ``$continue`` route.
+
+        Returns:
+            A new inputs mapping.
+        """
+        base = copy.deepcopy(
+            self.original_inputs if self.original_inputs is not None else self.workflow_inputs
+        )
+        base.update(copy.deepcopy(carried or {}))
+        return base
+
+    def for_next_generation(self, inputs: dict[str, Any]) -> WorkflowContext:
+        """Return a fresh context for the next generation of this run.
+
+        Preserves workflow path/name metadata and the original inputs; drops
+        outputs, history, counters, and applied guidance.
+
+        Args:
+            inputs: The next generation's workflow inputs.
+
+        Returns:
+            A new ``WorkflowContext`` with ``generation`` incremented.
+        """
+        ctx = WorkflowContext(
+            workflow_dir=self.workflow_dir,
+            workflow_file=self.workflow_file,
+            workflow_name=self.workflow_name,
+            generation=self.generation + 1,
+            original_inputs=copy.deepcopy(self.original_inputs),
+        )
+        ctx.set_workflow_inputs(copy.deepcopy(inputs))
+        return ctx
+
     def add_guidance(self, text: str) -> None:
         """Append a user guidance entry.
 
@@ -208,6 +270,7 @@ class WorkflowContext:
             workflow_meta["file"] = self.workflow_file
         if self.workflow_name:
             workflow_meta["name"] = self.workflow_name
+        workflow_meta["generation"] = self.generation
 
         # For explicit mode, start with empty workflow inputs
         # For other modes, include all workflow inputs
@@ -561,13 +624,19 @@ class WorkflowContext:
         """
         import copy
 
-        return {
+        data: dict[str, Any] = {
             "workflow_inputs": copy.deepcopy(self.workflow_inputs),
             "agent_outputs": copy.deepcopy(self.agent_outputs),
             "current_iteration": self.current_iteration,
             "execution_history": list(self.execution_history),
             "user_guidance": list(self.user_guidance),
         }
+        # Additive keys, written only by continuation-enabled runs so legacy
+        # checkpoints stay byte-identical.
+        if self.original_inputs is not None or self.generation != 1:
+            data["generation"] = self.generation
+            data["original_inputs"] = copy.deepcopy(self.original_inputs)
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> WorkflowContext:
@@ -587,6 +656,14 @@ class WorkflowContext:
         ctx.current_iteration = data.get("current_iteration", 0)
         ctx.execution_history = list(data.get("execution_history", []))
         ctx.user_guidance = list(data.get("user_guidance", []))
+        generation = data.get("generation", 1)
+        if isinstance(generation, bool) or not isinstance(generation, int) or generation < 1:
+            raise ValueError(f"invalid context generation: {generation!r}")
+        ctx.generation = generation
+        original = data.get("original_inputs")
+        if original is not None and not isinstance(original, dict):
+            raise ValueError("invalid context original_inputs: expected an object")
+        ctx.original_inputs = copy.deepcopy(original)
         return ctx
 
     def get_for_template(self) -> dict[str, Any]:

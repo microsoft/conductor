@@ -632,3 +632,47 @@ class TestDashboardStopWithPeriodicCheckpoints:
         # Second call is a no-op: same path returned, no duplicate event.
         assert first == second
         assert len(failed) == 1
+
+
+class TestContinuationAndPeriodicCheckpoints:
+    """Mandatory continuation saves are separate from best-effort periodic ones (#669)."""
+
+    @staticmethod
+    def _config(every_agent: bool) -> str:
+        block = "    checkpoint: {every_agent: true}\n" if every_agent else ""
+        return (
+            "workflow:\n  name: cont\n  entry_point: s\n  limits: {max_generations: 3}\n"
+            "  runtime:\n    provider: copilot\n" + block + "agents:\n"
+            "  - name: s\n    type: set\n    value: '1'\n    routes:\n"
+            "      - to: $continue\n        when: '{{ workflow.generation < 3 }}'\n"
+            "      - to: $end\n"
+        )
+
+    @pytest.mark.parametrize("every_agent", [False, True])
+    @pytest.mark.asyncio
+    async def test_continuation_saves_without_periodic_and_cleans_up(
+        self, tmp_path: Path, every_agent: bool
+    ) -> None:
+        path = tmp_path / "cont.yaml"
+        path.write_text(self._config(every_agent))
+        from conductor.config import load_config
+
+        emitter = WorkflowEventEmitter()
+        events: list[WorkflowEvent] = []
+        emitter.subscribe(events.append)
+        engine = WorkflowEngine(
+            load_config(path),
+            workflow_path=path,
+            event_emitter=emitter,
+            run_context=RunContext(run_id="cp000001"),
+        )
+        await engine.run({})
+        markers = [e for e in events if e.type == "run_continued"]
+        assert len(markers) == 2
+        assert all(m.data["checkpoint_path"] for m in markers)
+        # Iteration-zero skip: no periodic save at a fresh generation boundary.
+        periodic = [
+            e for e in events if e.type == "checkpoint_saved" and e.data["trigger"] == "periodic"
+        ]
+        assert periodic == []
+        assert CheckpointManager.list_checkpoints(path) == []

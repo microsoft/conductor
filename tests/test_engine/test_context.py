@@ -1559,3 +1559,47 @@ class TestWorkflowContextNonDictOutputs:
         assert restored.agent_outputs["compute"] == "myorg/myrepo"
         assert restored.agent_outputs["items"] == [1, 2, 3]
         assert restored.agent_outputs["flag"] is True
+
+
+class TestGenerationContext:
+    """Generation state on WorkflowContext (#669)."""
+
+    def test_workflow_generation_visible_in_all_modes(self) -> None:
+        from conductor.engine.context import WorkflowContext
+
+        ctx = WorkflowContext(generation=4)
+        for mode in ("accumulate", "last_only", "explicit"):
+            assert ctx.build_for_agent("a", [], mode=mode)["workflow"]["generation"] == 4
+
+    def test_for_next_generation_resets_state_and_keeps_metadata(self) -> None:
+        from conductor.engine.context import WorkflowContext
+
+        ctx = WorkflowContext(workflow_dir="/d", workflow_file="/d/w.yaml", workflow_name="w")
+        ctx.set_original_inputs({"a": [1]})
+        ctx.set_workflow_inputs({"a": [2]})
+        ctx.store("s", {"x": 1})
+        ctx.add_guidance("g")
+        nxt = ctx.for_next_generation(ctx.next_generation_inputs({"b": 3}))
+        assert nxt.generation == 2
+        assert nxt.workflow_inputs == {"a": [1], "b": 3}
+        assert nxt.agent_outputs == {} and nxt.execution_history == []
+        assert nxt.user_guidance == [] and nxt.current_iteration == 0
+        assert (nxt.workflow_dir, nxt.workflow_file, nxt.workflow_name) == (
+            "/d",
+            "/d/w.yaml",
+            "w",
+        )
+        nxt.original_inputs["a"].append(9)  # type: ignore[index]
+        assert ctx.original_inputs == {"a": [1]}
+
+    def test_serialization_legacy_default_and_rejection(self) -> None:
+        from conductor.engine.context import WorkflowContext
+
+        legacy = WorkflowContext()
+        assert "generation" not in legacy.to_dict()
+        assert WorkflowContext.from_dict(legacy.to_dict()).generation == 1
+        ctx = WorkflowContext(generation=3, original_inputs={"a": 1})
+        restored = WorkflowContext.from_dict(ctx.to_dict())
+        assert (restored.generation, restored.original_inputs) == (3, {"a": 1})
+        with pytest.raises(ValueError):
+            WorkflowContext.from_dict({"generation": 0})

@@ -8,6 +8,7 @@ export interface WorkflowEvent {
 
 export type EventType =
   | 'workflow_started'
+  | 'run_continued'
   | 'agent_started'
   | 'agent_completed'
   | 'agent_failed'
@@ -73,6 +74,62 @@ export type EventType =
 
 // --- Workflow lifecycle ---
 
+/**
+ * Continue-as-new annotation. When the root workflow declares a `$continue`
+ * route, every event carries the root's current `generation` (>= 1); legacy
+ * workflows send no such key, which consumers read as generation 1.
+ */
+export interface GenerationAnnotation {
+  generation?: number;
+}
+
+/** Lifetime billing provenance aggregate on the wire (see `lib/billing.ts::billingFromWire`). */
+export interface BillingAggregate {
+  state: string;
+  breakdown: Record<string, number>;
+}
+
+/**
+ * Lifetime usage THROUGH THE END of the preceding generation, carried by
+ * `run_continued`. Authoritative: consumers REPLACE their running totals with
+ * these figures (never add them), then keep summing later completion events.
+ */
+export interface LifetimeUsage {
+  input_tokens?: number;
+  output_tokens?: number;
+  total_tokens?: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  /** `null` when nothing was priced. */
+  cost_usd?: number | null;
+  /** Executions that consumed tokens. */
+  execution_count?: number;
+  unpriced_count?: number;
+  billing?: BillingAggregate | null;
+}
+
+/**
+ * Root marker for the start of a new generation of the same run. Not terminal
+ * and not a `workflow_started` (the frontend's `wfDepth` must not change).
+ */
+export interface RunContinuedData extends GenerationAnnotation {
+  /** The NEW generation. */
+  generation: number;
+  previous_generation: number;
+  /** Step or group whose route selected `$continue`. */
+  from_agent: string;
+  entry_point: string;
+  /** Sorted names of inputs carried by the route's `with:` mapping. */
+  carried_inputs: string[];
+  max_generations: number | null;
+  /** Steps executed in all completed generations. */
+  lifetime_iterations: number;
+  /** Seconds since the run (process) started. */
+  elapsed: number;
+  checkpoint_path: string | null;
+  lifetime_usage: LifetimeUsage;
+}
+
 export interface ProviderMetadata {
   name: string;
   /** Discriminator: `"ok"` for resolved providers; `"unresolved"` when
@@ -111,7 +168,7 @@ export interface StaticSubworkflowTopology {
   for_each_groups?: Array<{ name: string }>;
 }
 
-export interface WorkflowStartedData {
+export interface WorkflowStartedData extends GenerationAnnotation {
   name: string;
   entry_point?: string;
   agents: Array<{

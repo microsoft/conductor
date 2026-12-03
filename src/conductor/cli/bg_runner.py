@@ -2151,9 +2151,9 @@ def _peek_resume_run_id(workflow_path: Path | None, checkpoint_path: Path | None
 
     ``resume_workflow_async`` reuses the checkpoint's original ``run_id``
     (rather than generating a fresh one, or honoring ``CONDUCTOR_RUN_ID``)
-    whenever the checkpoint's ``event_log_path`` still points at a real
-    file — see ``EventLogSubscriber.__init__``'s
-    ``existing_path``/``existing_run_id`` branch. The parent must mirror
+    whenever it is a valid run id — appending to the original log when it
+    still exists and creating a replacement log under the same id otherwise;
+    see ``EventLogSubscriber.__init__``. The parent must mirror
     that exact same decision so ``_finalize_background_launch`` polls
     ``read_run_record`` for the id the child will actually write under
     (D2); polling a freshly generated id here would time out and
@@ -2205,14 +2205,11 @@ def _peek_resume_run_id(workflow_path: Path | None, checkpoint_path: Path | None
     except Exception:
         return None
 
-    if not cp.run_id or not cp.event_log_path:
+    if not isinstance(cp.run_id, str) or not cp.run_id or not is_valid_run_id(cp.run_id):
         return None
-    if not is_valid_run_id(cp.run_id):
-        return None
-    candidate = Path(cp.event_log_path)
-    if candidate.exists() and candidate.is_file():
-        return cp.run_id
-    return None
+    # The child keeps a valid checkpoint run id whether it appends to the
+    # original log or has to create a replacement (see EventLogSubscriber).
+    return cp.run_id
 
 
 def launch_background_resume(

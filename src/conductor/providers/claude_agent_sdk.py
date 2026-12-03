@@ -1762,6 +1762,9 @@ class ClaudeAgentSdkProvider(AgentProvider):
         # ``session_key`` is honored: executions sharing a key resume one
         # Claude session, and the map is persisted across ``conductor resume``.
         session_continuity=True,
+        # ``reset_for_generation`` drops current and restored session maps so a
+        # key never reconnects to a previous generation's session.
+        generation_reset=True,
         max_temperature=1.0,
         upstream_pin="claude-agent-sdk>=0.2.82",
         maintainer="@lesandiz (best-effort)",
@@ -3246,6 +3249,27 @@ class ClaudeAgentSdkProvider(AgentProvider):
 
     async def close(self) -> None:
         pass
+
+    async def reset_for_generation(self) -> None:
+        """Forget every session id so the next generation starts fresh sessions.
+
+        Clears the ``(session_key, cwd)`` map recorded this run, the map restored
+        from a checkpoint and the per-directory ``settings_dir`` warning latch.
+        Transcripts on disk belong to the user's CLI configuration and are kept;
+        each execution already owns its CLI shutdown, so nothing else is closed.
+
+        Raises:
+            ProviderError: A session-keyed execution is still in flight.
+        """
+        if self._in_flight_sessions:
+            raise ProviderError(
+                "claude-agent-sdk cannot reset for a new workflow generation while a "
+                "session-keyed execution is in flight",
+                is_retryable=False,
+            )
+        self._session_ids.clear()
+        self._resume_session_ids.clear()
+        self._settings_dir_tier_warned.clear()
 
     async def release_workspace(self, workspace_root: str) -> None:
         """Release this provider's invocation resources, never the outer root barrier."""

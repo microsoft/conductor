@@ -7,9 +7,15 @@ across workflow agent executions.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from conductor.billing import AggregateBilling, BillingMode, coerce_billing_mode
+from conductor.billing import (
+    AggregateBilling,
+    BillingClass,
+    BillingMode,
+    coerce_billing_mode,
+    count_mode,
+)
 from conductor.engine.pricing import ModelPricing, calculate_cost, get_pricing
 
 if TYPE_CHECKING:
@@ -65,25 +71,225 @@ class AgentUsage:
     billing_mode: BillingMode | None = None
 
 
+MAX_UNPRICED_MODEL_SAMPLES = 20
+"""Cap on distinct unpriced model names retained from completed generations."""
+
+
+def _consumed_tokens(row: AgentUsage) -> bool:
+    return (row.input_tokens + row.output_tokens) > 0
+
+
+def _non_negative_int(data: dict[str, Any], key: str) -> int:
+    value = data.get(key, 0)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"usage totals {key} must be a non-negative integer")
+    return value
+
+
+def _non_negative_float(data: dict[str, Any], key: str) -> float:
+    value = data.get(key, 0.0)
+    if isinstance(value, bool) or not isinstance(value, int | float) or value < 0:
+        raise ValueError(f"usage totals {key} must be a non-negative number")
+    return float(value)
+
+
+@dataclass
+class UsageTotals:
+    """Count-aware totals of usage rows compacted from completed generations.
+
+    A continue-as-new run discards each completed generation's detail rows but
+    keeps their exact sums and counts here, so lifetime cost, token totals,
+    unpriced execution counts, and billing provenance stay exact while memory
+    stays bounded. Never represented as a synthetic usage row.
+
+    Attributes:
+        input_tokens: Sum of input tokens.
+        output_tokens: Sum of output tokens.
+        cache_read_tokens: Sum of cache-read tokens.
+        cache_write_tokens: Sum of cache-write tokens.
+        priced_cost_usd: Sum of known costs.
+        priced_count: Rows whose cost was known.
+        unpriced_count: Rows that consumed tokens without cost data.
+        row_count: Rows compacted.
+        elapsed_seconds: Sum of row execution times.
+        billing_counts: Billing provenance counts of token-consuming rows.
+        unpriced_model_samples: Bounded, sorted sample of unpriced model names.
+    """
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    priced_cost_usd: float = 0.0
+    priced_count: int = 0
+    unpriced_count: int = 0
+    row_count: int = 0
+    elapsed_seconds: float = 0.0
+    billing_counts: dict[BillingClass, int] = field(default_factory=dict)
+    unpriced_model_samples: list[str] = field(default_factory=list)
+
+    def add_row(self, row: AgentUsage) -> None:
+        """Fold one usage row into the totals."""
+        self.input_tokens += row.input_tokens
+        self.output_tokens += row.output_tokens
+        self.cache_read_tokens += row.cache_read_tokens
+        self.cache_write_tokens += row.cache_write_tokens
+        self.elapsed_seconds += row.elapsed_seconds
+        self.row_count += 1
+        if row.cost_usd is not None:
+            self.priced_cost_usd += row.cost_usd
+            self.priced_count += 1
+        if _consumed_tokens(row):
+            count_mode(self.billing_counts, row.billing_mode)
+            if row.cost_usd is None:
+                self.unpriced_count += 1
+                if row.model:
+                    self._sample_model(row.model)
+
+    def add(self, other: UsageTotals) -> None:
+        """Fold another totals object into this one."""
+        self.input_tokens += other.input_tokens
+        self.output_tokens += other.output_tokens
+        self.cache_read_tokens += other.cache_read_tokens
+        self.cache_write_tokens += other.cache_write_tokens
+        self.priced_cost_usd += other.priced_cost_usd
+        self.priced_count += other.priced_count
+        self.unpriced_count += other.unpriced_count
+        self.row_count += other.row_count
+        self.elapsed_seconds += other.elapsed_seconds
+        for klass, count in other.billing_counts.items():
+            self.billing_counts[klass] = self.billing_counts.get(klass, 0) + count
+        for model in other.unpriced_model_samples:
+            self._sample_model(model)
+
+    def _sample_model(self, model: str) -> None:
+        if model in self.unpriced_model_samples:
+            return
+        if len(self.unpriced_model_samples) >= MAX_UNPRICED_MODEL_SAMPLES:
+            return
+        self.unpriced_model_samples.append(model)
+        self.unpriced_model_samples.sort()
+
+    def copy(self) -> UsageTotals:
+        """Return an independent copy."""
+        return UsageTotals.from_dict(self.to_dict())
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to a JSON-safe mapping for checkpoints."""
+        return {
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "cache_read_tokens": self.cache_read_tokens,
+            "cache_write_tokens": self.cache_write_tokens,
+            "priced_cost_usd": self.priced_cost_usd,
+            "priced_count": self.priced_count,
+            "unpriced_count": self.unpriced_count,
+            "row_count": self.row_count,
+            "elapsed_seconds": self.elapsed_seconds,
+            "billing_counts": dict(self.billing_counts),
+            "unpriced_model_samples": list(self.unpriced_model_samples),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> UsageTotals:
+        """Parse :meth:`to_dict` output, rejecting malformed state.
+
+        Raises:
+            ValueError: If any field is missing a valid value.
+        """
+        if not isinstance(data, dict):
+            raise ValueError("usage totals must be an object")
+        billing = data.get("billing_counts", {})
+        if not isinstance(billing, dict):
+            raise ValueError("usage totals billing_counts must be an object")
+        try:
+            validated = AggregateBilling(billing)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"usage totals billing_counts invalid: {exc}") from exc
+        samples = data.get("unpriced_model_samples", [])
+        if not isinstance(samples, list) or any(not isinstance(m, str) for m in samples):
+            raise ValueError("usage totals unpriced_model_samples must be a list of strings")
+        totals = cls(
+            input_tokens=_non_negative_int(data, "input_tokens"),
+            output_tokens=_non_negative_int(data, "output_tokens"),
+            cache_read_tokens=_non_negative_int(data, "cache_read_tokens"),
+            cache_write_tokens=_non_negative_int(data, "cache_write_tokens"),
+            priced_cost_usd=_non_negative_float(data, "priced_cost_usd"),
+            priced_count=_non_negative_int(data, "priced_count"),
+            unpriced_count=_non_negative_int(data, "unpriced_count"),
+            row_count=_non_negative_int(data, "row_count"),
+            elapsed_seconds=_non_negative_float(data, "elapsed_seconds"),
+            billing_counts=dict(validated.breakdown),
+        )
+        for model in samples:
+            totals._sample_model(model)
+        return totals
+
+
+def _row_to_dict(row: AgentUsage) -> dict[str, Any]:
+    return {
+        "agent_name": row.agent_name,
+        "model": row.model,
+        "input_tokens": row.input_tokens,
+        "output_tokens": row.output_tokens,
+        "cache_read_tokens": row.cache_read_tokens,
+        "cache_write_tokens": row.cache_write_tokens,
+        "cost_usd": row.cost_usd,
+        "elapsed_seconds": row.elapsed_seconds,
+        "billing_mode": row.billing_mode,
+    }
+
+
+def _row_from_dict(data: Any) -> AgentUsage:
+    if not isinstance(data, dict):
+        raise ValueError("usage row must be an object")
+    name = data.get("agent_name")
+    model = data.get("model")
+    cost = data.get("cost_usd")
+    if not isinstance(name, str):
+        raise ValueError("usage row agent_name must be a string")
+    if model is not None and not isinstance(model, str):
+        raise ValueError("usage row model must be a string or null")
+    if cost is not None and (isinstance(cost, bool) or not isinstance(cost, int | float)):
+        raise ValueError("usage row cost_usd must be a number or null")
+    return AgentUsage(
+        agent_name=name,
+        model=model,
+        input_tokens=_non_negative_int(data, "input_tokens"),
+        output_tokens=_non_negative_int(data, "output_tokens"),
+        cache_read_tokens=_non_negative_int(data, "cache_read_tokens"),
+        cache_write_tokens=_non_negative_int(data, "cache_write_tokens"),
+        cost_usd=float(cost) if cost is not None else None,
+        elapsed_seconds=_non_negative_float(data, "elapsed_seconds"),
+        billing_mode=coerce_billing_mode(data.get("billing_mode")),
+    )
+
+
 @dataclass
 class WorkflowUsage:
     """Aggregated token usage for an entire workflow execution.
 
+    Totals cover the whole run: the current generation's detail rows in
+    :attr:`agents` plus the compacted totals of completed generations in
+    :attr:`lifetime`. For a run that never continues, :attr:`lifetime` is empty.
+
     Attributes:
-        agents: List of per-agent usage records.
+        agents: Per-execution usage records of the current generation.
+        lifetime: Compacted totals of completed generations.
     """
 
     agents: list[AgentUsage] = field(default_factory=list)
+    lifetime: UsageTotals = field(default_factory=UsageTotals)
 
     @property
     def total_input_tokens(self) -> int:
         """Total input tokens across all agents."""
-        return sum(a.input_tokens for a in self.agents)
+        return self.lifetime.input_tokens + sum(a.input_tokens for a in self.agents)
 
     @property
     def total_output_tokens(self) -> int:
         """Total output tokens across all agents."""
-        return sum(a.output_tokens for a in self.agents)
+        return self.lifetime.output_tokens + sum(a.output_tokens for a in self.agents)
 
     @property
     def total_tokens(self) -> int:
@@ -93,12 +299,12 @@ class WorkflowUsage:
     @property
     def total_cache_read_tokens(self) -> int:
         """Total cache read tokens across all agents."""
-        return sum(a.cache_read_tokens for a in self.agents)
+        return self.lifetime.cache_read_tokens + sum(a.cache_read_tokens for a in self.agents)
 
     @property
     def total_cache_write_tokens(self) -> int:
         """Total cache write tokens across all agents."""
-        return sum(a.cache_write_tokens for a in self.agents)
+        return self.lifetime.cache_write_tokens + sum(a.cache_write_tokens for a in self.agents)
 
     @property
     def total_cost_usd(self) -> float | None:
@@ -115,34 +321,47 @@ class WorkflowUsage:
         as complete (see #265).
         """
         costs = [a.cost_usd for a in self.agents if a.cost_usd is not None]
+        if self.lifetime.priced_count:
+            return self.lifetime.priced_cost_usd + sum(costs)
         return sum(costs) if costs else None
 
     @property
     def unpriced_agents(self) -> list[AgentUsage]:
-        """Agents that consumed tokens but have no cost data.
+        """Current-generation agents that consumed tokens but have no cost data.
 
         These executions spent real tokens (``input + output > 0``) yet no
         pricing was available for the model (``cost_usd is None``), so they are
         silently excluded from :attr:`total_cost_usd`. Surfacing them lets the
-        CLI / dashboard flag the reported total as a partial (see #265).
+        CLI / dashboard flag the reported total as a partial (see #265). Use
+        :attr:`unpriced_count` for the run-wide count.
         """
-        return [
-            a for a in self.agents if a.cost_usd is None and (a.input_tokens + a.output_tokens) > 0
-        ]
+        return [a for a in self.agents if a.cost_usd is None and _consumed_tokens(a)]
+
+    @property
+    def unpriced_count(self) -> int:
+        """Run-wide count of token-consuming executions without cost data."""
+        return self.lifetime.unpriced_count + len(self.unpriced_agents)
 
     @property
     def unpriced_models(self) -> list[str]:
-        """Sorted distinct model names among :attr:`unpriced_agents`.
+        """Sorted distinct model names among unpriced executions.
 
-        Excludes ``None`` models (unknown model): those still count as unpriced
-        agents but contribute no name to display.
+        Includes a bounded sample from completed generations. Excludes ``None``
+        models (unknown model): those still count as unpriced agents but
+        contribute no name to display.
         """
-        return sorted({a.model for a in self.unpriced_agents if a.model})
+        current = {a.model for a in self.unpriced_agents if a.model}
+        return sorted(current | set(self.lifetime.unpriced_model_samples))
 
     @property
     def has_unpriced(self) -> bool:
         """``True`` when at least one agent consumed tokens without cost data."""
-        return bool(self.unpriced_agents)
+        return self.unpriced_count > 0
+
+    @property
+    def execution_count(self) -> int:
+        """Run-wide count of executions that consumed tokens."""
+        return self.billing.total
 
     @property
     def total_elapsed_seconds(self) -> float:
@@ -151,7 +370,7 @@ class WorkflowUsage:
         Note: For parallel agents, this sums individual times,
         not wall-clock time.
         """
-        return sum(a.elapsed_seconds for a in self.agents)
+        return self.lifetime.elapsed_seconds + sum(a.elapsed_seconds for a in self.agents)
 
     @property
     def billing(self) -> AggregateBilling:
@@ -162,9 +381,11 @@ class WorkflowUsage:
         skipped or gated agent) contributes neither a dollar amount nor a billing-mode count,
         so it cannot pull an otherwise-priced total toward ``mixed`` or ``unknown``.
         """
-        return AggregateBilling.from_modes(
-            a.billing_mode for a in self.agents if (a.input_tokens + a.output_tokens) > 0
-        )
+        counts: dict[BillingClass, int] = dict(self.lifetime.billing_counts)
+        for a in self.agents:
+            if _consumed_tokens(a):
+                count_mode(counts, a.billing_mode)
+        return AggregateBilling(counts)
 
 
 class UsageTracker:
@@ -191,6 +412,7 @@ class UsageTracker:
             pricing_overrides: Optional custom pricing for specific models.
         """
         self._agents: list[AgentUsage] = []
+        self._lifetime = UsageTotals()
         self._pricing_overrides = pricing_overrides or {}
         # Provider-supplied pricing, resolved via AgentProvider.get_model_pricing
         # and pre-populated by the engine before record() (see #265). Keyed by
@@ -334,11 +556,52 @@ class UsageTracker:
         Returns:
             WorkflowUsage with all recorded agent executions.
         """
-        return WorkflowUsage(agents=self._agents.copy())
+        return WorkflowUsage(agents=self._agents.copy(), lifetime=self._lifetime.copy())
 
     def reset(self) -> None:
         """Clear all recorded usage data."""
         self._agents.clear()
+        self._lifetime = UsageTotals()
+
+    def compact_generation(self) -> None:
+        """Fold the current generation's detail rows into the lifetime totals.
+
+        Called at a continue-as-new boundary: totals and counts stay exact while
+        the per-execution rows of completed generations are released.
+        """
+        for row in self._agents:
+            self._lifetime.add_row(row)
+        self._agents.clear()
+
+    def clear_provider_pricing(self) -> None:
+        """Drop cached provider pricing so the next generation re-resolves it."""
+        self._provider_pricing.clear()
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize recorded usage for a checkpoint ``accounting`` block."""
+        return {
+            "lifetime": self._lifetime.to_dict(),
+            "agents": [_row_to_dict(row) for row in self._agents],
+        }
+
+    def restore(self, data: Any) -> None:
+        """Replace recorded usage with state produced by :meth:`to_dict`.
+
+        Args:
+            data: Serialized usage state.
+
+        Raises:
+            ValueError: If the state is malformed.
+        """
+        if not isinstance(data, dict):
+            raise ValueError("usage state must be an object")
+        rows = data.get("agents", [])
+        if not isinstance(rows, list):
+            raise ValueError("usage state agents must be a list")
+        lifetime = UsageTotals.from_dict(data.get("lifetime", {}))
+        parsed = [_row_from_dict(row) for row in rows]
+        self._lifetime = lifetime
+        self._agents = parsed
 
     def merge(self, other: WorkflowUsage) -> None:
         """Merge another workflow's usage records into this tracker.
@@ -352,6 +615,7 @@ class UsageTracker:
             other: Aggregated usage from another (typically child) workflow.
         """
         self._agents.extend(other.agents)
+        self._lifetime.add(other.lifetime)
 
     def check_budget(self, budget_usd: float) -> tuple[bool, float]:
         """Check if budget is exceeded.

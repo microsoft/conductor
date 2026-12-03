@@ -90,6 +90,13 @@ class LimitEnforcer:
     current_agent: str | None = None
     """Currently executing agent name."""
 
+    lifetime_iterations: int = 0
+    """Iterations executed by completed generations of a continue-as-new run.
+
+    A scalar total: completed generations' histories are discarded at each
+    generation boundary so a long-lived run does not grow without bound.
+    """
+
     _budget_last_emitted_usd: float | None = field(default=None, repr=False)
     """Spend at the last ``budget_exceeded`` emission, or None if never emitted.
 
@@ -107,11 +114,14 @@ class LimitEnforcer:
         Returns:
             Dict containing iteration state for checkpoint/restore.
         """
-        return {
+        data: dict[str, Any] = {
             "current_iteration": self.current_iteration,
             "max_iterations": self.max_iterations,
             "execution_history": list(self.execution_history),
         }
+        if self.lifetime_iterations:
+            data["lifetime_iterations"] = self.lifetime_iterations
+        return data
 
     @classmethod
     def from_dict(
@@ -153,8 +163,59 @@ class LimitEnforcer:
         )
         enforcer.current_iteration = data.get("current_iteration", 0)
         enforcer.execution_history = list(data.get("execution_history", []))
+        lifetime = data.get("lifetime_iterations", 0)
+        if isinstance(lifetime, bool) or not isinstance(lifetime, int) or lifetime < 0:
+            raise ValueError(f"invalid lifetime_iterations: {lifetime!r}")
+        enforcer.lifetime_iterations = lifetime
         enforcer.start_time = time.monotonic()
         return enforcer
+
+    @property
+    def total_iterations(self) -> int:
+        """Iterations across every generation of the run, including the current one."""
+        return self.lifetime_iterations + self.current_iteration
+
+    def reset_for_generation(self, max_iterations: int) -> None:
+        """Start a new generation's iteration budget.
+
+        Folds the completed generation's count into :attr:`lifetime_iterations`,
+        clears the iteration history, and restores the configured per-generation
+        maximum (discarding any human extension granted in the previous
+        generation). Unlike :meth:`start`, the timeout clock and the cumulative
+        budget-warning state are preserved.
+
+        Args:
+            max_iterations: The configured ``limits.max_iterations``.
+        """
+        self.lifetime_iterations += self.current_iteration
+        self.current_iteration = 0
+        self.execution_history = []
+        self.max_iterations = max_iterations
+        self.current_agent = None
+
+    def accounting_state(self) -> dict[str, Any]:
+        """Serialize cumulative safeguards that must survive continuation and resume.
+
+        Returns:
+            JSON-safe accounting state for the checkpoint ``accounting`` block.
+        """
+        return {"budget_last_emitted_usd": self._budget_last_emitted_usd}
+
+    def restore_accounting_state(self, data: dict[str, Any]) -> None:
+        """Restore state produced by :meth:`accounting_state`.
+
+        Args:
+            data: The ``limits`` entry of a checkpoint ``accounting`` block.
+
+        Raises:
+            ValueError: If the state is malformed.
+        """
+        value = data.get("budget_last_emitted_usd")
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int | float) or value < 0
+        ):
+            raise ValueError(f"invalid budget_last_emitted_usd: {value!r}")
+        self._budget_last_emitted_usd = float(value) if value is not None else None
 
     def start(self) -> None:
         """Mark workflow start for timeout tracking.

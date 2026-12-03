@@ -435,6 +435,20 @@ On resume, the engine evaluates the step's `restart:` policy:
 * If configured with `mode: rerun` (the default), Conductor re-executes the interrupted step from the top.
 * If configured with `mode: fail`, Conductor aborts the resumption attempt immediately, preventing non-idempotent actions from re-running.
 
+### Resuming a Continue-as-New Run
+
+For a workflow that routes to [`$continue`](workflow-syntax.md#continue-as-new),
+resume restores the checkpoint's generation (it does not start a new one), the
+run's original inputs, and its cumulative usage and budget state, so lifetime
+cost and `budget_usd` keep accumulating. A `continuation` checkpoint starts its
+generation at `workflow.entry_point`. The resumed run keeps the checkpoint's run
+id even when the original event log is missing (a replacement log is created
+under the same id), and the dashboard replays only the checkpoint's generation
+up to the checkpoint time. Because the latest boundary is recovered, external
+side effects of steps after it may repeat (at-least-once).
+
+A run stopped by `limits.max_generations` is not resumable.
+
 ### Examples
 
 ```bash
@@ -487,11 +501,18 @@ engine.set_limits(
         budget_mode=config.workflow.limits.budget_mode,
     )
 )
+engine.restore_accounting(checkpoint.accounting)
 await engine.resume(checkpoint.current_agent, checkpoint=checkpoint)
 ```
 
 The timeout and budget arguments to `LimitEnforcer.from_dict()` are required
 and come from the current workflow configuration.
+
+`engine.restore_accounting()` restores the cumulative usage and budget state of
+a [continue-as-new](workflow-syntax.md#continue-as-new) checkpoint, and is a
+no-op for checkpoints without an `accounting` block. Call it before seeding any
+dashboard or executing; `resume(..., checkpoint=checkpoint)` restores it
+itself when the caller has not already done so.
 
 The root engine coordinates targeted release before finalizing its
 lease. An injected provider is not globally closed by that release; its caller
@@ -1044,6 +1065,11 @@ parallel group, for-each group, script, set, or wait step), or immediately if
 an agent is currently paused (a dashboard **Stop**, or an Esc/Ctrl+G TTY
 interrupt) — in which case the agent resumes with the guidance applied.
 
+In a [continue-as-new](workflow-syntax.md#continue-as-new) run, applied
+guidance lasts only for the current generation. Guidance submitted but not yet
+applied when the run continues is applied at the next generation's first step
+boundary. Put durable instructions in `workflow.instructions` or carried inputs.
+
 ```bash
 conductor guide [OPTIONS]
 ```
@@ -1092,7 +1118,7 @@ CONDUCTOR_GATE_TOKEN=my-secret conductor guide --text "Use the staging endpoint"
 
 ## `conductor checkpoint list`
 
-List saved workflow checkpoints (failure and periodic), newest first. Each row shows the workflow name, timestamp, trigger, the agent that was running (or about to run), the error type for failure checkpoints, and the checkpoint file path.
+List saved workflow checkpoints (failure, periodic, and continuation), newest first. Each row shows the workflow name, timestamp, trigger, the agent that was running (or about to run), the error type for failure checkpoints, and the checkpoint file path. For a [continue-as-new](workflow-syntax.md#continue-as-new) run past its first generation, the Trigger column includes the generation, for example `continuation (gen 3)` or `failure (gen 3)`.
 
 ```bash
 conductor checkpoint list [WORKFLOW]
@@ -1194,6 +1220,8 @@ When validating workflow secret references (`execution.secrets` or MCP server `s
 - **Secret delivery name collisions** — colliding literal and secret environment variables or HTTP headers within the same consumer
 - **Secret allow list violations** — consumer scope disallowed by the binding's `allow` policy under `--environment`
 - **Non-script step resolving to Docker backend** — assigning a Docker execution profile to an LLM agent, MCP step, or sub-workflow step (reserved until step 7)
+- **Invalid `$continue` routes** — `$continue` in a parallel-member, for-each inline agent, human gate, or `abort_route` position; `with:` on a non-`$continue` route or `output:` on a `$continue` route; a carried name that is not a declared input; a carry template referencing an unknown step or undeclared input
+- **Unsupported continue-as-new scope** — a sub-workflow that routes to `$continue`, or a continuing workflow (or its sub-workflows) using `workflow.workspace`, a Docker/ACA placement, or the `aca` provider. `conductor run` enforces the same scope at run time
 
 **Warnings** (validation passes with notes):
 - **Undeclared dependencies in explicit mode** — agent prompt references `{{ a.output.val }}` but doesn't declare `a.output` in its `input:` list

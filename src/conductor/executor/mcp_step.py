@@ -36,11 +36,10 @@ import json
 import logging
 from typing import TYPE_CHECKING, Any
 
-from ruamel.yaml.error import YAMLError
-
 from conductor.exceptions import ExecutionError
-from conductor.executor.set_step import _to_json_safe, _yaml_load
+from conductor.executor.set_step import _to_json_safe
 from conductor.executor.template import TemplateRenderer
+from conductor.executor.template_values import render_template_value
 
 if TYPE_CHECKING:
     from conductor.config.schema import MCPStepDef
@@ -60,11 +59,6 @@ logger = logging.getLogger(__name__)
 # confuse for-each source resolution. They stay reachable under
 # ``output.structured.outputs`` / ``output.structured.errors``.
 _RESERVED_ENVELOPE_KEYS = frozenset({"content", "structured", "is_error", "outputs", "errors"})
-
-# Explicit null markers recognised by the auto-coercion rule; a render that
-# parses to None through any other string keeps its raw form (mirrors the
-# set-step auto rule).
-_NULL_MARKERS = frozenset({"null", "~", "Null", "NULL"})
 
 
 def mcp_result_bytes(content: Any, structured: Any) -> int:
@@ -231,11 +225,8 @@ def _render_arguments(
 ) -> Any:
     """Recursively render string leaves of an ``arguments`` mapping.
 
-    Dicts and lists are walked recursively; string leaves are Jinja2-rendered
-    against the workflow context and coerced with the set-step ``auto`` rule.
-    ``FileString`` values (from the ``!file`` tag) are ``str`` subclasses and
-    render like normal templates, yielding plain strings. All other YAML-native
-    scalars (int / float / bool / None) pass through unchanged.
+    Delegates to :func:`conductor.executor.template_values.render_template_value`,
+    which applies the set-step ``auto`` coercion rule to every rendered string.
 
     Args:
         renderer: Template renderer instance.
@@ -246,55 +237,4 @@ def _render_arguments(
     Returns:
         The rendered value with the same container shape.
     """
-    if isinstance(value, dict):
-        return {
-            key: _render_arguments(renderer, sub, context, f"{label}.{key}")
-            for key, sub in value.items()
-        }
-    if isinstance(value, (list, tuple)):
-        return [_render_arguments(renderer, item, context, label) for item in value]
-    if isinstance(value, str):
-        rendered = renderer.render(value, context)
-        return _coerce_auto(rendered, label)
-    return value
-
-
-def _coerce_auto(rendered: str, label: str) -> Any:
-    """Coerce a rendered template string using the set-step ``auto`` rule.
-
-    The WHOLE rendered string is YAML-parsed and whatever it parses as is the
-    value: a scalar (``"105"`` -> ``int``, ``"true"`` -> ``bool``, ``"null"``
-    -> ``None``) or a collection (``"[1, 2]"`` -> ``list``, ``"a: 1"`` ->
-    ``dict``). This applies to embedded templates too — ``"1{{ x }}"`` with
-    ``x=2`` renders ``"12"`` and becomes the integer ``12``; only renders
-    whose text parses as a plain string (e.g. ``"pre-{{ x }}"`` ->
-    ``"pre-2"``, multi-word prose) stay strings. Empty and whitespace-only
-    renders bind ``""`` rather than ``None``. A render that parses to ``None``
-    through any string other than an explicit null marker keeps its raw form,
-    so users don't get a surprise null argument.
-
-    Args:
-        rendered: The template's rendered string output.
-        label: Human-readable label for debug messages.
-
-    Returns:
-        The coerced, JSON-safe-by-construction value.
-    """
-    stripped = rendered.strip()
-    if not stripped:
-        return ""
-    try:
-        parsed = _yaml_load(rendered)
-    except YAMLError:
-        # Best-effort fallback: a malformed render passes the raw string so
-        # the MCP tool (or its schema validation) surfaces the issue. Logged
-        # at debug level, mirroring the set-step auto rule.
-        logger.debug(
-            "%s: yaml.safe_load failed for auto-detect; using raw string",
-            label,
-            exc_info=True,
-        )
-        return rendered
-    if parsed is None and stripped not in _NULL_MARKERS:
-        return rendered
-    return parsed
+    return render_template_value(renderer, value, context, label)

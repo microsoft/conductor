@@ -171,6 +171,10 @@ class HistoryEntry:
     so :func:`_enrich_with_terminal_record` deliberately does not copy it. ``None`` when no
     event contributed usage."""
 
+    generation: int | None = None
+    """The last continue-as-new generation the log reached (issue #669), from the latest root
+    ``workflow_started``/``run_continued`` marker; ``None`` for an unannotated (legacy) log."""
+
     @property
     def has_unpriced(self) -> bool:
         """``True`` when at least one completed agent had no cost data."""
@@ -215,6 +219,7 @@ class _ScanResult:
     total_cost_usd: float | None = None
     unpriced_agent_count: int = 0
     billing_counts: dict[BillingClass, int] = field(default_factory=dict)
+    generation: int | None = None
 
     @property
     def billing(self) -> AggregateBilling | None:
@@ -256,6 +261,14 @@ def _scan_history_events(events: Iterable[dict[str, Any]]) -> _ScanResult:
     started_at``, used when no engine-reported ``elapsed`` is available --
     e.g. a resumed-then-failed run) should measure the current attempt,
     not span the idle gap since the very first one.
+
+    A root ``run_continued`` marker (continue-as-new, issue #669) is
+    **not** terminal and **not** a new attempt: it starts the next
+    generation inside the same process, so it leaves ``started_at`` alone
+    (the engine-reported ``elapsed`` on the eventual ``workflow_completed``
+    already spans every generation of the attempt). Usage keeps coming from
+    completion events alone; the marker's ``lifetime_usage`` restates
+    them and is never added.
     """
     result = _ScanResult()
     seen_workflow_started = False
@@ -273,6 +286,11 @@ def _scan_history_events(events: Iterable[dict[str, Any]]) -> _ScanResult:
             continue
         ts = _finite_float(evt.get("timestamp"))
 
+        if etype in ("workflow_started", "run_continued"):
+            generation = summary.annotated_generation(data)
+            if generation is not None:
+                result.generation = generation
+
         if etype == "workflow_started":
             if seen_workflow_started:
                 # A later root-level workflow_started (a resume) -- the
@@ -285,6 +303,15 @@ def _scan_history_events(events: Iterable[dict[str, Any]]) -> _ScanResult:
                 seen_workflow_started = True
             if ts is not None:
                 result.started_at = ts
+
+        elif etype == "run_continued":
+            # Continue-as-new happens inside the same process: not a new
+            # attempt, so `started_at` (and with it the duration fallback)
+            # stays on the latest `workflow_started`. Defensive: a marker
+            # after a terminal event means the run is still going.
+            result.outcome = "unknown"
+            result.ended_at = None
+            result.reported_elapsed = None
 
         elif etype == "workflow_completed":
             result.outcome = "completed"
@@ -434,6 +461,7 @@ def _build_entry(path: Path) -> HistoryEntry:
         total_cost_usd=scan.total_cost_usd,
         unpriced_agent_count=scan.unpriced_agent_count,
         billing=scan.billing,
+        generation=scan.generation,
     )
 
 

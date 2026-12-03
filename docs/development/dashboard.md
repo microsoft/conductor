@@ -96,6 +96,13 @@ exists.
   synthesizes `*_started`/`*_completed` pairs from the restored context
   (`replay_synthetic_from_context`). The engine's own emit is suppressed
   (`suppress_workflow_started_emit`) so there is exactly one root `workflow_started`.
+- `replay_events_from_jsonl(path, *, generation=None, until_timestamp=None)` streams the log line by
+  line (`src/conductor/web/replay.py::iter_events`; malformed or half-written lines are skipped
+  with a warning). For a continue-as-new run, pass the checkpoint's `generation` so only that
+  generation's events (missing `data.generation` means 1) are seeded, and `until_timestamp` to drop
+  events after the checkpoint. That generation's own root `run_continued` marker is always kept: it
+  carries the lifetime baseline and is emitted just after a continuation checkpoint. Without a filter, a root `run_continued` still applies live
+  retention, so only the last generation is seeded.
 - Two DISJOINT skip sets on `WebDashboard` (disjointness is asserted by
   `tests/test_web/test_server.py`):
   - `_REPLAY_ROOT_SKIP_TYPES` (`workflow_started`, `workflow_completed`, `workflow_failed`,
@@ -116,6 +123,44 @@ exists.
   (that hook mounts only after replay is confirmed), not when `/api/state` resolves.
 - Adding an interactive event that sets a global store latch cleared only by a counterpart event:
   add the opening half to `_REPLAY_INTERACTIVE_SKIP_TYPES`.
+
+### Continue-as-new generations (#669)
+
+- Live history is bounded per generation. `WebDashboard._record_history` keeps the first root
+  `workflow_started` (`_bootstrap_event`: topology and run identity), the latest root
+  `run_continued` marker and the current generation's events; a new marker drops everything
+  older. Every path that appends to `_event_history` (live, `prepend_workflow_started`,
+  `replay_events_from_jsonl`) goes through it. `GET /api/state` therefore always returns
+  bootstrap + marker + current generation, and `/api/info` keeps `run_id`/`started_at` from the
+  bootstrap and adds `generation` (1 for legacy runs).
+- `run_continued` is not terminal: it clears `_workflow_completed` and cancels an armed `--web-bg`
+  grace timer. Port, token and the stop/kill/resume/gate/guidance channels are unchanged across
+  generations.
+- `GET /api/logs` streams the full JSONL archive as a JSON array (every generation, read up to the
+  size seen when the request arrived, each payload through the run redactor). The archive is
+  `set_event_log_path(...)` when called, else the bootstrap's `log_file`; with neither it falls
+  back to the in-memory history.
+- Every client has its own bounded send queue (`_CLIENT_QUEUE_MAX`) drained by its own task. A
+  client whose queue overflows is closed with code 1013 rather than silently dropping events (a
+  lost `run_continued` or `workflow_completed` would leave the page wrong); its reconnect re-seeds
+  from `/api/state`.
+- Accounting baselines are authoritative: the store REPLACES `totalCost`, `totalTokens`,
+  `unpricedCount` and `billingCounts` from the marker's `lifetime_usage` (lifetime through the end
+  of the previous generation; executions missing from the billing breakdown count as `unstated`)
+  and keeps summing later completion events on top. Never add marker totals to summed totals.
+- The store's `run_continued` handler clears node results, iteration snapshots, nested contexts,
+  logs, pauses, dialogs, guidance and nested selections, reseeds the root topology, and sets
+  `wfDepth` to 1 (no root `workflow_started` follows a marker). A marker older than, or repeating,
+  the current generation is ignored. Replay keeps one timeline: `/api/replay/info` reports
+  `generationMarkers` as indexes into the unbroken event list.
+- `src/conductor/web/frontend/src/hooks/use-websocket.ts::classifyDelivery` ignores events whose
+  explicit `generation` is older than the store's, and reseeds (fresh `/api/state`, new socket,
+  same token) when a newer generation arrives without its marker, which happens when a
+  continuation falls between the snapshot and the socket opening. A second gap for the same
+  generation is processed rather than looping. Events without `generation` are legacy and always
+  processed.
+- `$continue` route targets render as a dashed, labelled restart edge into `$start`
+  (`graph-layout.ts`, `data.continuation`), distinct from loop-backs and `$end`.
 
 ### Stuck-reconnect warning (#330)
 

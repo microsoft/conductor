@@ -1666,8 +1666,12 @@ class TestPeekResumeRunId:
 
         assert result is None
 
-    def test_returns_none_when_event_log_file_is_gone(self, tmp_path: Path) -> None:
+    def test_keeps_run_id_when_event_log_file_is_gone(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Parent and child agree on the checkpoint id when the log must be replaced."""
         from conductor.engine.checkpoint import CheckpointManager
+        from conductor.engine.event_log import EventLogSubscriber
 
         wf_path = _write_workflow(tmp_path)
         missing_log = tmp_path / "vanished.events.jsonl"
@@ -1675,6 +1679,28 @@ class TestPeekResumeRunId:
         _write_checkpoint_json(
             cp_path, run_id="deadbeef", event_log_path=str(missing_log), workflow_path=wf_path
         )
+
+        with patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path):
+            result = bg_runner._peek_resume_run_id(wf_path, cp_path)
+
+        monkeypatch.setenv("CONDUCTOR_RUN_ID", "cafef00d")
+        child = EventLogSubscriber("test-wf", existing_path=missing_log, existing_run_id="deadbeef")
+        try:
+            assert result == child.run_id == "deadbeef"
+            assert child.path != missing_log
+            assert child.path.exists()
+        finally:
+            child.close()
+
+    def test_returns_none_for_non_string_run_id(self, tmp_path: Path) -> None:
+        from conductor.engine.checkpoint import CheckpointManager
+
+        wf_path = _write_workflow(tmp_path)
+        cp_path = tmp_path / "test-wf-20260101-000000-abcd1234.json"
+        _write_checkpoint_json(cp_path, run_id="x", event_log_path="", workflow_path=wf_path)
+        data = json.loads(cp_path.read_text())
+        data["run_id"] = 12345
+        cp_path.write_text(json.dumps(data))
 
         with patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path):
             result = bg_runner._peek_resume_run_id(wf_path, cp_path)

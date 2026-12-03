@@ -573,3 +573,67 @@ class TestRunsToolsetIsPublishedAndDispatched:
 
         assert result.isError is not True
         assert result.structuredContent["source"] == "not_found"
+
+
+class TestRunEventsGenerationSelector:
+    @pytest.mark.asyncio
+    async def test_generation_is_published_with_no_path_parameter(self) -> None:
+        catalogue = build_catalogue(
+            ServeOptions(), registries_config=RegistriesConfig(), allow_network=False
+        )
+        server = build_server(catalogue, ServeOptions(toolsets=("runs", "introspect")))
+
+        async with create_connected_server_and_client_session(server) as client:
+            result = await client.list_tools()
+
+        [tool] = [t for t in result.tools if t.name == "conductor_run_events"]
+        properties = tool.inputSchema["properties"]
+        assert set(properties) == {"run_id", "event_types", "limit", "generation"}
+        assert properties["generation"]["oneOf"] == [
+            {"type": "integer", "minimum": 1},
+            {"type": "string", "enum": ["latest"]},
+        ]
+        assert tool.inputSchema["required"] == ["run_id"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("selector", [2, "latest"])
+    async def test_generation_is_forwarded(
+        self, monkeypatch: pytest.MonkeyPatch, selector: Any
+    ) -> None:
+        calls: list[dict[str, Any]] = []
+
+        def _fake_run_events(run_id: str, **kwargs: Any) -> dict[str, Any]:
+            calls.append({"run_id": run_id, **kwargs})
+            return {"run_id": run_id, "events": []}
+
+        monkeypatch.setattr(server_module, "_run_events", _fake_run_events)
+        catalogue = build_catalogue(
+            ServeOptions(), registries_config=RegistriesConfig(), allow_network=False
+        )
+        server = build_server(catalogue, ServeOptions(toolsets=("runs", "introspect")))
+
+        async with create_connected_server_and_client_session(server) as client:
+            result = await client.call_tool(
+                "conductor_run_events", {"run_id": "gen00001", "generation": selector}
+            )
+            omitted = await client.call_tool("conductor_run_events", {"run_id": "gen00001"})
+
+        assert result.isError is not True
+        assert omitted.isError is not True
+        assert calls[0]["generation"] == selector
+        assert calls[1]["generation"] is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("selector", [0, "newest"])
+    async def test_an_invalid_generation_is_a_tool_error(self, selector: Any) -> None:
+        catalogue = build_catalogue(
+            ServeOptions(), registries_config=RegistriesConfig(), allow_network=False
+        )
+        server = build_server(catalogue, ServeOptions(toolsets=("runs", "introspect")))
+
+        async with create_connected_server_and_client_session(server) as client:
+            result = await client.call_tool(
+                "conductor_run_events", {"run_id": "gen00001", "generation": selector}
+            )
+
+        assert result.isError is True

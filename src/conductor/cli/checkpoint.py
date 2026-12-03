@@ -32,10 +32,15 @@ def list_checkpoints(
 ) -> None:
     """List available workflow checkpoints.
 
-    Shows each checkpoint's workflow name, timestamp, trigger (failure or
-    periodic), the agent that was running or about to run, the error type
-    (failure checkpoints only), and file path. Optionally filter by
-    workflow file.
+    Shows each checkpoint's workflow name, timestamp, trigger (with the
+    generation of a continue-as-new run after the first), the agent that
+    was running or about to run, the error type (failure checkpoints only),
+    and file path. Optionally filter by workflow file.
+
+    A failure checkpoint records an interrupted step that resume re-runs. A
+    periodic or continuation checkpoint is a clean boundary: nothing was in
+    flight, and resume starts the recorded next step (for continuation, the
+    entry point of a new generation of a continue-as-new run).
 
     \b
     Examples:
@@ -86,9 +91,10 @@ def _list_checkpoints_impl(workflow: Path | None) -> None:
     for cp in checkpoint_list:
         workflow_name = Path(cp.workflow_path).stem
         timestamp = cp.created_at
-        trigger = cp.trigger
-        # For failure checkpoints this is the failed agent; for periodic
-        # checkpoints it is the step that was about to run.
+        # Generation rides in the Trigger cell so the six columns stay stable.
+        trigger = f"{cp.trigger} (gen {cp.generation})" if cp.generation > 1 else cp.trigger
+        # For failure checkpoints this is the failed agent; for periodic and
+        # continuation checkpoints it is the step that was about to run.
         agent = cp.failure.get("agent") or "unknown"
         # Periodic checkpoints have no error; show an em dash.
         error_type = cp.failure.get("error_type") or "—"

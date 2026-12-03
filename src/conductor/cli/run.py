@@ -1066,6 +1066,19 @@ class ConsoleEventSubscriber:
         elif t == "route_taken":
             verbose_log_route(d.get("to_agent", "?"))
 
+        elif t == "run_continued":
+            ceiling = d.get("max_generations")
+            verbose_log(
+                styled(
+                    "[bold cyan]↻ Generation {}{}[/bold cyan] started from '{}' "
+                    "(continued by '{}'; outputs, history and applied guidance reset)",
+                    d.get("generation", "?"),
+                    f" of {ceiling}" if ceiling else "",
+                    d.get("entry_point", "?"),
+                    d.get("from_agent", "?"),
+                ),
+            )
+
         elif t == "parallel_started":
             agents = d.get("agents", [])
             verbose_log_parallel_start(d.get("group_name", "?"), len(agents))
@@ -1498,6 +1511,14 @@ def display_usage_summary(usage_data: dict[str, Any], console: Console | None = 
     _print()
     _print("=" * 60, style="dim")
     _print(Text.from_markup("[bold cyan]Token Usage Summary[/bold cyan]"))
+    if usage_data.get("agents_scope") == "generation":
+        _print(
+            styled(
+                "  [dim]Totals cover every generation; per-agent rows cover generation {} "
+                "only.[/dim]",
+                usage_data.get("generation", "?"),
+            )
+        )
 
     # Token totals
     total_input = usage_data.get("total_input_tokens", 0)
@@ -3523,13 +3544,21 @@ async def resume_workflow_async(
             )
 
         # Reconstruct state from checkpoint
-        restored_context = WorkflowContext.from_dict(cp.context)
-        restored_limits = LimitEnforcer.from_dict(
-            cp.limits,
-            timeout_seconds=config.workflow.limits.timeout_seconds,
-            budget_usd=config.workflow.limits.budget_usd,
-            budget_mode=config.workflow.limits.budget_mode,
-        )
+        try:
+            restored_context = WorkflowContext.from_dict(cp.context)
+            restored_limits = LimitEnforcer.from_dict(
+                cp.limits,
+                timeout_seconds=config.workflow.limits.timeout_seconds,
+                budget_usd=config.workflow.limits.budget_usd,
+                budget_mode=config.workflow.limits.budget_mode,
+            )
+        except ValueError as exc:
+            raise CheckpointError(
+                f"Checkpoint state is malformed: {exc}",
+                checkpoint_path=str(cp.file_path),
+            ) from exc
+        if cp.generation > 1:
+            verbose_log(f"Resuming generation {cp.generation} ({cp.trigger} checkpoint)")
 
         # Construct the web dashboard early (subscribes to the emitter on
         # construction) but defer ``dashboard.start()`` until after we have
@@ -3673,6 +3702,10 @@ async def resume_workflow_async(
             )
             engine.set_context(restored_context)
             engine.set_limits(restored_limits)
+            # Restore cumulative accounting (continuation-enabled checkpoints)
+            # before the dashboard is seeded or anything executes, so lifetime
+            # cost and budget safeguards never reset on resume.
+            engine.restore_accounting(cp.accounting)
 
             # Apply any --guidance flags to the restored context before the
             # dashboard is seeded, so the prepended workflow_started (which
@@ -3729,13 +3762,23 @@ async def resume_workflow_async(
                     )
                 )
                 replayed = 0
+                try:
+                    cp_ts: float | None = datetime.fromisoformat(cp.created_at).timestamp()
+                except (TypeError, ValueError):
+                    cp_ts = None
                 if existing_log_path is not None:
-                    replayed = dashboard.replay_events_from_jsonl(existing_log_path)
+                    if config.uses_continuation:
+                        # Seed only the checkpoint's generation, up to its own
+                        # recovery boundary: an explicit older ``--from`` must not
+                        # show later events, and earlier generations' completion
+                        # events must not be summed on top of the lifetime
+                        # baseline carried by that generation's run_continued.
+                        replayed = dashboard.replay_events_from_jsonl(
+                            existing_log_path, generation=cp.generation, until_timestamp=cp_ts
+                        )
+                    else:
+                        replayed = dashboard.replay_events_from_jsonl(existing_log_path)
                 if replayed == 0:
-                    try:
-                        cp_ts: float | None = datetime.fromisoformat(cp.created_at).timestamp()
-                    except (TypeError, ValueError):
-                        cp_ts = None
                     replayed = dashboard.replay_synthetic_from_context(
                         restored_context, config, checkpoint_timestamp=cp_ts
                     )

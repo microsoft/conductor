@@ -99,7 +99,15 @@ user sees them, read the [MCP server user guide](../mcp-server.md). The MCP *cli
   MUST exist in the real CLI
   (`tests/test_mcp/test_serve_invoke.py::test_every_observe_command_actually_exists_in_the_cli`).
 - `conductor_run_events` reduces tool payloads to `{name, status, byte_size}` unless
-  `--introspect-full` (R4, `src/conductor/mcp/serve/introspect.py`). `conductor_run_logs` and the
+  `--introspect-full` (R4, `src/conductor/mcp/serve/introspect.py`).
+- Event-log reads stream through `src/conductor/mcp/serve/runs.py::GuardedEventLog`, never a
+  materialized list: memory is bounded by the longest line, and a read that fails midway
+  (`read_failed`) answers with the same empty result as an unreadable log, never a partial prefix.
+  `conductor_run_events` filters and counts in one pass and retains at most `limit` events. Its
+  `generation` selector (a positive integer or `"latest"`; an unannotated event is generation 1)
+  is the only generation input; `"latest"` discards what it retained whenever a higher generation
+  appears, and an `event_types` prefilter always keeps `workflow_started`/`run_continued` so a new
+  generation is noticed (`tests/test_mcp/test_serve_introspect.py::TestConductorRunEventsGenerations`). `conductor_run_logs` and the
   other diagnose tools return `ResourceLink`s and bounded metadata only, never file contents
   (DD12, `src/conductor/mcp/serve/diagnose.py`).
 

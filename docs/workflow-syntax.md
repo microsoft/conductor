@@ -8,6 +8,7 @@ This document provides a comprehensive reference for the Conductor workflow YAML
 - [Agents](#agents)
 - [Parallel Groups](#parallel-groups)
 - [Routes](#routes)
+- [Continue-as-New](#continue-as-new)
 - [Inputs and Outputs](#inputs-and-outputs)
 - [Limits and Safety](#limits-and-safety)
 - [Tools](#tools)
@@ -50,10 +51,12 @@ workflow:
       mode: rerun                   # rerun (default) | fail | reuse (reserved)
 
   limits:
-    max_iterations: 10              # Default: 10, max: 500
+    max_iterations: 10              # Default: 10, max: 500 (per generation)
     timeout_seconds: 600            # Optional: Maximum wall-clock time (seconds)
     budget_usd: 5.00                # Optional: Cost cap in USD (no tracking when unset)
     budget_mode: audit              # audit (default) | enforce
+    max_generations: 100            # Optional: lifetime ceiling for $continue runs
+                                    # (counts the first generation; unset = unlimited)
 
   context_mode: accumulate          # accumulate | snapshot | minimal (default: accumulate)
 
@@ -1795,7 +1798,7 @@ parallel:
         title: "{{ issue.title }}"
 ```
 
-**Restrictions** — workflow steps cannot have `prompt`, `model`, `provider`, `tools`, `system_prompt`, `command`, `options`, or `validator`.
+**Restrictions** — workflow steps cannot have `prompt`, `model`, `provider`, `tools`, `system_prompt`, `command`, `options`, or `validator`. A sub-workflow cannot route to `$continue`; only the root workflow can [continue as new](#continue-as-new).
 
 ### Terminate Steps
 
@@ -2121,7 +2124,156 @@ when: "score > 5 and valid"
 ### Special Destinations
 
 - `$end` - Terminate workflow successfully
+- `$continue` - Start a new generation of the same run at `workflow.entry_point`
+  (see [Continue-as-New](#continue-as-new))
 - Agent names must match an existing agent or parallel group name
+- `$end` and `$continue` are reserved and cannot be used as step or group names
+
+## Continue-as-New
+
+A workflow that loops back forever (a poller, a queue drainer, a babysitter)
+eventually hits `limits.max_iterations`, and its context, conversations and
+history grow with every pass. Route to `$continue` instead to start a new
+**generation** of the same run: the run id, event log and dashboard stay the
+same, while outputs, iteration counters and conversations start fresh. Values
+the next generation needs are carried explicitly with `with:` and arrive as
+workflow inputs.
+
+```yaml
+workflow:
+  name: poller
+  entry_point: fetch
+  input:
+    cursor:
+      type: string
+      default: "0000"
+  limits:
+    max_iterations: 3        # per generation
+    max_generations: 10      # optional lifetime ceiling (counts the first)
+
+agents:
+  - name: fetch
+    type: set
+    values:
+      batch: "{{ workflow.generation }}"
+    routes:
+      - to: pause
+
+  - name: pause
+    type: wait
+    duration: 30s
+    routes:
+      - to: $continue
+        when: "{{ workflow.generation < 5 }}"
+        with:
+          cursor: "{{ '%04d' | format(workflow.input.cursor | int + 1) }}"
+      - to: $end
+```
+
+See `examples/continue-as-new.yaml` for a runnable version.
+
+### Route Rules
+
+- The new generation always starts at `workflow.entry_point`.
+- `with:` is allowed only on `$continue` routes, and a `$continue` route cannot
+  declare `output:`. Carried input names must be identifiers.
+- `$continue` is allowed on the routes of ordinary routable steps (`agent`,
+  `script`, `set`, `wait`, `mcp`, `questions`, `workflow`) and on parallel and
+  for-each **group** routes.
+- It is rejected in parallel-member routes, for-each inline agent routes, human
+  gate `routes` and option `route`, and a questions step's `abort_route`. Route
+  to a step (or from the group) whose routes continue instead.
+
+### Carried Inputs (`with:`)
+
+- `with:` maps input names to templates, or to native YAML structures whose
+  string leaves are templates. Values are rendered against the completed
+  generation when the route is selected; routes are first-match, so an
+  unselected route's carries are never rendered.
+- The next generation's inputs are a fresh copy of the run's **original**
+  inputs (defaults applied) overlaid with the selected route's carries. A value
+  carried into one generation does not persist into the next unless it is
+  carried again.
+- When `workflow.input` is declared, every carried name must be a declared input
+  and the rendered value must match its type. A carry into a `type: string`
+  input keeps its rendered text verbatim (`"007"` stays `"007"`); other types
+  are YAML-parsed with the [set step](#set-steps) `auto` rule and then
+  type-checked. Without an `input:` block every carry uses the `auto` rule.
+- `{{ workflow.generation }}` (starting at 1) is available in every context
+  mode.
+
+### What Resets and What Persists
+
+| Resets each generation | Persists across generations |
+|---|---|
+| Step outputs and context history | Run id, JSONL event log (`run_continued` markers separate generations) |
+| Iteration counter and history; human max-iteration extensions (the configured `max_iterations` returns) | Dashboard, port and token |
+| Provider conversations and sessions; MCP step servers are closed | Instructions preamble |
+| Applied [mid-run guidance](cli-reference.md#conductor-guide) | Guidance submitted but not yet applied (applied at the next generation's first step boundary) |
+| | Cumulative cost, token usage and budget-warning state |
+| | The `timeout_seconds` deadline (within one process) |
+
+Durable operator instructions belong in `workflow.instructions` or in carried
+inputs, not in mid-run guidance.
+
+### Limits Across Generations
+
+- `max_iterations` (1-500) applies **per generation**. Continuing is a route,
+  not an iteration.
+- `max_generations` (optional, `>= 1`, counts the first generation) bounds the
+  run. Reaching it is an intentional terminal failure: `workflow_failed` carries
+  `generation` and `max_generations`, no failure checkpoint is written, the
+  run's recovery checkpoints are deleted, and the run is not resumable.
+- `budget_usd` is cumulative across generations and across resumes. The default
+  `budget_mode: audit` only warns; use `budget_mode: enforce` for a hard stop.
+- `timeout_seconds` is cumulative across generations within one process; a
+  resumed run still gets a fresh timeout window.
+
+### Scope
+
+Continue-as-new is supported only for the **root** workflow on ordinary local
+execution. Both `conductor validate` and `conductor run` reject:
+
+- `workflow.workspace` (retained workspaces)
+- steps placed on Docker or ACA execution profiles, and the remote `aca` provider
+- any sub-workflow that routes to `$continue`
+
+At run time Conductor also refuses, before any step runs, providers that cannot
+reset their sessions for a new generation, including Copilot attached to an
+external runtime (`runtime_url` / `COPILOT_PROVIDER_RUNTIME_URL`). Finite local
+sub-workflows are allowed: each must finish before the root continues, and the
+children of a continuing root inherit the local-only restriction (checked before
+the child dispatches).
+
+### Checkpoints and Recovery
+
+Before each new generation's entry point runs, a file-backed workflow writes a
+mandatory **continuation checkpoint** (independent of `runtime.checkpoint`): a
+clean boundary with no step in flight that points at the entry point. If it
+cannot be saved the run stops before the entry point. Only the latest
+continuation checkpoint per run is kept; on success, an explicit failed
+terminate, or the generation ceiling, the run's continuation and periodic
+checkpoints are deleted (failure checkpoints never are).
+
+`conductor resume` restores the checkpoint's generation (it does not increment
+it), original inputs, and cumulative usage and budget state, and keeps the same
+run id. Resuming a continuation checkpoint starts that generation at its entry
+point. Delivery is at-least-once: a stop during the boundary recovers the
+previous checkpoint, so external side effects of the last steps may repeat.
+
+### Events and Output
+
+- Each new generation emits `run_continued` (`generation`,
+  `previous_generation`, `from_agent`, `entry_point`, `carried_inputs`,
+  `max_generations`, `lifetime_iterations`, `elapsed`, `checkpoint_path`,
+  `lifetime_usage`). `lifetime_usage` holds lifetime totals through the end of
+  the previous generation; consumers replace, not add, their totals from it.
+- Every event of a workflow that routes to `$continue` carries
+  `data.generation`; workflows without `$continue` routes are unchanged.
+  Treat a missing `generation` as 1.
+- The console prints a `↻ Generation N` notice, and the usage summary notes that
+  totals cover every generation while per-agent rows cover the current one.
+- Telemetry: see [OpenTelemetry tracing](telemetry.md#continue-as-new-runs).
 
 ## Inputs and Outputs
 
@@ -2166,6 +2318,7 @@ In addition to `workflow.input.*`, every agent has access to:
 | `workflow.description` | Workflow description from the YAML |
 | `workflow.dir` | Absolute path to the directory containing the workflow YAML |
 | `workflow.file` | Absolute path to the workflow YAML file |
+| `workflow.generation` | Current [continue-as-new](#continue-as-new) generation, starting at 1 |
 
 These are available in **all** context modes (they're metadata, not inputs). `workflow.dir` is particularly useful for registry-hosted workflows that need to reference co-located scripts or assets without depending on the caller's working directory:
 
@@ -2220,6 +2373,7 @@ workflow:
     timeout_seconds: 1800           # Maximum wall-clock time in seconds (optional)
     budget_usd: 5.00                # Cumulative cost cap in USD (optional)
     budget_mode: audit              # audit | enforce (default: audit)
+    max_generations: 100            # Lifetime generation ceiling for $continue (optional)
 ```
 
 ### Iteration Counting
@@ -2228,12 +2382,17 @@ workflow:
 - Parallel agents count individually (3 parallel agents = 3 iterations)
 - Loop-back patterns increment the counter on each iteration
 - Script steps and wait steps each count as 1 iteration
+- In a [continue-as-new](#continue-as-new) run the counter resets for each
+  generation; routing to `$continue` is not itself an iteration. Use
+  `max_generations` to bound the number of generations.
 
 ### Timeout Behavior
 
 - Workflow terminates when `timeout_seconds` is exceeded
 - Includes all agent execution time and overhead
 - `None` (default) means no timeout
+- The deadline spans every generation of a continue-as-new run within one
+  process; a resumed run gets a fresh timeout window
 
 ### Cost Budget
 
@@ -2248,7 +2407,11 @@ workflow:
 - `budget_mode: enforce` emits a `budget_exceeded` event, saves a checkpoint,
   and stops the workflow with `BudgetExceededError`. Resuming with
   `conductor resume <workflow.yaml>` starts a fresh budget window (cumulative
-  spend resets to $0); raising `budget_usd` first is optional.
+  spend resets to $0); raising `budget_usd` first is optional. Checkpoints of
+  a workflow that routes to `$continue` are the exception: they carry the
+  run's cumulative usage, so the budget stays cumulative across generations and
+  resumes, and resuming a run stopped by an enforced budget needs a higher
+  `budget_usd`.
 - Sub-workflow (`type: workflow`) spend is merged into the parent's budget, so
   a parent-level budget accounts for cost incurred by delegated workflows.
 - Recommended graduation path:
@@ -2351,6 +2514,11 @@ How it works:
 - If a periodic save itself fails (e.g. the disk fills), the run is not
   interrupted; the failure is surfaced via a `checkpoint_save_failed` event and
   a console warning so you know recovery may be unavailable.
+- A workflow that routes to `$continue` also writes a mandatory
+  `continuation` checkpoint at each generation boundary, whether or not
+  periodic checkpoints are enabled. At the start of a new generation the first
+  boundary is skipped for periodic saves, as at the start of a fresh run. See
+  [Continue-as-New checkpoints](#checkpoints-and-recovery).
 
 #### Checkpoint Events
 
@@ -2368,11 +2536,15 @@ Conductor emits structured lifecycle events whenever a checkpoint is written or 
 
 - **`checkpoint_save_failed`**: Emitted when a periodic checkpoint write fails. Execution continues without halting the workflow.
 
+A `continuation` checkpoint does not emit `checkpoint_saved`; its path is
+reported in the `run_continued` event's `checkpoint_path`. If it cannot be
+written, the run stops before the next generation starts.
+
 Recover a stalled run by killing the process (e.g. `conductor stop` for a
 `--web-bg` run) and then:
 
 ```bash
-conductor checkpoint list workflow.yaml   # list checkpoints (Trigger column shows periodic/failure)
+conductor checkpoint list workflow.yaml   # list checkpoints (Trigger column shows periodic/failure/continuation)
 conductor resume workflow.yaml          # resume from the latest checkpoint
 ```
 

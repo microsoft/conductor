@@ -58,6 +58,10 @@ _CHECKPOINT_PROTOCOL_KEYS: frozenset[str] = frozenset(
         "workspace",
         "resume_contract",
         "interrupted_step",
+        "generation",
+        "accounting",
+        # ``WorkflowContext.to_dict()`` continuation keys
+        "original_inputs",
         # ``failure`` block
         "error_type",
         "message",
@@ -75,6 +79,7 @@ _CHECKPOINT_PROTOCOL_KEYS: frozenset[str] = frozenset(
         # not explicitly preserved)
         "current_iteration",
         "max_iterations",
+        "lifetime_iterations",
         # ``system`` metadata keys
         "pid",
         "platform",
@@ -113,6 +118,7 @@ _PRESERVE_ALL_KEYS_PATHS: frozenset[tuple[str, ...]] = frozenset(
         ("workspace",),
         ("resume_contract",),
         ("interrupted_step",),
+        ("accounting",),
     }
 )
 
@@ -150,14 +156,22 @@ def _scrub_checkpoint_payload(redactor: RunRedactor, payload: dict[str, Any]) ->
     return _walk(payload, ())
 
 
-CheckpointTrigger = Literal["failure", "periodic"]
+CheckpointTrigger = Literal["failure", "periodic", "continuation"]
 """What caused a checkpoint to be written.
 
 - ``"failure"``: the engine caught an exception, cancellation, or
   ``KeyboardInterrupt`` and saved recoverable state.
 - ``"periodic"``: an opt-in milestone / time-based save at a step boundary
   (issue #244).
+- ``"continuation"``: a mandatory clean boundary written before a new
+  generation of a continue-as-new run executes its entry point. Nothing is
+  in flight; resuming starts the generation from its entry point.
 """
+
+_KNOWN_TRIGGERS: frozenset[str] = frozenset({"failure", "periodic", "continuation"})
+
+ACCOUNTING_VERSION = 1
+"""Version of the additive checkpoint ``accounting`` block."""
 
 
 def _make_json_serializable(obj: Any) -> Any:
@@ -276,6 +290,59 @@ class CheckpointData:
     interrupted_step: dict[str, Any] | None = None
     """Interrupted step: {name, status: "unknown", attempt_id}; absent in
     legacy checkpoints. attempt_id may be null."""
+    generation: int = 1
+    """Generation of a continue-as-new run the checkpoint belongs to; 1 for
+    legacy checkpoints and runs that never continued."""
+    accounting: dict[str, Any] | None = None
+    """Cumulative accounting of a continuation-enabled run:
+    ``{version, usage, limits}``. ``None`` for legacy checkpoints, whose resume
+    keeps the fresh-window defaults."""
+
+    @property
+    def original_inputs(self) -> dict[str, Any] | None:
+        """The run's original inputs (continuation-enabled checkpoints only)."""
+        value = self.context.get("original_inputs")
+        return value if isinstance(value, dict) else None
+
+
+def _validate_continuation_blocks(checkpoint: dict[str, Any]) -> None:
+    """Reject malformed continuation state rather than silently resetting safeguards."""
+    if "generation" in checkpoint:
+        generation = checkpoint["generation"]
+        if isinstance(generation, bool) or not isinstance(generation, int) or generation < 1:
+            raise CheckpointError("corrupt: generation must be a positive integer")
+    context = checkpoint.get("context")
+    if isinstance(context, dict):
+        if "generation" in context:
+            value = context["generation"]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise CheckpointError("corrupt: context.generation must be a positive integer")
+            if "generation" in checkpoint and checkpoint["generation"] != value:
+                raise CheckpointError("corrupt: generation disagrees with context.generation")
+        if "original_inputs" in context and not (
+            context["original_inputs"] is None or isinstance(context["original_inputs"], dict)
+        ):
+            raise CheckpointError("corrupt: context.original_inputs must be an object")
+    limits = checkpoint.get("limits")
+    if isinstance(limits, dict) and "lifetime_iterations" in limits:
+        value = limits["lifetime_iterations"]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise CheckpointError("corrupt: limits.lifetime_iterations must be non-negative")
+    if "accounting" not in checkpoint:
+        return
+    accounting = checkpoint["accounting"]
+    if not isinstance(accounting, dict):
+        raise CheckpointError("corrupt: accounting must be an object")
+    if accounting.get("version") != ACCOUNTING_VERSION:
+        version = accounting.get("version")
+        raise CheckpointError(f"corrupt: unsupported accounting version {version!r}")
+    from conductor.engine.usage import UsageTracker
+
+    try:
+        UsageTracker().restore(accounting.get("usage"))
+        LimitEnforcer().restore_accounting_state(accounting.get("limits") or {})
+    except ValueError as exc:
+        raise CheckpointError(f"corrupt: accounting {exc}") from exc
 
 
 def _validate_lifecycle_blocks(checkpoint: dict[str, Any]) -> None:
@@ -383,6 +450,8 @@ class CheckpointManager:
         workspace: dict[str, Any] | None = None,
         resume_contract: dict[str, Any] | None = None,
         interrupted_step: dict[str, Any] | None = None,
+        generation: int | None = None,
+        accounting: dict[str, Any] | None = None,
     ) -> Path | None:
         """Serialize workflow state to a checkpoint file.
 
@@ -433,6 +502,10 @@ class CheckpointManager:
             workspace: Optional workspace policy, backend identities, and executed backends.
             resume_contract: Optional workflow, environment, manifest, and bundle digests.
             interrupted_step: Optional step name, unknown status, and attempt ID.
+            generation: Generation of a continuation-enabled run; omitted for
+                legacy runs so their payload is unchanged.
+            accounting: Cumulative usage and budget state of a
+                continuation-enabled run (``{version, usage, limits}``).
 
         Returns:
             Path to the saved checkpoint file, or ``None`` if saving failed.
@@ -486,6 +559,10 @@ class CheckpointManager:
                 checkpoint["resume_contract"] = _make_json_serializable(resume_contract)
             if interrupted_step is not None:
                 checkpoint["interrupted_step"] = _make_json_serializable(interrupted_step)
+            if generation is not None:
+                checkpoint["generation"] = generation
+            if accounting is not None:
+                checkpoint["accounting"] = _make_json_serializable(accounting)
 
             # Scrub registered secrets from the payload as a copy before
             # serialization — fixed protocol keys keep their names (only
@@ -597,6 +674,11 @@ class CheckpointManager:
                     checkpoint_path=str(checkpoint_path),
                 )
         _validate_lifecycle_blocks(data)
+        _validate_continuation_blocks(data)
+        context_generation = (
+            data["context"].get("generation", 1) if isinstance(data["context"], dict) else 1
+        )
+        trigger = data.get("trigger")
 
         return CheckpointData(
             version=data["version"],
@@ -617,12 +699,14 @@ class CheckpointManager:
             run_id=data.get("run_id", "") or "",
             event_log_path=data.get("event_log_path", "") or "",
             # Normalize to the known set so the CheckpointTrigger type stays
-            # honest: anything other than "periodic" (missing, None, empty, a
-            # value from a newer Conductor) loads as "failure".
-            trigger="periodic" if data.get("trigger") == "periodic" else "failure",
+            # honest: anything unrecognized (missing, None, empty, a value from
+            # a newer Conductor) loads as "failure".
+            trigger=trigger if trigger in _KNOWN_TRIGGERS else "failure",
             workspace=data.get("workspace"),
             resume_contract=data.get("resume_contract"),
             interrupted_step=data.get("interrupted_step"),
+            generation=data.get("generation", context_generation),
+            accounting=data.get("accounting"),
         )
 
     @staticmethod
@@ -789,3 +873,75 @@ class CheckpointManager:
         CheckpointManager._delete_periodic_checkpoints(
             workflow_path, run_id, keep_last=0, action="cleanup"
         )
+
+    @staticmethod
+    def _checkpoints_for_run(
+        workflow_path: Path, run_id: str, triggers: frozenset[str]
+    ) -> list[CheckpointData]:
+        """Return this run's checkpoints with one of *triggers*, newest first.
+
+        Requires a non-empty ``run_id``: an empty id cannot prove ownership, so
+        nothing is returned rather than risk touching another run's files.
+        """
+        if not run_id:
+            return []
+        return [
+            cp
+            for cp in CheckpointManager.list_checkpoints(workflow_path)
+            if cp.trigger in triggers and cp.run_id == run_id
+        ]
+
+    @staticmethod
+    def retain_latest_continuation(workflow_path: Path, run_id: str, keep: Path) -> None:
+        """Delete this run's older continuation checkpoints, keeping *keep*.
+
+        Only ``trigger == "continuation"`` checkpoints with this exact,
+        non-empty ``run_id`` are touched; failure and periodic checkpoints and
+        other runs' files never are. Best-effort — never raises.
+
+        Args:
+            workflow_path: Path to the workflow YAML file.
+            run_id: Run identifier to scope to.
+            keep: The continuation checkpoint just written.
+        """
+        try:
+            candidates = CheckpointManager._checkpoints_for_run(
+                workflow_path, run_id, frozenset({"continuation"})
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to list continuation checkpoints for run %s (%s: %s)",
+                run_id,
+                type(exc).__name__,
+                exc,
+            )
+            return
+        for cp in candidates:
+            if cp.file_path != keep:
+                CheckpointManager.cleanup(cp.file_path)
+
+    @staticmethod
+    def cleanup_recovery_for_run(workflow_path: Path, run_id: str) -> None:
+        """Delete this run's continuation and periodic checkpoints at a terminal end.
+
+        Failure checkpoints are never touched (they are not rotated or removed
+        here), nor are other runs' files. Best-effort — never raises.
+
+        Args:
+            workflow_path: Path to the workflow YAML file.
+            run_id: Run identifier to scope cleanup to.
+        """
+        try:
+            candidates = CheckpointManager._checkpoints_for_run(
+                workflow_path, run_id, frozenset({"continuation", "periodic"})
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to list recovery checkpoints for run %s (%s: %s)",
+                run_id,
+                type(exc).__name__,
+                exc,
+            )
+            return
+        for cp in candidates:
+            CheckpointManager.cleanup(cp.file_path)

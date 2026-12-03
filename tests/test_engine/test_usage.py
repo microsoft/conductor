@@ -681,3 +681,100 @@ class TestBillingProvenance:
             "subscription": 1,
             "metered_api": 1,
         }
+
+
+class TestGenerationCompaction:
+    """Completed generations compact into exact, count-aware lifetime totals (#669)."""
+
+    @staticmethod
+    def _row(name: str, cost: float | None, tokens: int = 10, mode: str | None = None):
+        return AgentUsage(
+            agent_name=name,
+            model="m-unpriced" if cost is None else "m",
+            input_tokens=tokens,
+            output_tokens=tokens,
+            cache_read_tokens=1,
+            cache_write_tokens=2,
+            cost_usd=cost,
+            elapsed_seconds=1.0,
+            billing_mode=mode,  # type: ignore[arg-type]
+        )
+
+    def _tracker(self) -> UsageTracker:
+        tracker = UsageTracker()
+        tracker._agents.extend(
+            [
+                self._row("a", 0.5, mode="metered_api"),
+                self._row("b", None, mode="subscription"),
+                self._row("c", None, tokens=0),
+            ]
+        )
+        return tracker
+
+    def test_totals_and_counts_survive_compaction(self) -> None:
+        tracker = self._tracker()
+        before = tracker.get_summary()
+        tracker.compact_generation()
+        after = tracker.get_summary()
+        assert after.agents == []
+        assert after.total_input_tokens == before.total_input_tokens == 20
+        assert after.total_cache_read_tokens == 3
+        assert after.total_cache_write_tokens == 6
+        assert after.total_cost_usd == before.total_cost_usd == 0.5
+        assert after.unpriced_count == before.unpriced_count == 1
+        assert after.unpriced_models == ["m-unpriced"]
+        assert after.billing == before.billing
+        assert after.execution_count == 2
+        assert after.total_elapsed_seconds == 3.0
+
+    def test_all_unpriced_lifetime_keeps_none_cost(self) -> None:
+        tracker = UsageTracker()
+        tracker._agents.append(self._row("x", None))
+        tracker.compact_generation()
+        assert tracker.get_summary().total_cost_usd is None
+        tracker._agents.append(self._row("y", 0.25))
+        assert tracker.get_summary().total_cost_usd == 0.25
+
+    def test_current_generation_rows_on_top_of_lifetime(self) -> None:
+        tracker = self._tracker()
+        tracker.compact_generation()
+        tracker._agents.append(self._row("d", 1.0))
+        summary = tracker.get_summary()
+        assert [a.agent_name for a in summary.agents] == ["d"]
+        assert summary.total_cost_usd == 1.5
+        assert summary.lifetime.row_count == 3
+
+    def test_child_merge_includes_lifetime(self) -> None:
+        child = self._tracker()
+        child.compact_generation()
+        parent = UsageTracker()
+        parent.merge(child.get_summary())
+        assert parent.get_summary().total_cost_usd == 0.5
+        assert parent.get_summary().unpriced_count == 1
+
+    def test_serialization_round_trip_and_rejection(self) -> None:
+        tracker = self._tracker()
+        tracker.compact_generation()
+        tracker._agents.append(self._row("d", 1.0))
+        restored = UsageTracker()
+        restored.restore(tracker.to_dict())
+        assert restored.to_dict() == tracker.to_dict()
+        bad = tracker.to_dict()
+        bad["lifetime"]["priced_count"] = -1
+        with pytest.raises(ValueError):
+            UsageTracker().restore(bad)
+        with pytest.raises(ValueError):
+            UsageTracker().restore({"agents": "nope"})
+
+    def test_unpriced_model_samples_are_bounded(self) -> None:
+        from conductor.engine.usage import MAX_UNPRICED_MODEL_SAMPLES
+
+        tracker = UsageTracker()
+        for i in range(MAX_UNPRICED_MODEL_SAMPLES * 3):
+            row = self._row(f"a{i}", None)
+            row.model = f"model-{i:03d}"
+            tracker._agents.append(row)
+            tracker.compact_generation()
+        summary = tracker.get_summary()
+        assert len(summary.lifetime.unpriced_model_samples) == MAX_UNPRICED_MODEL_SAMPLES
+        assert summary.unpriced_count == MAX_UNPRICED_MODEL_SAMPLES * 3

@@ -182,6 +182,32 @@ enable them explicitly with
 (the option is repeatable, one toolset name per occurrence) when you need
 failure diagnosis from the same MCP connection that started the run.
 
+### Querying a long-lived run's events
+
+`conductor_run_events(run_id, event_types?, limit=200, generation?)` streams
+the run's event log in one pass and keeps at most `limit` events in memory,
+so querying a run with a very large log is safe. Events are returned oldest
+first and `total` still counts every match.
+
+A workflow that routes to `$continue` keeps running as new generations of
+the same `run_id`, all appended to the same event log. Each event carries
+`data.generation`; an event without one counts as generation 1. Pass
+`generation` to select one:
+
+- a positive integer returns only that generation's events;
+- `"latest"` returns only the newest generation in the log, which is what
+  you usually want for a long-lived run;
+- omitting it returns every generation, oldest first.
+
+A response read from a log reports `latest_generation`; a selected response also reports
+the `generation` it returned. An event withheld for size keeps its
+`data.generation`. `conductor_run_status` and `conductor_list_runs` add a
+`generation` field (the current generation) for a run that can continue;
+their status, current step, and gate describe the current generation, while
+token and cost totals cover the whole run. `conductor_plan_tree` describes a
+`$continue` route as `{"to": "$continue", "when": ..., "continues_as_new": true,
+"restarts_at": <entry point>, "carries": [<input names>]}`.
+
 ## Discovery Mode
 
 Above `--max-direct-tools` (default 25) exposed workflows, the server

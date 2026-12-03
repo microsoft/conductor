@@ -119,6 +119,19 @@ Implementation parity:
   the checkpoint's `event_log_path` still exists
   (`src/conductor/engine/event_log.py::EventLogSubscriber`, `existing_path`/`existing_run_id`),
   so a multi-resume session has one continuous log and one `run_id`.
+- Resume identity: a valid checkpoint `run_id` is kept even when the original log is missing or
+  unwritable; only the log file is replaced (a new file under the same id). Log availability
+  MUST NOT change a run's identity, because a continue-as-new run is one run across every
+  generation and resume. `existing_run_id` wins over `CONDUCTOR_RUN_ID`, and
+  `src/conductor/cli/bg_runner.py::_peek_resume_run_id` mirrors the rule.
+- Continuation accounting: `resume_workflow_async` restores the checkpoint's generation and
+  original inputs (`WorkflowContext.from_dict`) and calls `engine.restore_accounting(cp.accounting)`
+  right after `set_context` / `set_limits`, BEFORE the dashboard is seeded or anything executes,
+  so lifetime cost and budget-warning state never reset. Malformed restored state raises
+  `CheckpointError`. For a continuation-enabled workflow, dashboard seeding replays only the
+  checkpoint's generation up to the checkpoint timestamp
+  (`replay_events_from_jsonl(..., generation=cp.generation, until_timestamp=...)`); see
+  [dashboard](dashboard.md).
 - Dashboard seeding and replay filtering on resume are specified in [dashboard](dashboard.md).
 - Both synchronous paths use `src/conductor/cli/async_runner.py::run_owned`. When managed cleanup
   is quarantined, one additional 30-second episode covers remaining tasks, async generators, and
@@ -201,7 +214,9 @@ Implementation parity:
 
 - Every run (foreground, `--web`, `--web-bg`, resumed) writes a `run_id`-keyed JSON
   `src/conductor/fleet/records.py::RunRecord` into `~/.conductor/runs/`. It has exactly nine
-  fields; do not add more (a `tty` field was rejected as POSIX-only).
+  fields; do not add more (a `tty` field was rejected as POSIX-only). A continue-as-new run keeps
+  one record across generations; the generation is not a record field (it is on events and
+  `/api/info`).
 - `RunRecord.mode` is `RunMode = Literal["fg", "fg-web", "bg"]`. A missing `mode` defaults to
   `"bg"`; a non-string or explicit `null` is rejected. An unrecognised string MUST normalise, never
   raise: an unknown `fg*` value fails closed to `"fg"` (keeping the stop-confirmation prompt) and

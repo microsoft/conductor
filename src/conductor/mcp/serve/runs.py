@@ -43,7 +43,7 @@ from __future__ import annotations
 import io
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -61,9 +61,11 @@ from conductor.fleet.records import (
     scan_run_records,
 )
 from conductor.fleet.summary import (
+    _SUMMARY_EVENT_TYPES,
     GateInfo,
     RunSummary,
     _scan_events,  # crash fallback -- mirrors fleet/history.py's own cross-module reuse
+    _ScanResult,
     derive_run_summary,
     stream_event_log,
 )
@@ -72,23 +74,34 @@ from conductor.mcp.serve.options import DEFAULT_MAX_WAIT_SECONDS
 logger = logging.getLogger(__name__)
 
 
-def read_event_log_events(path: Path) -> list[dict[str, Any]]:
-    """Read a whole JSONL event log into a list, never raising.
+class GuardedEventLog:
+    """A one-shot, streamed read of a JSONL event log that never raises ``OSError``.
 
-    ``stream_event_log`` (issue #485) replaced the bounded full-log reader
-    this module previously used, and deliberately propagates ``OSError``
-    from the returned generator's first ``next()`` rather than swallowing
-    it. Every caller here is an MCP tool handler answering a question
-    about *some other* process's log, where an unreadable or vanished file
-    is an ordinary outcome rather than a server fault -- so the read is
-    materialised here and the old never-raise contract kept, in one place,
-    rather than at each call site.
+    ``stream_event_log`` (issue #485) deliberately propagates ``OSError``
+    from the generator it returns. Every caller here is an MCP tool handler
+    answering a question about *some other* process's log, where an
+    unreadable or vanished file is an ordinary outcome rather than a server
+    fault -- so the failure is caught here, in one place, and recorded on
+    :attr:`read_failed` instead of raised. A caller that must not act on a
+    partial read (a read that failed midway) checks :attr:`read_failed` after
+    draining and falls back to its empty result, exactly as a whole-log read
+    that failed did before.
+
+    Memory is bounded by the longest line: events are yielded one at a time,
+    never materialized. Malformed lines are skipped by ``stream_event_log``.
     """
-    try:
-        return list(stream_event_log(path))
-    except OSError:
-        logger.debug("Could not read event log %s", path, exc_info=True)
-        return []
+
+    def __init__(self, path: Path, *, keep_types: frozenset[str] | None = None) -> None:
+        self.path = path
+        self.keep_types = keep_types
+        self.read_failed = False
+
+    def __iter__(self) -> Iterator[dict[str, Any]]:
+        try:
+            yield from stream_event_log(self.path, keep_types=self.keep_types)
+        except OSError:
+            self.read_failed = True
+            logger.debug("Could not read event log %s", self.path, exc_info=True)
 
 
 # ``ServerSession.send_progress_notification``'s signature (mirrors
@@ -217,6 +230,10 @@ def _live_status_payload(lookup: RunLookup) -> dict[str, Any]:
         "billing": summary.billing.to_wire() if summary.billing is not None else None,
         "url": url,
     }
+    if summary.generation is not None:
+        # Continuation-enabled run (issue #669): status, current step and
+        # gate describe this generation; the totals above are lifetime.
+        payload["generation"] = summary.generation
     if summary.status == "at-gate" and summary.gate is not None:
         payload["gate"] = _gate_payload(summary.gate)
         # `summary.gate_resolvable` (not a hardcoded `True`): every run
@@ -269,8 +286,12 @@ def _event_log_status_payload(lookup: RunLookup) -> dict[str, Any]:
     rather than re-deriving status from the raw events here."""
     path = lookup.event_log_path
     assert path is not None, "resolve_run only sets source='event_log' alongside a path"
-    events = read_event_log_events(path)
+    events = GuardedEventLog(path, keep_types=_SUMMARY_EVENT_TYPES)
     scan = _scan_events(events)
+    if events.read_failed:
+        # A read that failed midway is not evidence of anything; report the
+        # same empty scan an unreadable log always produced.
+        scan = _ScanResult()
     # The process is confirmed gone (no live record) and never wrote a
     # terminal record either, so any non-terminal status the scan reports
     # (`"running"`/`"paused"`/`"at-gate"`) describes a moment before the
@@ -279,7 +300,7 @@ def _event_log_status_payload(lookup: RunLookup) -> dict[str, Any]:
     # tombstone write itself failed for some other reason, after the run
     # otherwise finished) is trusted as-is.
     status = scan.status if scan.status in ("completed", "failed") else "unknown"
-    return {
+    payload: dict[str, Any] = {
         "run_id": lookup.run_id,
         "source": "event_log",
         "status": status,
@@ -296,6 +317,9 @@ def _event_log_status_payload(lookup: RunLookup) -> dict[str, Any]:
             "recovered directly from its event log, which may be missing its final events."
         ),
     }
+    if scan.generation is not None:
+        payload["generation"] = scan.generation
+    return payload
 
 
 def _not_found_payload(lookup: RunLookup) -> dict[str, Any]:
@@ -562,7 +586,7 @@ def conductor_list_runs(
         A list of status-shaped dicts (a subset of :func:`_status_payload`'s
         fields -- ``run_id``, ``source``, ``status``, ``workflow_name``,
         ``started_at``, plus ``url`` for a live entry or ``ended_at`` for a
-        terminal one).
+        terminal one, and ``generation`` for a live continuation-enabled run).
     """
     from conductor.cli.app import _format_terminal_status
 
@@ -579,7 +603,7 @@ def conductor_list_runs(
             # entry no other tool in this toolset can act on.
             continue
         summary = derive_run_summary(record)
-        live[record.run_id] = {
+        entry: dict[str, Any] = {
             "run_id": record.run_id,
             "source": "live",
             "status": summary.status,
@@ -587,6 +611,9 @@ def conductor_list_runs(
             "started_at": summary.started_at,
             "url": _dashboard_url(summary.port),
         }
+        if summary.generation is not None:
+            entry["generation"] = summary.generation
+        live[record.run_id] = entry
 
     terminal: list[dict[str, Any]] = []
     for record in read_terminal_records():

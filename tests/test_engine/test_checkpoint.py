@@ -1464,3 +1464,86 @@ class TestLifecycleCheckpointBlocks:
         loaded = CheckpointManager.load_checkpoint(path)
         assert loaded.resume_contract is not None
         assert "bundle_digest" not in loaded.resume_contract
+
+
+class TestContinuationCheckpoints:
+    """Additive continue-as-new checkpoint state (#669)."""
+
+    @staticmethod
+    def _save(tmp_path: Path, **kwargs: Any) -> Path:
+        wf = tmp_path / "wf.yaml"
+        wf.write_text("name: wf\n")
+        ctx = kwargs.pop("context", None) or WorkflowContext(generation=3, original_inputs={"a": 1})
+        limits = LimitEnforcer()
+        with patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path):
+            path = CheckpointManager.save_checkpoint(wf, ctx, limits, "start", None, {}, **kwargs)
+        assert path is not None
+        return path
+
+    def test_fields_round_trip_without_version_bump(self, tmp_path: Path) -> None:
+        from conductor.engine.checkpoint import ACCOUNTING_VERSION
+        from conductor.engine.usage import UsageTracker
+
+        accounting = {
+            "version": ACCOUNTING_VERSION,
+            "usage": UsageTracker().to_dict(),
+            "limits": {"budget_last_emitted_usd": None},
+        }
+        path = self._save(
+            tmp_path, trigger="continuation", run_id="r1", generation=3, accounting=accounting
+        )
+        cp = CheckpointManager.load_checkpoint(path)
+        assert cp.version == CheckpointManager.CHECKPOINT_VERSION == 1
+        assert cp.trigger == "continuation"
+        assert cp.generation == 3
+        assert cp.original_inputs == {"a": 1}
+        assert cp.accounting == accounting
+
+    def test_legacy_checkpoint_defaults(self, tmp_path: Path) -> None:
+        path = self._save(tmp_path, context=WorkflowContext())
+        raw = json.loads(path.read_text())
+        assert "generation" not in raw and "accounting" not in raw
+        cp = CheckpointManager.load_checkpoint(path)
+        assert (cp.generation, cp.accounting, cp.original_inputs) == (1, None, None)
+
+    @pytest.mark.parametrize(
+        "mutate",
+        [
+            lambda d: d.__setitem__("generation", 0),
+            lambda d: d.__setitem__("accounting", {"version": 99}),
+            lambda d: d.__setitem__("accounting", {"version": 1, "usage": {"agents": 1}}),
+            lambda d: d["context"].__setitem__("generation", "two"),
+            lambda d: d["limits"].__setitem__("lifetime_iterations", -3),
+        ],
+        ids=["generation", "accounting-version", "usage", "context-generation", "lifetime"],
+    )
+    def test_malformed_state_rejected(self, tmp_path: Path, mutate: Any) -> None:
+        path = self._save(tmp_path, generation=3)
+        data = json.loads(path.read_text())
+        mutate(data)
+        path.write_text(json.dumps(data))
+        with pytest.raises(CheckpointError, match="corrupt"):
+            CheckpointManager.load_checkpoint(path)
+
+    def test_retention_is_run_scoped_and_spares_failures(self, tmp_path: Path) -> None:
+        mine_old = self._save(tmp_path, trigger="continuation", run_id="mine")
+        mine_new = self._save(tmp_path, trigger="continuation", run_id="mine")
+        other = self._save(tmp_path, trigger="continuation", run_id="other")
+        failure = self._save(tmp_path, trigger="failure", run_id="mine")
+        wf = tmp_path / "wf.yaml"
+        with patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path):
+            CheckpointManager.retain_latest_continuation(wf, "mine", mine_new)
+            assert not mine_old.exists()
+            assert mine_new.exists() and other.exists() and failure.exists()
+            CheckpointManager.cleanup_recovery_for_run(wf, "mine")
+            assert not mine_new.exists()
+            assert other.exists() and failure.exists()
+            # An empty run id never proves ownership.
+            CheckpointManager.cleanup_recovery_for_run(wf, "")
+            assert other.exists()
+
+    def test_newest_by_created_at_still_wins(self, tmp_path: Path) -> None:
+        self._save(tmp_path, trigger="failure", run_id="r")
+        newest = self._save(tmp_path, trigger="continuation", run_id="r")
+        with patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path):
+            assert CheckpointManager.find_latest_checkpoint(tmp_path / "wf.yaml") == newest

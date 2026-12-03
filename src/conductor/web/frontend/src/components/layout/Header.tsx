@@ -12,6 +12,9 @@ export function Header() {
   const workflowYaml = useWorkflowStore((s) => s.workflowYaml);
   const conductorVersion = useWorkflowStore((s) => s.conductorVersion);
   const replayMode = useWorkflowStore((s) => s.replayMode);
+  const generation = useWorkflowStore((s) => s.generation);
+  const continuationEnabled = useWorkflowStore((s) => s.continuationEnabled);
+  const lastContinuation = useWorkflowStore((s) => s.lastContinuation);
   const [stopping, setStopping] = useState(false);
   const [resuming, setResuming] = useState(false);
   const [killing, setKilling] = useState(false);
@@ -57,6 +60,20 @@ export function Header() {
     setPending(false);
   };
 
+  const showGeneration = generation > 1 || continuationEnabled;
+  const generationTitle = [
+    `Continue-as-new run, generation ${generation}${
+      lastContinuation?.max_generations ? ` of at most ${lastContinuation.max_generations}` : ''
+    }.`,
+    'The graph, logs and guidance show this generation only; earlier generations were cleared at the boundary.',
+    'Cost and token totals cover the whole run. Download Logs for every generation.',
+    lastContinuation
+      ? `Continued from ${lastContinuation.from_agent} after ${lastContinuation.lifetime_iterations} step(s) in earlier generations.`
+      : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+
   const handleStop = () => postControl('/api/stop', 'stop the agent', setStopping);
   const handleResume = () => postControl('/api/resume', 'resume the agent', setResuming);
   const handleKill = () => postControl('/api/kill', 'kill the workflow', setKilling);
@@ -71,6 +88,17 @@ export function Header() {
         {workflowName && (
           <span className="text-sm text-[var(--text-muted)] font-normal">
             — {workflowName}
+          </span>
+        )}
+        {showGeneration && (
+          <span
+            className="px-1.5 py-0.5 text-[10px] font-medium rounded
+              bg-[var(--surface-hover)] text-[var(--text-secondary)] border border-[var(--border)]"
+            title={generationTitle}
+            aria-label={generationTitle}
+            data-testid="generation-badge"
+          >
+            Generation {generation}
           </span>
         )}
       </div>
@@ -145,7 +173,11 @@ export function Header() {
               bg-[var(--surface-hover)] text-[var(--text-secondary)] border border-[var(--border)]
               hover:text-[var(--text)] hover:bg-[var(--surface)]
               transition-colors"
-            title="Send mid-run guidance to the workflow"
+            title={
+              showGeneration
+                ? `Send mid-run guidance to generation ${generation}; guidance is cleared when the run continues as new`
+                : 'Send mid-run guidance to the workflow'
+            }
           >
             <MessageSquarePlus className="w-3 h-3" />
             Guide
@@ -158,7 +190,11 @@ export function Header() {
             bg-[var(--surface-hover)] text-[var(--text-secondary)] border border-[var(--border)]
             hover:text-[var(--text)] hover:bg-[var(--surface)]
             transition-colors"
-          title="Download full event log as JSON"
+          title={
+            showGeneration
+              ? 'Download the full event log (every generation) as JSON'
+              : 'Download full event log as JSON'
+          }
         >
           <Download className="w-3 h-3" />
           Logs

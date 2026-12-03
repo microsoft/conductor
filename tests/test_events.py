@@ -242,3 +242,46 @@ class TestWorkflowEventEmitter:
         emitter.emit(event2)
         assert len(late_received) == 1
         assert late_received[0] is event2
+
+
+class TestGenerationAnnotation:
+    """Root-owned generation annotation (continue-as-new, #669)."""
+
+    def test_inactive_annotation_is_identity_passthrough(self) -> None:
+        emitter = WorkflowEventEmitter()
+        received: list[WorkflowEvent] = []
+        emitter.subscribe(received.append)
+        event = WorkflowEvent(type="agent_started", timestamp=1.0, data={"a": 1})
+        emitter.emit(event)
+        assert received[0] is event
+        assert "generation" not in received[0].data
+
+    def test_active_annotation_copies_and_never_mutates_caller(self) -> None:
+        emitter = WorkflowEventEmitter()
+        emitter.set_generation(3)
+        received: list[WorkflowEvent] = []
+        emitter.subscribe(received.append)
+        data = {"a": 1}
+        event = WorkflowEvent(type="dialog_message", timestamp=1.0, data=data)
+        emitter.emit(event)
+        assert received[0] is not event
+        assert received[0].data == {"a": 1, "generation": 3}
+        assert data == {"a": 1}
+        assert emitter.generation == 3
+        emitter.set_generation(None)
+        emitter.emit(event)
+        assert received[1] is event
+
+    def test_annotation_happens_before_redaction(self) -> None:
+        from conductor.redaction import RunRedactor
+
+        redactor = RunRedactor()
+        redactor.register(["topsecret"])
+        emitter = WorkflowEventEmitter()
+        emitter.set_redactor(redactor)
+        emitter.set_generation(2)
+        received: list[WorkflowEvent] = []
+        emitter.subscribe(received.append)
+        emitter.emit(WorkflowEvent(type="x", timestamp=1.0, data={"v": "topsecret"}))
+        assert received[0].data["generation"] == 2
+        assert "topsecret" not in str(received[0].data)
