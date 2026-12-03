@@ -7,8 +7,9 @@
 # Jobs:
 # - lint: Runs ruff linter and formatter check
 # - typecheck: Runs ty (Red Knot) type checker
-# - test: Runs pytest with coverage on Python 3.12 + 3.13 (Ubuntu) and 3.13
-#         (Windows, where the platform-specific code actually lives)
+# - test: Runs pytest on Python 3.12 + 3.13 (Ubuntu) and 3.13 (Windows, where
+#         the platform-specific code actually lives); coverage on 3.12 Ubuntu
+#         only, the report that is uploaded
 # - validate-examples: Validates all example workflow YAML files
 # - build: Verifies the package builds correctly
 # - frontend: Type-checks, tests (Vitest), and builds the web dashboard
@@ -106,9 +107,18 @@ jobs:
         # platform is the variable here, not the interpreter, and the
         # install-scripts job already provisions a Windows runner on every PR so
         # this is incremental cost rather than a new platform commitment.
+        #
+        # `coverage` marks the one job whose report is uploaded; the others
+        # skip the tracer, which costs them time and produced reports nobody
+        # read. `workers` uses all four vCPUs of GitHub's Windows runners, where
+        # two workers left the suite at the step limit.
         include:
+          - os: ubuntu-latest
+            python-version: "3.12"
+            coverage: true
           - os: windows-latest
             python-version: "3.13"
+            workers: 4
       fail-fast: false
 
     steps:
@@ -160,19 +170,18 @@ jobs:
             echo "No bundled CLI present (expected for the pure-Python Copilot SDK wheel)."
           fi
 
-      - name: Run tests with coverage
-        # 20, not 10: the Fleet Manager added ~600 tests, most of them Textual
-        # `App.run_test()` pilots, which took the Windows step from ~5m to
-        # ~10m and tripped the old limit at 9m56s with every test passing.
-        # Windows runs the suite at roughly twice the Linux wall time, so this
-        # is ~2x headroom there and ~3x on Linux — still short enough to catch
-        # a genuine hang rather than burning a full job timeout on one.
-        timeout-minutes: 20
+      - name: Run tests
+        # 30, not 20: with two workers and coverage on, the Windows step grew
+        # to 19-20 minutes and timed out with every test passing. Dropping the
+        # unused coverage run and using four workers is the fix; this limit is
+        # headroom on top of that, still short enough to catch a genuine hang
+        # rather than burning a full job timeout on one.
+        timeout-minutes: 30
         # `docker_integration` is excluded here too even though the marker is
         # already deselected via PYTEST_DEFAULT_MARKERS in the Makefile: this
         # job invokes pytest directly, and the real-daemon lane must run only
         # in the dedicated serialized docker-integration job below.
-        run: uv run pytest -n 2 --dist loadfile --cov=src/conductor --cov-report=xml --cov-report=term-missing -m "not real_api and not install_scripts and not performance and not docker_integration"
+        run: uv run pytest -n ${{ matrix.workers || 2 }} --dist loadfile ${{ matrix.coverage && '--cov=src/conductor --cov-report=xml --cov-report=term-missing' || '' }} -m "not real_api and not install_scripts and not performance and not docker_integration"
         env:
           # Fake API key for mock tests to prevent accidental real API calls.
           # Real API tests (marked with @pytest.mark.real_api) are excluded from CI
@@ -187,9 +196,8 @@ jobs:
 
       - name: Upload coverage reports
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
-        # One upload per commit. Without the os guard a second runner would
-        # upload a partial report for the same commit and skew the totals.
-        if: matrix.python-version == '3.12' && matrix.os == 'ubuntu-latest'
+        # One upload per commit: only the `coverage` job produces a report.
+        if: matrix.coverage
         with:
           file: ./coverage.xml
           fail_ci_if_error: false
