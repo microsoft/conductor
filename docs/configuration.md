@@ -419,17 +419,18 @@ Rules:
   `max_context_window_tokens`. The runtime would otherwise silently cap the
   prompt budget at the context window minus the output budget.
 - **Exact model IDs.** Keys match the session model exactly, including
-  slashes and case. There is no alias, `-latest` or catalog matching, and no
-  catalog lookup for a listed model.
+  slashes and case. Budget selection and maximum-token metadata hooks use no
+  alias, `-latest` or catalog matching. Reasoning and pricing can still consult
+  the catalog.
 - **Exhaustive when set.** Every model a Copilot session selects must have an
   entry: agent models, the `runtime.default_model` they inherit (or, without
   one, the provider's built-in fallback `gpt-4o`), validator
   `model:` overrides (graders), dialog turns, `for_each` inline agents, and
   agents in sub-workflows. Sub-workflows share the root workflow's provider,
   so they use the root's `model_limits` and `default_model`; a sub-workflow's
-  own `model_limits` is ignored (`conductor validate` warns).
-  A missing entry is a configuration error, raised before any session starts
-  and before a validator or dialog evaluation could fail open: it never
+  own `model_limits` is ignored (validation and child construction warn).
+  A missing entry is a configuration error, raised before a session for that
+  model starts and before a validator or dialog evaluation could fail open: it never
   becomes a passed validation or a skipped dialog. `conductor validate`
   reports literal selections; templated models are checked once rendered.
   Extra entries are allowed.
@@ -442,10 +443,11 @@ Rules:
   `model_limits` (statically when placement is known, and before credentials
   are resolved at run time), because the remote runner does not receive model
   budgets. Local sessions and an external runtime (`runtime_url`) support it.
-- The context bar and compaction metadata use the configured
+- Where available, the context bar and compaction metadata use the configured
   `max_prompt_tokens` and `max_output_tokens` for a listed model; an unlisted
   model reports no limit rather than a catalog value for an unrelated model
-  of the same name.
+  of the same name. Managed-local realms do not currently expose context-window
+  metadata to the context bar.
 
 `model_limits` is not `runtime.max_tokens`. `runtime.max_tokens` is a
 workflow-wide output setting for providers that enforce it; `model_limits`

@@ -765,7 +765,22 @@ class WorkflowEngine:
             self._execution_session,
             workflow_path=manifest_workflow_path,
             publish_manifest=_subworkflow_depth == 0,
+            root_provider_settings=getattr(registry, "runtime", config.workflow.runtime).provider,
         )
+        root_settings = self._execution_session.root_provider_settings
+        own_settings = config.workflow.runtime.provider
+        if (
+            _subworkflow_depth
+            and own_settings.model_limits is not None
+            and root_settings is not None
+            and own_settings.model_limits
+            != (root_settings.model_limits if root_settings.name == own_settings.name else None)
+        ):
+            logger.warning(
+                "Sub-workflow '%s' runtime.provider.model_limits is ignored; "
+                "configure budgets on the root workflow's runtime.provider.model_limits.",
+                workflow_path or config.workflow.name,
+            )
         self._execution_backend = self._execution_session.backends["local"]
         self.script_executor = ScriptExecutor(backend=self._execution_backend)
         self._workspace_lease = (
@@ -6280,8 +6295,9 @@ class WorkflowEngine:
            otherwise. When ``max_retries == 0``, return
            ``output`` unchanged.
 
-        Validation is fail-open: a validator error never blocks the workflow
-        (the original output flows through). Cost accounting: the
+        Model rendering and configuration preflight errors propagate. Grader
+        invocation, timeout, and parsing failures are fail-open: the original
+        output flows through. Cost accounting: the
         ``"<agent> (validator)"`` usage rows capture the grading call and, when
         a re-run succeeds, the discarded first attempt (two rows sharing that
         label) — so the primary row reflects the effective output while the

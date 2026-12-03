@@ -527,7 +527,7 @@ _REPLY = "OK"
 
 
 class _ChatServer(ThreadingHTTPServer):
-    """Loopback OpenAI-compatible Chat Completions endpoint (JSON and SSE)."""
+    """Loopback Chat Completions and Responses endpoints (JSON and SSE)."""
 
     daemon_threads = True
 
@@ -561,6 +561,9 @@ class _ChatHandler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
         with self.server.lock:
             self.server.requests.append({"path": self.path, "body": body})
+        if self.path.rstrip("/").endswith("/responses"):
+            self._responses(body)
+            return
         if not self.path.rstrip("/").endswith("/chat/completions"):
             self._json(404, {"error": {"message": f"unsupported path {self.path}"}})
             return
@@ -610,6 +613,58 @@ class _ChatHandler(BaseHTTPRequestHandler):
                 payload["usage"] = usage
             self.wfile.write(f"data: {json.dumps(payload)}\n\n".encode())
         self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
+    def _responses(self, body: dict[str, Any]) -> None:
+        part = {"type": "output_text", "text": _REPLY, "annotations": []}
+        item = {
+            "id": "msg-local",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [part],
+        }
+        input_tokens = max(1, len(json.dumps(body.get("input", []))) // 4)
+        response = {
+            "id": "resp-local",
+            "object": "response",
+            "created_at": 0,
+            "status": "completed",
+            "model": body.get("model", "unknown"),
+            "output": [item],
+            "usage": {
+                "input_tokens": input_tokens,
+                "output_tokens": 1,
+                "total_tokens": input_tokens + 1,
+            },
+        }
+        if not body.get("stream"):
+            self._json(200, response)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        location = {"output_index": 0, "item_id": item["id"], "content_index": 0}
+        events = [
+            (
+                "response.created",
+                {"response": {**response, "status": "in_progress", "output": [], "usage": None}},
+            ),
+            (
+                "response.output_item.added",
+                {"output_index": 0, "item": {**item, "status": "in_progress", "content": []}},
+            ),
+            ("response.content_part.added", {**location, "part": {**part, "text": ""}}),
+            ("response.output_text.delta", {**location, "delta": _REPLY}),
+            ("response.output_text.done", {**location, "text": _REPLY}),
+            ("response.content_part.done", {**location, "part": part}),
+            ("response.output_item.done", {"output_index": 0, "item": item}),
+            ("response.completed", {"response": response}),
+        ]
+        for sequence_number, (kind, data) in enumerate(events):
+            payload = {"type": kind, "sequence_number": sequence_number, **data}
+            self.wfile.write(f"event: {kind}\ndata: {json.dumps(payload)}\n\n".encode())
         self.wfile.flush()
 
 
@@ -662,14 +717,16 @@ def native_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[dict
         thread.join(timeout=10)
 
 
-def _native_provider(env: dict[str, Any], limits: dict[str, Any] | None) -> CopilotProvider:
+def _native_provider(
+    env: dict[str, Any], limits: dict[str, Any] | None, *, wire_api: str = "completions"
+) -> CopilotProvider:
     from conductor.config.schema import ProviderSettings
 
     settings: dict[str, Any] = {
         "name": "copilot",
         "base_url": env["base_url"],
         "api_key": "sk-loopback",
-        "wire_api": "completions",
+        "wire_api": wire_api,
     }
     if limits is not None:
         settings["model_limits"] = limits
@@ -722,7 +779,7 @@ async def _native_turns(
         for item in env["server"].requests
         if item["body"].get("model") == model and "again." in json.dumps(item["body"])
     ][-1:]
-    assert "w996" in json.dumps(resumed["body"]["messages"])
+    assert "w996" in json.dumps(resumed["body"].get("messages", resumed["body"].get("input")))
     return events
 
 
@@ -744,7 +801,7 @@ def _record_versions(env: dict[str, Any], request: pytest.FixtureRequest) -> Non
     request.node.user_properties.append(("copilot_cli", env["cli_version"]))
     request.node.user_properties.append(("copilot_sdk", version("microsoft-copilot-sdk")))
     bodies = [
-        {key: value for key, value in item["body"].items() if key != "messages"}
+        {key: value for key, value in item["body"].items() if key not in ("messages", "input")}
         for item in env["server"].requests
     ]
     request.node.user_properties.append(("request_bodies", json.dumps(bodies)))
@@ -764,8 +821,19 @@ async def test_native_default_limit_compacts(
 
 
 @pytest.mark.real_api
+@pytest.mark.parametrize(
+    ("wire_api", "endpoint", "output_field"),
+    [
+        ("completions", "/chat/completions", "max_tokens"),
+        ("responses", "/responses", "max_output_tokens"),
+    ],
+)
 async def test_native_profiles_survive_resume_per_model(
-    native_env: dict[str, Any], request: pytest.FixtureRequest
+    native_env: dict[str, Any],
+    request: pytest.FixtureRequest,
+    wire_api: str,
+    endpoint: str,
+    output_field: str,
 ) -> None:
     # Requirement: create and resume both register the profile, so no compaction occurs,
     # and a second model gets its own limit.
@@ -782,12 +850,22 @@ async def test_native_profiles_survive_resume_per_model(
         },
     }
     large = await _native_turns(
-        native_env, _native_provider(native_env, limits), "custom/large-model"
+        native_env, _native_provider(native_env, limits, wire_api=wire_api), "custom/large-model"
     )
     second = await _native_turns(
-        native_env, _native_provider(native_env, limits), "custom/second-model"
+        native_env, _native_provider(native_env, limits, wire_api=wire_api), "custom/second-model"
     )
     _record_versions(native_env, request)
+    for model, profile in limits.items():
+        initial, resumed = [
+            item
+            for item in native_env["server"].requests
+            if item["body"].get("model") == model and item["path"].endswith(endpoint)
+        ]
+        assert "again." not in json.dumps(initial["body"])
+        assert "again." in json.dumps(resumed["body"])
+        assert initial["body"][output_field] == profile["max_output_tokens"]
+        assert resumed["body"][output_field] == profile["max_output_tokens"]
     assert _limits_seen(large) == {917_504}, large
     assert not _compacted(large), large
     assert _limits_seen(second) == {700_000}, second

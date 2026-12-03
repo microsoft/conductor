@@ -1900,7 +1900,7 @@ class CopilotModelLimits(BaseModel):
     otherwise silently caps the prompt budget at ``context - output``.
     """
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
     max_context_window_tokens: int = Field(strict=True, gt=0)
     """Total context window, in tokens."""

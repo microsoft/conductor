@@ -76,6 +76,7 @@ from conductor.config.schema import (
     AgentDef,
     ExecutableStepBase,
     MCPStepDef,
+    ProviderSettings,
     RuntimeConfig,
     ScriptStepDef,
     StepSecretRef,
@@ -600,8 +601,12 @@ class RunPreflight:
         environment: ResolvedEnvironment,
         *,
         on_warning: Callable[[str], None] | None = None,
+        root_provider_settings: ProviderSettings | None = None,
     ) -> None:
         self.config = config.model_copy(deep=True)
+        self.root_provider_settings = (
+            root_provider_settings or self.config.workflow.runtime.provider
+        )
         self.path = Path(os.path.abspath(os.path.normpath(workflow_path.expanduser())))
         self.environment = replace(environment, document=environment.document.model_copy(deep=True))
         self.workspace: WorkspaceConfig | None = self.config.workflow.workspace
@@ -696,7 +701,10 @@ class RunPreflight:
                 }
             )
             manifest = compile_run_manifest(
-                active, workflow_path=None, environment=self.environment
+                active,
+                workflow_path=None,
+                environment=self.environment,
+                root_provider_settings=self.root_provider_settings,
             )
             namespace = (
                 PurePosixPath(self._collector._local_logical_path(node.path)[0])
@@ -773,6 +781,7 @@ def _require_agent_backend_capability(
     *,
     agent: AgentDef,
     runtime: RuntimeConfig,
+    root_provider_settings: ProviderSettings | None = None,
 ) -> None:
     """Require an agent-capable backend and a complete runtime profile."""
     provider = BACKEND_CAPABILITY_PROVIDERS.get(backend_name)
@@ -781,7 +790,8 @@ def _require_agent_backend_capability(
             f"Agent step '{key}' resolves to backend '{backend_name}' without agent capability.",
             suggestion="Choose an agent-capable execution backend.",
         )
-    effective_provider = provider_type_for_agent(agent, runtime.provider.name)
+    settings = root_provider_settings or runtime.provider
+    effective_provider = provider_type_for_agent(agent, settings.name)
     if backend_name != "local" and effective_provider not in REMOTE_AGENT_PROVIDERS:
         raise ConfigurationError(
             f"Agent step '{key}' resolves to remote backend '{backend_name}' with provider "
@@ -802,8 +812,8 @@ def _require_agent_backend_capability(
     if (
         backend_name != "local"
         and effective_provider == "copilot"
-        and runtime.provider.name == "copilot"
-        and runtime.provider.model_limits is not None
+        and settings.name == "copilot"
+        and settings.model_limits is not None
     ):
         raise ConfigurationError(
             f"Agent step '{key}' resolves to remote backend '{backend_name}', which does not "
@@ -1118,6 +1128,7 @@ def compile_run_manifest(
     workflow_path: Path | None,
     environment: ResolvedEnvironment,
     _preflight: RunPreflight | None = None,
+    root_provider_settings: ProviderSettings | None = None,
 ) -> ResolvedRunManifest:
     """Compile the run-invariant execution manifest for a workflow configuration.
 
@@ -1134,6 +1145,8 @@ def compile_run_manifest(
             was built without one (digest becomes ``None``).
         environment: The resolved execution environment the profiles resolve
             against.
+        root_provider_settings: Effective provider settings shared with child
+            workflows; placement still comes from ``config``.
 
     Returns:
         The compiled manifest. ``model_dump(mode="json")`` is byte-identical
@@ -1146,6 +1159,8 @@ def compile_run_manifest(
     """
     if _preflight is not None:
         _preflight.require_matches(config, workflow_path, environment)
+        if root_provider_settings is None:
+            root_provider_settings = _preflight.root_provider_settings
     workspace = config.workflow.workspace
     if workspace is not None and workspace.mode == "isolated":
         raise ConfigurationError(
@@ -1222,7 +1237,12 @@ def compile_run_manifest(
             execution = resolve_execution_spec(definition)
         elif isinstance(step, AgentDef):
             _require_agent_backend_capability(
-                key, backend_name, definition, agent=step, runtime=config.workflow.runtime
+                key,
+                backend_name,
+                definition,
+                agent=step,
+                runtime=config.workflow.runtime,
+                root_provider_settings=root_provider_settings,
             )
             execution = resolve_execution_spec(definition)
             if execution is not None:
@@ -1268,7 +1288,12 @@ def compile_run_manifest(
 
     preflight = _preflight
     if workflow_path is not None:
-        preflight = preflight or RunPreflight(config, workflow_path, environment)
+        preflight = preflight or RunPreflight(
+            config,
+            workflow_path,
+            environment,
+            root_provider_settings=root_provider_settings,
+        )
         if (
             preflight.workspace is not None
             and preflight.workspace.persistence != "ephemeral"

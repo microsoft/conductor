@@ -12,10 +12,11 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 
 from conductor.config.schema import (
     AzureProviderOptions,
+    CopilotModelLimits,
     ProviderSettings,
     RuntimeConfig,
 )
@@ -1109,6 +1110,72 @@ class TestModelLimits:
         kwargs: dict[str, Any] = {}
         provider._apply_provider_config(kwargs, "small")
         assert kwargs["byok_model_limits"] == _SMALL
+
+    @pytest.mark.asyncio
+    async def test_preflight_and_metadata_do_not_materialize_sdk_fields(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        provider = _make_provider(provider_settings=_limited_settings(), model="small")
+        monkeypatch.setattr(
+            CopilotModelLimits,
+            "to_sdk_fields",
+            MagicMock(side_effect=AssertionError("only session attachment needs SDK fields")),
+        )
+
+        provider.validate_model(None)
+        assert isinstance(provider._selected_model_limits("small"), CopilotModelLimits)
+        assert await provider.get_max_prompt_tokens("small") == _SMALL["max_prompt_tokens"]
+        assert await provider.get_max_output_tokens("small") == _SMALL["max_output_tokens"]
+
+    @pytest.mark.asyncio
+    async def test_source_mapping_mutation_does_not_change_selection_or_metadata(self) -> None:
+        settings = _limited_settings()
+        provider = _make_provider(provider_settings=settings, model="small")
+        assert settings.model_limits is not None
+        settings.model_limits.clear()
+
+        provider.validate_model(None)
+        kwargs: dict[str, Any] = {}
+        provider._apply_provider_config(kwargs, "small")
+        assert kwargs["byok_model_limits"] == _SMALL
+        assert await provider.get_max_prompt_tokens("small") == _SMALL["max_prompt_tokens"]
+        assert await provider.get_max_output_tokens("small") == _SMALL["max_output_tokens"]
+        with pytest.raises(ProviderError, match="'unlisted'"):
+            provider.validate_model("unlisted")
+
+    @pytest.mark.asyncio
+    async def test_shallow_copied_settings_do_not_share_provider_snapshots(self) -> None:
+        settings = _limited_settings()
+        shallow = settings.model_copy()
+        first = _make_provider(provider_settings=settings, model="small")
+        assert settings.model_limits is not None
+        assert shallow.model_limits is settings.model_limits
+        settings.model_limits["small"] = settings.model_limits["org/large-model"]
+        second = _make_provider(provider_settings=shallow, model="small")
+        settings.model_limits.clear()
+
+        for provider, budgets in ((first, _SMALL), (second, _LARGE)):
+            provider.validate_model(None)
+            kwargs: dict[str, Any] = {}
+            provider._apply_provider_config(kwargs, "small")
+            assert kwargs["byok_model_limits"] == budgets
+            assert await provider.get_max_prompt_tokens("small") == budgets["max_prompt_tokens"]
+            assert await provider.get_max_output_tokens("small") == budgets["max_output_tokens"]
+
+    @pytest.mark.parametrize("mutation", ["empty", "blank-id", "invalid-profile"])
+    def test_mutated_model_limits_are_validated_at_construction(self, mutation: str) -> None:
+        settings = _limited_settings()
+        assert settings.model_limits is not None
+        profile = settings.model_limits["small"]
+        if mutation == "empty":
+            settings.model_limits.clear()
+        elif mutation == "blank-id":
+            settings.model_limits[" "] = profile
+        else:
+            settings.model_limits["small"] = profile.model_copy(update={"max_prompt_tokens": True})
+
+        with pytest.raises(ValidationError):
+            _make_provider(provider_settings=settings, model="small")
 
     @pytest.mark.parametrize("model", ["org/large-model-latest", "large-model", "ORG/LARGE-MODEL"])
     def test_only_an_exact_id_selects_a_profile(self, model: str) -> None:

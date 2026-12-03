@@ -366,6 +366,7 @@ def validate_workflow_config(
     docker_errors, docker_warnings = _validate_docker_profiles(
         config,
         _environment_context,
+        _root_runtime,
     )
     errors.extend(docker_errors)
     warnings.extend(docker_warnings)
@@ -2237,6 +2238,7 @@ def _validate_workspace_policy(
 def _validate_docker_profiles(
     config: WorkflowConfig,
     context: _EnvironmentValidationContext,
+    root_runtime: RuntimeConfig | None = None,
 ) -> tuple[list[str], list[str]]:
     from conductor.engine.run_manifest import (
         _require_agent_backend_capability,
@@ -2282,6 +2284,9 @@ def _validate_docker_profiles(
                         definition,
                         agent=step,
                         runtime=config.workflow.runtime,
+                        root_provider_settings=(
+                            root_runtime.provider if root_runtime is not None else None
+                        ),
                     )
                 except ConfigurationError as exc:
                     errors.append(f"environment '{environment_name}': {exc}")

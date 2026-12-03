@@ -610,6 +610,22 @@ class TestCopilotModelLimits:
         with pytest.raises(ValidationError, match=field):
             CopilotModelLimits.model_validate(values)
 
+    @pytest.mark.parametrize("value", [0, -1, True, False, 1.5])
+    @pytest.mark.parametrize(
+        "field", ["max_context_window_tokens", "max_prompt_tokens", "max_output_tokens"]
+    )
+    def test_invalid_copied_profile_rejected_by_provider_settings(
+        self, field: str, value: object
+    ) -> None:
+        limits = CopilotModelLimits.model_validate(_limits(10_000, 1_000, 1_000))
+        invalid_limits = limits.model_copy(update={field: value})
+        with pytest.raises(ValidationError, match=field):
+            ProviderSettings(
+                name="copilot",
+                base_url="http://x/v1",
+                model_limits={"m": invalid_limits},
+            )
+
     def test_unknown_profile_field_rejected(self) -> None:
         with pytest.raises(ValidationError, match="model_id"):
             CopilotModelLimits.model_validate({**_limits(), "model_id": "gpt-5"})

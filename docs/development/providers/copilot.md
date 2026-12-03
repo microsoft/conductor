@@ -71,6 +71,8 @@ runtime, dead-runtime recovery, usage and pricing, and per-agent tool allowlists
   (`max_context_window_tokens`, `max_prompt_tokens`, `max_output_tokens`; strict positive
   integers, prompt plus output no greater than context). It is Copilot-only, needs a YAML routing
   anchor, and counts toward `has_custom_routing()`.
+- Construction validates a provider-owned snapshot of `model_limits`; selection and metadata use
+  that snapshot, so changes to the caller's mapping or shallow-copied settings cannot alter it.
 - When set it is exhaustive: `CopilotProvider._selected_model_limits` resolves `None` through the
   provider default and raises a non-retryable `ProviderError` for any model without an exact-ID
   entry. `validate_model` (the no-I/O preflight hook) runs it at the top of `execute` and
@@ -78,7 +80,8 @@ runtime, dead-runtime recovery, usage and pricing, and per-agent tool allowlists
   enforces it again. No alias, `match_model_id` or catalog lookup selects a profile.
 - Budgets belong on the model entry (`inference.models[]`, SDK `ProviderModelConfig`), never on
   the connection (`inference.providers[]`, which held them in SDK 1.x). `_apply_provider_config`
-  adds a fresh copy as the flat internal option `byok_model_limits`, and `_sdk_session_options`
+  converts the selected profile to a fresh dict only when attaching the flat internal option
+  `byok_model_limits`, and `_sdk_session_options`
   merges its three fields into the registered `byok_model` entry; budgets without a registered
   BYOK model raise. Shared settings are never mutated.
 - The runtime does not persist model budgets across `resume_session`; a resume that omits them

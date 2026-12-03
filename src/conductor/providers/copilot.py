@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeGuard
 from uuid import uuid4
 
-from conductor.config.schema import ToolOutputConfig
+from conductor.config.schema import ProviderSettings, ToolOutputConfig
 from conductor.exceptions import ProviderError, ValidationError
 from conductor.execution.errors import ExecutionSpecError
 from conductor.execution.types import ManagedWorkspaceContext, ProcessLaunchSpec
@@ -69,7 +69,6 @@ if TYPE_CHECKING:
         AgentDef,
         CopilotModelLimits,
         OutputField,
-        ProviderSettings,
     )
     from conductor.engine.pricing import ModelPricing
 
@@ -801,6 +800,11 @@ class CopilotProvider(AgentProvider):
         self._interrupted_session: Any = None
         self._abort_supported: bool | None = None
         self._provider_settings = provider_settings
+        self._model_limits: dict[str, CopilotModelLimits] | None = None
+        if provider_settings is not None and provider_settings.model_limits is not None:
+            self._model_limits = ProviderSettings.model_validate(
+                provider_settings.model_dump()
+            ).model_limits
         self._resolve_environment = resolve_environment
         self._tool_output_config = tool_output or ToolOutputConfig()
         self._github_token = github_token
@@ -1052,19 +1056,16 @@ class CopilotProvider(AgentProvider):
 
         return cfg
 
-    def _selected_model_limits(self, model: str | None) -> dict[str, int] | None:
-        """Return a fresh copy of the configured budgets for ``model``.
+    def _selected_model_limits(self, model: str | None) -> CopilotModelLimits | None:
+        """Select an exact-ID budget profile from the provider-owned snapshot.
 
-        ``None`` resolves to this provider's default model. Returns ``None``
-        when ``runtime.provider.model_limits`` is not configured. When it is,
-        the mapping is exhaustive and matched by exact model ID only.
+        ``None`` selects the provider default. Unconfigured budgets return ``None``.
 
         Raises:
             ProviderError: Non-retryable, when ``model_limits`` is configured
                 but has no entry for the selected model.
         """
-        settings = self._provider_settings
-        configured = settings.model_limits if settings is not None else None
+        configured = self._model_limits
         if configured is None:
             return None
         selected = model or self._default_model
@@ -1083,7 +1084,7 @@ class CopilotProvider(AgentProvider):
                 provider_name="copilot",
                 is_retryable=False,
             )
-        return profile.to_sdk_fields()
+        return profile
 
     def _configured_limits_for(self, model: str) -> tuple[bool, CopilotModelLimits | None]:
         """Look up ``model`` in ``model_limits`` without raising.
@@ -1092,8 +1093,7 @@ class CopilotProvider(AgentProvider):
         ``model_limits`` is set at all, and ``profile`` is the exact-ID entry
         or ``None``. Used by metadata hooks, which must never raise.
         """
-        settings = self._provider_settings
-        configured = settings.model_limits if settings is not None else None
+        configured = self._model_limits
         if configured is None:
             return False, None
         return True, configured.get(model)
@@ -1129,7 +1129,7 @@ class CopilotProvider(AgentProvider):
             session_kwargs["provider"] = provider_cfg
             session_kwargs["byok_model"] = model
             if limits is not None:
-                session_kwargs["byok_model_limits"] = limits
+                session_kwargs["byok_model_limits"] = limits.to_sdk_fields()
 
     def _apply_github_token(self, session_kwargs: dict[str, Any]) -> None:
         """Attach the forwarded GitHub token to a session-creation call.
