@@ -3035,16 +3035,18 @@ class TestExecuteLoopExceptionArms:
         simple_workflow_config: WorkflowConfig,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """When ``bg_mode=True``, ``CONDUCTOR_BG_*_LOG`` env vars surface in system metadata.
+        """When ``bg_mode=True``, ``RunContext``'s bg log paths surface in system metadata.
 
         This is the contract the web dashboard relies on to display the
-        captured stderr/stdout log paths to the user (issue #116).
+        captured stderr/stdout log paths to the user (issue #116). The CLI
+        consumes the launcher's ``CONDUCTOR_BG_*_LOG`` variables at entry
+        (issue #671), so the engine must not depend on the environment.
         """
         from conductor.engine.workflow import RunContext
         from conductor.events import WorkflowEvent, WorkflowEventEmitter
 
-        monkeypatch.setenv("CONDUCTOR_BG_STDERR_LOG", "/tmp/conductor-test.bg.stderr.log")
-        monkeypatch.setenv("CONDUCTOR_BG_STDOUT_LOG", "/tmp/conductor-test.bg.stdout.log")
+        monkeypatch.delenv("CONDUCTOR_BG_STDERR_LOG", raising=False)
+        monkeypatch.delenv("CONDUCTOR_BG_STDOUT_LOG", raising=False)
 
         def mock_handler(agent, prompt, context):
             return {"answer": "ok"}
@@ -3059,7 +3061,11 @@ class TestExecuteLoopExceptionArms:
             simple_workflow_config,
             provider,
             event_emitter=emitter,
-            run_context=RunContext(bg_mode=True),
+            run_context=RunContext(
+                bg_mode=True,
+                bg_stderr_log="/tmp/conductor-test.bg.stderr.log",
+                bg_stdout_log="/tmp/conductor-test.bg.stdout.log",
+            ),
         )
 
         await engine.run({"question": "anything"})
@@ -3072,17 +3078,55 @@ class TestExecuteLoopExceptionArms:
         assert system["bg_stdout_log"] == "/tmp/conductor-test.bg.stdout.log"
 
     @pytest.mark.asyncio
+    async def test_bg_log_paths_ignore_environment(
+        self,
+        simple_workflow_config: WorkflowConfig,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Ambient ``CONDUCTOR_BG_*_LOG`` values never reach system metadata.
+
+        Only the ``RunContext`` the CLI built from its captured handoff
+        counts; a value left in the environment (e.g. by an older launcher)
+        must not be reported as this run's capture log.
+        """
+        from conductor.engine.workflow import RunContext
+        from conductor.events import WorkflowEvent, WorkflowEventEmitter
+
+        monkeypatch.setenv("CONDUCTOR_BG_STDERR_LOG", "/tmp/ambient.stderr.log")
+        monkeypatch.setenv("CONDUCTOR_BG_STDOUT_LOG", "/tmp/ambient.stdout.log")
+
+        provider = CopilotProvider(mock_handler=lambda agent, prompt, context: {"answer": "ok"})
+        events: list[WorkflowEvent] = []
+        emitter = WorkflowEventEmitter()
+        emitter.subscribe(events.append)
+
+        engine = WorkflowEngine(
+            simple_workflow_config,
+            provider,
+            event_emitter=emitter,
+            run_context=RunContext(bg_mode=True, bg_stderr_log="/tmp/captured.stderr.log"),
+        )
+
+        await engine.run({"question": "anything"})
+
+        system = next(e for e in events if e.type == "workflow_started").data["system"]
+        assert system["bg_stderr_log"] == "/tmp/captured.stderr.log"
+        assert "bg_stdout_log" not in system
+
+    @pytest.mark.asyncio
     async def test_bg_log_paths_omitted_when_bg_mode_false(
         self,
         simple_workflow_config: WorkflowConfig,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """When ``bg_mode=False``, ``CONDUCTOR_BG_*_LOG`` env vars are NOT surfaced.
+        """When ``bg_mode=False``, bg log paths are NOT surfaced.
 
         Non-bg runs don't write to bg log files, so emitting these fields
-        with stale env values from a previous shell session would be
-        misleading. The metadata block is gated on ``bg_mode``.
+        with stale values (from ``RunContext`` or a previous shell session's
+        environment) would be misleading. The metadata block is gated on
+        ``bg_mode``.
         """
+        from conductor.engine.workflow import RunContext
         from conductor.events import WorkflowEvent, WorkflowEventEmitter
 
         monkeypatch.setenv("CONDUCTOR_BG_STDERR_LOG", "/tmp/stale.log")
@@ -3097,7 +3141,16 @@ class TestExecuteLoopExceptionArms:
         emitter = WorkflowEventEmitter()
         emitter.subscribe(events.append)
 
-        engine = WorkflowEngine(simple_workflow_config, provider, event_emitter=emitter)
+        engine = WorkflowEngine(
+            simple_workflow_config,
+            provider,
+            event_emitter=emitter,
+            run_context=RunContext(
+                bg_mode=False,
+                bg_stderr_log="/tmp/stale.stderr.log",
+                bg_stdout_log="/tmp/stale.stdout.log",
+            ),
+        )
 
         await engine.run({"question": "anything"})
 

@@ -135,6 +135,21 @@ Implementation parity:
   `CONDUCTOR_WEB_BG`, `CONDUCTOR_WEB_PORT`, `CONDUCTOR_RUN_ID`, `CONDUCTOR_BG_STDERR_LOG`, and
   `CONDUCTOR_BG_STDOUT_LOG` (`src/conductor/cli/bg_runner.py::_build_bg_env`); the engine stamps
   the log paths into `workflow_started` system metadata.
+- These five variables are a one-time launcher handoff to that one child, not inherited
+  configuration (#671). `run_workflow_async` and `resume_workflow_async` MUST call
+  `src/conductor/cli/run.py::_consume_launcher_handoff` first, before any setup that can start a
+  process (MCP servers, plugin fetches, providers, scripts), and MUST NOT restore the variables.
+  Otherwise a nested `conductor run` spawned by an agent adopts the parent's run id and overwrites
+  its live and terminal records. Run and resume MUST stay in parity.
+- After consumption, nothing reads the environment for these values. The captured state is passed
+  explicitly: bg mode and the port-scoped "dashboard failure is fatal" decision are cached at
+  entry; the run id goes to `EventLogSubscriber(fallback_run_id=...)` (checkpoint log first, then
+  the launcher id, then a fresh id; never normalised); the log paths go to `RunContext` and
+  `_write_terminal_record_for_current_process`. Sub-workflow engines receive the log paths through
+  the private `_inherited_bg_log_paths` handoff, never the root's `RunContext`, so their run id and
+  event-log identity are unchanged. Pinned by
+  `tests/test_fleet/test_run_record_wiring.py::TestLauncherHandoffConsumption` and
+  `tests/test_cli/test_e2e.py::TestNestedRunInsideBackgroundRun`.
 - The child command MUST start with `sys.executable -P -m conductor` (both `launch_background` and
   `launch_background_resume`) so a chosen `cwd` containing a stray `conductor/` package cannot
   shadow the installed one. Use `-P`, not `PYTHONSAFEPATH`, which would leak into `type: script`
@@ -252,12 +267,17 @@ Implementation parity:
   `is_process_alive`, the repository's single liveness probe.
 - `conductor stop` excludes the run it is executing inside unless `--allow-self` is passed
   (#399). `src/conductor/cli/self_run.py::partition_own_run` uses three signals, first match wins:
-  (1) `CONDUCTOR_RUN_ID` or `CONDUCTOR_SELF_RUN_ID` equals the record's `run_id`; (2)
+  (1) the nonempty `CONDUCTOR_RUN_ID`, otherwise `CONDUCTOR_SELF_RUN_ID`, equals the record's
+  `run_id` (only the selected value is compared); (2)
   `CONDUCTOR_WEB_BG` + `CONDUCTOR_WEB_PORT` match the record's port ONLY when the record has no
   `run_id`; (3) POSIX process ancestry (`/proc` `PPid:` walk plus `os.getsid(0)`). Every run
-  exports `CONDUCTOR_SELF_RUN_ID` for its descendants; it is a different name from
-  `CONDUCTOR_RUN_ID` because the event log treats `CONDUCTOR_RUN_ID` as "adopt this id", which a
-  nested `conductor run` must not do. Pinned by `tests/test_cli/test_self_run.py`.
+  exports `CONDUCTOR_SELF_RUN_ID` for its descendants, and that is the normal descendant signal:
+  the bg child consumes the launcher's `CONDUCTOR_RUN_ID`, `CONDUCTOR_WEB_BG`, and
+  `CONDUCTOR_WEB_PORT` at entry, so signal 1's `CONDUCTOR_RUN_ID` arm and signal 2 support
+  legacy or explicitly supplied environments. The names differ because the event log treats
+  `CONDUCTOR_RUN_ID` as "adopt this id", which a nested `conductor run` must not do; a nested run
+  overwrites `CONDUCTOR_SELF_RUN_ID` with its own id for its own descendants. Pinned by
+  `tests/test_cli/test_self_run.py`.
 
 ### Leaf modules and the run-id contract
 

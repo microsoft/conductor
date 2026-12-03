@@ -448,3 +448,135 @@ class TestRunIdContractAgreement:
                 assert re.fullmatch(r"[0-9a-f]{8}", sub.run_id), sub.run_id
         finally:
             sub.close()
+
+
+class TestExplicitFallbackRunId:
+    """``fallback_run_id`` carries the CLI's consumed launcher identity (issue #671).
+
+    The CLI removes ``CONDUCTOR_RUN_ID`` from the environment at entry so
+    nested ``conductor`` processes cannot adopt it, then passes the captured
+    value here. Direct callers that pass nothing keep the env-var fallback.
+    """
+
+    def test_explicit_fallback_is_adopted_without_environment(self, monkeypatch):
+        monkeypatch.delenv("CONDUCTOR_RUN_ID", raising=False)
+
+        sub = EventLogSubscriber("explicit", fallback_run_id="abcdef01")
+        try:
+            assert sub.run_id == "abcdef01"
+            assert "abcdef01" in sub.path.name
+        finally:
+            sub.close()
+
+    def test_explicit_fallback_wins_over_environment(self, monkeypatch):
+        monkeypatch.setenv("CONDUCTOR_RUN_ID", "envenv01")
+
+        sub = EventLogSubscriber("explicit-wins", fallback_run_id="abcdef01")
+        try:
+            assert sub.run_id == "abcdef01"
+        finally:
+            sub.close()
+
+    def test_explicit_none_does_not_consult_environment(self, monkeypatch):
+        """``None`` means "the launcher supplied no id", not "read the env"."""
+        import re
+
+        monkeypatch.setenv("CONDUCTOR_RUN_ID", "envenv01")
+
+        sub = EventLogSubscriber("explicit-none", fallback_run_id=None)
+        try:
+            assert sub.run_id != "envenv01"
+            assert re.fullmatch(r"[0-9a-f]{8}", sub.run_id), sub.run_id
+        finally:
+            sub.close()
+
+    def test_explicit_fallback_preserves_case(self, monkeypatch):
+        monkeypatch.delenv("CONDUCTOR_RUN_ID", raising=False)
+
+        sub = EventLogSubscriber("explicit-case", fallback_run_id="DEADBEEF-42")
+        try:
+            assert sub.run_id == "DEADBEEF-42"
+        finally:
+            sub.close()
+
+    @pytest.mark.parametrize("candidate", ["../etc/passwd", "a" * 201, "", "run.id"])
+    def test_malformed_explicit_fallback_uses_random_id(self, monkeypatch, candidate):
+        import re
+
+        monkeypatch.delenv("CONDUCTOR_RUN_ID", raising=False)
+
+        sub = EventLogSubscriber("w", fallback_run_id=candidate)
+        try:
+            assert sub.run_id != candidate
+            assert re.fullmatch(r"[0-9a-f]{8}", sub.run_id), sub.run_id
+        finally:
+            sub.close()
+
+    def test_existing_log_takes_precedence_over_fallback(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("CONDUCTOR_RUN_ID", raising=False)
+        existing = tmp_path / "original.events.jsonl"
+        existing.write_text('{"type":"old"}\n')
+
+        sub = EventLogSubscriber(
+            "resume",
+            existing_path=existing,
+            existing_run_id="cpcpcp01",
+            fallback_run_id="abcdef01",
+        )
+        try:
+            assert sub.run_id == "cpcpcp01"
+            assert sub.path == existing
+        finally:
+            sub.close()
+
+    def test_missing_existing_log_falls_back_to_explicit_id(self, tmp_path, monkeypatch):
+        """A vanished checkpoint log takes the launcher id, as ``bg_runner`` predicts."""
+        monkeypatch.delenv("CONDUCTOR_RUN_ID", raising=False)
+
+        sub = EventLogSubscriber(
+            "resume",
+            existing_path=tmp_path / "gone.events.jsonl",
+            existing_run_id="cpcpcp01",
+            fallback_run_id="cpcpcp01",
+        )
+        try:
+            assert sub.run_id == "cpcpcp01"
+            assert sub.path != tmp_path / "gone.events.jsonl"
+        finally:
+            sub.close()
+
+    def test_unwritable_existing_log_falls_back_to_explicit_id(self, tmp_path, monkeypatch):
+        import builtins
+
+        monkeypatch.delenv("CONDUCTOR_RUN_ID", raising=False)
+        existing = tmp_path / "locked.events.jsonl"
+        existing.write_text("")
+        real_open = builtins.open
+
+        def _refuse_append(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+            if mode == "a":
+                raise PermissionError("read-only")
+            return real_open(file, mode, *args, **kwargs)
+
+        monkeypatch.setattr("conductor.engine.event_log.open", _refuse_append, raising=False)
+
+        sub = EventLogSubscriber(
+            "resume",
+            existing_path=existing,
+            existing_run_id="cpcpcp01",
+            fallback_run_id="abcdef01",
+        )
+        try:
+            assert sub.run_id == "abcdef01"
+            assert sub.path != existing
+        finally:
+            sub.close()
+
+    def test_direct_callers_keep_environment_fallback(self, monkeypatch):
+        monkeypatch.setenv("CONDUCTOR_RUN_ID", "envenv01")
+
+        sub = EventLogSubscriber("direct")
+        try:
+            assert sub.run_id == "envenv01"
+        finally:
+            sub.close()
