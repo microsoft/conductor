@@ -92,6 +92,13 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
 - Retry semantics, retryable-vs-fatal classification, and timeout behavior MUST match across
   providers. Deterministic failures (bad config, bad path, refused option) raise
   `ProviderError(is_retryable=False)`.
+- `AgentProvider.validate_model(model)` is a synchronous model-selection preflight. It reads local
+  configuration only and MUST NOT perform network or SDK I/O; it raises
+  `ProviderError(is_retryable=False)` for a selection the configuration cannot run. The base
+  implementation accepts every model. The engine calls it before an optional evaluator's
+  fail-open boundary (see [workflow engine](workflow-engine.md)), and the provider MUST also enforce
+  the same rule on its own execution paths, before retries or a runtime start. Copilot uses it for
+  exhaustive `runtime.provider.model_limits` (see [Copilot](providers/copilot.md)).
 - Pydantic AI providers (`claude`, `openai`) build agents with `AgentRetries(tools=0, output=N)`:
   tool retries stay 0 because Conductor's `execute_with_retry` is the only retry layer for API and
   tool failures: `src/conductor/providers/_pydantic_ai/agent_builder.py`.
@@ -155,7 +162,9 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
   `tests/test_engine/test_context_window_events.py`.
 - Max-token hooks `get_max_prompt_tokens` / `get_max_output_tokens` are optional (base returns
   `None`). `claude`, `openai`, `copilot` implement them; `None` from the others is a first-class
-  "fall through to registry/fallback" signal for compaction, not an error.
+  "fall through to registry/fallback" signal for compaction, not an error. These hooks are
+  best-effort metadata and MUST never raise, even for a model `validate_model` would reject;
+  rejecting a selection belongs to execution, not to metadata lookup.
 - Pricing hook `get_model_pricing(model)` is optional (base returns `None`) and MUST never raise.
   Resolution order in `src/conductor/engine/pricing.py::get_pricing`: workflow `cost.pricing`
   override, provider hook, `llm-prices` (only when the `pricing` extra is installed and the

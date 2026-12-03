@@ -1947,6 +1947,46 @@ class AzureProviderOptions(BaseModel):
     falls back to its own default when unset."""
 
 
+class CopilotModelLimits(BaseModel):
+    """Token budgets registered with one Copilot BYOK model.
+
+    Forwarded on the session's ``inference.models[]`` entry
+    (``ProviderModelConfig``) on every create, resume and dialog call. All
+    three budgets are required strict positive integers, and the prompt and
+    output budgets together must fit in the context window: the runtime
+    otherwise silently caps the prompt budget at ``context - output``.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
+
+    max_context_window_tokens: int = Field(strict=True, gt=0)
+    """Total context window, in tokens."""
+
+    max_prompt_tokens: int = Field(strict=True, gt=0)
+    """Prompt (input) budget, in tokens; the runtime compacts history near it."""
+
+    max_output_tokens: int = Field(strict=True, gt=0)
+    """Output budget, in tokens; sent on the wire as the request's output cap."""
+
+    @model_validator(mode="after")
+    def _check_budgets_fit_context(self) -> CopilotModelLimits:
+        if self.max_prompt_tokens + self.max_output_tokens > self.max_context_window_tokens:
+            raise ValueError(
+                f"max_prompt_tokens ({self.max_prompt_tokens}) plus max_output_tokens "
+                f"({self.max_output_tokens}) exceeds max_context_window_tokens "
+                f"({self.max_context_window_tokens})"
+            )
+        return self
+
+    def to_sdk_fields(self) -> dict[str, int]:
+        """Return a fresh mapping of the SDK ``ProviderModelConfig`` budget fields."""
+        return {
+            "max_context_window_tokens": self.max_context_window_tokens,
+            "max_prompt_tokens": self.max_prompt_tokens,
+            "max_output_tokens": self.max_output_tokens,
+        }
+
+
 def explicit_auth_mode_setting_sources_error(auth_mode: str, setting_sources: Any) -> str:
     """Explain why an explicit ``claude-agent-sdk`` ``auth_mode`` refuses settings tiers.
 
@@ -2140,6 +2180,27 @@ class ProviderSettings(BaseModel):
     """Azure-specific options (e.g. ``api_version``). Requires
     ``type: azure``. Copilot-only."""
 
+    model_limits: dict[str, CopilotModelLimits] | None = None
+    """Token budgets for BYOK models, keyed by exact model ID. Copilot-only.
+
+    When set, the mapping is exhaustive: every model a Copilot session selects
+    (agents, validator graders, dialog turns and sub-workflow agents sharing
+    this provider) must have an entry, or the call is refused with a
+    configuration error. Omit the field to keep the SDK's default budgets.
+    Keys match the session model exactly; no alias or catalog matching applies.
+
+    Example::
+
+        provider:
+          name: copilot
+          base_url: http://localhost:8000/v1
+          model_limits:
+            my-org/large-model:
+              max_context_window_tokens: 1048576
+              max_prompt_tokens: 917504
+              max_output_tokens: 131072
+    """
+
     runtime_url: str | None = None
     """Connect to an already-running Copilot runtime instead of spawning a
     nested one. Copilot-only.
@@ -2270,6 +2331,7 @@ class ProviderSettings(BaseModel):
             "azure": self.azure,
             "runtime_url": self.runtime_url,
             "runtime_token": self.runtime_token,
+            "model_limits": self.model_limits,
         }
         claude_only_fields = {
             "auth_token": self.auth_token,
@@ -2371,6 +2433,15 @@ class ProviderSettings(BaseModel):
             raise ValueError(
                 "'headers' must contain at least one entry; remove the key to omit headers"
             )
+        if self.model_limits is not None:
+            if len(self.model_limits) == 0:
+                raise ValueError(
+                    "'model_limits' must contain at least one model entry; remove the key "
+                    "to keep the SDK's default budgets"
+                )
+            blank = [model for model in self.model_limits if model.strip() == ""]
+            if blank:
+                raise ValueError("'model_limits' keys must be nonblank exact model IDs")
         for secret_field, value in (
             ("api_key", self.api_key),
             ("bearer_token", self.bearer_token),
@@ -2398,12 +2469,12 @@ class ProviderSettings(BaseModel):
         # alongside an endpoint must not be the *only* thing set.
         # ``base_url`` may still come from an env-var fallback, so this
         # check is intentionally narrow: ``wire_api`` / ``type`` /
-        # ``headers`` / ``azure`` alone (with no other field) is almost
-        # certainly a misconfiguration.
+        # ``headers`` / ``azure`` / ``model_limits`` alone (with no other
+        # field) is almost certainly a misconfiguration.
         if self.base_url is None and self.api_key is None and self.bearer_token is None:
             anchorless = sorted(
                 k
-                for k in ("type", "wire_api", "headers", "azure")
+                for k in ("type", "wire_api", "headers", "azure", "model_limits")
                 if copilot_only_fields.get(k) is not None
             )
             if anchorless:
@@ -2507,6 +2578,7 @@ class ProviderSettings(BaseModel):
                 self.auth_token,
                 self.headers,
                 self.azure,
+                self.model_limits,
             )
         )
 

@@ -841,3 +841,129 @@ async def test_unset_preference_is_absent_from_wire(
         if item.get("method") == "session.create"
     )
     assert "capi" not in create["params"].get("github", {})
+
+
+_WIRE_LARGE = {
+    "maxContextWindowTokens": 1_048_576,
+    "maxPromptTokens": 917_504,
+    "maxOutputTokens": 131_072,
+}
+_WIRE_SMALL = {
+    "maxContextWindowTokens": 64_000,
+    "maxPromptTokens": 48_000,
+    "maxOutputTokens": 16_000,
+}
+
+
+def _limited_provider() -> CopilotProvider:
+    return CopilotProvider(
+        model="org/large-model",
+        provider_settings=ProviderSettings.model_validate(
+            {
+                "name": "copilot",
+                "base_url": "http://127.0.0.1:9/v1",
+                "api_key": "sk-fixture",
+                "model_limits": {
+                    "org/large-model": {
+                        "max_context_window_tokens": 1_048_576,
+                        "max_prompt_tokens": 917_504,
+                        "max_output_tokens": 131_072,
+                    },
+                    "small": {
+                        "max_context_window_tokens": 64_000,
+                        "max_prompt_tokens": 48_000,
+                        "max_output_tokens": 16_000,
+                    },
+                },
+            }
+        ),
+    )
+
+
+def _session_rpcs(tmp_path: Path) -> list[dict[str, Any]]:
+    return [
+        item
+        for wire in receipts(tmp_path)
+        for item in wire
+        if item.get("method") in {"session.create", "session.resume"}
+    ]
+
+
+def _assert_budgets(rpc: dict[str, Any], model: str, budgets: dict[str, int]) -> None:
+    inference = rpc["params"]["inference"]
+    assert inference["models"] == [{"id": model, "provider": "conductor", **budgets}]
+    (connection,) = inference["providers"]
+    assert not connection.keys() & budgets.keys()
+
+
+async def test_model_budgets_reach_wire_on_create_resume_and_dialog(
+    workspace: ManagedWorkspaceContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: the real SDK serializes each session's budgets as camelCase model-entry
+    # fields on create, checkpoint resume and dialog, since the runtime does not persist them.
+    monkeypatch.setenv("COPILOT_FIXTURE_MODE", "history")
+    provider = _limited_provider()
+    definition = agent(model="small")
+    await provider.execute(definition, {}, "first", managed_workspace=workspace)
+    provider.set_resume_session_ids(provider.get_session_ids())
+    provider.set_resume_session_cwds(provider.get_session_cwds())
+    await provider.execute(definition, {}, "second", managed_workspace=workspace)
+    await provider.execute_dialog_turn(
+        "system",
+        "third",
+        managed_workspace=workspace,
+        working_dir=str(Path(workspace.root) / "work"),
+    )
+    await provider.release_workspace(workspace.root)
+    calls = _session_rpcs(tmp_path)
+    (resume,) = [item for item in calls if item["method"] == "session.resume"]
+    creates = {
+        item["params"]["model"]: item for item in calls if item["method"] == "session.create"
+    }
+    assert creates.keys() == {"conductor/small", "conductor/org/large-model"}
+    create, dialog = creates["conductor/small"], creates["conductor/org/large-model"]
+    _assert_budgets(create, "small", _WIRE_SMALL)
+    assert "model" not in resume["params"]
+    _assert_budgets(resume, "small", _WIRE_SMALL)
+    _assert_budgets(dialog, "org/large-model", _WIRE_LARGE)
+
+
+async def test_model_budgets_survive_managed_continuation(
+    workspace: ManagedWorkspaceContext, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Requirement: an interrupted managed session resumes in a fresh runtime with its budgets.
+    monkeypatch.setenv("COPILOT_FIXTURE_MODE", "interrupt")
+    provider = _limited_provider()
+    signal = asyncio.Event()
+    signal.set()
+    partial = await provider.execute(
+        agent(model="small"), {}, "p", interrupt_signal=signal, managed_workspace=workspace
+    )
+    assert partial.partial
+    identity = provider.get_interrupted_session()
+    monkeypatch.setenv("COPILOT_FIXTURE_MODE", "history")
+    await provider.send_followup(identity, "guidance", managed_workspace=workspace)
+    await provider.release_workspace(workspace.root)
+    calls = _session_rpcs(tmp_path)
+    create = next(item for item in calls if item["method"] == "session.create")
+    resume = next(item for item in calls if item["method"] == "session.resume")
+    _assert_budgets(create, "small", _WIRE_SMALL)
+    _assert_budgets(resume, "small", _WIRE_SMALL)
+
+
+async def test_unlisted_model_refused_before_managed_startup(
+    workspace: ManagedWorkspaceContext, tmp_path: Path
+) -> None:
+    provider = _limited_provider()
+    with pytest.raises(ProviderError, match="'unlisted'"):
+        await provider.execute(agent(model="unlisted"), {}, "p", managed_workspace=workspace)
+    with pytest.raises(ProviderError, match="'unlisted'"):
+        await provider.execute_dialog_turn(
+            "s",
+            "u",
+            model="unlisted",
+            managed_workspace=workspace,
+            working_dir=str(Path(workspace.root) / "work"),
+        )
+    assert receipts(tmp_path) == []
+    assert workspace.process_scopes.proofs == ()

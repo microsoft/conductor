@@ -131,6 +131,7 @@ from conductor.providers.capabilities import get_capabilities, native_otel_spans
 from conductor.redaction import RunRedactor
 from conductor.run_id import new_run_id
 from conductor.telemetry import guards
+from conductor.templating import is_jinja_template
 
 if TYPE_CHECKING:
     from conductor.bundle.collector import CollectedAgentDependencies
@@ -797,7 +798,22 @@ class WorkflowEngine:
             self._execution_session,
             workflow_path=manifest_workflow_path,
             publish_manifest=_subworkflow_depth == 0,
+            root_provider_settings=getattr(registry, "runtime", config.workflow.runtime).provider,
         )
+        root_settings = self._execution_session.root_provider_settings
+        own_settings = config.workflow.runtime.provider
+        if (
+            _subworkflow_depth
+            and own_settings.model_limits is not None
+            and root_settings is not None
+            and own_settings.model_limits
+            != (root_settings.model_limits if root_settings.name == own_settings.name else None)
+        ):
+            logger.warning(
+                "Sub-workflow '%s' runtime.provider.model_limits is ignored; "
+                "configure budgets on the root workflow's runtime.provider.model_limits.",
+                workflow_path or config.workflow.name,
+            )
         self._execution_backend = self._execution_session.backends["local"]
         self.script_executor = ScriptExecutor(backend=self._execution_backend)
         self._workspace_lease = (
@@ -6520,6 +6536,26 @@ class WorkflowEngine:
             False,
         )
 
+    @staticmethod
+    def _render_auxiliary_models(
+        agent: AgentDef, executor: AgentExecutor, agent_context: dict[str, Any]
+    ) -> AgentDef:
+        """Render templated model selections used by validator and dialog calls.
+
+        Graders and dialog turns call the provider directly rather than through
+        the executor that renders the primary model, so they would otherwise
+        receive the raw template.
+        """
+        update: dict[str, Any] = {}
+        if is_jinja_template(agent.model):
+            update["model"] = executor.renderer.render(agent.model, agent_context)
+        validator = agent.validator
+        if validator is not None and is_jinja_template(validator.model):
+            update["validator"] = validator.model_copy(
+                update={"model": executor.renderer.render(validator.model, agent_context)}
+            )
+        return agent.model_copy(update=update) if update else agent
+
     async def _handle_dialog(
         self,
         agent: AgentDef,
@@ -6551,6 +6587,12 @@ class WorkflowEngine:
 
         provider = executor.provider
         assert provider is not None
+
+        # Configuration preflight, outside the fail-open boundary below: a
+        # dialog model the provider cannot run is a configuration error, not
+        # a skipped dialog.
+        agent = self._render_auxiliary_models(agent, executor, agent_context)
+        provider.validate_model(agent.model)
 
         # Suspend keyboard listener for interactive dialog
         if self._keyboard_listener is not None:
@@ -6734,8 +6776,9 @@ class WorkflowEngine:
            otherwise. When ``max_retries == 0``, return
            ``output`` unchanged.
 
-        Validation is fail-open: a validator error never blocks the workflow
-        (the original output flows through). Cost accounting: the
+        Model rendering and configuration preflight errors propagate. Grader
+        invocation, timeout, and parsing failures are fail-open: the original
+        output flows through. Cost accounting: the
         ``"<agent> (validator)"`` usage rows capture the grading call and, when
         a re-run succeeds, the discarded first attempt (two rows sharing that
         label) — so the primary row reflects the effective output while the
@@ -6774,6 +6817,15 @@ class WorkflowEngine:
 
         provider = executor.provider
         validator_row = f"{usage_label or agent.name} (validator)"
+
+        # Configuration preflight, outside the fail-open boundary below: a
+        # grader model the provider cannot run is a configuration error, not
+        # a passed validation.
+        agent = self._render_auxiliary_models(agent, executor, agent_context)
+        cfg = agent.validator
+        assert cfg is not None
+        if provider is not None:
+            provider.validate_model(cfg.model or agent.model)
 
         def _emit_v(event_type: str, data: dict[str, Any]) -> None:
             if event_callback is not None:

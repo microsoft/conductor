@@ -131,6 +131,86 @@ def test_custom_routing_registers_names_the_sdk_would_reinterpret(model: str) ->
     assert resumed["inference"]["models"] == [{"provider": "conductor", "id": model}]
 
 
+_BUDGETS = {
+    "max_context_window_tokens": 1_048_576,
+    "max_prompt_tokens": 917_504,
+    "max_output_tokens": 131_072,
+}
+
+
+@pytest.mark.parametrize("method", ["create_session", "resume_session"])
+def test_model_budgets_land_only_on_the_registered_model_entry(method: str) -> None:
+    """Pins the budget fields to the installed SDK's ``ProviderModelConfig``."""
+    provider = {"type": "openai", "base_url": "http://x/v1"}
+    flat: dict[str, Any] = {
+        "provider": provider,
+        "byok_model": "org/large-model",
+        "byok_model_limits": dict(_BUDGETS),
+    }
+    if method == "create_session":
+        flat["model"] = "org/large-model"
+    translated = _sdk_session_options(flat)
+    (entry,) = translated["inference"]["models"]
+    assert entry == {"provider": "conductor", "id": "org/large-model", **_BUDGETS}
+    assert entry.keys() <= ProviderModelConfig.__annotations__.keys()
+    (connection,) = translated["inference"]["providers"]
+    assert connection == {**provider, "name": "conductor"}
+    assert not connection.keys() & _BUDGETS.keys()
+    assert "byok_model_limits" not in translated
+    assert not any(
+        "byok" in key for group in translated.values() if isinstance(group, dict) for key in group
+    )
+    parameters = inspect.signature(getattr(CopilotClient, method)).parameters
+    assert translated.keys() <= parameters.keys()
+    assert translated["inference"].keys() <= SessionInferenceOptions.__annotations__.keys()
+
+
+def test_installed_sdk_serializes_budgets_as_camel_case_model_fields() -> None:
+    """The SDK's own wire conversion keeps every budget field (none are dropped)."""
+    translated = _sdk_session_options(
+        {"provider": {"base_url": "http://x/v1"}, "byok_model": "m", "byok_model_limits": _BUDGETS}
+    )
+    # The conversion reads no client state. Constructing a real client resolves the
+    # Copilot CLI runtime bundle from the user cache, which CI never downloads.
+    client = CopilotClient.__new__(CopilotClient)
+    (entry,) = translated["inference"]["models"]
+    assert client._convert_model_to_wire_format(entry) == {
+        "id": "m",
+        "provider": "conductor",
+        "maxContextWindowTokens": 1_048_576,
+        "maxPromptTokens": 917_504,
+        "maxOutputTokens": 131_072,
+    }
+
+
+def test_model_budgets_are_copied_not_aliased() -> None:
+    limits = dict(_BUDGETS)
+    translated = _sdk_session_options(
+        {"provider": {"base_url": "http://x/v1"}, "byok_model": "m", "byok_model_limits": limits}
+    )
+    translated["inference"]["models"][0]["max_prompt_tokens"] = 1
+    assert limits == _BUDGETS
+
+
+def test_budget_free_translation_is_unchanged() -> None:
+    translated = _sdk_session_options(
+        {"model": "m", "provider": {"base_url": "http://x/v1"}, "byok_model": "m"}
+    )
+    assert translated["inference"]["models"] == [{"provider": "conductor", "id": "m"}]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"model": "m", "byok_model_limits": dict(_BUDGETS)},
+        {"provider": {"base_url": "http://x/v1"}, "byok_model_limits": dict(_BUDGETS)},
+    ],
+)
+def test_model_budgets_without_a_registered_model_are_refused(options: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="registered BYOK model"):
+        _sdk_session_options(options)
+
+
 def test_unknown_session_option_is_refused_not_dropped() -> None:
     with pytest.raises(ValueError, match="streaming_mode"):
         _sdk_session_options({"model": "gpt-5", "streaming_mode": True})

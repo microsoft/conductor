@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeGuard
 from uuid import uuid4
 
-from conductor.config.schema import ToolOutputConfig
+from conductor.config.schema import ProviderSettings, ToolOutputConfig
 from conductor.exceptions import ProviderError, ValidationError
 from conductor.execution.errors import ExecutionSpecError
 from conductor.execution.types import ManagedWorkspaceContext, ProcessLaunchSpec
@@ -52,6 +52,7 @@ from conductor.providers.base import (
 from conductor.providers.capabilities import ProviderCapabilities
 from conductor.providers.context_tier import ContextTier, resolve_context_tier
 from conductor.providers.copilot_routing import (
+    COPILOT_FALLBACK_MODEL,
     RoutingPreference,
     RoutingPreferenceError,
     is_auto_model,
@@ -65,7 +66,11 @@ from conductor.telemetry import guards
 if TYPE_CHECKING:
     from copilot.session import PermissionInvocation
 
-    from conductor.config.schema import AgentDef, OutputField, ProviderSettings
+    from conductor.config.schema import (
+        AgentDef,
+        CopilotModelLimits,
+        OutputField,
+    )
     from conductor.engine.pricing import ModelPricing
 
 logger = logging.getLogger(__name__)
@@ -124,6 +129,14 @@ _COPILOT_CLIENT_MODE = "coding-agent"
 # registers. Must not contain "/" (SDK 2.x qualifies models as ``name/model``).
 _BYOK_PROVIDER_NAME = "conductor"
 
+# ``ProviderModelConfig`` budget fields carried by the internal
+# ``byok_model_limits`` option onto the registered BYOK model entry.
+_BYOK_MODEL_LIMIT_FIELDS = (
+    "max_context_window_tokens",
+    "max_prompt_tokens",
+    "max_output_tokens",
+)
+
 # Conductor builds each session's options as one flat mapping, which managed
 # continuations also store for a later resume. SDK 2.x groups most of them
 # under nested keyword arguments, so they are translated only at the SDK
@@ -155,9 +168,14 @@ def _sdk_session_options(options: dict[str, Any]) -> dict[str, Any]:
     ``org/model`` as a provider prefix, or ``auto`` as Copilot routing.
     Resume needs the same registration to restore that selection.
 
+    ``byok_model_limits`` carries the selected ``runtime.provider.model_limits``
+    profile onto that model entry. The runtime does not persist model budgets
+    across resume, so every create and resume must re-send them.
+
     Raises:
         ValueError: For an option this translation does not know, so a new
-            session option cannot be silently dropped.
+            session option cannot be silently dropped, or for model budgets
+            with no registered BYOK model to carry them.
     """
     translated: dict[str, Any] = {}
     for key, value in options.items():
@@ -166,15 +184,21 @@ def _sdk_session_options(options: dict[str, Any]) -> dict[str, Any]:
         elif key in _SDK_SESSION_GROUPED_OPTIONS:
             group, name = _SDK_SESSION_GROUPED_OPTIONS[key]
             translated.setdefault(group, {})[name] = value
-        elif key not in ("provider", "byok_model"):
+        elif key not in ("provider", "byok_model", "byok_model_limits"):
             raise ValueError(f"Unsupported Copilot session option: {key!r}")
     provider = options.get("provider")
+    limits = options.get("byok_model_limits")
+    if limits is not None and (provider is None or not options.get("byok_model")):
+        raise ValueError("Copilot model budgets require a registered BYOK model")
     if provider is not None:
         inference = translated.setdefault("inference", {})
         inference["providers"] = [{**provider, "name": _BYOK_PROVIDER_NAME}]
         inference["default_provider"] = _BYOK_PROVIDER_NAME
         if model := options.get("byok_model"):
-            inference["models"] = [{"provider": _BYOK_PROVIDER_NAME, "id": model}]
+            entry: dict[str, Any] = {"provider": _BYOK_PROVIDER_NAME, "id": model}
+            if limits is not None:
+                entry.update({field: limits[field] for field in _BYOK_MODEL_LIMIT_FIELDS})
+            inference["models"] = [entry]
             if "model" in translated:
                 translated["model"] = f"{_BYOK_PROVIDER_NAME}/{model}"
         github = translated.setdefault("github", {})
@@ -752,7 +776,7 @@ class CopilotProvider(AgentProvider):
         # custom-routing warning can fire reliably without depending on the
         # value of the sentinel default below.
         self._default_model_explicit = model is not None
-        self._default_model = model or "gpt-4o"
+        self._default_model = model or COPILOT_FALLBACK_MODEL
         self._mcp_servers = mcp_servers or {}
         self._started = False
         self._start_lock = asyncio.Lock()
@@ -781,6 +805,11 @@ class CopilotProvider(AgentProvider):
         self._interrupted_session: Any = None
         self._abort_supported: bool | None = None
         self._provider_settings = provider_settings
+        self._model_limits: dict[str, CopilotModelLimits] | None = None
+        if provider_settings is not None and provider_settings.model_limits is not None:
+            self._model_limits = ProviderSettings.model_validate(
+                provider_settings.model_dump()
+            ).model_limits
         self._resolve_environment = resolve_environment
         self._tool_output_config = tool_output or ToolOutputConfig()
         self._github_token = github_token
@@ -1032,6 +1061,59 @@ class CopilotProvider(AgentProvider):
 
         return cfg
 
+    def _selected_model_limits(self, model: str | None) -> CopilotModelLimits | None:
+        """Select an exact-ID budget profile from the provider-owned snapshot.
+
+        ``None`` selects the provider default. Unconfigured budgets return ``None``.
+
+        Raises:
+            ProviderError: Non-retryable, when ``model_limits`` is configured
+                but has no entry for the selected model.
+        """
+        configured = self._model_limits
+        if configured is None:
+            return None
+        selected = model or self._default_model
+        profile = configured.get(selected)
+        if profile is None:
+            raise ProviderError(
+                f"Copilot model {selected!r} has no entry in runtime.provider.model_limits. "
+                "When model_limits is configured, every model selected for this provider "
+                "(agents, validator graders, dialog turns and sub-workflow agents) must "
+                "have an exact-ID entry.",
+                suggestion=(
+                    f"Add a model_limits entry for {selected!r} with max_context_window_tokens, "
+                    "max_prompt_tokens and max_output_tokens, or select a listed model "
+                    f"({', '.join(sorted(configured))})."
+                ),
+                provider_name="copilot",
+                is_retryable=False,
+            )
+        return profile
+
+    def _configured_limits_for(self, model: str) -> tuple[bool, CopilotModelLimits | None]:
+        """Look up ``model`` in ``model_limits`` without raising.
+
+        Returns ``(configured, profile)``: ``configured`` is whether
+        ``model_limits`` is set at all, and ``profile`` is the exact-ID entry
+        or ``None``. Used by metadata hooks, which must never raise.
+        """
+        configured = self._model_limits
+        if configured is None:
+            return False, None
+        return True, configured.get(model)
+
+    def validate_model(self, model: str | None) -> None:
+        """Refuse a model with no ``runtime.provider.model_limits`` entry.
+
+        Local configuration check only; no runtime is started.
+
+        Raises:
+            ProviderError: Non-retryable, when ``model_limits`` is configured
+                and does not list the selected model.
+        """
+        self._selected_model_limits(model)
+
     def _apply_provider_config(self, session_kwargs: dict[str, Any], model: str) -> None:
         """Attach the resolved SDK provider config to ``session_kwargs``.
 
@@ -1040,12 +1122,19 @@ class CopilotProvider(AgentProvider):
         instance hit the same endpoint. ``model`` is the session's model, which
         custom routing registers on the connection (see
         ``_sdk_session_options``); resume carries it because a resumed session
-        must find its registered model again.
+        must find its registered model again. The model's configured budgets
+        travel with it as ``byok_model_limits``, a fresh mapping per call.
+
+        Raises:
+            ProviderError: When ``model_limits`` does not list ``model``.
         """
+        limits = self._selected_model_limits(model)
         provider_cfg = self._resolve_sdk_provider_config()
         if provider_cfg is not None:
             session_kwargs["provider"] = provider_cfg
             session_kwargs["byok_model"] = model
+            if limits is not None:
+                session_kwargs["byok_model_limits"] = limits.to_sdk_fields()
 
     def _apply_github_token(self, session_kwargs: dict[str, Any]) -> None:
         """Attach the forwarded GitHub token to a session-creation call.
@@ -1263,6 +1352,9 @@ class CopilotProvider(AgentProvider):
         )
 
         model_name = agent.model or self._default_model
+        # Deterministic configuration error: refuse before retries or a
+        # managed runtime start.
+        self.validate_model(model_name)
         logger.info(f"Executing agent '{agent.name}' with model {model_name}")
         logger.debug(f"Prompt length: {len(rendered_prompt)} chars, Tools: {tools}")
 
@@ -1869,6 +1961,12 @@ class CopilotProvider(AgentProvider):
                         resume_options = dict(session_kwargs)
                         resume_options.pop("model", None)
                         resume_options.pop("streaming", None)
+                        # The runtime does not persist model budgets, so the
+                        # continuation's resume must re-register its own copy.
+                        if "byok_model_limits" in resume_options:
+                            resume_options["byok_model_limits"] = dict(
+                                resume_options["byok_model_limits"]
+                            )
                         self._interrupted_session = _ManagedCopilotSession(
                             invocation.workspace.root,
                             invocation.workspace.incarnation,
@@ -4020,6 +4118,8 @@ class CopilotProvider(AgentProvider):
         Raises:
             ProviderError: If the dialog turn fails.
         """
+        # Deterministic configuration error: refuse before any runtime start.
+        self.validate_model(model)
         if managed_workspace is not None:
             if working_dir is None:
                 raise ProviderError(
@@ -4270,7 +4370,16 @@ class CopilotProvider(AgentProvider):
         missing required field — e.g. ``ModelBilling`` requires ``multiplier``,
         and certain models (such as ``claude-opus-4.7-1m-internal``) ship a
         ``billing`` object without one, which kills the entire listing.
+
+        A configured ``runtime.provider.model_limits`` takes precedence and is
+        matched by exact model ID without consulting the catalog, whose
+        same-named entry describes a different model. Under that exhaustive
+        configuration an unlisted model returns ``None``; execution, not this
+        metadata lookup, refuses it.
         """
+        configured, limits = self._configured_limits_for(model)
+        if configured:
+            return limits.max_prompt_tokens if limits is not None else None
         if self._mock_handler is not None or not COPILOT_SDK_AVAILABLE:
             return None
         # A routing selector has no single context window; reporting one would
@@ -4303,7 +4412,13 @@ class CopilotProvider(AgentProvider):
         Returns ``None`` in mock-handler mode, when the SDK is unavailable,
         when no match is found, or when the SDK call fails — context-window
         metadata must never block workflow execution.
+
+        A configured ``runtime.provider.model_limits`` takes precedence exactly
+        as in :meth:`get_max_prompt_tokens`.
         """
+        configured, limits = self._configured_limits_for(model)
+        if configured:
+            return limits.max_output_tokens if limits is not None else None
         capabilities = await self.get_model_capabilities(model)
         if capabilities is None:
             return None

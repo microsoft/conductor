@@ -12,10 +12,11 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 
 from conductor.config.schema import (
     AzureProviderOptions,
+    CopilotModelLimits,
     ProviderSettings,
     RuntimeConfig,
 )
@@ -559,6 +560,13 @@ class TestDescribeProviderRedaction:
         # Header values are never rendered (only keys are listed).
         assert secret_header not in rendered
 
+    def test_model_limits_render_model_ids(self) -> None:
+        from conductor.cli.run import _describe_provider
+
+        rendered = _describe_provider(_limited_settings())
+        assert "model_limits=['org/large-model', 'small']" in rendered
+        assert "sk-limits" not in rendered
+
     def test_default_routing_renders_bare_name(self) -> None:
         from conductor.cli.run import _describe_provider
 
@@ -998,3 +1006,357 @@ class TestGithubTokenAuth:
         (``RunnerAgentRequest``, epic E8.)"""
         provider = _make_provider(github_token="super-secret-gh-token")
         assert provider._github_token == "super-secret-gh-token"
+
+
+_LARGE = {
+    "max_context_window_tokens": 1_048_576,
+    "max_prompt_tokens": 917_504,
+    "max_output_tokens": 131_072,
+}
+_SMALL = {
+    "max_context_window_tokens": 64_000,
+    "max_prompt_tokens": 48_000,
+    "max_output_tokens": 16_000,
+}
+
+
+def _limited_settings() -> ProviderSettings:
+    return ProviderSettings.model_validate(
+        {
+            "name": "copilot",
+            "base_url": "http://localhost:8000/v1",
+            "api_key": "sk-limits",
+            "model_limits": {"org/large-model": _LARGE, "small": _SMALL},
+        }
+    )
+
+
+class _RecordingClient:
+    """Fake SDK client that records every create/resume call's options."""
+
+    def __init__(self, *, resume_error: Exception | None = None) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self._resume_error = resume_error
+
+    def _session(self) -> Any:
+        from types import SimpleNamespace
+
+        handlers: list[Any] = []
+        session = AsyncMock()
+        session.session_id = "sess-new"
+        session.on = handlers.append
+
+        async def send(prompt: str) -> None:
+            for kind, content in (("assistant.message", "ok"), ("session.idle", "")):
+                handlers[0](
+                    SimpleNamespace(
+                        type=SimpleNamespace(value=kind),
+                        data=SimpleNamespace(message=content, content=content),
+                    )
+                )
+
+        session.send = send
+        session.destroy = AsyncMock()
+        return session
+
+    async def create_session(self, **kwargs: Any) -> Any:
+        self.calls.append(("create", kwargs))
+        return self._session()
+
+    async def resume_session(self, session_id: str, **kwargs: Any) -> Any:
+        self.calls.append(("resume", kwargs))
+        if self._resume_error is not None:
+            raise self._resume_error
+        return self._session()
+
+
+def _limited_provider(
+    settings: ProviderSettings | None = None, **client_kwargs: Any
+) -> tuple[CopilotProvider, _RecordingClient]:
+    provider = CopilotProvider(
+        provider_settings=settings or _limited_settings(), model="org/large-model"
+    )
+    provider._started = True
+    client = _RecordingClient(**client_kwargs)
+    provider._client = client
+    return provider, client
+
+
+def _model_entry(kwargs: dict[str, Any]) -> dict[str, Any]:
+    (entry,) = kwargs["inference"]["models"]
+    return entry
+
+
+class TestModelLimits:
+    """``runtime.provider.model_limits`` reaches every session's model entry (#603)."""
+
+    def test_selected_profile_is_attached_as_a_fresh_mapping(self) -> None:
+        settings = _limited_settings()
+        provider = _make_provider(provider_settings=settings, model="org/large-model")
+        first: dict[str, Any] = {}
+        second: dict[str, Any] = {}
+        provider._apply_provider_config(first, "org/large-model")
+        provider._apply_provider_config(second, "org/large-model")
+        assert first["byok_model"] == "org/large-model"
+        assert first["byok_model_limits"] == _LARGE
+        assert first["byok_model_limits"] is not second["byok_model_limits"]
+        first["byok_model_limits"]["max_prompt_tokens"] = 1
+        assert second["byok_model_limits"] == _LARGE
+        assert settings.model_limits is not None
+        assert settings.model_limits["org/large-model"].max_prompt_tokens == 917_504
+
+    def test_each_model_gets_its_own_profile(self) -> None:
+        provider = _make_provider(provider_settings=_limited_settings(), model="small")
+        kwargs: dict[str, Any] = {}
+        provider._apply_provider_config(kwargs, "small")
+        assert kwargs["byok_model_limits"] == _SMALL
+
+    @pytest.mark.asyncio
+    async def test_preflight_and_metadata_do_not_materialize_sdk_fields(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        provider = _make_provider(provider_settings=_limited_settings(), model="small")
+        monkeypatch.setattr(
+            CopilotModelLimits,
+            "to_sdk_fields",
+            MagicMock(side_effect=AssertionError("only session attachment needs SDK fields")),
+        )
+
+        provider.validate_model(None)
+        assert isinstance(provider._selected_model_limits("small"), CopilotModelLimits)
+        assert await provider.get_max_prompt_tokens("small") == _SMALL["max_prompt_tokens"]
+        assert await provider.get_max_output_tokens("small") == _SMALL["max_output_tokens"]
+
+    @pytest.mark.asyncio
+    async def test_source_mapping_mutation_does_not_change_selection_or_metadata(self) -> None:
+        settings = _limited_settings()
+        provider = _make_provider(provider_settings=settings, model="small")
+        assert settings.model_limits is not None
+        settings.model_limits.clear()
+
+        provider.validate_model(None)
+        kwargs: dict[str, Any] = {}
+        provider._apply_provider_config(kwargs, "small")
+        assert kwargs["byok_model_limits"] == _SMALL
+        assert await provider.get_max_prompt_tokens("small") == _SMALL["max_prompt_tokens"]
+        assert await provider.get_max_output_tokens("small") == _SMALL["max_output_tokens"]
+        with pytest.raises(ProviderError, match="'unlisted'"):
+            provider.validate_model("unlisted")
+
+    @pytest.mark.asyncio
+    async def test_shallow_copied_settings_do_not_share_provider_snapshots(self) -> None:
+        settings = _limited_settings()
+        shallow = settings.model_copy()
+        first = _make_provider(provider_settings=settings, model="small")
+        assert settings.model_limits is not None
+        assert shallow.model_limits is settings.model_limits
+        settings.model_limits["small"] = settings.model_limits["org/large-model"]
+        second = _make_provider(provider_settings=shallow, model="small")
+        settings.model_limits.clear()
+
+        for provider, budgets in ((first, _SMALL), (second, _LARGE)):
+            provider.validate_model(None)
+            kwargs: dict[str, Any] = {}
+            provider._apply_provider_config(kwargs, "small")
+            assert kwargs["byok_model_limits"] == budgets
+            assert await provider.get_max_prompt_tokens("small") == budgets["max_prompt_tokens"]
+            assert await provider.get_max_output_tokens("small") == budgets["max_output_tokens"]
+
+    @pytest.mark.parametrize("mutation", ["empty", "blank-id", "invalid-profile"])
+    def test_mutated_model_limits_are_validated_at_construction(self, mutation: str) -> None:
+        settings = _limited_settings()
+        assert settings.model_limits is not None
+        profile = settings.model_limits["small"]
+        if mutation == "empty":
+            settings.model_limits.clear()
+        elif mutation == "blank-id":
+            settings.model_limits[" "] = profile
+        else:
+            settings.model_limits["small"] = profile.model_copy(update={"max_prompt_tokens": True})
+
+        with pytest.raises(ValidationError):
+            _make_provider(provider_settings=settings, model="small")
+
+    @pytest.mark.parametrize("model", ["org/large-model-latest", "large-model", "ORG/LARGE-MODEL"])
+    def test_only_an_exact_id_selects_a_profile(self, model: str) -> None:
+        provider = _make_provider(provider_settings=_limited_settings(), model="small")
+        kwargs: dict[str, Any] = {}
+        with pytest.raises(ProviderError) as info:
+            provider._apply_provider_config(kwargs, model)
+        assert not info.value.is_retryable
+        assert model in str(info.value)
+        assert "runtime.provider.model_limits" in str(info.value)
+        assert info.value.suggestion and "org/large-model" in info.value.suggestion
+        assert kwargs == {}
+
+    def test_omitted_model_limits_attach_no_budgets(self) -> None:
+        s = ProviderSettings(name="copilot", base_url="http://x/v1", api_key="k")
+        provider = _make_provider(provider_settings=s, model="m")
+        kwargs: dict[str, Any] = {}
+        provider._apply_provider_config(kwargs, "m")
+        assert "byok_model_limits" not in kwargs
+        provider.validate_model("anything")
+
+    def test_validate_model_resolves_none_through_the_default(self) -> None:
+        provider = _make_provider(provider_settings=_limited_settings(), model="small")
+        provider.validate_model(None)
+        provider.validate_model("org/large-model")
+        unlisted = _make_provider(provider_settings=_limited_settings(), model="unlisted")
+        with pytest.raises(ProviderError, match="'unlisted'"):
+            unlisted.validate_model(None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("model", "budgets"), [("org/large-model", _LARGE), ("small", _SMALL)])
+    async def test_execute_registers_budgets_on_create(
+        self, model: str, budgets: dict[str, int]
+    ) -> None:
+        from conductor.config.schema import AgentDef
+
+        provider, client = _limited_provider()
+        await provider.execute(AgentDef(name="solo", model=model, prompt="hi"), {}, "hi")
+        ((method, kwargs),) = client.calls
+        assert method == "create"
+        assert kwargs["model"] == f"conductor/{model}"
+        assert _model_entry(kwargs) == {"provider": "conductor", "id": model, **budgets}
+        assert not _byok_provider(kwargs).keys() & budgets.keys()
+
+    @pytest.mark.asyncio
+    async def test_execute_with_inherited_default_model(self) -> None:
+        from conductor.config.schema import AgentDef
+
+        provider, client = _limited_provider()
+        await provider.execute(AgentDef(name="solo", prompt="hi"), {}, "hi")
+        assert _model_entry(client.calls[0][1]) == {
+            "provider": "conductor",
+            "id": "org/large-model",
+            **_LARGE,
+        }
+
+    @pytest.mark.asyncio
+    async def test_unlisted_model_is_refused_before_retry_or_runtime_start(self) -> None:
+        from conductor.config.schema import AgentDef, RetryPolicy
+
+        provider, client = _limited_provider()
+        provider._started = False
+        provider._ensure_client_started = AsyncMock()  # type: ignore[method-assign]
+        agent = AgentDef(
+            name="solo",
+            model="unlisted",
+            prompt="hi",
+            retry=RetryPolicy(max_attempts=3, delay_seconds=0),
+        )
+        with pytest.raises(ProviderError) as info:
+            await provider.execute(agent, {}, "hi")
+        assert not info.value.is_retryable
+        assert client.calls == []
+        assert provider.get_retry_history() == []
+        provider._ensure_client_started.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_resume_reregisters_budgets_without_a_model_option(self) -> None:
+        from conductor.config.schema import AgentDef
+
+        provider, client = _limited_provider()
+        provider.set_resume_session_ids({"solo": "sess-old"})
+        provider.set_resume_session_cwds({"solo": os.getcwd()})
+        await provider.execute(AgentDef(name="solo", model="small", prompt="hi"), {}, "hi")
+        ((method, kwargs),) = client.calls
+        assert method == "resume"
+        assert "model" not in kwargs
+        assert _model_entry(kwargs) == {"provider": "conductor", "id": "small", **_SMALL}
+
+    @pytest.mark.asyncio
+    async def test_failed_resume_creates_with_the_same_profile(self) -> None:
+        from conductor.config.schema import AgentDef
+
+        provider, client = _limited_provider(resume_error=RuntimeError("gone"))
+        provider.set_resume_session_ids({"solo": "sess-old"})
+        provider.set_resume_session_cwds({"solo": os.getcwd()})
+        await provider.execute(AgentDef(name="solo", model="small", prompt="hi"), {}, "hi")
+        assert [method for method, _ in client.calls] == ["resume", "create"]
+        for _, kwargs in client.calls:
+            assert _model_entry(kwargs) == {"provider": "conductor", "id": "small", **_SMALL}
+
+    @pytest.mark.asyncio
+    async def test_dialog_registers_budgets(self) -> None:
+        provider, client = _limited_provider()
+        await provider.execute_dialog_turn("system", "hi", [], model="small")
+        await provider.execute_dialog_turn("system", "hi", [])
+        assert [_model_entry(kwargs) for _, kwargs in client.calls] == [
+            {"provider": "conductor", "id": "small", **_SMALL},
+            {"provider": "conductor", "id": "org/large-model", **_LARGE},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_unlisted_dialog_model_is_refused_before_runtime_start(self) -> None:
+        provider, client = _limited_provider()
+        provider._ensure_client_started = AsyncMock()  # type: ignore[method-assign]
+        with pytest.raises(ProviderError) as info:
+            await provider.execute_dialog_turn("system", "hi", [], model="unlisted")
+        assert not info.value.is_retryable
+        assert client.calls == []
+        provider._ensure_client_started.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_concurrent_sessions_do_not_share_profile_mappings(self) -> None:
+        import asyncio
+
+        from conductor.config.schema import AgentDef
+
+        provider, client = _limited_provider()
+        await asyncio.gather(
+            provider.execute(AgentDef(name="a", model="small", prompt="p"), {}, "p"),
+            provider.execute(AgentDef(name="b", model="small", prompt="p"), {}, "p"),
+        )
+        first, second = (_model_entry(kwargs) for _, kwargs in client.calls)
+        assert first == second and first is not second
+
+
+class TestModelLimitsProviderScope:
+    """Model budgets never reach a provider other than Copilot."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("provider_type", ["claude", "openai", "claude-agent-sdk"])
+    async def test_factory_refuses_profiles_for_other_providers(self, provider_type: str) -> None:
+        from conductor.providers.factory import create_provider
+
+        with pytest.raises(ProviderError) as info:
+            await create_provider(
+                provider_type,  # type: ignore[arg-type]
+                validate=False,
+                provider_settings=_limited_settings(),
+            )
+        assert not info.value.is_retryable
+        assert "model_limits" in str(info.value)
+
+    @pytest.mark.asyncio
+    async def test_registry_does_not_forward_profiles_to_a_claude_override(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from conductor.config.schema import AgentDef, WorkflowConfig, WorkflowDef
+        from conductor.providers.registry import ProviderRegistry
+
+        captured: list[dict[str, Any]] = []
+
+        async def fake_create_provider(**kwargs: Any) -> Any:
+            captured.append(dict(kwargs))
+            mock = AsyncMock()
+            mock.set_resume_session_ids = lambda *_a, **_k: None
+            return mock
+
+        monkeypatch.setattr("conductor.providers.registry.create_provider", fake_create_provider)
+        runtime = RuntimeConfig(provider=_limited_settings())
+        config = WorkflowConfig(
+            workflow=WorkflowDef(name="test", entry_point="c", runtime=runtime),
+            agents=[
+                AgentDef(name="c", prompt="p", model="small"),
+                AgentDef(name="d", prompt="p", provider="claude", model="claude-x"),
+            ],
+            output={"r": "x"},
+        )
+        async with ProviderRegistry(config) as registry:
+            await registry.get_provider(config.agents[0])
+            await registry.get_provider(config.agents[1])
+        by_type = {call["provider_type"]: call for call in captured}
+        assert by_type["copilot"]["provider_settings"] is runtime.provider
+        assert by_type["claude"]["provider_settings"] is None

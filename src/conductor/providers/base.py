@@ -697,6 +697,27 @@ class AgentProvider(ABC):
         """
         ...
 
+    def validate_model(self, model: str | None) -> None:
+        """Refuse a model selection this provider's configuration cannot run.
+
+        A synchronous configuration preflight: implementations check only
+        local configuration and MUST NOT perform network or SDK I/O. The
+        engine calls it before entering fail-open handling for optional
+        evaluators (validator graders, dialog evaluation), so a configuration
+        error surfaces instead of becoming a silent pass or skipped dialog.
+        Execution paths must enforce the same rule themselves, because not
+        every call passes through the engine.
+
+        The default implementation accepts every model.
+
+        Args:
+            model: The selected model, or ``None`` for the provider default.
+
+        Raises:
+            ProviderError: Non-retryable, when the selection is misconfigured.
+        """
+        del model
+
     async def get_max_prompt_tokens(self, model: str) -> int | None:
         """Return the SDK-reported maximum input (prompt) tokens for ``model``.
 

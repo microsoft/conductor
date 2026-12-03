@@ -65,6 +65,46 @@ runtime, dead-runtime recovery, usage and pricing, and per-agent tool allowlists
   `conductor/<name>`, so usage attribution and `cost.pricing` keys are unaffected.
 - Tests: `tests/test_providers/test_copilot_sdk_options.py`.
 
+### BYOK model budgets (`model_limits`, #603)
+
+- `ProviderSettings.model_limits` maps exact model IDs to complete `CopilotModelLimits` profiles
+  (`max_context_window_tokens`, `max_prompt_tokens`, `max_output_tokens`; strict positive
+  integers, prompt plus output no greater than context). It is Copilot-only, needs a YAML routing
+  anchor, and counts toward `has_custom_routing()`.
+- Construction validates a provider-owned snapshot of `model_limits`; selection and metadata use
+  that snapshot, so changes to the caller's mapping or shallow-copied settings cannot alter it.
+- When set it is exhaustive: `CopilotProvider._selected_model_limits` resolves `None` through the
+  provider default and raises a non-retryable `ProviderError` for any model without an exact-ID
+  entry. `validate_model` (the no-I/O preflight hook) runs it at the top of `execute` and
+  `execute_dialog_turn`, before retries and managed-runtime startup, and `_apply_provider_config`
+  enforces it again. No alias, `match_model_id` or catalog lookup selects a profile.
+- Budgets belong on the model entry (`inference.models[]`, SDK `ProviderModelConfig`), never on
+  the connection (`inference.providers[]`, which held them in SDK 1.x). `_apply_provider_config`
+  converts the selected profile to a fresh dict only when attaching the flat internal option
+  `byok_model_limits`, and `_sdk_session_options`
+  merges its three fields into the registered `byok_model` entry; budgets without a registered
+  BYOK model raise. Shared settings are never mutated.
+- The runtime does not persist model budgets across `resume_session`; a resume that omits them
+  falls back to 128,000. Create, checkpoint resume (whose kwargs omit `model`), failed-resume
+  fallback to create, dialog turns and `_ManagedCopilotSession.resume_kwargs` (managed
+  continuation) all carry the same validated profile.
+- `get_max_prompt_tokens` / `get_max_output_tokens` return configured values for an exact match
+  before any catalog lookup, routing-selector handling, mock or runtime start; an unlisted model
+  under `model_limits` returns `None` and never raises. Without `model_limits` they keep the
+  catalog lookup.
+- `create_provider` refuses `model_limits` for any other provider type, and
+  `resolve_realm_credentials` refuses it for Docker/ACA agent realms (the runner protocol does not
+  carry budgets); `run_manifest._require_agent_backend_capability` reports the same statically.
+- The output budget reaches the wire (CLI 1.0.114: Chat Completions `max_tokens`, Responses
+  `max_output_tokens`); some reasoning models reject Chat `max_tokens`. Do not drop the budget or
+  change the wire API to work around that.
+- Tests: `tests/test_providers/test_copilot_provider_routing.py::TestModelLimits`,
+  `tests/test_providers/test_copilot_sdk_options.py`, `tests/test_providers/test_copilot.py::
+  TestConfiguredModelLimitMetadata`, `tests/test_providers/test_copilot_managed_workspace.py`
+  (real-SDK camelCase wire, Linux only), `tests/test_integration/test_copilot_model_limits.py`
+  (engine paths; the `real_api` cases observe native `session.usage_info` and compaction against a
+  loopback endpoint).
+
 ### Existing runtime connection
 
 - `runtime_url` (optional `runtime_token`) makes `_build_client` attach with
@@ -181,6 +221,8 @@ runtime, dead-runtime recovery, usage and pricing, and per-agent tool allowlists
 
 - [ ] New routing field: added to `_check_field_compatibility`, `has_custom_routing` /
       `has_structured_config`, `_resolve_sdk_provider_config`, and the configuration doc table.
+- [ ] Model-entry change (`byok_model`, `byok_model_limits`) re-sent on create, resume, failed-resume
+      fallback, dialog and managed continuation, and pinned to `ProviderModelConfig`.
 - [ ] Session kwargs change applied to create, resume, and dialog paths, and mapped to its SDK
       option group in `_sdk_session_options`.
 - [ ] Anything touching `_client`/`_started` keeps the invalidate-before-rebuild order.

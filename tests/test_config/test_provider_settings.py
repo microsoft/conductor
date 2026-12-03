@@ -12,6 +12,7 @@ from pydantic import SecretStr, ValidationError
 
 from conductor.config.schema import (
     AzureProviderOptions,
+    CopilotModelLimits,
     ProviderSettings,
     RuntimeConfig,
 )
@@ -546,3 +547,155 @@ class TestSettingSourcesScoping:
         s = ProviderSettings(name="claude-agent-sdk")
         assert s.has_structured_config() is False
         assert s.model_dump() == "claude-agent-sdk"
+
+
+def _limits(context: object = 1_048_576, prompt: object = 917_504, output: object = 131_072):
+    return {
+        "max_context_window_tokens": context,
+        "max_prompt_tokens": prompt,
+        "max_output_tokens": output,
+    }
+
+
+class TestCopilotModelLimits:
+    """``model_limits`` holds complete, exact-ID Copilot BYOK budgets (#603)."""
+
+    def test_multiple_profiles_accepted(self) -> None:
+        settings = ProviderSettings(
+            name="copilot",
+            base_url="http://localhost:8000/v1",
+            model_limits={
+                "org/large-model": _limits(),
+                "small": _limits(64_000, 48_000, 16_000),
+            },
+        )
+        assert settings.model_limits is not None
+        assert settings.model_limits["org/large-model"] == CopilotModelLimits(
+            max_context_window_tokens=1_048_576,
+            max_prompt_tokens=917_504,
+            max_output_tokens=131_072,
+        )
+        assert settings.model_limits["small"].max_prompt_tokens == 48_000
+        assert settings.has_custom_routing()
+        assert settings.has_structured_config()
+
+    def test_prompt_plus_output_may_equal_context(self) -> None:
+        limits = CopilotModelLimits.model_validate(_limits(100, 60, 40))
+        assert limits.to_sdk_fields() == {
+            "max_context_window_tokens": 100,
+            "max_prompt_tokens": 60,
+            "max_output_tokens": 40,
+        }
+
+    def test_prompt_plus_output_overflowing_context_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="exceeds max_context_window_tokens"):
+            CopilotModelLimits.model_validate(_limits(100, 61, 40))
+
+    @pytest.mark.parametrize(
+        "missing", ["max_context_window_tokens", "max_prompt_tokens", "max_output_tokens"]
+    )
+    def test_every_budget_is_required(self, missing: str) -> None:
+        values = _limits()
+        del values[missing]
+        with pytest.raises(ValidationError, match=missing):
+            CopilotModelLimits.model_validate(values)
+
+    @pytest.mark.parametrize("value", [0, -1, True, False, 1.0, 1000.0, "1000", None])
+    @pytest.mark.parametrize(
+        "field", ["max_context_window_tokens", "max_prompt_tokens", "max_output_tokens"]
+    )
+    def test_budgets_are_strict_positive_integers(self, field: str, value: object) -> None:
+        values = _limits(10_000, 1_000, 1_000)
+        values[field] = value
+        with pytest.raises(ValidationError, match=field):
+            CopilotModelLimits.model_validate(values)
+
+    @pytest.mark.parametrize("value", [0, -1, True, False, 1.5])
+    @pytest.mark.parametrize(
+        "field", ["max_context_window_tokens", "max_prompt_tokens", "max_output_tokens"]
+    )
+    def test_invalid_copied_profile_rejected_by_provider_settings(
+        self, field: str, value: object
+    ) -> None:
+        limits = CopilotModelLimits.model_validate(_limits(10_000, 1_000, 1_000))
+        invalid_limits = limits.model_copy(update={field: value})
+        with pytest.raises(ValidationError, match=field):
+            ProviderSettings(
+                name="copilot",
+                base_url="http://x/v1",
+                model_limits={"m": invalid_limits},
+            )
+
+    def test_unknown_profile_field_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="model_id"):
+            CopilotModelLimits.model_validate({**_limits(), "model_id": "gpt-5"})
+
+    def test_profile_is_frozen(self) -> None:
+        limits = CopilotModelLimits.model_validate(_limits())
+        with pytest.raises(ValidationError):
+            limits.max_prompt_tokens = 1  # type: ignore[misc]
+
+    @pytest.mark.parametrize("key", ["", "   "])
+    def test_blank_model_id_rejected(self, key: str) -> None:
+        with pytest.raises(ValidationError, match="nonblank exact model IDs"):
+            ProviderSettings(name="copilot", base_url="http://x/v1", model_limits={key: _limits()})
+
+    def test_empty_mapping_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="at least one model entry"):
+            ProviderSettings(name="copilot", base_url="http://x/v1", model_limits={})
+
+    @pytest.mark.parametrize("name", ["claude", "openai", "claude-agent-sdk", "hermes"])
+    def test_rejected_for_other_providers(self, name: str) -> None:
+        with pytest.raises(ValidationError, match="model_limits"):
+            ProviderSettings(name=name, model_limits={"m": _limits()})  # type: ignore[arg-type]
+
+    def test_rejected_for_aca(self) -> None:
+        with pytest.raises(ValidationError, match="model_limits"):
+            ProviderSettings(
+                name="aca",
+                pool_endpoint="https://pool.example.test",
+                model_limits={"m": _limits()},
+            )
+
+    def test_requires_routing_anchor(self) -> None:
+        with pytest.raises(ValidationError, match=r"\['model_limits'\] require base_url"):
+            ProviderSettings(name="copilot", model_limits={"m": _limits()})
+
+    def test_runtime_url_is_not_a_routing_anchor(self) -> None:
+        with pytest.raises(ValidationError, match="require base_url"):
+            ProviderSettings(
+                name="copilot", runtime_url="localhost:3000", model_limits={"m": _limits()}
+            )
+
+    @pytest.mark.parametrize(
+        "anchor",
+        [
+            {"base_url": "http://x/v1"},
+            {"api_key": "sk-test"},
+            {"bearer_token": "bearer-test"},
+        ],
+    )
+    def test_any_anchor_satisfies_the_requirement(self, anchor: dict[str, str]) -> None:
+        settings = ProviderSettings(name="copilot", model_limits={"m": _limits()}, **anchor)
+        assert settings.model_limits is not None
+
+    def test_serialization_with_profiles_keeps_secrets_redacted(self) -> None:
+        settings = ProviderSettings(
+            name="copilot",
+            base_url="http://x/v1",
+            api_key=SecretStr("sk-secret"),
+            model_limits={"m": _limits()},
+        )
+        dumped = settings.model_dump(mode="json")
+        assert dumped["model_limits"] == {"m": _limits()}
+        assert dumped["api_key"] == "**********"
+        assert "sk-secret" not in RuntimeConfig(provider=settings).model_dump_json()
+        assert (
+            ProviderSettings.model_validate({**dumped, "api_key": "sk-secret"}).model_limits
+            == settings.model_limits
+        )
+
+    def test_serialization_without_profiles_is_unchanged(self) -> None:
+        assert ProviderSettings(name="copilot").model_dump() == "copilot"
+        dumped = ProviderSettings(name="copilot", base_url="http://x/v1").model_dump()
+        assert dumped["model_limits"] is None

@@ -230,3 +230,40 @@ def test_missing_provider_key_is_named(provider: str, key: str) -> None:
     # Requirement: missing model credentials fail explicitly per provider.
     with pytest.raises(ProviderError, match=key):
         resolve_realm_credentials(provider)
+
+
+_PROFILE = {
+    "max_context_window_tokens": 1_048_576,
+    "max_prompt_tokens": 917_504,
+    "max_output_tokens": 131_072,
+}
+
+
+@pytest.mark.parametrize("credential_source", ["yaml", "environment"])
+def test_copilot_model_limits_refused_before_credential_resolution(
+    monkeypatch: pytest.MonkeyPatch, credential_source: str
+) -> None:
+    # Requirement: the remote runner cannot carry model budgets, so they are never dropped.
+    def no_cli(*args: object, **kwargs: object) -> None:
+        raise AssertionError("credential fallback must not run")
+
+    monkeypatch.setattr(subprocess, "run", no_cli)
+    monkeypatch.setenv("GH_TOKEN", "github-token")
+    data: dict[str, object] = {"name": "copilot", "model_limits": {"m": _PROFILE}}
+    if credential_source == "yaml":
+        data.update(base_url="https://route.example.test", api_key="yaml-key")
+    else:
+        monkeypatch.setenv("COPILOT_PROVIDER_BASE_URL", "https://ambient.example.test")
+        data["api_key"] = "yaml-key"
+    with pytest.raises(ProviderError, match="model_limits") as info:
+        resolve_realm_credentials("copilot", ProviderSettings.model_validate(data))
+    assert not info.value.is_retryable
+
+
+def test_copilot_routing_without_model_limits_still_forwards() -> None:
+    # Requirement: profile-free BYOK routing keeps its existing remote forwarding.
+    resolved = resolve_realm_credentials(
+        "copilot",
+        ProviderSettings(name="copilot", base_url="https://route.example.test", api_key="k"),
+    )
+    assert set(resolved) == {"base_url", "api_key"}

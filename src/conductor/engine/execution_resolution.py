@@ -18,7 +18,13 @@ from typing import TYPE_CHECKING, Any
 from weakref import WeakKeyDictionary
 
 from conductor.config.environment import AcaProfileOptions, ResolvedEnvironment
-from conductor.config.schema import AgentDef, MCPStepDef, ScriptStepDef, WorkflowConfig
+from conductor.config.schema import (
+    AgentDef,
+    MCPStepDef,
+    ProviderSettings,
+    ScriptStepDef,
+    WorkflowConfig,
+)
 from conductor.engine.bundle_prep import materialize_run_bundle
 from conductor.engine.run_manifest import (
     BACKEND_CAPABILITY_PROVIDERS,
@@ -155,6 +161,7 @@ class ExecutionResolverSession:
         as an unredacted leak later.
         """
         self.environment = environment
+        self.root_provider_settings: ProviderSettings | None = None
         self.backends: dict[str, RunnerBackend] = {
             "local": default_backend or BACKEND_FACTORIES["local"](),
         }
@@ -607,7 +614,12 @@ class ExecutionResolverSession:
         for preflight in self._preflights:
             if preflight.matches(config, workflow_path):
                 return preflight
-        preflight = RunPreflight(config, workflow_path, self.environment)
+        preflight = RunPreflight(
+            config,
+            workflow_path,
+            self.environment,
+            root_provider_settings=self.root_provider_settings,
+        )
         if preflight.workspace is None and self._preflights:
             preflight.workspace = self._preflights[0].workspace
         self._preflights.append(preflight)
@@ -985,17 +997,23 @@ class ExecutionResolver:
         *,
         workflow_path: Path | None,
         publish_manifest: bool,
+        root_provider_settings: ProviderSettings | None = None,
     ) -> None:
         """Compile this engine's step map immediately from its own config."""
         self._session = session
         self._config = config
         self._workflow_path = workflow_path
         self.publish_manifest = publish_manifest
+        if session.root_provider_settings is None:
+            session.root_provider_settings = (
+                root_provider_settings or config.workflow.runtime.provider
+            )
         self._manifest = compile_run_manifest(
             config,
             workflow_path=workflow_path,
             environment=session.environment,
             _preflight=session.preflight_for(config, workflow_path),
+            root_provider_settings=session.root_provider_settings,
         )
         self._secret_uses = index_config(config, session.secret_cache)
 
@@ -1029,6 +1047,7 @@ class ExecutionResolver:
             workflow_path=self._workflow_path,
             environment=self._session.environment,
             _preflight=self._session.preflight_for(self._config, self._workflow_path),
+            root_provider_settings=self._session.root_provider_settings,
         )
 
     def inherit_env_for_step(

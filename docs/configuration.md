@@ -164,9 +164,13 @@ workflow:
 ### Custom Provider Routing (Ollama / vLLM / Azure OpenAI)
 
 `runtime.provider` accepts either the bare string shorthand
-(`provider: copilot`) **or** a structured object that forwards a
-`ProviderConfig` to the Copilot SDK's `create_session(provider=…)`
-parameter. This lets workflows route the Copilot SDK at:
+(`provider: copilot`) **or** a structured object that configures a custom
+model endpoint for every Copilot session. With the Copilot SDK 2.x, the
+endpoint becomes one named BYOK connection (`inference.providers`, named
+`conductor`) with Copilot API models disabled, and each session registers its
+model on that connection (`inference.models`) and selects it as
+`conductor/<model>`. The model name reaches the endpoint unchanged. This lets
+workflows route the Copilot SDK at:
 
 - Local OpenAI-compatible servers — Ollama, vLLM, LM Studio, llamafile
 - Azure OpenAI deployments
@@ -252,6 +256,7 @@ neither env var. Only `base_url` falls back on its own.
 | `azure` | Supported | Rejected | Rejected |
 | `runtime_url` | Supported | Rejected | Rejected |
 | `runtime_token` | Supported | Rejected | Rejected |
+| `model_limits` | Supported | Rejected | Rejected |
 | `setting_sources` | Rejected | Rejected | Supported |
 | `auth_mode` | Rejected | Rejected | Supported |
 | `native_tools` | Rejected | Rejected | Supported |
@@ -332,12 +337,15 @@ silently produce a no-op SDK call:
   (fields `type`, `wire_api`, `headers`, `azure`, `bearer_token`, `runtime_url`, and `runtime_token` remain Copilot-only and are rejected for `claude`).
 - `type: azure` without an `azure: { api_version: ... }` block
   (and the reverse: `azure` block without `type: azure`).
-- Anchorless routing fields: `wire_api`, `type`, `headers`, or
-  `azure` cannot stand alone — at least one of `base_url`, `api_key`,
-  `bearer_token` must also be set (in YAML or via the
-  `COPILOT_PROVIDER_*` env vars).
+- Anchorless routing fields: `wire_api`, `type`, `headers`,
+  `azure` or `model_limits` cannot stand alone — at least one of `base_url`,
+  `api_key`, `bearer_token` must also be set in YAML.
 - Empty `headers: {}`, empty `api_key: ""`, empty `bearer_token: ""`,
-  empty `azure: { api_version: null }`.
+  empty `azure: { api_version: null }`, empty `model_limits: {}`.
+- `model_limits` entries that are incomplete, not strict positive integers,
+  carry unknown fields, use a blank model ID, or whose prompt plus output
+  budget exceeds the context window (see
+  [BYOK model budgets](#byok-model-budgets-model_limits)).
 
 When custom routing activates but every resolved field ends up empty
 (for example, the workflow expects `COPILOT_PROVIDER_*` env vars and
@@ -363,6 +371,98 @@ The resolved provider config is attached to **every** Copilot
 turns used by `agent.dialog` evaluators. All sessions hit the same
 endpoint, so you can mix custom-routed agents with dialog mode without
 worrying about per-call drift.
+
+#### BYOK model budgets (`model_limits`)
+
+A BYOK model that is not in the Copilot catalog gets the runtime's default
+budgets: a 128,000-token prompt limit, with history compaction as the session
+approaches it. A model with a larger context window needs its budgets declared
+so the runtime neither compacts early nor overflows a smaller window.
+`model_limits` declares them per model, keyed by the exact model ID the
+session selects:
+
+```yaml
+workflow:
+  runtime:
+    default_model: my-org/large-model
+    provider:
+      name: copilot
+      base_url: http://localhost:8000/v1
+      api_key: ${LOCAL_LLM_KEY}
+      model_limits:
+        my-org/large-model:
+          max_context_window_tokens: 1048576
+          max_prompt_tokens: 917504
+          max_output_tokens: 131072
+        small-grader:
+          max_context_window_tokens: 64000
+          max_prompt_tokens: 48000
+          max_output_tokens: 16000
+
+agents:
+  - name: writer
+    prompt: "..."
+    validator:
+      criteria: "..."
+      model: small-grader
+```
+
+Rules:
+
+- **Copilot only, with custom routing.** `model_limits` needs `base_url`,
+  `api_key` or `bearer_token` set in YAML. It is rejected for every other
+  provider, both at load time and when a provider is created.
+- **Complete profiles.** Each entry sets all three of
+  `max_context_window_tokens`, `max_prompt_tokens` and `max_output_tokens`, as
+  strict positive integers (no booleans, floats or numeric strings), and
+  `max_prompt_tokens + max_output_tokens` must not exceed
+  `max_context_window_tokens`. The runtime would otherwise silently cap the
+  prompt budget at the context window minus the output budget.
+- **Exact model IDs.** Keys match the session model exactly, including
+  slashes and case. Budget selection and maximum-token metadata hooks use no
+  alias, `-latest` or catalog matching. Reasoning and pricing can still consult
+  the catalog.
+- **Exhaustive when set.** Every model a Copilot session selects must have an
+  entry: agent models, the `runtime.default_model` they inherit (or, without
+  one, the provider's built-in fallback `gpt-4o`), validator
+  `model:` overrides (graders), dialog turns, `for_each` inline agents, and
+  agents in sub-workflows. Sub-workflows share the root workflow's provider,
+  so they use the root's `model_limits` and `default_model`; a sub-workflow's
+  own `model_limits` is ignored (validation and child construction warn).
+  A missing entry is a configuration error, raised before a session for that
+  model starts and before a validator or dialog evaluation could fail open: it never
+  becomes a passed validation or a skipped dialog. `conductor validate`
+  reports literal selections; templated models are checked once rendered.
+  Extra entries are allowed.
+- **Omission keeps today's behavior.** Without `model_limits`, sessions
+  register no budgets and the runtime defaults apply.
+- **Every session sends them.** The runtime does not persist budgets across
+  `resume_session`, so Conductor sends the selected profile on every create,
+  checkpoint resume, dialog turn and interrupted-session continuation.
+- **Local and external runtimes only.** Docker and ACA agent profiles refuse
+  `model_limits` (statically when placement is known, and before credentials
+  are resolved at run time), because the remote runner does not receive model
+  budgets. Local sessions and an external runtime (`runtime_url`) support it.
+- Where available, the context bar and compaction metadata use the configured
+  `max_prompt_tokens` and `max_output_tokens` for a listed model; an unlisted
+  model reports no limit rather than a catalog value for an unrelated model
+  of the same name. Managed-local realms do not currently expose context-window
+  metadata to the context bar.
+
+`model_limits` is not `runtime.max_tokens`. `runtime.max_tokens` is a
+workflow-wide output setting for providers that enforce it; `model_limits`
+describes each BYOK model's budgets to the Copilot runtime, which uses the
+prompt budget for compaction and the output budget on the wire.
+
+**Output budget caveat.** The output budget is sent to the endpoint. Copilot
+CLI 1.0.114 sends `max_output_tokens` as `max_tokens` on Chat Completions
+(`wire_api: completions`) and as `max_output_tokens` on the Responses API
+(`wire_api: responses`). Some reasoning models (for example OpenAI GPT-5 and
+the o-series) reject `max_tokens` on Chat Completions with a 400 error and
+require `max_completion_tokens`; consider `wire_api: responses` where the
+endpoint supports it. Other CLI
+versions may differ, and forwarding a value does not prove the endpoint
+enforces it as a hard generation cap.
 
 #### Example workflow
 

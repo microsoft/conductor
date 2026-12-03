@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -32,12 +34,14 @@ from conductor.config.schema import (
     ValidatorConfig,
     WorkflowConfig,
     WorkflowDef,
+    WorkflowDefaults,
     WorkflowStepDef,
+    WorkspaceConfig,
 )
 from conductor.config.validator import validate_workflow_config
 from conductor.engine import execution_resolution
 from conductor.engine import workflow as workflow_module
-from conductor.engine.run_manifest import ResolvedRunManifest, compile_run_manifest
+from conductor.engine.run_manifest import ResolvedRunManifest, RunPreflight, compile_run_manifest
 from conductor.engine.workflow import WorkflowEngine
 from conductor.exceptions import ConfigurationError
 from conductor.execution import (
@@ -148,9 +152,14 @@ def _config(
     )
 
 
-def _validate(config: WorkflowConfig, environment: ResolvedEnvironment) -> list[str]:
+def _validate(
+    config: WorkflowConfig,
+    environment: ResolvedEnvironment,
+    workflow_path: Path | None = None,
+) -> list[str]:
     return validate_workflow_config(
         config,
+        workflow_path,
         _environment_context={
             "refs_found": False,
             "environments": {environment.name: environment},
@@ -528,3 +537,222 @@ def test_unsupported_workflow_default_provider_fails_remote_compile(
         ConfigurationError, match="supported inner providers: copilot, openai, claude"
     ):
         compile_run_manifest(config, workflow_path=None, environment=_environment("docker"))
+
+
+def _model_limits_config() -> WorkflowConfig:
+    runtime = RuntimeConfig.model_validate(
+        {
+            "default_model": "m",
+            "provider": {
+                "name": "copilot",
+                "base_url": "https://route.example.test",
+                "api_key": "k",
+                "model_limits": {
+                    "m": {
+                        "max_context_window_tokens": 1000,
+                        "max_prompt_tokens": 800,
+                        "max_output_tokens": 200,
+                    }
+                },
+            },
+        }
+    )
+    return WorkflowConfig(
+        workflow=WorkflowDef(name="limits", entry_point="worker", runtime=runtime),
+        agents=[AgentDef(name="worker", prompt="Answer", routes=[RouteDef(to="$end")])],
+    )
+
+
+@pytest.mark.parametrize("kind", ["docker", "aca"])
+def test_copilot_model_limits_refused_for_remote_agents_on_both_static_gates(kind: str) -> None:
+    # Requirement: the remote runner protocol cannot carry model budgets, so refuse placement.
+    config, environment = _model_limits_config(), _environment(kind)
+    with pytest.raises(ConfigurationError, match="does not support runtime.provider.model_limits"):
+        _validate(config, environment)
+    with pytest.raises(ConfigurationError, match="does not support runtime.provider.model_limits"):
+        compile_run_manifest(config, workflow_path=None, environment=environment)
+
+
+def test_copilot_model_limits_accepted_for_local_agents() -> None:
+    # Requirement: local managed sessions forward model budgets themselves.
+    config, environment = _model_limits_config(), _environment("local")
+    _validate(config, environment)
+    compile_run_manifest(config, workflow_path=None, environment=environment)
+
+
+def _nested_model_limits_configs(
+    directory: Path, *, root_limits: bool, child_limits: bool
+) -> tuple[WorkflowConfig, WorkflowConfig, Path]:
+    root = _model_limits_config()
+    root.workflow.name = "root"
+    root.workflow.entry_point = "delegate"
+    root.workflow.defaults = WorkflowDefaults(execution=StepExecutionConfig(profile="local"))
+    root.agents = [
+        WorkflowStepDef(
+            name="delegate",
+            workflow="child.yaml",
+            routes=[RouteDef(to="$end")],
+        )
+    ]
+    child = _model_limits_config()
+    child.workflow.name = "child"
+    child.workflow.defaults = WorkflowDefaults(execution=StepExecutionConfig(profile="realm"))
+    if not root_limits:
+        root.workflow.runtime.provider = root.workflow.runtime.provider.model_copy(
+            update={"model_limits": None}
+        )
+    if not child_limits:
+        child.workflow.runtime.provider = child.workflow.runtime.provider.model_copy(
+            update={"model_limits": None}
+        )
+    root_path = directory / "root.yaml"
+    root_path.write_text(json.dumps(root.model_dump(mode="json")), encoding="utf-8")
+    (directory / "child.yaml").write_text(
+        json.dumps(child.model_dump(mode="json")), encoding="utf-8"
+    )
+    return root, child, root_path
+
+
+@pytest.mark.parametrize("kind", ["docker", "aca"])
+@pytest.mark.parametrize("root_limits", [False, True], ids=["child-only", "root-only"])
+async def test_nested_remote_model_limits_use_root_settings(
+    kind: str,
+    root_limits: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, _, root_path = _nested_model_limits_configs(
+        tmp_path, root_limits=root_limits, child_limits=not root_limits
+    )
+    environment = _environment(kind)
+    environment.document.profiles["local"] = ProfileDefinition(backend="local")
+    error = "does not support runtime.provider.model_limits"
+    if root_limits:
+        with pytest.raises(ConfigurationError, match=error) as failure:
+            _validate(config, environment, root_path)
+        assert "child.yaml" in str(failure.value)
+    else:
+        warnings = _validate(config, environment, root_path)
+        assert any("model_limits" in warning and "ignored" in warning for warning in warnings)
+
+    engine = WorkflowEngine(
+        config,
+        registry=ProviderRegistry(config),
+        workflow_path=root_path,
+        execution_environment=environment,
+    )
+    run_child = AsyncMock(return_value={})
+    monkeypatch.setattr(engine, "_run_child_engine", run_child)
+    delegate = config.agents[0]
+    assert isinstance(delegate, WorkflowStepDef)
+    if root_limits:
+        with pytest.raises(ConfigurationError, match=error):
+            await engine._execute_subworkflow(delegate, {})
+        run_child.assert_not_awaited()
+    else:
+        await engine._execute_subworkflow(delegate, {})
+        run_child.assert_awaited_once()
+        child_engine = run_child.await_args.args[0]
+        profile = child_engine._execution_resolver.manifest.profiles["worker"]
+        assert profile.backend == kind
+        assert profile.profile == "realm"
+        assert child_engine._execution_session is engine._execution_session
+
+
+@pytest.mark.parametrize("root_limits", [False, True], ids=["child-only", "root-only"])
+def test_retained_workspace_preflight_uses_root_model_limits_for_child_closure(
+    root_limits: bool, tmp_path: Path
+) -> None:
+    config, _, root_path = _nested_model_limits_configs(
+        tmp_path, root_limits=root_limits, child_limits=not root_limits
+    )
+    config.workflow.workspace = WorkspaceConfig(persistence="durable")
+    root_path.write_text(json.dumps(config.model_dump(mode="json")), encoding="utf-8")
+    environment = _environment("docker")
+    environment.document.profiles["local"] = ProfileDefinition(backend="local")
+    preflight = RunPreflight(config, root_path, environment)
+    if root_limits:
+        with pytest.raises(
+            ConfigurationError, match="does not support runtime.provider.model_limits"
+        ):
+            preflight.validate_local()
+        with pytest.raises(
+            ConfigurationError, match="does not support runtime.provider.model_limits"
+        ):
+            compile_run_manifest(config, workflow_path=root_path, environment=environment)
+    else:
+        preflight.validate_local()
+        assert {node.path.name for node in preflight.nodes} == {"root.yaml", "child.yaml"}
+        manifest = compile_run_manifest(
+            config, workflow_path=root_path, environment=environment, _preflight=preflight
+        )
+        assert manifest.workspace is not None
+        assert manifest.workspace.persistence == "durable"
+
+
+@pytest.mark.parametrize("construction", ["sequential", "for_each"])
+@pytest.mark.parametrize(
+    ("budgets", "expect_warning"),
+    [
+        ("child-only", True),
+        ("different", True),
+        ("equal", False),
+        ("root-only", False),
+        ("different-provider", True),
+    ],
+)
+async def test_child_construction_warns_once_for_ignored_model_limits(
+    construction: str,
+    budgets: str,
+    expect_warning: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    config, child, root_path = _nested_model_limits_configs(
+        tmp_path, root_limits=budgets != "child-only", child_limits=budgets != "root-only"
+    )
+    if budgets == "different":
+        limits = child.workflow.runtime.provider.model_limits
+        assert limits is not None
+        child.workflow.runtime.provider = child.workflow.runtime.provider.model_copy(
+            update={
+                "model_limits": {"m": limits["m"].model_copy(update={"max_prompt_tokens": 700})}
+            }
+        )
+    elif budgets == "different-provider":
+        config.workflow.runtime.provider = RuntimeConfig(provider="openai").provider
+    (tmp_path / "child.yaml").write_text(
+        json.dumps(child.model_dump(mode="json")), encoding="utf-8"
+    )
+    environment = _environment("local")
+    environment.document.profiles["local"] = ProfileDefinition(backend="local")
+    caplog.set_level(logging.WARNING, logger="conductor.engine.workflow")
+    engine = WorkflowEngine(
+        config,
+        registry=ProviderRegistry(config),
+        workflow_path=root_path,
+        execution_environment=environment,
+    )
+    run_child = AsyncMock(return_value={})
+    monkeypatch.setattr(engine, "_run_child_engine", run_child)
+    delegate = config.agents[0]
+    assert isinstance(delegate, WorkflowStepDef)
+    if construction == "sequential":
+        await engine._execute_subworkflow(delegate, {})
+    else:
+        await engine._execute_subworkflow_with_inputs(delegate, {}, slot_key="batch[0]")
+
+    run_child.assert_awaited_once()
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "conductor.engine.workflow" and "model_limits" in record.getMessage()
+    ]
+    assert len(warnings) == int(expect_warning)
+    if expect_warning:
+        assert str(tmp_path / "child.yaml") in warnings[0]
+        assert "runtime.provider.model_limits is ignored" in warnings[0]
+        assert (
+            "configure budgets on the root workflow's runtime.provider.model_limits" in warnings[0]
+        )

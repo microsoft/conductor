@@ -28,6 +28,9 @@ FUSION_TIERS: Final[tuple[str, ...]] = get_args(FusionTier)
 FUSION_MODEL: Final = "fusion"
 AUTO_MODEL: Final = "auto"
 
+COPILOT_FALLBACK_MODEL: Final = "gpt-4o"
+"""Model a Copilot session selects when neither the agent nor the runtime names one."""
+
 DEPRECATED_FUSION_MODELS: Final[frozenset[str]] = frozenset({"hydrafusion", "hydrafusion-max"})
 """Model identifiers that Fusion replaces; still forwarded unchanged as models."""
 

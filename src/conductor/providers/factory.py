@@ -129,6 +129,17 @@ async def create_provider(
     """
     _enforce_temperature(provider_type, temperature)
 
+    # Model budgets register on a Copilot BYOK model entry; no other provider
+    # has that surface, so refuse rather than run with the budgets dropped.
+    if provider_type != "copilot" and getattr(provider_settings, "model_limits", None):
+        raise ProviderError(
+            f"runtime.provider.model_limits is only supported by the 'copilot' provider; "
+            f"it cannot be applied to provider {provider_type!r}.",
+            suggestion="Remove model_limits or run these agents on the copilot provider.",
+            provider_name=provider_type,
+            is_retryable=False,
+        )
+
     match provider_type:
         case "copilot":
             idle_recovery_overrides: dict[str, Any] = {
