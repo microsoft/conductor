@@ -794,3 +794,53 @@ class RetryableError(ConductorError):
             suggestion = f"All {max_attempts} retry attempts have been exhausted"
 
         super().__init__(message, suggestion)
+
+
+class BackgroundLaunchUnconfirmedError(ConductorError, RuntimeError):
+    """Raised when a background launch handoff ends without a confirmed result.
+
+    The run ID and port identify the attempted launch, not a confirmed record.
+    Records and capture logs may appear later; an absent status entry does not
+    prove the workflow stopped. The workflow is never retried or terminated here.
+
+    Also a ``RuntimeError`` so callers that already treat a failed
+    background launch as ``RuntimeError`` keep catching it.
+
+    Attributes:
+        run_id: The run ID allocated for the launch.
+        web_port: The dashboard port allocated for the launch.
+        reason: Why the handoff could not be confirmed.
+        log_pattern: Glob naming the run's captured stdout/stderr logs.
+    """
+
+    def __init__(
+        self,
+        *,
+        run_id: str,
+        web_port: int,
+        reason: str,
+        log_pattern: str,
+    ) -> None:
+        """Initialize a BackgroundLaunchUnconfirmedError.
+
+        Args:
+            run_id: The run ID allocated for the launch.
+            web_port: The dashboard port allocated for the launch.
+            reason: Why the handoff could not be confirmed.
+            log_pattern: Glob naming the run's captured stdout/stderr logs.
+        """
+        self.run_id = run_id
+        self.web_port = web_port
+        self.reason = reason
+        self.log_pattern = log_pattern
+        message = (
+            f"Could not confirm the background launch of run {run_id} "
+            f"(port {web_port}): {reason}. The workflow may still be running."
+        )
+        suggestion = (
+            f"Check `conductor status` for run {run_id}; stop it if needed with "
+            f"`conductor stop --run-id {run_id}` or `conductor stop --port {web_port}`. "
+            f"Records and captured output may appear later; an absent status entry does not "
+            f"prove the workflow stopped. Its captured output, if any, is in {log_pattern}."
+        )
+        super().__init__(message, suggestion)

@@ -256,6 +256,28 @@ returning (G3, G4):
   completed runs alike; `status="at-gate"` is the query that surfaces every
   parked run.
 
+After a successful helper handoff, the run is protected from ordinary
+live-descendant traversal during server teardown. POSIX adopts the orphaned
+workflow; Windows does not reparent it, but the helper is no longer live.
+An ancestor Linux subreaper can adopt it within the host's tree, and host-wide
+containment such as cgroups or Windows jobs can still reach it. Stop runs
+explicitly with `conductor_cancel_run` or `conductor stop`.
+
+If the helper fails, times out, or its communication fails, the server reports
+an unconfirmed launch with the attempted `run_id`, port and recovery instructions;
+it does not retry. Interruption of the launcher itself (including cancellation)
+preserves the interruption and emits recovery diagnostics instead. Records and
+capture logs may appear later: an absent status entry does not prove a workflow
+stopped or that `conductor stop` can yet find it.
+
+Unconfirmed launches reserve a `--max-concurrent-runs` slot even without a run
+record. A later terminal record or a run record with a confirmed dead process
+releases the reservation; missing records alone never do. If a reservation
+cannot be resolved automatically, inspect the capture logs and processes and
+verify that the attempted workflow has terminated, then restart the MCP server
+to clear its in-process reservations. Do not restart merely to bypass the cap
+while a workflow's outcome remains unknown.
+
 A `run_id` is answerable through this lifecycle **before, during, at a
 gate, and after** the run — including once the launching process has long
 since exited, via the terminal run record every run writes on completion

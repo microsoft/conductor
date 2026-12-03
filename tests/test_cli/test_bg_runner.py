@@ -3299,3 +3299,202 @@ class TestSpawnBgChildPropagatesStillRunning:
                 inputs={},
                 web_port=9435,
             )
+
+
+# ---------------------------------------------------------------------------
+# Issue #668: opt-in reparenting handoff to ``conductor.cli.bg_launcher``
+# ---------------------------------------------------------------------------
+
+
+def _fake_helper_launch(calls: list[dict[str, Any]], tmp_path: Path) -> Any:
+    """A ``launch_via_helper`` stand-in that records its kwargs."""
+
+    def _fake(
+        *,
+        cmd: list[str],
+        web_port: int,
+        pid_workflow_ref: Path,
+        run_id: str,
+        cwd: Path | None,
+    ) -> bg_runner.BackgroundLaunch:
+        calls.append(
+            {
+                "cmd": cmd,
+                "web_port": web_port,
+                "pid_workflow_ref": pid_workflow_ref,
+                "run_id": run_id,
+                "cwd": cwd,
+            }
+        )
+        return bg_runner.BackgroundLaunch(
+            url=f"http://127.0.0.1:{web_port}",
+            stderr_log=tmp_path / f"conductor-x-{run_id}.bg.stderr.log",
+            stdout_log=tmp_path / f"conductor-x-{run_id}.bg.stdout.log",
+            run_id=run_id,
+        )
+
+    return _fake
+
+
+class TestReparentRouting:
+    """``reparent=True`` hands the assembled launch to the helper (issue #668);
+    the default path never touches it."""
+
+    def test_launch_background_reparent_delegates_assembled_argv(self, tmp_path: Path) -> None:
+        wf_path = _write_workflow(tmp_path)
+        launch_dir = tmp_path / "launch dir ü"
+        launch_dir.mkdir()
+        calls: list[dict[str, Any]] = []
+
+        with (
+            patch(
+                "conductor.cli.bg_launcher.launch_via_helper",
+                side_effect=_fake_helper_launch(calls, tmp_path),
+            ),
+            patch.object(bg_runner, "_spawn_detached") as mock_spawn,
+            patch.object(bg_runner, "_open_bg_log_files") as mock_open_logs,
+        ):
+            launch = bg_runner.launch_background(
+                workflow_path=wf_path,
+                inputs={"count": 3, "label": "true", "items": [1, "é"]},
+                metadata={"conductor_mcp_tool": "review_pr"},
+                web_port=9668,
+                cwd=launch_dir,
+                reparent=True,
+            )
+
+        mock_spawn.assert_not_called()
+        mock_open_logs.assert_not_called()
+        assert len(calls) == 1
+        call = calls[0]
+        assert call["web_port"] == 9668
+        assert call["pid_workflow_ref"] == wf_path
+        assert call["cwd"] == launch_dir
+        assert re.fullmatch(r"[0-9a-f]{8}", call["run_id"])
+        assert launch.run_id == call["run_id"]
+        cmd = call["cmd"]
+        assert cmd[:6] == [sys.executable, "-P", "-m", "conductor", "run", str(wf_path)]
+        assert cmd[cmd.index("--web-port") : cmd.index("--web-port") + 2] == ["--web-port", "9668"]
+        input_values = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--input-json"]
+        assert input_values == ["count=3", 'label="true"', 'items=[1, "\\u00e9"]']
+        assert "--skip-gates" not in cmd
+
+    def test_launch_background_resume_reparent_preserves_checkpoint_run_id(
+        self, tmp_path: Path
+    ) -> None:
+        from conductor.engine.checkpoint import CheckpointManager
+
+        wf_path = _write_workflow(tmp_path)
+        event_log = tmp_path / "original.events.jsonl"
+        event_log.write_text("")
+        cp_path = tmp_path / "test-wf-20260101-000000-abcd1234.json"
+        _write_checkpoint_json(
+            cp_path, run_id="cafef00d", event_log_path=str(event_log), workflow_path=wf_path
+        )
+        calls: list[dict[str, Any]] = []
+
+        with (
+            patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path),
+            patch(
+                "conductor.cli.bg_launcher.launch_via_helper",
+                side_effect=_fake_helper_launch(calls, tmp_path),
+            ),
+            patch.object(bg_runner, "_spawn_detached") as mock_spawn,
+        ):
+            launch = bg_runner.launch_background_resume(
+                workflow_path=wf_path,
+                checkpoint_path=cp_path,
+                web_port=9669,
+                guidance=["Prefer Python 3.12"],
+                reparent=True,
+            )
+
+        mock_spawn.assert_not_called()
+        assert launch.run_id == "cafef00d"
+        call = calls[0]
+        assert call["run_id"] == "cafef00d"
+        assert call["pid_workflow_ref"] == wf_path
+        assert call["cwd"] is None
+        cmd = call["cmd"]
+        assert cmd[:5] == [sys.executable, "-P", "-m", "conductor", "resume"]
+        assert ["--from", str(cp_path)] == cmd[cmd.index("--from") : cmd.index("--from") + 2]
+        assert cmd[cmd.index("--guidance") : cmd.index("--guidance") + 2] == [
+            "--guidance",
+            "Prefer Python 3.12",
+        ]
+
+    def test_launch_background_resume_reparent_allocates_fresh_id_without_reuse(
+        self, tmp_path: Path
+    ) -> None:
+        from conductor.engine.checkpoint import CheckpointManager
+
+        wf_path = _write_workflow(tmp_path)
+        calls: list[dict[str, Any]] = []
+
+        with (
+            patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path),
+            patch(
+                "conductor.cli.bg_launcher.launch_via_helper",
+                side_effect=_fake_helper_launch(calls, tmp_path),
+            ),
+        ):
+            launch = bg_runner.launch_background_resume(
+                workflow_path=wf_path, checkpoint_path=None, web_port=9670, reparent=True
+            )
+
+        assert re.fullmatch(r"[0-9a-f]{8}", calls[0]["run_id"])
+        assert launch.run_id == calls[0]["run_id"]
+
+    @pytest.mark.parametrize("resume", [False, True])
+    def test_default_launch_never_uses_the_helper(self, tmp_path: Path, resume: bool) -> None:
+        wf_path = _write_workflow(tmp_path)
+        fake_proc = MagicMock(pid=21)
+        fake_proc.poll.return_value = None
+
+        with (
+            patch("conductor.cli.bg_launcher.launch_via_helper") as mock_helper,
+            patch.object(bg_runner, "_spawn_detached", return_value=fake_proc) as mock_spawn,
+            patch.object(bg_runner, "_wait_for_server", return_value=True),
+            patch(
+                "conductor.fleet.records.read_run_record",
+                return_value=MagicMock(pid=21, mode="bg", port=9671),
+            ),
+            patch.object(bg_runner, "_resolve_start_timeout", return_value=0.0),
+        ):
+            if resume:
+                bg_runner.launch_background_resume(
+                    workflow_path=wf_path, checkpoint_path=None, web_port=9671
+                )
+            else:
+                bg_runner.launch_background(workflow_path=wf_path, inputs={}, web_port=9671)
+
+        mock_helper.assert_not_called()
+        mock_spawn.assert_called_once()
+
+    @pytest.mark.parametrize("resume", [False, True])
+    def test_invalid_cwd_is_rejected_before_the_helper_is_started(
+        self, tmp_path: Path, resume: bool
+    ) -> None:
+        wf_path = _write_workflow(tmp_path)
+        bad_cwd = tmp_path / "does-not-exist"
+
+        with (
+            patch("conductor.cli.bg_launcher.launch_via_helper") as mock_helper,
+            patch("conductor.cli.bg_launcher.subprocess.Popen") as mock_popen,
+            pytest.raises(RuntimeError, match="does not exist"),
+        ):
+            if resume:
+                bg_runner.launch_background_resume(
+                    workflow_path=wf_path,
+                    checkpoint_path=None,
+                    web_port=9672,
+                    cwd=bad_cwd,
+                    reparent=True,
+                )
+            else:
+                bg_runner.launch_background(
+                    workflow_path=wf_path, inputs={}, web_port=9672, cwd=bad_cwd, reparent=True
+                )
+
+        mock_helper.assert_not_called()
+        mock_popen.assert_not_called()
