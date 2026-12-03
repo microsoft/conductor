@@ -167,12 +167,12 @@ def test_model_budgets_land_only_on_the_registered_model_entry(method: str) -> N
 
 def test_installed_sdk_serializes_budgets_as_camel_case_model_fields() -> None:
     """The SDK's own wire conversion keeps every budget field (none are dropped)."""
-    from copilot.client import RuntimeConnection
-
     translated = _sdk_session_options(
         {"provider": {"base_url": "http://x/v1"}, "byok_model": "m", "byok_model_limits": _BUDGETS}
     )
-    client = CopilotClient(mode="coding-agent", runtime=RuntimeConnection.for_spawned_stdio())
+    # The conversion reads no client state. Constructing a real client resolves the
+    # Copilot CLI runtime bundle from the user cache, which CI never downloads.
+    client = CopilotClient.__new__(CopilotClient)
     (entry,) = translated["inference"]["models"]
     assert client._convert_model_to_wire_format(entry) == {
         "id": "m",
