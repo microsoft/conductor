@@ -21,18 +21,25 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path, PurePath
 from typing import Final, cast
 from uuid import uuid4
+from weakref import WeakKeyDictionary
 
 from conductor.exceptions import ConfigurationError
-from conductor.execution.agent_wire import RUNNER_ROUTING_FEATURE
+from conductor.execution.agent_wire import RUNNER_CONTINUATION_FEATURE, RUNNER_ROUTING_FEATURE
+from conductor.execution.backend import AgentValidationCycle
 from conductor.execution.docker_agent import InterruptOutcome, stream_agent
 from conductor.execution.docker_mcp import verify_container
 from conductor.execution.docker_paths import DockerAgentPathMapping, map_agent_paths
-from conductor.execution.errors import ExecutionSpecError, WorkspaceAttachError
+from conductor.execution.errors import (
+    ContinuationUnavailable,
+    ExecutionSpecError,
+    WorkspaceAttachError,
+)
 from conductor.execution.types import (
     AgentEventSink,
     AgentResult,
@@ -134,6 +141,49 @@ class _LeaseState:
 class _RunnerState:
     name: str
     features: frozenset[str]
+
+
+type _RunnerKey = tuple[tuple[str, str], str, str]
+
+
+@dataclass
+class _DockerValidationCycle:
+    backend: DockerRunnerBackend
+    primary: bool = True
+    active: bool = False
+    closed: bool = False
+    reservation: tuple[_RunnerKey, asyncio.Task[_RunnerState]] | None = None
+    handle: str | None = field(default=None, repr=False)
+
+    @property
+    def can_continue(self) -> bool:
+        return self.handle is not None
+
+    async def run_agent(
+        self,
+        spec: AgentSpec,
+        lease: WorkspaceLease | None,
+        *,
+        on_event: AgentEventSink | None = None,
+        interrupt_signal: asyncio.Event | None = None,
+        on_dispatch: Callable[[], None] | None = None,
+    ) -> AgentResult:
+        if self.active or self.closed:
+            raise ConfigurationError("Docker validation cycle is busy or closed")
+        self.active = True
+        try:
+            return await self.backend.run_agent(
+                spec,
+                lease,
+                on_event=on_event,
+                interrupt_signal=interrupt_signal,
+                on_dispatch=on_dispatch,
+                _cycle=self,
+            )
+        finally:
+            self.active = False
+            if self.closed:
+                await self.backend._release_validation_cycle(self)
 
 
 class _DockerFailure(RuntimeError):
@@ -360,9 +410,12 @@ class DockerRunnerBackend:
         self._staged: dict[tuple[str, str], asyncio.Task[None]] = {}
         self._closed_leases: set[tuple[str, str]] = set()
         self._attempts: dict[tuple[str, str], int] = {}
-        self._runners: dict[tuple[tuple[str, str], str, str], list[asyncio.Task[_RunnerState]]] = {}
+        self._runners: dict[_RunnerKey, list[asyncio.Task[_RunnerState]]] = {}
         self._busy_runners: set[asyncio.Task[_RunnerState]] = set()
         self._runner_cleanup: dict[tuple[str, str], set[asyncio.Task[None]]] = {}
+        self._runner_retirements: WeakKeyDictionary[
+            asyncio.Task[_RunnerState], asyncio.Task[None]
+        ] = WeakKeyDictionary()
         self._warned_missing_interrupt: set[str] = set()
 
     def capabilities(self) -> RunnerCapabilities:
@@ -474,6 +527,54 @@ class DockerRunnerBackend:
             validate_started,
         )
 
+    @asynccontextmanager
+    async def agent_validation_cycle(self) -> AsyncIterator[AgentValidationCycle]:
+        """Release the reserved runner only after the validator cycle exits."""
+        cycle = _DockerValidationCycle(self)
+        try:
+            yield cycle
+        finally:
+            cycle.closed = True
+            # A managed execution session may still be draining a cancelled call.
+            if not cycle.active:
+                await self._release_validation_cycle(cycle)
+
+    async def _release_validation_cycle(self, cycle: _DockerValidationCycle) -> None:
+        reservation, handle = cycle.reservation, cycle.handle
+        cycle.reservation = None
+        cycle.handle = None
+        if reservation is None:
+            return
+        key, task = reservation
+        try:
+            if handle is not None and task in self._runners.get(key, ()):
+                runner = task.result()
+                rc, _, _ = await self._run_docker(
+                    (
+                        "exec",
+                        "-i",
+                        runner.name,
+                        "python",
+                        "-m",
+                        "conductor.runner.bridge",
+                        "--release-continuation",
+                    ),
+                    stdin_bytes=json.dumps({"continuation_handle": handle}).encode(),
+                    timeout=15,
+                )
+                if rc != 0:
+                    logger.warning(
+                        "Docker runner could not release validator continuation; "
+                        "it will expire in the runner"
+                    )
+        except OSError:
+            logger.warning(
+                "Could not reach Docker to release validator continuation; "
+                "it will expire in the runner"
+            )
+        finally:
+            self._busy_runners.discard(task)
+
     async def run_agent(
         self,
         spec: AgentSpec,
@@ -483,6 +584,7 @@ class DockerRunnerBackend:
         interrupt_signal: asyncio.Event | None = None,
         execute_local: Callable[[], Awaitable[AgentResult]] | None = None,
         on_dispatch: Callable[[], None] | None = None,
+        _cycle: _DockerValidationCycle | None = None,
     ) -> AgentResult:
         """Reserve one runner per active call, reusing it only after the call ends."""
         if execute_local is not None:
@@ -495,13 +597,51 @@ class DockerRunnerBackend:
         if lease_state is None or lease_state.run.bundle is None:
             raise ConfigurationError("Docker agent realm requires a published run bundle")
         key = self._runner_key(lease, spec.execution)
-        task = self._reserve_runner(lease, spec.execution)
+        capture = _cycle is not None and _cycle.primary
+        if _cycle is not None:
+            _cycle.primary = False
+        reservation = _cycle.reservation if _cycle is not None else None
+        handle = None
+        if spec.continue_conversation:
+            if _cycle is None or _cycle.handle is None or reservation is None:
+                raise ContinuationUnavailable(
+                    "Docker validator continuation is no longer available"
+                )
+            handle = _cycle.handle
+        if reservation is not None:
+            reserved_key, task = reservation
+            if reserved_key != key:
+                raise ConfigurationError("Docker validation cycle changed its execution realm")
+            if task not in self._runners.get(key, ()) or key[0] in self._closed_leases:
+                self._busy_runners.discard(task)
+                assert _cycle is not None
+                _cycle.reservation = None
+                _cycle.handle = None
+                if spec.continue_conversation:
+                    raise ContinuationUnavailable(
+                        "The original Docker runner is no longer available"
+                    )
+                task = self._reserve_runner(lease, spec.execution)
+        else:
+            task = self._reserve_runner(lease, spec.execution)
         try:
             runner = await asyncio.shield(task)
             result = await self._execute_agent(
-                spec, lease, runner, on_event, interrupt_signal, on_dispatch
+                spec,
+                lease,
+                runner,
+                on_event,
+                interrupt_signal,
+                on_dispatch,
+                retain_continuation=capture and RUNNER_CONTINUATION_FEATURE in runner.features,
+                continuation_handle=handle,
             )
+        except ContinuationUnavailable:
+            raise
         except BaseException:
+            if _cycle is not None:
+                _cycle.reservation = None
+                _cycle.handle = None
             cleanup = self._retire_runner(lease, key, task)
             if await _await_task_cleanup(cast(asyncio.Task[object], cleanup)):
                 raise asyncio.CancelledError from None
@@ -512,17 +652,25 @@ class DockerRunnerBackend:
                 and interrupt_signal.is_set()
                 and ("interrupt" not in runner.features)
             ):
+                if _cycle is not None:
+                    _cycle.reservation = None
+                    _cycle.handle = None
                 cleanup = self._retire_runner(lease, key, task)
                 if await _await_task_cleanup(cast(asyncio.Task[object], cleanup)):
                     raise asyncio.CancelledError from None
+            elif _cycle is not None:
+                if capture and not result.partial:
+                    _cycle.reservation = (key, task)
+                    _cycle.handle = result.continuation_handle
+                if handle is not None:
+                    _cycle.handle = None
             return result
         finally:
-            self._busy_runners.discard(task)
+            if _cycle is None or _cycle.reservation is None:
+                self._busy_runners.discard(task)
 
     @staticmethod
-    def _runner_key(
-        lease: WorkspaceLease, execution: ResolvedExecutionSpec
-    ) -> tuple[tuple[str, str], str, str]:
+    def _runner_key(lease: WorkspaceLease, execution: ResolvedExecutionSpec) -> _RunnerKey:
         options = json.dumps(asdict(execution), sort_keys=True, separators=(",", ":"))
         return (
             DockerRunnerBackend._lease_key(lease),
@@ -608,15 +756,19 @@ class DockerRunnerBackend:
     def _retire_runner(
         self,
         lease: WorkspaceLease,
-        key: tuple[tuple[str, str], str, str],
+        key: _RunnerKey,
         task: asyncio.Task[_RunnerState],
     ) -> asyncio.Task[None]:
+        existing = self._runner_retirements.get(task)
+        if existing is not None:
+            return existing
         tasks = self._runners.get(key)
         if tasks is not None and task in tasks:
             tasks.remove(task)
             if not tasks:
                 self._runners.pop(key)
         cleanup = asyncio.create_task(self._cleanup_runner(lease, task))
+        self._runner_retirements[task] = cleanup
         cleanups = self._runner_cleanup.setdefault(key[0], set())
         cleanups.add(cleanup)
         cleanup.add_done_callback(cleanups.discard)
@@ -745,6 +897,9 @@ class DockerRunnerBackend:
         on_event: AgentEventSink | None,
         interrupt_signal: asyncio.Event | None,
         on_dispatch: Callable[[], None] | None = None,
+        *,
+        retain_continuation: bool = False,
+        continuation_handle: str | None = None,
     ) -> AgentResult:
         binary = self._resolved_binary()
         if binary is None:
@@ -806,6 +961,8 @@ class DockerRunnerBackend:
             interrupt_signal,
             "interrupt" in runner.features,
             send_interrupt,
+            retain_continuation=retain_continuation,
+            continuation_handle=continuation_handle,
         )
 
     async def prepare_run(self, run: RunSpec) -> WorkspaceLease:
@@ -1564,13 +1721,18 @@ class DockerRunnerBackend:
         del outcome
         key = self._lease_key(lease)
         self._closed_leases.add(key)
-        for cleanup in self._runner_cleanup.pop(key, set()):
-            await _await_task_cleanup(cast(asyncio.Task[object], cleanup))
+        # Claim all retirements before awaiting: cancelled callers join the
+        # same tasks, and completion callbacks may mutate the live set.
+        cleanups = set(self._runner_cleanup.get(key, ()))
         for runner_key, tasks in tuple(self._runners.items()):
             if runner_key[0] == key:
-                for runner in tuple(tasks):
-                    cleanup = self._retire_runner(lease, runner_key, runner)
-                    await _await_task_cleanup(cast(asyncio.Task[object], cleanup))
+                cleanups.update(
+                    self._retire_runner(lease, runner_key, runner) for runner in tuple(tasks)
+                )
+        cancelled = False
+        for cleanup in cleanups:
+            if await _await_task_cleanup(cast(asyncio.Task[object], cleanup)):
+                cancelled = True
         self._runner_cleanup.pop(key, None)
         task = self._staged.pop(key, None)
         caller = asyncio.current_task()
@@ -1578,7 +1740,7 @@ class DockerRunnerBackend:
         if task is not None and not task.done():
             task.cancel()
             await _await_task_cleanup(cast(asyncio.Task[object], task))
-        cancelled = caller is not None and caller.cancelling() > cancelling_before
+        cancelled |= caller is not None and caller.cancelling() > cancelling_before
         self._attempts.pop(key, None)
         cleanup_task = asyncio.create_task(
             self._finalize_resources(lease, retain=True)

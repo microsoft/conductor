@@ -75,14 +75,23 @@ async def test_bridge_streams_http_event_before_terminal_frame() -> None:
         thread.join(timeout=5)
 
 
-@pytest.mark.asyncio
-async def test_bridge_preserves_runner_preflight_error() -> None:
-    # Requirement: an HTTP 400 error survives the bridge as a terminal error frame.
+@pytest.mark.parametrize(
+    ("status", "error", "exit_code", "frame"),
+    [
+        (400, {"message": "stdio binary not installed"}, 0, "error"),
+        (409, {"message": "runner: continuation handle cannot be resumed"}, 0, "error"),
+        (409, {"code": "continuation_unavailable"}, 4, "continuation_unavailable"),
+    ],
+)
+async def test_bridge_preserves_runner_preflight_error(
+    status: int, error: dict[str, str], exit_code: int, frame: str
+) -> None:
+    # Requirement: only a confirmed pre-provider refusal permits a fresh correction.
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             self.rfile.read(int(self.headers["Content-Length"]))
-            payload = b'{"error":{"message":"stdio binary not installed"}}'
-            self.send_response(400)
+            payload = json.dumps({"error": error}).encode()
+            self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
@@ -106,10 +115,10 @@ async def test_bridge_preserves_runner_preflight_error() -> None:
             stderr=asyncio.subprocess.PIPE,
         )
         output, stderr = await asyncio.wait_for(process.communicate(b"{}"), 20)
-        assert process.returncode == 0 and stderr == b""
+        assert process.returncode == exit_code and stderr == b""
         assert json.loads(output) == {
-            "type": "error",
-            "data": {"message": "stdio binary not installed"},
+            "type": frame,
+            "data": error if frame == "error" else {},
         }
     finally:
         await asyncio.to_thread(server.shutdown)

@@ -15,6 +15,10 @@ _DEFAULT_PROTOCOL_VERSION = 2
 RUNNER_ROUTING_FEATURE = "copilot_model_routing"
 """Runner ``/health`` feature: the runner accepts ``agent.fusion_tier``/``auto_tier``."""
 
+RUNNER_CONTINUATION_FEATURE = "validator_continuation"
+CONTINUATION_UNAVAILABLE = "continuation_unavailable"
+CONTINUATION_UNAVAILABLE_EXIT_CODE = 4
+
 
 def _plain_credential(value: Any) -> Any:
     """Unwrap a secret wrapper at the transport boundary without importing it."""
@@ -23,7 +27,11 @@ def _plain_credential(value: Any) -> Any:
 
 
 def agent_spec_to_wire_body(
-    spec: AgentSpec, *, protocol_version: int = _DEFAULT_PROTOCOL_VERSION
+    spec: AgentSpec,
+    *,
+    protocol_version: int = _DEFAULT_PROTOCOL_VERSION,
+    retain_continuation: bool = False,
+    continuation_handle: str | None = None,
 ) -> dict[str, Any]:
     """Build the request body, omitting all v2 keys for a v1 runner.
 
@@ -38,6 +46,8 @@ def agent_spec_to_wire_body(
         raise ValueError("runner protocol v1 cannot honor tools: []")
     if protocol_version == 1 and (spec.fusion_tier is not None or spec.auto_tier is not None):
         raise ValueError("runner protocol v1 cannot honor fusion_tier or auto_tier")
+    if protocol_version == 1 and (retain_continuation or continuation_handle is not None):
+        raise ValueError("runner protocol v1 cannot honor validator continuation")
 
     body: dict[str, Any] = {
         "agent": {
@@ -79,6 +89,10 @@ def agent_spec_to_wire_body(
             skill_directories=list(spec.skill_directories) or None,
             custom_agents=[dict(agent) for agent in spec.custom_agents] or None,
         )
+        if retain_continuation:
+            body["retain_continuation"] = True
+        if continuation_handle is not None:
+            body["continuation_handle"] = continuation_handle
     else:
         body["agent"].pop("temperature")
         body["agent"].pop("max_tokens")

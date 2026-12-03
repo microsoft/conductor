@@ -461,6 +461,99 @@ async def test_cancelling_one_call_preserves_concurrent_call_and_its_runner(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("finalize_first", [False, True])
+async def test_cancellation_and_lease_finalization_share_runner_retirement(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    finalize_first: bool,
+) -> None:
+    # Requirement: overlapping owners remove the runner once and finish lease cleanup.
+    backend, log, state = fake_realm
+    backend._cli_env["FAKE_DOCKER_FEATURES"] = "interrupt,validator_continuation"
+    backend._cli_env["FAKE_DOCKER_SCENARIO"] = "validator-competing"
+    lease = await backend.prepare_run(RunSpec(run_id="validator-race", bundle=_bundle(tmp_path)))
+    grading = asyncio.Event()
+    release_grader = asyncio.Event()
+    retiring = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    other_owner_joined = asyncio.Event()
+    finalizing = asyncio.Event()
+    cleanup_container = backend._cleanup_container
+    retire = backend._retire_runner
+    requests = 0
+
+    async def hold_cleanup(lease, name, *, kill):
+        retiring.set()
+        await release_cleanup.wait()
+        return await cleanup_container(lease, name, kill=kill)
+
+    def observe_retirement(*args):
+        nonlocal requests
+        requests += 1
+        if requests == 2:
+            other_owner_joined.set()
+        return retire(*args)
+
+    monkeypatch.setattr(backend, "_cleanup_container", hold_cleanup)
+    monkeypatch.setattr(backend, "_retire_runner", observe_retirement)
+
+    async def hold_grader(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        grading.set()
+        try:
+            await release_grader.wait()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async def finalize() -> None:
+        finalizing.set()
+        await backend.finalize_run(lease, "cancelled")
+
+    server = await asyncio.start_server(hold_grader, "127.0.0.1", 0)
+    try:
+        async with asyncio.TaskGroup() as tasks, backend.agent_validation_cycle() as cycle:
+            primary = replace(_spec(), name="writer")
+            await cycle.run_agent(primary, lease)
+            backend._cli_env["FAKE_DOCKER_RELEASE_PORT"] = str(server.sockets[0].getsockname()[1])
+            grader = tasks.create_task(
+                cycle.run_agent(
+                    replace(
+                        primary,
+                        name="writer (validator)",
+                        execution_id="grade",
+                        output_schema={"passed": {"type": "boolean"}},
+                    ),
+                    lease,
+                )
+            )
+            try:
+                await asyncio.wait_for(grading.wait(), 20)
+                if finalize_first:
+                    finalization = tasks.create_task(finalize())
+                    await asyncio.wait_for(retiring.wait(), 20)
+                    grader.cancel()
+                    await asyncio.wait_for(other_owner_joined.wait(), 20)
+                else:
+                    grader.cancel()
+                    await asyncio.wait_for(retiring.wait(), 20)
+                    finalization = tasks.create_task(finalize())
+                    await asyncio.wait_for(finalizing.wait(), 20)
+                release_cleanup.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await grader
+                await asyncio.wait_for(finalization, 20)
+            finally:
+                release_cleanup.set()
+                release_grader.set()
+        assert len([row for row in _rows(log) if row["argv"][0] == "kill"]) == 1
+        assert json.loads(state.read_text(encoding="utf-8"))["containers"] == {}
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
 async def test_realm_cancel_preserves_streaming_and_retires_its_runner(
     fake_realm: tuple[DockerRunnerBackend, Path, Path], tmp_path: Path
 ) -> None:

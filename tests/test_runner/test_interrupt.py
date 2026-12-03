@@ -136,7 +136,7 @@ async def test_main_loop_interrupt_returns_partial_through_remote_realm(
     monkeypatch.setattr(engine, "_agent_realm", lambda *_args, **_kwargs: realm)
     original = engine._handle_partial_output
 
-    async def capture_partial(*args: Any, **kwargs: Any) -> AgentOutput:
+    async def capture_partial(*args: Any, **kwargs: Any) -> tuple[AgentOutput, bool]:
         partial_seen.append(args[1].partial)
         interrupt.clear()
         return await original(*args, **kwargs)

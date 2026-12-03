@@ -14,3 +14,7 @@ class ExecutionSpecError(ValueError):
 
 class WorkspaceAttachError(ExecutionSpecError):
     """A retained workspace could not be verified or attached."""
+
+
+class ContinuationUnavailable(ExecutionSpecError):
+    """The runner explicitly refused continuation before invoking the provider."""

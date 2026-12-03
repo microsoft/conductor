@@ -76,6 +76,7 @@ if TYPE_CHECKING:
         SkillDiscoveryConfig,
         SkillInjectionConfig,
     )
+    from conductor.execution.backend import AgentValidationCycle
     from conductor.plugins.marketplace import Marketplace
     from conductor.plugins.registry import ResolvedPlugin
     from conductor.providers.base import AgentProvider
@@ -441,6 +442,8 @@ class AgentExecutor:
         agent_env_overlay: Mapping[str, str] | None = None,
         realm_credential_resolver: Callable[[str], Mapping[str, Any] | None] | None = None,
         on_dispatch: Callable[[], None] | None = None,
+        validation_cycle: AgentValidationCycle | None = None,
+        continue_remote: bool = False,
     ) -> AgentOutput:
         """Execute an agent with the given context.
 
@@ -563,7 +566,11 @@ class AgentExecutor:
         self._reject_unsupported_routing_preference(agent)
 
         # Render a new task or add one user turn to provider-owned state.
-        if continuation_state is not None:
+        if continue_remote:
+            if validation_cycle is None:
+                raise ExecutionError("Remote continuation requires an active validation cycle.")
+            rendered_prompt = guidance_section or ""
+        elif continuation_state is not None:
             # Discarding the rendered prompt is only safe when the provider
             # actually holds the completed conversation: the task, the
             # workspace-instructions preamble, and the eager skill injection
@@ -592,20 +599,23 @@ class AgentExecutor:
             if guidance_section:
                 rendered_prompt = rendered_prompt + guidance_section
 
-        # Emit prompt rendered event via callback
-        if event_callback is not None:
-            with contextlib.suppress(Exception):
-                event_callback(
-                    "agent_prompt_rendered",
-                    {
-                        "rendered_prompt": rendered_prompt,
-                        "context_keys": list(context.keys()) if isinstance(context, dict) else [],
-                        # On the continuation path rendered_prompt is only the
-                        # new follow-up turn; the flag lets consumers append it
-                        # to the original prompt instead of replacing it.
-                        "continuation": continuation_state is not None,
-                    },
-                )
+        def emit_prompt() -> None:
+            if event_callback is not None:
+                with contextlib.suppress(Exception):
+                    event_callback(
+                        "agent_prompt_rendered",
+                        {
+                            "rendered_prompt": rendered_prompt,
+                            "context_keys": list(context),
+                            "continuation": continue_remote or continuation_state is not None,
+                        },
+                    )
+
+        # A runner can reject continuation before dispatch. Do not publish a
+        # follow-up prompt that would then be replaced by a fresh correction.
+        prompt_pending = continue_remote
+        if not prompt_pending:
+            emit_prompt()
 
         # Verbose: Log rendered prompt
         _verbose_log_section(
@@ -771,17 +781,27 @@ class AgentExecutor:
             )
 
             def on_event(event_type: str, data: Mapping[str, Any]) -> None:
+                nonlocal prompt_pending
+                if prompt_pending:
+                    prompt_pending = False
+                    emit_prompt()
                 if event_callback is not None:
                     event_callback(event_type, dict(data))
 
-            result = await execution_backend.run_agent(
-                spec,
+            dispatch = (
+                validation_cycle.run_agent
+                if validation_cycle is not None
+                else execution_backend.run_agent
+            )
+            result = await dispatch(
+                dataclasses.replace(spec, continue_conversation=True) if continue_remote else spec,
                 workspace_lease,
                 on_event=on_event if event_callback is not None else None,
                 interrupt_signal=interrupt_signal,
-                execute_local=None,
                 on_dispatch=on_dispatch,
             )
+            if prompt_pending:
+                emit_prompt()
             output = self.output_from_realm_result(result)
 
         # Ensure output.content is a dict

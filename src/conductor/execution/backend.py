@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from typing import Protocol
+from contextlib import AbstractAsyncContextManager
+from typing import Protocol, runtime_checkable
 
 from conductor.execution.types import (
     AgentEventSink,
@@ -29,6 +30,30 @@ from conductor.execution.types import (
     WorkspaceIdentity,
     WorkspaceLease,
 )
+
+
+class AgentValidationCycle(Protocol):
+    """Keep continuation available within one primary, grader and correction."""
+
+    @property
+    def can_continue(self) -> bool: ...
+
+    async def run_agent(
+        self,
+        spec: AgentSpec,
+        lease: WorkspaceLease | None,
+        *,
+        on_event: AgentEventSink | None = None,
+        interrupt_signal: asyncio.Event | None = None,
+        on_dispatch: Callable[[], None] | None = None,
+    ) -> AgentResult: ...
+
+
+@runtime_checkable
+class SupportsAgentValidationCycle(Protocol):
+    """Optional backend operation; placement and reservation mechanics stay private."""
+
+    def agent_validation_cycle(self) -> AbstractAsyncContextManager[AgentValidationCycle]: ...
 
 
 class RunnerBackend(Protocol):

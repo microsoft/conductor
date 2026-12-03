@@ -230,4 +230,20 @@ Docker agent realms can isolate agent and tool processes from the Conductor host
 
 Conductor reserves one runner container per concurrently active agent invocation. An idle runner may be reused for a later sequential call; if an invocation is cancelled, only its owned container is retired, so another active invocation can continue. All runners for a lease share its staged workspace volume.
 
+For a semantic validator with a retry enabled, Docker keeps the runner of a
+complete primary call reserved through grading and correction. A supporting
+runner can also keep the primary conversation in memory. The grader runs on
+the same runner as a separate invocation without the primary conversation,
+tools, or MCP servers.
+If the validator rejects the output, the correction consumes a single-use
+reference and adds only the feedback as a new user turn. The reference and
+history are not saved to checkpoints, and neither is restored by `resume`.
+
+Older images and providers without continuation use a fresh prompt, as does a
+runner that explicitly rejects continuation before calling the provider. A
+transport error with an unknown outcome does not start a second correction.
+The reservation is released at the end of validation or retired with an
+unconfirmed invocation; feedback does not depend on other calls freeing the
+runner.
+
 Conductor does not artificially throttle parallel agent invocations. The platform operator is responsible for sizing daemon resources, CPU limits, memory allocations, and ACA session pools for the expected peak number of concurrent runners.

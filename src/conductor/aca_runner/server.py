@@ -34,7 +34,7 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -49,6 +49,7 @@ from conductor.aca_runner.auth import (
     resolve_runner_token,
     token_gate,
 )
+from conductor.aca_runner.continuation import Continuations
 from conductor.config.schema import (
     AgentDef,
     OutputField,
@@ -58,7 +59,11 @@ from conductor.config.schema import (
     ToolOutputConfig,
 )
 from conductor.exceptions import ProviderError
-from conductor.execution.agent_wire import RUNNER_ROUTING_FEATURE
+from conductor.execution.agent_wire import (
+    CONTINUATION_UNAVAILABLE,
+    RUNNER_CONTINUATION_FEATURE,
+    RUNNER_ROUTING_FEATURE,
+)
 from conductor.providers.base import AgentProvider
 from conductor.providers.claude import ClaudeProvider
 from conductor.providers.copilot import CopilotProvider
@@ -73,6 +78,7 @@ from conductor.runner.protocol import (
     RunnerAgentPayload,
     RunnerAgentRequest,
     RunnerAgentResult,
+    RunnerContinuationRelease,
 )
 
 if TYPE_CHECKING:
@@ -92,6 +98,15 @@ RUNNER_VERSION = "0.1.0"
 
 class _InterruptRequest(BaseModel):
     execution_id: str = Field(min_length=1)
+
+
+class _ProviderContinuation(TypedDict, total=False):
+    continuation_state: object
+
+
+class _StreamContinuation(TypedDict, total=False):
+    retain_continuation: Callable[[object], str | None] | None
+    continuation_state: object | None
 
 
 def _frame(event_type: str, data: dict[str, Any]) -> bytes:
@@ -302,6 +317,23 @@ def _result_frame_data(output: AgentOutput, session_seconds: float) -> dict[str,
         session_seconds=session_seconds,
     ).model_dump(mode="json")
     return payload
+
+
+def _continuation_binding(payload: RunnerAgentRequest) -> str:
+    # Provider object identity separately binds credentials, server settings and the overlay.
+    config = payload.model_dump(
+        mode="json",
+        exclude={
+            "rendered_prompt",
+            "execution_id",
+            "retain_continuation",
+            "continuation_handle",
+            "inner_provider_settings",
+            "mcp_servers",
+            "env_overlay",
+        },
+    )
+    return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
 
 
 @dataclass
@@ -524,6 +556,9 @@ async def _stream_execute(
     interrupt_signal: asyncio.Event | None,
     mark_terminal: Callable[[], None] | None = None,
     execution_id: str | None = None,
+    *,
+    retain_continuation: Callable[[object], str | None] | None = None,
+    continuation_state: object | None = None,
 ) -> AsyncIterator[bytes]:
     """Run the inner `execute()` call, yielding NDJSON frames as they arrive.
 
@@ -570,6 +605,9 @@ async def _stream_execute(
 
     async def run() -> None:
         start = time.monotonic()
+        continuation: _ProviderContinuation = {}
+        if continuation_state is not None:
+            continuation["continuation_state"] = continuation_state
         try:
             output = await provider.execute(
                 agent,
@@ -582,6 +620,7 @@ async def _stream_execute(
                 custom_agents=payload.custom_agents,
                 extra_mcp_servers=None,
                 suppress_mcp_servers=payload.mcp_servers is None,
+                **continuation,
             )
         except Exception as exc:  # broad: forwarded as an error frame, never swallowed
             logger.error(
@@ -596,7 +635,18 @@ async def _stream_execute(
             await queue.put(frame)
         else:
             session_seconds = time.monotonic() - start
-            frame = _frame("result", redactor.scrub(_result_frame_data(output, session_seconds)))
+            handle = None
+            if (
+                retain_continuation is not None
+                and provider.supports_continuation
+                and not output.partial
+                and output.continuation_state is not None
+            ):
+                handle = retain_continuation(output.continuation_state)
+            data = redactor.scrub(_result_frame_data(output, session_seconds))
+            if handle is not None:
+                data["continuation_handle"] = handle
+            frame = _frame("result", data)
             if mark_terminal is not None:
                 mark_terminal()
             await queue.put(frame)
@@ -632,6 +682,7 @@ def create_app() -> FastAPI:
     `monkeypatch` before calling `create_app()`.
     """
     provider_cache = _InnerProviderCache()
+    continuations = Continuations()
     active_executions: dict[str, asyncio.Event] = {}
     terminal_executions: set[str] = set()
     runner_token = resolve_runner_token()
@@ -642,6 +693,7 @@ def create_app() -> FastAPI:
         try:
             yield
         finally:
+            continuations.clear()
             await provider_cache.close()
 
     app = FastAPI(
@@ -682,7 +734,7 @@ def create_app() -> FastAPI:
             "conductor_version": _conductor_version,
             "runner_version": RUNNER_VERSION,
             "protocol_version": RUNNER_PROTOCOL_VERSION,
-            "features": ["interrupt", RUNNER_ROUTING_FEATURE],
+            "features": ["interrupt", RUNNER_ROUTING_FEATURE, RUNNER_CONTINUATION_FEATURE],
             "auth_required": runner_token is not None,
             "auth_token_present": http_request.headers.get(RUNNER_TOKEN_HEADER) is not None,
         }
@@ -725,6 +777,17 @@ def create_app() -> FastAPI:
                 content={"error": {"message": "runner: missing or invalid runner auth token"}},
             )
 
+        use_continuation = payload.retain_continuation or payload.continuation_handle is not None
+        if use_continuation and (
+            payload.execution_id is None
+            or identifier is not None
+            or (payload.retain_continuation and payload.continuation_handle is not None)
+        ):
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"message": "runner: invalid continuation request"}},
+            )
+
         try:
             agent = _validate_execute_request(payload, allowed_base_urls=allowed_base_urls)
             mcp_servers = _mcp_servers_for_request(payload)
@@ -755,6 +818,34 @@ def create_app() -> FastAPI:
                 status_code=409,
                 content={"error": {"message": "runner: execution_id already used"}},
             )
+        binding = _continuation_binding(payload) if use_continuation else ""
+        continuation_state = None
+        if payload.continuation_handle is not None:
+            continuation_state = continuations.take(payload.continuation_handle, provider, binding)
+            if continuation_state is None:
+                unused = continuations.take_discarded(payload.continuation_handle)
+                await provider_cache.release(provider)
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "error": (
+                            {"code": CONTINUATION_UNAVAILABLE}
+                            if unused
+                            else {"message": "runner: continuation handle cannot be resumed"}
+                        )
+                    },
+                )
+
+        def retain(state: object) -> str | None:
+            return continuations.retain(provider, binding, state)
+
+        continuation: _StreamContinuation = {}
+        if use_continuation:
+            continuation = {
+                "retain_continuation": retain if payload.retain_continuation else None,
+                "continuation_state": continuation_state,
+            }
+
         interrupt_signal = asyncio.Event() if execution_id is not None else None
         if execution_id is not None and interrupt_signal is not None:
             active_executions[execution_id] = interrupt_signal
@@ -773,6 +864,7 @@ def create_app() -> FastAPI:
                     interrupt_signal,
                     mark_terminal,
                     execution_id,
+                    **continuation,
                 ):
                     yield frame
             finally:
@@ -784,6 +876,15 @@ def create_app() -> FastAPI:
             stream(),
             media_type="application/x-ndjson",
         )
+
+    @app.post("/release-continuation")
+    async def release_continuation(
+        payload: RunnerContinuationRelease, request: Request
+    ) -> Response:
+        if not token_gate(request.headers.get(RUNNER_TOKEN_HEADER), runner_token):
+            return Response(status_code=401)
+        continuations.discard(payload.continuation_handle)
+        return Response(status_code=204)
 
     @app.post("/interrupt")
     async def interrupt_endpoint(

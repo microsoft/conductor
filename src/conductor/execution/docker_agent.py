@@ -11,7 +11,12 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Literal
 
 from conductor.exceptions import ConfigurationError, ProviderError
-from conductor.execution.agent_wire import agent_spec_to_wire_body
+from conductor.execution.agent_wire import (
+    CONTINUATION_UNAVAILABLE,
+    CONTINUATION_UNAVAILABLE_EXIT_CODE,
+    agent_spec_to_wire_body,
+)
+from conductor.execution.errors import ContinuationUnavailable
 from conductor.execution.types import AgentEventSink, AgentResult, AgentSpec
 
 _MAX_FRAME_BYTES = 1024 * 1024
@@ -76,6 +81,9 @@ async def stream_agent(
     interrupt_signal: asyncio.Event | None,
     can_interrupt: bool,
     send_interrupt: Callable[[str], Awaitable[InterruptOutcome]],
+    *,
+    retain_continuation: bool = False,
+    continuation_handle: str | None = None,
 ) -> AgentResult:
     """Stream one Docker agent invocation through the runner bridge.
 
@@ -117,6 +125,8 @@ async def stream_agent(
     interrupt_sending = False
     terminal: AgentResult | None = None
     finished = False
+    received_frame = False
+    refused_continuation = False
 
     async def interrupt() -> None:
         nonlocal interrupt_deadline, interrupt_outcome, interrupt_sending
@@ -156,7 +166,10 @@ async def stream_agent(
                 await asyncio.gather(task, return_exceptions=True)
 
     try:
-        body = json.dumps(agent_spec_to_wire_body(spec), ensure_ascii=True).encode("utf-8")
+        request = agent_spec_to_wire_body(
+            spec, retain_continuation=retain_continuation, continuation_handle=continuation_handle
+        )
+        body = json.dumps(request, ensure_ascii=True).encode("utf-8")
         process.stdin.write(body)
         await process.stdin.drain()
         process.stdin.close()
@@ -196,6 +209,15 @@ async def stream_agent(
                 raise ConfigurationError("Docker runner emitted an invalid frame")
             frame_type = frame.get("type")
             data: dict[str, Any] = frame["data"]
+            if refused_continuation or (
+                frame_type == CONTINUATION_UNAVAILABLE
+                and (received_frame or continuation_handle is None or data)
+            ):
+                raise ConfigurationError("Docker runner emitted an invalid continuation refusal")
+            received_frame = True
+            if frame_type == CONTINUATION_UNAVAILABLE:
+                refused_continuation = True
+                continue
             if (
                 interrupt_signal is not None
                 and can_interrupt
@@ -212,6 +234,14 @@ async def stream_agent(
                     data.get("partial", False), bool
                 ):
                     raise ConfigurationError("Docker runner emitted an invalid result frame")
+                handle = data.get("continuation_handle") if retain_continuation else None
+                if handle is not None and (
+                    not isinstance(handle, str)
+                    or len(handle) != 32
+                    or any(char not in "0123456789abcdef" for char in handle)
+                    or data.get("partial", False)
+                ):
+                    raise ConfigurationError("Docker runner emitted an invalid continuation handle")
                 terminal = AgentResult(
                     content=data.get("content", {}),
                     model=data.get("model"),
@@ -222,6 +252,7 @@ async def stream_agent(
                     last_call_input_tokens=data.get("last_call_input_tokens"),
                     session_seconds=data.get("session_seconds"),
                     partial=data.get("partial", False),
+                    continuation_handle=handle,
                 )
                 if interrupt_task is not None and not interrupt_sending:
                     interrupt_task.cancel()
@@ -249,6 +280,8 @@ async def stream_agent(
         finished = True
         if cancelled:
             raise asyncio.CancelledError
+        if process.returncode == CONTINUATION_UNAVAILABLE_EXIT_CODE and refused_continuation:
+            raise ContinuationUnavailable("Docker runner refused the continuation before execution")
         if process.returncode != 0:
             raise ConfigurationError(
                 f"Docker runner bridge exited {process.returncode}: {_scrub(stderr, spec)}"
