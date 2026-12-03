@@ -11,6 +11,62 @@ Pending changes are collected as fragment files in [`changelog.d/`](changelog.d/
 and compiled into this file at release time.
 
 <!-- towncrier release notes start -->
+## [0.1.48] - 2026-12-03
+
+### Added
+
+- Publish and retrieve verified run bundles with `conductor bundle push` and
+  `conductor bundle pull` using OCI registries. Use `bundle pull --offline` to
+  verify a previously recorded local bundle without contacting the registry. (#569)
+- Direct stdio MCP steps can run with a Docker execution profile, sharing the
+  run's workspace with other Docker steps. Matching connections can be reused,
+  and their containers are removed before the workspace is finalized. (#642)
+- Workflows can now run indefinitely with continue-as-new: a route to
+  `$continue` starts a new generation of the same run at the entry point,
+  carrying selected values forward as inputs through `with:` while outputs,
+  iteration counters, conversations and applied guidance start fresh.
+  Generations share one run id, event log and dashboard; cost budgets and the
+  timeout stay cumulative, and the optional `limits.max_generations` bounds the
+  run. `{{ workflow.generation }}` is available to templates. Continuation is
+  initially limited to the root workflow on ordinary local execution (no
+  retained workspaces, Docker or ACA placements). (#669)
+
+### Fixed
+
+- Copilot custom routing (BYOK) can now declare each model's context, prompt
+  and output budgets with `runtime.provider.model_limits`. The budgets are sent
+  on every session, including resumed, dialog and continued sessions, so a
+  large-context model no longer falls back to the runtime's 128,000-token limit
+  and compacts early. When `model_limits` is set, every model the Copilot
+  provider selects must be listed, including validator graders, dialog turns and
+  sub-workflow agents. See `docs/configuration.md`. (#603)
+- Docker agents now check `working_dir` in the live workspace, so they can use
+  directories created by earlier Docker script steps. (#657)
+- Docker agents using OpenAI or Claude on a continuation-capable runner now
+  correct outputs rejected by the semantic validator in the original conversation,
+  with feedback added as a new user turn. Older runner images and providers
+  without continuation support, such as Copilot, still retry in a fresh
+  conversation with the original prompt and validator feedback. (#661)
+- Workflows launched through `conductor mcp serve` survive ordinary live-descendant
+  tree traversal after successful helper handoff. POSIX adopts orphaned workflows;
+  Windows does not reparent them. Ancestor Linux subreapers, cgroups and Windows jobs
+  can still reach them. Stop runs explicitly with `conductor_cancel_run` or
+  `conductor stop`. (#668)
+- A `conductor run` started from inside a `--web-bg` workflow, for example by an
+  agent's shell tool, now gets its own run id, event log, and run record instead
+  of adopting the background run's id and overwriting its live and terminal
+  records. The same applies to `conductor resume --web-bg`. (#671)
+- On Windows, a `conductor mcp serve` background launch handoff timeout,
+  communication failure or interruption now attempts bounded cleanup of the
+  helper's remaining process tree, potentially terminating a workflow it started.
+  Invalid results after helper exit do not trigger cleanup. `UNRESOLVED` marks
+  an observed cleanup failure; its absence does not prove termination. Treat
+  every unconfirmed launch as potentially running, even without a status record.
+  Background runs and their launch helper now enable Python UTF-8 mode to
+  avoid Windows locale-code-page failures when printing non-ASCII text or paths.
+  An explicit `PYTHONIOENCODING` still overrides standard-stream encoding. (#674)
+
+
 ## [0.1.47] - 2026-11-20
 
 ### Fixed
