@@ -205,6 +205,17 @@ agents:
         when: "{{ condition }}"     # Optional: Route condition
 ```
 
+If a sequential LLM agent's `prompt`, `system_prompt` or `model` template fails
+to render during primary execution (for example, `{{ workflow.input.payload.summary }}` when
+`payload` has no `summary` key), no provider call is made. The run emits
+`agent_failed` for that agent and then `workflow_failed`, and both events keep
+the full template diagnostic, including its suggestion. Parallel members emit
+`parallel_agent_failed` instead, and for-each items emit `for_each_item_failed`;
+their group's `failure_mode` determines whether the workflow fails or continues.
+Errors in routes or the workflow `output` that occur after an agent completes
+are reported only as `workflow_failed`, and cancelling a run does not produce
+`agent_failed`.
+
 ### Copilot Routing Tiers
 
 `fusion_tier` and `auto_tier` ask the Copilot runtime to route an agent's

@@ -35,6 +35,7 @@ from conductor.execution.types import (
     WorkspaceLease,
 )
 from conductor.redaction import REDACTED_MARKER, RunRedactor
+from tests.test_execution.test_local_process_scope import native_thread_exited
 
 
 def _run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RunSpec:
@@ -1621,7 +1622,7 @@ async def test_installation_late_thread_exit_never_upgrades_unknown_abort(
     assert record.thread is not None
     record.thread.join(1)
     assert record.entered.is_set() and not record.thread.is_alive()
-    assert not Path(f"/proc/self/task/{record.thread.native_id}").exists()
+    assert native_thread_exited(record.thread)
     assert record.abort(primary) == "unconfirmed"
     assert (root / "identity.json").read_bytes() == before
     assert record.outcome == "unconfirmed" and root.exists()
