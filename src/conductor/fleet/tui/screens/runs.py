@@ -6,6 +6,13 @@ prior art*: "operators triage by which run needs attention, not by which
 file it came from." A dedicated empty state renders the launch affordance
 when nothing is running, rather than an empty table (E7-T5).
 
+Runs can be hidden from the table for the rest of the session (``x``,
+issue #684). Hiding is purely presentational: every scan still collects the
+whole fleet, and the summary totals, gate/failure notifications and ``K``
+all keep covering hidden runs. The table is projected from the last usable
+scan, so a visibility change re-renders immediately without a rescan -- see
+:meth:`RunsScreen._rebuild_view`.
+
 Refreshed on a ~2s poll timer (:data:`RunsScreen.POLL_INTERVAL_SECONDS`) via
 Textual's ``set_interval`` — a full rescan of the run-record directory plus
 a streamed, prefiltered event-log scan per live run
@@ -38,7 +45,7 @@ from typing import TYPE_CHECKING, ClassVar, cast
 from rich.text import Text
 from textual import work
 from textual.app import ComposeResult
-from textual.binding import Binding
+from textual.binding import BindingType
 from textual.containers import Vertical
 from textual.screen import Screen
 from textual.timer import Timer
@@ -73,6 +80,7 @@ from conductor.fleet.tui.anim import (
 from conductor.fleet.tui.art import EMPTY_STAGE
 from conductor.fleet.tui.dag import render_score, step_statuses
 from conductor.fleet.tui.notify import TransitionNotifier, emit_terminal_notification
+from conductor.fleet.tui.screens.keys import KeyBinding
 from conductor.fleet.tui.theme import (
     EMPTY,
     empty_cell,
@@ -132,8 +140,11 @@ _NEXT_GATE_POLL_SECONDS = 0.4
 _EMPTY_STATE_TEXT = Text(EMPTY_STAGE, style="dim cyan") + Text.from_markup(
     "\nLaunch one with  [cyan]conductor run <workflow.yaml> --web-bg[/cyan]\n"
     "or press  [cyan]n[/cyan]  to start one from here.\n\n"
-    "[dim]p providers · r registries · h history · q quit[/dim]"
+    "[dim]p providers · r registries · h history · ? keys · q quit[/dim]"
 )
+
+#: The tag a shown-hidden row carries after its workflow name.
+_HIDDEN_TAG = "hidden"
 
 
 def _format_duration(seconds: float | None) -> str:
@@ -245,7 +256,9 @@ def _animated_badge(status: str, frame: int) -> Text:
     return status_badge(status)
 
 
-def _workflow_cell(summary: RunSummary, record: RunRecord, frame: int = 0) -> Text:
+def _workflow_cell(
+    summary: RunSummary, record: RunRecord, frame: int = 0, *, hidden: bool = False
+) -> Text:
     """Render the Workflow column's badge + name (D4, E13-T3).
 
     A ``mode == "fg"`` run at a gate (no HTTP channel to resolve it
@@ -258,13 +271,32 @@ def _workflow_cell(summary: RunSummary, record: RunRecord, frame: int = 0) -> Te
     is emphasised over the row's secondary metrics -- previously the whole
     row rendered at one weight, leaving the workflow name (the thing being
     looked for) no more prominent than its own placeholder dashes.
+
+    ``hidden`` marks a hidden run displayed while hidden runs are shown
+    (issue #684): the name is tagged and the whole cell dimmed, matching
+    the rest of that row (see :func:`_dim_cells`). :meth:`RunsScreen._tick`
+    passes it too, so animation never repaints the tag away.
     """
     cell = _animated_badge(summary.status, frame)
     cell.append(" ")
     cell.append(summary.workflow_name, style="bold")
     if summary.status == "at-gate" and not summary.gate_resolvable:
         cell.append(f"  terminal · PID {record.pid}", style="dim")
+    if hidden:
+        cell.append(f"  {_HIDDEN_TAG}", style="italic")
+        cell.stylize("dim")
     return cell
+
+
+def _dim_cells(cells: list[Text]) -> list[Text]:
+    """Return dimmed copies of ``cells`` -- the treatment for a whole row
+    that is shown only because hidden runs are being shown."""
+    dimmed = []
+    for cell in cells:
+        copy = cell.copy()
+        copy.stylize("dim")
+        dimmed.append(copy)
+    return dimmed
 
 
 #: Dollar thresholds at which a run's cost cell changes colour. A number
@@ -295,7 +327,12 @@ def _cost_cell(summary: RunSummary) -> Text:
     return Text(text, style=_cost_style(summary.total_cost_usd))
 
 
-def _summary_bar_text(summaries: list[RunSummary]) -> Text:
+def _summary_bar_text(
+    summaries: list[RunSummary],
+    hidden: list[RunSummary] | None = None,
+    *,
+    show_hidden: bool = False,
+) -> Text:
     """One line of fleet-wide context: counts by status, then totals.
 
     Exists because the Runs screen previously answered "what is running"
@@ -306,6 +343,15 @@ def _summary_bar_text(summaries: list[RunSummary]) -> Text:
     Statuses are listed in a fixed order (not by count) so the line does
     not reshuffle itself between polls, and a status with no runs is
     omitted rather than shown as ``0``.
+
+    ``summaries`` is the *whole* collected fleet, hidden runs included:
+    hiding a run takes it off the table, not off the bill (issue #684).
+    ``hidden`` -- the subset of ``summaries`` currently hidden -- therefore
+    adds only an explanatory trailing segment, never to the totals, and
+    that segment names any hidden run waiting at a gate or failed in its
+    status colour, so attention a hidden row would have drawn is still
+    drawn here. It stays while hidden rows are shown (``show_hidden``) too,
+    marked as such.
     """
     parts: list[Text] = []
     for status in ("running", "at-gate", "paused", "failed", "completed"):
@@ -333,12 +379,35 @@ def _summary_bar_text(summaries: list[RunSummary]) -> Text:
         text = f"~${total:.2f}" + (f" {label}" if label else "")
         parts.append(muted(text + (" (partial)" if unpriced else "")))
 
+    if hidden:
+        parts.append(_hidden_segment(hidden, show_hidden=show_hidden))
+
     line = Text()
     for index, part in enumerate(parts):
         if index:
             line.append("  ·  ", style="dim")
         line.append_text(part)
     return line
+
+
+def _hidden_segment(hidden: list[RunSummary], *, show_hidden: bool) -> Text:
+    """The summary bar's ``2 hidden (1 at gate, 1 failed)`` segment."""
+    segment = muted(f"{len(hidden)} hidden")
+    attention = []
+    for status in ("at-gate", "failed"):
+        count = sum(1 for s in hidden if s.status == status)
+        if count:
+            style = status_style(status)
+            attention.append(Text(f"{count} {style.label}", style=style.color))
+    if attention:
+        segment.append(" (", style="dim")
+        for index, part in enumerate(attention):
+            if index:
+                segment.append(", ", style="dim")
+            segment.append_text(part)
+        segment.append(")", style="dim")
+    segment.append_text(muted(" · shown" if show_hidden else " · . to show"))
+    return segment
 
 
 def _cost_basis_section(summary: RunSummary) -> Text:
@@ -562,6 +631,25 @@ def _notification_message(summary: RunSummary) -> str:
     return f"{summary.workflow_name}: run failed"
 
 
+def _surviving_neighbour(previous: list[str], key: str, surviving: list[str]) -> str | None:
+    """Where the cursor goes when ``key`` leaves the table.
+
+    The next row after ``key`` in the ``previous`` order that is still
+    present, else the nearest one before it, else ``None`` -- so hiding a
+    row moves to the one that slid up into its place, and hiding the last
+    row moves up rather than jumping to the top.
+    """
+    present = set(surviving)
+    index = previous.index(key)
+    for candidate in previous[index + 1 :]:
+        if candidate in present:
+            return candidate
+    for candidate in reversed(previous[:index]):
+        if candidate in present:
+            return candidate
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class RunScan:
     """One completed scan of the run-record directory.
@@ -638,8 +726,11 @@ class RunsScreen(Screen):
 
     DEFAULT_CSS = """
     RunsScreen #summary-bar {
+        /* `auto`, not one line: the hidden-runs segment (issue #684) is
+           appended last, and a fixed single line clipped exactly the part
+           that says a hidden run is waiting at a gate. */
         padding: 0 2;
-        height: 1;
+        height: auto;
     }
 
     RunsScreen #runs-table {
@@ -677,32 +768,27 @@ class RunsScreen(Screen):
     observe a real poll tick pick up a newly-written record without waiting
     out the full interval."""
 
-    # Descriptions are terse because they all share one footer line: the
-    # longer wording ("Dashboard", "Resolve Gate") overflowed it, and an
-    # overflowing footer does not wrap -- it truncates mid-word and drops
-    # whatever came after, which is how `h History` disappeared entirely.
-    # The full set now needs ~97 columns at the *gated* worst case (`g Gate`
-    # visible); `test_footer_fits_without_truncation` pins that against a
-    # gated record, so adding a binding fails a test rather than silently
-    # dropping the last one off the edge again. What bought the room for
-    # `d Dir` (issue #477): `BlockFooter` hides the docked `^p palette` key
-    # (`ctrl+p` still opens it -- see `BlockFooter`'s own docstring), and
-    # `Providers`/`Registries` were shortened to `Prov`/`Regs`. The tank is
-    # nearly empty after this -- the next binding will need to reclaim
-    # columns of its own before it can land.
+    # The footer is one non-wrapping line that truncates rather than wraps,
+    # so it carries only the keys a reader reaches for constantly; every
+    # other key stays bound with `show=False` and is listed, grouped, by `?`
+    # (issue #684). `test_footer_fits_without_truncation` pins the result at
+    # 80 columns against the widest case: a gated row (`g Gate`) and the
+    # wider `x Unhide` label.
     #
-    # Ordered in two blocks, because these keys are not one flat set: the
-    # first acts on whichever run the cursor is on, the second navigates the
-    # app or commands the whole fleet. Textual renders the footer in this
-    # order, so the ordering is what puts each block together -- and
-    # `BlockFooter` draws the rule between them, because ordering alone is
-    # invisible when every key has identical styling and spacing. `K` (kill
-    # *all*) sits in the fleet block despite pairing visually with `k`: it is
-    # fleet-scoped, and leaving the two adjacent put "kill everything" one
-    # stray Shift away from "kill this one". `d` (change directory, issue
-    # #477) sits in the fleet block too -- it commands the app's launch
-    # directory, not the highlighted row.
-    BINDINGS = [
+    # The footer still renders in two blocks: keys that act on the
+    # highlighted run, then keys that navigate the app or command the
+    # fleet. Textual renders shown bindings in declaration order, and
+    # `BlockFooter` draws the rule between the blocks, because ordering alone
+    # is invisible when every key has identical styling and spacing. `K`
+    # (kill *all*) is declared well away from `k`: it is fleet-scoped, and
+    # adjacency put "kill everything" one stray Shift away from "kill this
+    # one".
+    #
+    # Every declaration is a `KeyBinding` so the `?` list can be generated
+    # from this one list (`help_group`, plus the full text in `tooltip`)
+    # rather than from a second copy that could drift. Short descriptions
+    # stay terse for the footer.
+    BINDINGS: ClassVar[list[BindingType]] = [
         # Row-scoped -- operate on the highlighted run.
         #
         # `enter` must be `priority` to be seen at all: `DataTable` binds it
@@ -710,41 +796,182 @@ class RunsScreen(Screen):
         # widget, sits ahead of the screen in the binding chain -- so without
         # priority its hidden binding shadows this one and the drill-down,
         # the most-used action here, never appears in the footer.
-        Binding("enter", "open_detail", "Detail", priority=True),
-        ("w", "open_dashboard", "Dash"),
-        ("k", "kill", "Kill"),
-        ("g", "resolve_gate", "Gate"),
+        KeyBinding(
+            "enter",
+            "open_detail",
+            "Detail",
+            priority=True,
+            tooltip="Open the highlighted run's detail screen.",
+            help_group="Row",
+            availability="Needs a highlighted run.",
+        ),
+        KeyBinding(
+            "w",
+            "open_dashboard",
+            "Dash",
+            tooltip="Open the highlighted run's web dashboard in a browser.",
+            help_group="Row",
+            availability="Needs a highlighted run with a dashboard.",
+        ),
+        KeyBinding(
+            "k",
+            "kill",
+            "Kill",
+            tooltip="Kill the highlighted run. Always confirms first.",
+            help_group="Row",
+            availability="Needs a highlighted run.",
+        ),
+        KeyBinding(
+            "g",
+            "resolve_gate",
+            "Gate",
+            tooltip="Answer the highlighted run's open gate.",
+            help_group="Row",
+            availability="Only while the highlighted run is at a gate.",
+        ),
+        # Two declarations for one key, made mutually exclusive by
+        # `check_action`: Textual tries a key's bindings in order and skips
+        # one whose action is unavailable, and the footer shows whichever is
+        # offered.
+        KeyBinding(
+            "x",
+            "hide",
+            "Hide",
+            tooltip="Hide the highlighted run from this table until fleet exits.",
+            help_group="Row",
+            availability="Only on a shown run that has a run ID.",
+        ),
+        KeyBinding(
+            "x",
+            "unhide",
+            "Unhide",
+            tooltip="Unhide the highlighted hidden run.",
+            help_group="Row",
+            availability="Only on a hidden run, while hidden runs are shown (.).",
+        ),
         # Fleet-scoped -- navigation and whole-fleet commands.
-        ("n", "open_new_run", "New"),
-        ("d", "change_dir", "Dir"),
-        ("p", "open_providers", "Prov"),
-        ("r", "open_registries", "Regs"),
-        ("h", "open_history", "History"),
-        ("K", "kill_all", "Kill all"),
-        ("q", "quit", "Quit"),
+        KeyBinding(
+            "n",
+            "open_new_run",
+            "New",
+            tooltip="Launch a new run.",
+            help_group="Fleet",
+        ),
+        KeyBinding(
+            "d",
+            "change_dir",
+            "Dir",
+            show=False,
+            tooltip="Change the launch directory new runs start in.",
+            help_group="Fleet",
+        ),
+        KeyBinding(
+            "K",
+            "kill_all",
+            "Kill all",
+            show=False,
+            tooltip="Kill every live run, hidden ones included. Confirms once.",
+            help_group="Fleet",
+        ),
+        KeyBinding(
+            "h",
+            "open_history",
+            "History",
+            show=False,
+            tooltip="Open run history.",
+            help_group="Fleet",
+        ),
+        KeyBinding(
+            "p",
+            "open_providers",
+            "Providers",
+            show=False,
+            tooltip="Open provider diagnostics.",
+            help_group="Fleet",
+        ),
+        KeyBinding(
+            "r",
+            "open_registries",
+            "Registries",
+            show=False,
+            tooltip="Browse configured workflow registries.",
+            help_group="Fleet",
+        ),
+        KeyBinding(
+            ".",
+            "toggle_show_hidden",
+            "Show hidden",
+            show=False,
+            tooltip="Show or leave out hidden runs. Shown hidden runs are dimmed.",
+            help_group="View",
+        ),
+        KeyBinding(
+            "?",
+            "show_keys",
+            "Keys",
+            tooltip="List every key on this screen.",
+            help_group="View",
+        ),
+        # Explicit so `?` lists it: `BlockFooter` hides the docked palette
+        # key, and the app-level binding is not one of this screen's.
+        KeyBinding(
+            "ctrl+p",
+            "app.command_palette",
+            "Palette",
+            show=False,
+            tooltip="Open the command palette.",
+            help_group="View",
+        ),
+        KeyBinding(
+            "q",
+            "quit",
+            "Quit",
+            tooltip="Quit the Fleet Manager. Runs keep running.",
+            help_group="View",
+        ),
     ]
 
     _ROW_SCOPED_ACTIONS = frozenset({"open_detail", "open_dashboard", "kill"})
     """Actions that need a highlighted run to mean anything. Hidden by
-    :meth:`check_action` while the table is empty. ``resolve_gate`` is
-    row-scoped too but has a stricter condition of its own, so it is
-    checked separately rather than listed here."""
+    :meth:`check_action` while the table is empty. ``resolve_gate``,
+    ``hide`` and ``unhide`` are row-scoped too but have stricter conditions
+    of their own, so they are checked separately rather than listed here."""
+
+    _VISIBILITY_ACTIONS = frozenset({"hide", "unhide"})
+    """The two ``x`` actions; see :meth:`check_action`."""
 
     def __init__(self) -> None:
         super().__init__()
+        self._scan: RunScan | None = None
+        """The last *usable* scan -- one :meth:`_render_runs` ingested --
+        or ``None`` before the first. The table is projected from this, so
+        a visibility change (``x``, ``.``) re-renders without a rescan, and
+        ``None`` is what keeps a ``.`` pressed while loading (or after a
+        failed first load) from claiming an empty fleet (issue #684)."""
         self._displayed_records: dict[str, RunRecord] = {}
-        """Maps each DataTable row key (a run's ``run_id``, or the
-        per-refresh fallback key for a legacy empty-``run_id`` record) back
-        to the full :class:`RunRecord` behind that row -- ``RunSummary``
-        (what the table actually renders) doesn't carry ``pid``, so the
-        kill/dashboard actions (E8) need this to resolve a selected row
-        back to something they can act on."""
+        """Maps each row key (a run's ``run_id``, or the per-refresh
+        fallback key for a legacy empty-``run_id`` record) back to the full
+        :class:`RunRecord` behind it -- ``RunSummary`` (what the table
+        actually renders) doesn't carry ``pid``, so the kill/dashboard
+        actions (E8) need this to resolve a selected row back to something
+        they can act on.
+
+        Covers the whole collected fleet, **including hidden runs** (issue
+        #684): ``K`` kills from it. Which rows are actually in the table is
+        :attr:`_row_keys`."""
         self._displayed_summaries: dict[str, RunSummary] = {}
-        """Maps each DataTable row key to the :class:`RunSummary` derived
-        for it on the most recent refresh -- the gate-resolve action
-        (E13-T2) needs a selected row's ``gate``/``gate_resolvable``,
-        which :attr:`_displayed_records` (plain ``RunRecord``\\ s) doesn't
-        carry."""
+        """Maps each row key to the :class:`RunSummary` derived for it on
+        the most recent refresh -- the gate-resolve action (E13-T2) needs a
+        selected row's ``gate``/``gate_resolvable``, which
+        :attr:`_displayed_records` (plain ``RunRecord``\\ s) doesn't carry.
+        Whole fleet, like :attr:`_displayed_records`."""
+        self._row_order: list[str] = []
+        """Every key in :attr:`_displayed_records`, most recent first."""
+        self._row_keys: list[str] = []
+        """The keys actually in the table right now, in table order -- the
+        visible subset of :attr:`_row_order` minus any row that failed to
+        render. Animation, mouse selection and the selection-follow logic
+        use this, never the full maps."""
         self._frame = 0
         """Animation clock, advanced by :meth:`_tick`. Every moving glyph on
         this screen derives its appearance from this one number so they stay
@@ -797,6 +1024,21 @@ class RunsScreen(Screen):
         directory-picker modal while one is already in flight (issue #477),
         matching the ``_resolving_gate``/``_opening_dashboard`` "first one
         wins" convention."""
+
+    @property
+    def _fleet_app(self) -> FleetApp:
+        return cast("FleetApp", self.app)
+
+    def _is_hidden(self, summary: RunSummary) -> bool:
+        """Whether ``summary``'s run is hidden. Only a real ``run_id`` can
+        be: a legacy empty-ID record has no identity to remember."""
+        return bool(summary.run_id) and summary.run_id in self._fleet_app.hidden_run_ids
+
+    def _hidden_summaries(self) -> list[RunSummary]:
+        """Hidden runs in the current snapshot -- *collected* runs only, not
+        every ID the app remembers (a remembered ID may belong to a run that
+        is not live right now)."""
+        return [s for s in self._displayed_summaries.values() if self._is_hidden(s)]
 
     def action_quit(self) -> None:
         """Quit the app -- bound to ``q`` (Textual dispatches bindings to the
@@ -876,12 +1118,81 @@ class RunsScreen(Screen):
         is a separate, retrospective list, not a per-run action."""
         cast("FleetApp", self.app).push_history()
 
+    # -----------------------------------------------------------------
+    # Hide / unhide / show hidden, and the key list (issue #684)
+    # -----------------------------------------------------------------
+
+    def action_hide(self) -> None:
+        """Hide the highlighted run for the rest of this session -- bound
+        to ``x`` while the highlighted run is shown (see :meth:`check_action`).
+
+        Changes app state and re-renders from the cached scan: no rescan,
+        no burn sample, no notification pass.
+        """
+        summary = self._selected_summary()
+        if summary is None or not summary.run_id:
+            return
+        if not self._fleet_app.hide_run(summary.run_id):
+            return
+        self._apply_visibility_change()
+        if not self._fleet_app.show_hidden:
+            self.notify(
+                f"Hid {summary.workflow_name}. Press . to show hidden runs.",
+                timeout=4,
+                markup=False,
+            )
+
+    def action_unhide(self) -> None:
+        """Unhide the highlighted hidden run -- bound to ``x`` while the
+        highlighted run is hidden, which is only reachable with hidden runs
+        shown (``.``)."""
+        summary = self._selected_summary()
+        if summary is None or not summary.run_id:
+            return
+        if self._fleet_app.unhide_run(summary.run_id):
+            self._apply_visibility_change()
+
+    def action_toggle_show_hidden(self) -> None:
+        """Show or leave out hidden runs -- bound to ``.``."""
+        self._fleet_app.toggle_show_hidden()
+        self._apply_visibility_change()
+
+    def action_show_keys(self) -> None:
+        """Open the grouped key list -- bound to ``?``.
+
+        Hands over this screen's *declared* bindings, not
+        ``active_bindings``: the latter leaves out every action that is
+        unavailable right now, which is most of what the list is for.
+        """
+        state = "on" if self._fleet_app.show_hidden else "off"
+        count = len(self._hidden_summaries())
+        self._fleet_app.push_keys(
+            self.BINDINGS,
+            {"toggle_show_hidden": f"Now {state} · {count} hidden live run(s)"},
+        )
+
+    def _apply_visibility_change(self) -> None:
+        """Re-render after a hide/unhide/toggle, best-effort.
+
+        Called straight from a key handler, so a render bug here would
+        otherwise propagate into Textual's action dispatch; the poll's own
+        render is protected the same way in :meth:`_refresh_worker`.
+        """
+        try:
+            self._rebuild_view(follow_selection=True)
+        except Exception:  # noqa: BLE001 - a render bug must not exit the app
+            logger.warning("Failed to re-render runs after a visibility change", exc_info=True)
+
     def compose(self) -> ComposeResult:
         yield Header()
         yield Static(id="summary-bar", classes="summary-bar")
         yield Static(loading_text(), id="runs-loading", classes="notice")
         yield DataTable(id="runs-table")
         yield Static(_EMPTY_STATE_TEXT, id="empty-state", classes="empty-state")
+        # Separate from `#empty-state` on purpose: "nothing is running" and
+        # "everything running is hidden" call for different actions, and
+        # the launch affordance would invite a duplicate launch (issue #684).
+        yield Static(id="all-hidden", classes="empty-state")
         # Two `Static`s rather than one (issue #462): `#run-preview` (the
         # gate section and the progress header/bar) is rebuilt only on
         # data/selection changes, while `#run-preview-score` (the flowed
@@ -894,7 +1205,11 @@ class RunsScreen(Screen):
             Static(id="run-preview-score"),
             id="preview-pane",
         )
-        yield BlockFooter(first_block_actions=self._ROW_SCOPED_ACTIONS | {"resolve_gate"})
+        yield BlockFooter(
+            first_block_actions=self._ROW_SCOPED_ACTIONS
+            | {"resolve_gate"}
+            | self._VISIBILITY_ACTIONS
+        )
 
     def on_mount(self) -> None:
         self._update_sub_title()
@@ -927,6 +1242,7 @@ class RunsScreen(Screen):
         # at once (issue #437).
         table.display = False
         self.query_one("#empty-state", Static).display = False
+        self.query_one("#all-hidden", Static).display = False
         self.query_one("#preview-pane", Vertical).display = False
         self.refresh_runs()
         self.set_interval(self.POLL_INTERVAL_SECONDS, self.refresh_runs)
@@ -1031,15 +1347,20 @@ class RunsScreen(Screen):
         if not table.display:
             return
 
-        for key, summary in self._displayed_summaries.items():
-            if summary.status not in _ANIMATED_STATUSES:
+        # `_row_keys`, not the full maps: those include hidden runs, which
+        # have no row to update unless hidden runs are being shown.
+        for key in self._row_keys:
+            summary = self._displayed_summaries.get(key)
+            if summary is None or summary.status not in _ANIMATED_STATUSES:
                 continue
             record = self._displayed_records.get(key)
             if record is None:
                 continue
             try:
                 table.update_cell(
-                    key, self._workflow_column, _workflow_cell(summary, record, self._frame)
+                    key,
+                    self._workflow_column,
+                    _workflow_cell(summary, record, self._frame, hidden=self._is_hidden(summary)),
                 )
             except Exception:  # noqa: BLE001 - a row can vanish mid-tick
                 logger.debug("Skipped animating row %s", key, exc_info=True)
@@ -1214,12 +1535,13 @@ class RunsScreen(Screen):
         operator reads as current -- and may press ``k`` against a run that
         already exited.
         """
-        table = self.query_one(DataTable)
         loading = self.query_one("#runs-loading", Static)
+        # `_scan`, not `table.display`: with every run hidden the table is
+        # not displayed, yet the screen is still showing a cached scan.
         loading.update(
             styled(
                 "[red]Could not read run records[/red] -- {}",
-                "showing the last successful scan" if table.display else "see the log",
+                "showing the last successful scan" if self._scan is not None else "see the log",
             )
         )
         loading.display = True
@@ -1248,9 +1570,11 @@ class RunsScreen(Screen):
         launch affordance and the second is an error: showing "no runs" to
         an operator whose runs are all still burning tokens invites them to
         launch a duplicate (issue #446 review).
+
+        A usable scan is ingested whole -- burn samples, notifications and
+        the record/summary maps cover every collected run, hidden or not --
+        and only then projected onto the table by :meth:`_rebuild_view`.
         """
-        table = self.query_one(DataTable)
-        empty_state = self.query_one("#empty-state", Static)
         loading = self.query_one("#runs-loading", Static)
 
         if not scan.collected and scan.failed:
@@ -1273,76 +1597,171 @@ class RunsScreen(Screen):
         loading.display = False
         self._scan_trouble_notified = False
 
-        if not scan.collected:
-            # First-class empty state (E7-T5): the launch affordance, not
-            # an empty table.
-            table.display = False
-            empty_state.display = True
-            table.clear()
-            self._displayed_records = {}
-            self._displayed_summaries = {}
-            self._notifier.prune(scan.seen_run_ids)
-            self._update_summary_bar([])
-            # Hidden unconditionally rather than via the visibility-guarded
-            # repaint below: this branch already forces a relayout, and
-            # leaving the pane up would pair the "no runs" empty state with
-            # a preview still offering `g` for a run that is gone.
-            self.query_one("#preview-pane", Vertical).display = False
-            self._update_gate_detail()
-            return
-
-        table.display = True
-        empty_state.display = False
-
-        # Preserve the operator's current selection across the rebuild --
-        # otherwise every ~2s poll resets the cursor to the first row,
-        # making a multi-row table effectively un-navigable.
-        previous_key: str | None = None
-        if table.row_count and table.cursor_coordinate is not None:
-            try:
-                previous_key = table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
-            except Exception:
-                previous_key = None
-
-        table.clear()
-
-        displayed: dict[str, RunRecord] = {}
+        # Ingest the whole snapshot before anything is filtered or drawn:
+        # hidden runs still burn tokens and still reach gates, so they are
+        # sampled and observed exactly like shown ones (issue #684), and a
+        # row that later fails to render keeps its notification too.
+        order: list[str] = []
+        records: dict[str, RunRecord] = {}
         summaries: dict[str, RunSummary] = {}
         for index, (record, summary) in enumerate(scan.collected):
             # Legacy .pid-derived records may carry an empty run_id, which
             # would collide on this row key across two such records and
             # raise DuplicateKey -- fall back to a per-refresh unique key.
             key = summary.run_id or f"_no-run-id-{index}"
-            self._sample_burn(key, summary)
-            try:
-                self._add_row(table, summary, record, key)
-            except Exception:
-                logger.warning("Failed to add row for run_id=%s", summary.run_id, exc_info=True)
+            if key in records:
+                logger.warning("Skipped a duplicate record for run_id=%s", summary.run_id)
                 continue
-            displayed[key] = record
+            order.append(key)
+            records[key] = record
             summaries[key] = summary
+            self._sample_burn(key, summary)
             # A run's `gate`/`failed` transition notification is keyed by
             # its real `run_id` -- a legacy blank-run_id record has no
             # stable identity across refreshes to debounce against, so it
             # is excluded rather than notifying on every poll tick.
             if summary.run_id and self._notifier.observe(summary.run_id, summary.status):
                 emit_terminal_notification(self.app, _notification_message(summary))
-        self._displayed_records = displayed
+        self._scan = scan
+        self._row_order = order
+        self._displayed_records = records
         self._displayed_summaries = summaries
         # Pruned against every run_id this scan READ, not just the rows that
-        # rendered: a record whose summary failed to derive must keep its
-        # notification history, or it looks brand-new on the next
-        # successful tick and re-fires (issue #446 review).
+        # rendered (or the rows that are visible): a record whose summary
+        # failed to derive must keep its notification history, or it looks
+        # brand-new on the next successful tick and re-fires (issue #446
+        # review).
         self._notifier.prune(scan.seen_run_ids)
 
-        if previous_key is not None:
-            with contextlib.suppress(Exception):
-                table.move_cursor(row=table.get_row_index(previous_key))
+        self._rebuild_view(follow_selection=False)
 
-        self._update_summary_bar(list(summaries.values()))
+    def _rebuild_view(self, *, follow_selection: bool) -> None:
+        """Project the cached scan onto the table, summary bar and preview.
+
+        Pure presentation: reads only :attr:`_scan` and the maps
+        :meth:`_render_runs` built from it, so a visibility change can call
+        this directly -- no filesystem read, no burn sample, no notification
+        pass (issue #684). A no-op before the first usable scan, which keeps
+        the loading line or a first-load failure on screen rather than
+        replacing it with an empty or all-hidden claim. Never touches
+        ``#runs-loading``, so a stale-data notice survives too.
+
+        Args:
+            follow_selection: ``False`` for a poll, which keeps the
+                highlighted run if it is still there (and otherwise leaves
+                the cursor where the rebuild puts it, as polls always have).
+                ``True`` for a visibility change, which instead moves to
+                the next row that survived, in the previous order -- or the
+                one before it when the highlighted run was last.
+        """
+        if self._scan is None:
+            return
+        table = self.query_one(DataTable)
+        empty_state = self.query_one("#empty-state", Static)
+        all_hidden = self.query_one("#all-hidden", Static)
+        preview = self.query_one("#preview-pane", Vertical)
+
+        show_hidden = self._fleet_app.show_hidden
+        hidden = self._hidden_summaries()
+        self._update_summary_bar(
+            list(self._displayed_summaries.values()), hidden, show_hidden=show_hidden
+        )
+
+        visible = [
+            key
+            for key in self._row_order
+            if show_hidden or not self._is_hidden(self._displayed_summaries[key])
+        ]
+
+        if not visible:
+            table.display = False
+            table.clear()
+            self._row_keys = []
+            if self._row_order:
+                # Runs exist and every one is hidden: not the launch
+                # affordance, which would read as "nothing is running".
+                empty_state.display = False
+                all_hidden.update(self._all_hidden_text(len(hidden), self._scan.failed))
+                all_hidden.display = True
+            else:
+                # First-class empty state (E7-T5): the launch affordance,
+                # not an empty table.
+                all_hidden.display = False
+                empty_state.display = True
+            # Hidden unconditionally rather than via the visibility-guarded
+            # repaint below: this branch already forces a relayout, and
+            # leaving the pane up would pair the empty state with a preview
+            # still offering `g` for a run that is no longer listed.
+            preview.display = False
+            self._update_gate_detail()
+            return
+
+        table.display = True
+        empty_state.display = False
+        all_hidden.display = False
+
+        # Preserve the operator's current selection across the rebuild --
+        # otherwise every ~2s poll resets the cursor to the first row,
+        # making a multi-row table effectively un-navigable.
+        previous_key = highlighted_row_key(table)
+        previous_order = list(self._row_keys)
+
+        table.clear()
+        added: list[str] = []
+        for key in visible:
+            summary = self._displayed_summaries[key]
+            record = self._displayed_records[key]
+            try:
+                self._add_row(table, summary, record, key, hidden=self._is_hidden(summary))
+            except Exception:
+                logger.warning("Failed to add row for run_id=%s", summary.run_id, exc_info=True)
+                continue
+            added.append(key)
+        self._row_keys = added
+
+        target = previous_key if previous_key in added else None
+        if target is None and follow_selection and previous_key in previous_order:
+            target = _surviving_neighbour(previous_order, previous_key, added)
+        if target is not None:
+            with contextlib.suppress(Exception):
+                table.move_cursor(row=table.get_row_index(target))
+
+        # Refreshed explicitly rather than left to `RowHighlighted`: a
+        # cursor that lands on the same row index posts no message, and a
+        # visibility change can swap the run under it.
         self._update_gate_detail()
 
-    def _add_row(self, table: DataTable, summary: RunSummary, record: RunRecord, key: str) -> None:
+    @staticmethod
+    def _all_hidden_text(hidden: int, failed: int) -> Text:
+        """The notice shown when runs exist but none is in the table."""
+        text = Text()
+        if failed:
+            # Some runs could not be read, so "all" would be a claim this
+            # scan cannot support.
+            text.append(f"{hidden} live run(s) hidden", style="bold")
+            text.append(f"; {failed} more could not be read -- see the log.\n\n")
+        else:
+            noun = "live run is" if hidden == 1 else "live runs are"
+            text.append(f"All {hidden} {noun} hidden.\n\n", style="bold")
+        text.append("Press ")
+        text.append(".", style="bold cyan")
+        text.append(" to show hidden runs, then ")
+        text.append("x", style="bold cyan")
+        text.append(" on one to unhide it.\n")
+        text.append("Hidden runs still count in the totals above, and ")
+        text.append("K", style="bold cyan")
+        text.append(" still kills them.")
+        return text
+
+    def _add_row(
+        self,
+        table: DataTable,
+        summary: RunSummary,
+        record: RunRecord,
+        key: str,
+        *,
+        hidden: bool = False,
+    ) -> None:
         """Add one run's row, formatted per the design's mockup columns.
 
         Placeholders go through ``theme.empty_cell()`` so a row with little
@@ -1353,9 +1772,12 @@ class RunsScreen(Screen):
         blank is indistinguishable from "no data yet" -- which is precisely
         the ambiguity this column now removes (the port is in the preview
         pane, where it has room to be labelled).
+
+        ``hidden`` dims every cell, so a hidden run shown via ``.`` reads as
+        set aside across the whole row, not just in its name.
         """
-        table.add_row(
-            _workflow_cell(summary, record),
+        cells = [
+            _workflow_cell(summary, record, hidden=hidden),
             Text(summary.current_step) if summary.current_step else empty_cell(),
             _dim_if_empty(_format_duration(summary.total_elapsed_seconds())),
             _dim_if_empty(_format_duration(summary.elapsed_on_step_seconds())),
@@ -1370,8 +1792,10 @@ class RunsScreen(Screen):
             Text(str(summary.port), style="dim") if summary.port is not None else empty_cell(),
             _started_cell(summary.started_at),
             _directory_cell(summary.cwd),
-            key=key,
-        )
+        ]
+        if hidden:
+            cells = _dim_cells(cells)
+        table.add_row(*cells, key=key)
 
     def _selected_key(self) -> str | None:
         """Return the DataTable row key behind the currently highlighted row.
@@ -1495,9 +1919,22 @@ class RunsScreen(Screen):
         flicker as the cursor moves; ``action_open_dashboard`` explains the
         specific reason in a notification instead.
 
+        The two ``x`` actions are mutually exclusive: ``hide`` is offered on
+        a shown run, ``unhide`` on a hidden one (only reachable while hidden
+        runs are shown), and neither on a legacy record with no ``run_id``
+        -- there is no identity to remember -- or with nothing highlighted.
+        Textual skips a binding whose action is unavailable and tries the
+        next one bound to the same key, so this is also what routes ``x``.
+
         Fleet-scoped actions (navigation, ``K``, ``q``) return ``True``
-        unchanged — they never depend on a selection.
+        unchanged — they never depend on a selection. ``K`` in particular
+        stays available while every run is hidden: it kills every live run.
         """
+        if action in self._VISIBILITY_ACTIONS:
+            summary = self._selected_summary()
+            if summary is None or not summary.run_id:
+                return False
+            return self._is_hidden(summary) == (action == "unhide")
         if action == "resolve_gate":
             summary = self._selected_summary()
             return summary is not None and summary.gate is not None
@@ -1518,9 +1955,21 @@ class RunsScreen(Screen):
         """
         self.refresh_bindings()
 
-    def _update_summary_bar(self, summaries: list[RunSummary]) -> None:
-        """Refresh the fleet-wide counts/totals line above the table."""
-        self.query_one("#summary-bar", Static).update(_summary_bar_text(summaries))
+    def _update_summary_bar(
+        self,
+        summaries: list[RunSummary],
+        hidden: list[RunSummary] | None = None,
+        *,
+        show_hidden: bool = False,
+    ) -> None:
+        """Refresh the fleet-wide counts/totals line above the table.
+
+        ``summaries`` is the whole collected fleet; ``hidden`` the subset
+        currently hidden -- see :func:`_summary_bar_text`.
+        """
+        self.query_one("#summary-bar", Static).update(
+            _summary_bar_text(summaries, hidden, show_hidden=show_hidden)
+        )
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         """Refresh the preview pane when the cursor moves to a different
@@ -1561,7 +2010,14 @@ class RunsScreen(Screen):
         self._push_detail_for(key)
 
     def _push_detail_for(self, key: str) -> None:
-        """Push the run-detail screen for ``key``, if it still resolves."""
+        """Push the run-detail screen for ``key``, if it is still a row.
+
+        Checked against the table's rows, not :attr:`_displayed_records`:
+        that map keeps hidden runs, so a mouse selection queued just before
+        ``x`` would otherwise open the run that was just hidden.
+        """
+        if key not in self._row_keys:
+            return
         record = self._displayed_records.get(key)
         if record is None:
             return
@@ -1660,7 +2116,12 @@ class RunsScreen(Screen):
 
     @work
     async def action_kill_all(self) -> None:
-        """Kill every displayed run -- bound to ``K``. Confirms exactly once (D1)."""
+        """Kill every live run -- bound to ``K``. Confirms exactly once (D1).
+
+        Targets the whole collected fleet, hidden runs included (issue
+        #684), even when no row is visible; the confirmation says how many
+        of them are hidden.
+        """
         targets = list(self._displayed_records.values())
         if not targets:
             return
@@ -1679,7 +2140,10 @@ class RunsScreen(Screen):
         only ``stopped`` would report a success that did not happen, which
         is the same defect the dashboard action above avoids.
         """
-        outcome = await kill_runs(self.app, targets)
+        # A snapshot: the confirmation describes the set as it was when the
+        # key was pressed, whatever is hidden while the modal is up.
+        hidden_run_ids = frozenset(self._fleet_app.hidden_run_ids)
+        outcome = await kill_runs(self.app, targets, hidden_run_ids=hidden_run_ids)
         if outcome.declined:
             self.notify("Kill cancelled.", severity="warning")
             return

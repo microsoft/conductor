@@ -46,7 +46,7 @@ class BlockFooter(Footer):
     act on the highlighted run, and keys that navigate the app or command the
     whole fleet -- and ordering them into blocks is not enough on its own:
     every key renders with identical styling and spacing, so a reader sees one
-    undifferentiated run of nine keys and the boundary is invisible.
+    undifferentiated run of keys and the boundary is invisible.
 
     Textual 8.x *does* have native binding groups
     (``Binding(group=...)``), but its ``Footer`` renders a group by dropping
@@ -65,9 +65,9 @@ class BlockFooter(Footer):
     the same reason: it is only the docked ``^p palette`` *key* that is
     hidden, not the palette itself -- ``Footer.compose`` guards just the
     ``FooterKey`` yield, so ``ctrl+p`` remains in ``screen.active_bindings``
-    and still opens it. The reclaimed columns are what let the Runs footer's
-    ``d Dir`` binding (issue #477) fit at 100 columns without truncating the
-    keys after it.
+    and still opens it (the Runs screen also declares it explicitly, so its
+    ``?`` key list includes it). The reclaimed columns help keep the Runs
+    footer inside 80 columns.
     """
 
     DEFAULT_CSS = """

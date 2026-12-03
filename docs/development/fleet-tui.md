@@ -74,6 +74,38 @@ records, and retention are in [CLI and runs](cli-and-runs.md); user-facing behav
   rows made a briefly failing run look new and re-fire its gate notification. Notifications
   (terminal bell / OSC 9) fire once per status transition.
 
+### Hidden runs are a view, not a filter (#684)
+
+- `src/conductor/fleet/tui/app.py::FleetApp.hidden_run_ids` / `show_hidden` are per-instance,
+  process-lifetime state (never a class-level set, never persisted). Mutate them only through
+  `hide_run` / `unhide_run` / `toggle_show_hidden`; empty IDs are rejected. NEVER prune
+  `hidden_run_ids` automatically: a resumed, continued or rewritten record keeps its `run_id`
+  and must come back hidden. Only explicit unhide removes an ID.
+- `_collect_runs` and the poll machinery always collect the whole fleet. In
+  `src/conductor/fleet/tui/screens/runs.py::RunsScreen._render_runs`, burn sampling,
+  `TransitionNotifier.observe` and `_displayed_records` / `_displayed_summaries` cover every
+  collected run, hidden or not, before anything is filtered; the notifier is still pruned against
+  `RunScan.seen_run_ids`. Summary totals and billing labels come from the full snapshot, with hidden
+  runs adding only the trailing `N hidden` segment (gate/failure counts in `status_style` colours);
+  that count is collected hidden runs, never `len(hidden_run_ids)`.
+- `K` (`action_kill_all`) targets the full `_displayed_records`, including when no row is visible.
+  `kill_runs` receives a snapshot of hidden IDs only to annotate the confirmation.
+- Visibility changes re-render from the cached `RunsScreen._scan` via `_rebuild_view`: no
+  filesystem read, burn sample or notification pass. `_scan is None` (still loading, or the first
+  load failed) makes it a no-op, so `.` can never turn loading or an error into an empty or
+  all-hidden claim, and `_rebuild_view` never touches `#runs-loading`, so a stale-data notice
+  survives. `#all-hidden` is separate from `#empty-state`; it says "All N" only when no record
+  failed to derive.
+- Anything that acts on *rows* uses `_row_keys` (what is in the table), not the full maps:
+  `_tick` animation and `_push_detail_for` (a queued mouse `RowSelected` for a just-hidden run must
+  not open it). On hide or toggle the selection stays put if visible, else moves to the next
+  surviving row in the previous order, else the one before; a poll keeps its existing behaviour.
+  `_rebuild_view` refreshes the summary, preview and bindings explicitly rather than relying on
+  `RowHighlighted`.
+- Pinned by `tests/test_fleet/test_tui_runs.py` (`TestHideAndShowHidden`,
+  `TestHiddenRunsSummaryAndStates`, `TestHiddenRunsNotifications`, `TestHiddenRunIdentity`) and
+  `tests/test_fleet/test_tui_actions.py::TestKillAllWithHiddenRuns`.
+
 ### Frame timer repaints only what moves (#462)
 
 - The ~10 fps frame timer (`src/conductor/fleet/tui/screens/runs.py::RunsScreen._tick`) may repaint
@@ -119,7 +151,21 @@ records, and retention are in [CLI and runs](cli-and-runs.md); user-facing behav
 ### Footer and theme
 
 - `BlockFooter` passes `show_command_palette=False` to `Footer.__init__` to hide the docked
-  `^p palette` key (the `ctrl+p` binding still works), reclaiming columns for `d Dir`.
+  `^p palette` key (the `ctrl+p` binding still works).
+- The Runs footer shows only `enter`, `w`, `k`, `g`, `x`, `n`, `?`, `q`; every other Runs binding is
+  `show=False` and listed by `?`. The two `x` bindings (`hide`, `unhide`) are mutually exclusive in
+  `check_action` (Textual tries a key's bindings in order and skips an unavailable one) and both
+  sit in `BlockFooter`'s first block, so the rule stays after `x`. Pinned at 80 columns, gated, with
+  both the `Hide` and the wider `Unhide` label, against the painted footer
+  (`tests/test_fleet/test_tui_runs.py::TestGateBindingVisibility::test_footer_fits_without_truncation`).
+- The `?` list (`src/conductor/fleet/tui/screens/keys.py::KeysScreen`) is generated from the
+  screen's declared `BINDINGS`, NEVER from `active_bindings` (which drops unavailable actions) and
+  NEVER from a second hand-kept list. Declarations are `KeyBinding`s carrying `help_group` and
+  `availability`, with the full text in the existing `tooltip`. Do not use native
+  `Binding.group` for this: Textual 8's `Footer` renders a group by dropping its members'
+  descriptions. `Binding.make_bindings` rebuilds declarations as plain `Binding`s, so subclass
+  fields exist only on the original declarations. It is opened with plain `push_screen`
+  (`FleetApp.push_keys`), not a worker awaiting it (`tests/test_fleet/test_tui_keys.py`).
 - `src/conductor/fleet/tui/theme.py` owns the single status glyph/label/colour vocabulary; screens
   MUST NOT define local glyph maps. `src/conductor/fleet/tui/theme.py::format_cost_text` is the one
   Fleet cost formatter and appends the compact billing label only to a cell that shows a dollar
@@ -223,8 +269,9 @@ records, and retention are in [CLI and runs](cli-and-runs.md); user-facing behav
       on the data poll.
 - [ ] New event type the summary scanner reads: add it to `_SUMMARY_EVENT_TYPES` and cover it in
       `tests/test_fleet/test_summary.py`.
-- [ ] New binding: check footer width on an 80-column terminal and update `docs/fleet.md`
-      key bindings.
+- [ ] New binding: declare it as a `KeyBinding` with `help_group` and a full `tooltip` (the `?`
+      list picks it up), keep it `show=False` unless it is used constantly, check footer width on an
+      80-column terminal, and update `docs/fleet.md` key bindings.
 - [ ] Pilot tests: follow the test cautions above; run `uv run pytest tests/test_fleet`.
 
 ## Rationale and evidence

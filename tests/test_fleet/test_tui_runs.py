@@ -20,8 +20,10 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from rich.text import Text
 from textual.binding import Binding
 from textual.widgets import DataTable, Footer, Static
+from textual.widgets.data_table import RowKey
 
 from conductor.billing import AggregateBilling
 from conductor.cli import pid as cli_pid
@@ -31,7 +33,12 @@ from conductor.fleet.tui.actions import GateOptionsModal
 from conductor.fleet.tui.anim import FRAME_INTERVAL
 from conductor.fleet.tui.app import FleetApp
 from conductor.fleet.tui.screens import runs as runs_module
-from conductor.fleet.tui.screens.runs import RunScan, RunsScreen, _collect_runs
+from conductor.fleet.tui.screens.runs import (
+    RunScan,
+    RunsScreen,
+    _collect_runs,
+    _summary_bar_text,
+)
 from conductor.fleet.tui.screens.splash import SplashScreen
 from tests.test_fleet.conftest import settle, wait_for
 
@@ -1529,8 +1536,10 @@ class TestFrameTickDoesNotRepaintPreviewOrFooter:
             # Animation is forced on, so the splash covers the Runs screen
             # at startup -- dismiss it the same way
             # `TestRunsScreenPausesWhileNotOnTop.test_the_animation_timer_
-            # is_paused_and_resumed` does, any keypress dismisses it.
-            await pilot.press("x")
+            # is_paused_and_resumed` does, any keypress dismisses it. An
+            # unbound key, not `x`: if the splash has already timed out the
+            # press reaches Runs, where `x` would hide the run under test.
+            await pilot.press("z")
             for _ in range(40):
                 await pilot.pause()
                 if isinstance(app.screen, RunsScreen):
@@ -1612,7 +1621,7 @@ class TestFrameTickDoesNotRepaintPreviewOrFooter:
         app = FleetApp()
         async with app.run_test() as pilot:
             await pilot.pause()
-            await pilot.press("x")
+            await pilot.press("z")  # unbound: see the test above
             for _ in range(40):
                 await pilot.pause()
                 if isinstance(app.screen, RunsScreen):
@@ -1726,12 +1735,18 @@ class TestGateBindingVisibility:
         one". Also pins the two-block ordering the footer relies on, since
         Textual renders BINDINGS in order and there is no separator widget.
         """
-        keys = [b.key if isinstance(b, Binding) else b[0] for b in RunsScreen.BINDINGS]
+        bindings = [b if isinstance(b, Binding) else Binding(*b) for b in RunsScreen.BINDINGS]
+        keys = [b.key for b in bindings]
         assert keys.index("K") > keys.index("k") + 1
 
-        row_scoped = ["enter", "w", "k", "g"]
-        fleet_scoped = ["n", "d", "p", "r", "h", "K", "q"]
+        row_scoped = ["enter", "w", "k", "g", "x", "x"]
+        fleet_scoped = ["n", "d", "K", "h", "p", "r", ".", "?", "ctrl+p", "q"]
         assert keys == row_scoped + fleet_scoped
+
+        # Only the constant keys reach the footer; the rest are listed by `?`
+        # (issue #684).
+        shown = [b.key for b in bindings if b.show]
+        assert shown == ["enter", "w", "k", "g", "x", "x", "n", "?", "q"]
 
     async def test_a_rule_is_drawn_between_the_two_blocks(
         self, fleet_env: Path, tmp_path: Path
@@ -1767,10 +1782,14 @@ class TestGateBindingVisibility:
         assert line.lstrip().startswith("n New"), line
         assert _BLOCK_RULE not in line[: line.index("n New")], line
 
-    async def test_footer_fits_without_truncation(self, fleet_env: Path, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("label", ["Hide", "Unhide"])
+    async def test_footer_fits_without_truncation(
+        self, fleet_env: Path, tmp_path: Path, label: str
+    ) -> None:
         """Every visible footer key must fit inside the footer, at the
         *gated* worst case -- the widest the row-scoped block gets, since
-        `g Gate` is the one row-scoped key that isn't always shown.
+        `g Gate` is the one row-scoped key that isn't always shown -- and
+        with both `x` labels, since `Unhide` is the wider one.
 
         The footer is a single non-wrapping line: once the keys overrun it,
         Textual clips the tail rather than wrapping, which is how `h History`
@@ -1778,12 +1797,10 @@ class TestGateBindingVisibility:
         description) should fail here instead of dropping `q Quit` off the
         right-hand edge unnoticed.
 
-        Checked at 100 columns -- comfortably under the width the 12-column
-        runs table itself needs, so this is a floor on the footer, not an
-        assertion about the terminal anyone actually uses. What buys the
-        room at this width (issue #477): the Runs footer hides the docked
-        `^p palette` key (`BlockFooter(show_command_palette=False)`) and
-        `Providers`/`Registries` are shortened to `Prov`/`Regs`.
+        Checked at 80 columns, the conventional floor. What buys the room
+        (issue #684): only the constant keys are shown, and everything else
+        is listed by `?`. The docked `^p palette` key stays hidden too
+        (`BlockFooter(show_command_palette=False)`).
         """
         log = tmp_path / "gated.events.jsonl"
         _write_events(
@@ -1797,8 +1814,16 @@ class TestGateBindingVisibility:
         _write_record(tmp_path, "aaaa0016", workflow_name="plain", event_log_path=str(log))
 
         app = FleetApp()
-        async with app.run_test(size=(100, 30)) as pilot:
+        async with app.run_test(size=(80, 30)) as pilot:
             await settle(pilot)
+            if label == "Unhide":
+                # Hide the gated run, then show hidden runs: the same row is
+                # back under the cursor, now offering `x Unhide`.
+                await pilot.press("x")
+                await settle(pilot)
+                await pilot.press("full_stop")
+                await settle(pilot)
+                assert app.screen.check_action("unhide", ()) is True
             # Exercise the actual worst case rather than assuming it: `g`
             # must be genuinely visible here, or this test isn't pinning
             # anything.
@@ -1809,7 +1834,15 @@ class TestGateBindingVisibility:
                 for child in footer.children
                 if child.display and child.region.right > footer.region.width
             ]
-            assert not overflowing, f"footer keys clipped at 100 cols: {overflowing}"
+            assert not overflowing, f"footer keys clipped at 80 cols: {overflowing}"
+
+            line = await _rendered_footer(pilot, app)
+            for painted in ("Detail", "Dash", "Kill", "g Gate", f"x {label}", "n New"):
+                assert painted in line, f"{painted!r} not painted: {line!r}"
+            assert line.rstrip().endswith("? Keys  q Quit"), line
+            # The divider follows `x`, whichever label it carries.
+            between = line[line.index(f"x {label}") : line.index("n New")]
+            assert _BLOCK_RULE in between, f"no rule after x: {line!r}"
 
     async def test_footer_has_no_docked_command_palette_key(
         self, fleet_env: Path, tmp_path: Path
@@ -1849,8 +1882,11 @@ class TestGateBindingVisibility:
             ]
             assert "Detail" in shown
             # And the two blocks stay contiguous in the rendered order.
-            assert shown.index("Kill") < shown.index("New")
-            assert shown.index("Kill all") > shown.index("History")
+            assert shown.index("Hide") < shown.index("New")
+            assert shown.index("New") < shown.index("Keys") < shown.index("Quit")
+            # Listed by `?` rather than the footer (issue #684).
+            for description in ("Kill all", "History", "Dir", "Providers", "Registries"):
+                assert description not in shown
 
     async def test_enter_pushes_exactly_one_detail_screen(
         self, fleet_env: Path, tmp_path: Path
@@ -2794,3 +2830,823 @@ class TestPreviewCostBasis:
         # as many lines as an unlabelled one instead of pushing the pane past its height.
         assert total_lines(_SUB) == total_lines(None)
         assert total_lines(_MIXED) == total_lines(None)
+
+
+# ---------------------------------------------------------------------------
+# Hiding live runs (issue #684)
+# ---------------------------------------------------------------------------
+
+
+def _gated_log(tmp_path: Path, name: str, *, agent: str = "planner") -> Path:
+    """An event log whose run is waiting at a gate."""
+    return _write_events(
+        tmp_path / f"{name}.events.jsonl",
+        [
+            _event("workflow_started", {"workflow_name": name}),
+            _event("agent_started", {"agent_name": agent}),
+            _event("gate_presented", {"agent_name": agent, "prompt": "Approve?"}),
+        ],
+    )
+
+
+def _failed_log(tmp_path: Path, name: str) -> Path:
+    """An event log whose run has failed (its process is still alive)."""
+    return _write_events(
+        tmp_path / f"{name}.events.jsonl",
+        [
+            _event("workflow_started", {"workflow_name": name}),
+            _event("workflow_failed", {"error": "boom"}),
+        ],
+    )
+
+
+def _seed_three(tmp_path: Path) -> None:
+    """Three runs, newest first: ``newest``, ``middle``, ``oldest``."""
+    _write_record(
+        tmp_path, "run-old", workflow_name="oldest", started_at="2026-01-01T00:00:00+00:00"
+    )
+    _write_record(
+        tmp_path, "run-mid", workflow_name="middle", started_at="2026-02-01T00:00:00+00:00"
+    )
+    _write_record(
+        tmp_path, "run-new", workflow_name="newest", started_at="2026-03-01T00:00:00+00:00"
+    )
+
+
+def _row_keys(screen: RunsScreen) -> list[str]:
+    """The table's row keys, in table order."""
+    table = screen.query_one(DataTable)
+    return [str(row.key.value) for row in table.ordered_rows]
+
+
+def _runs(app: FleetApp) -> RunsScreen:
+    screen = app.screen
+    assert isinstance(screen, RunsScreen)
+    return screen
+
+
+def _summary_bar(screen: RunsScreen) -> Text:
+    content = screen.query_one("#summary-bar", Static).content
+    assert isinstance(content, Text)
+    return content
+
+
+def _is_dim(cell: Any) -> bool:
+    """Whether a rendered table cell is dimmed over its whole length."""
+    assert isinstance(cell, Text)
+    if "dim" in str(cell.style):
+        return True
+    return any(
+        "dim" in str(span.style) and span.start == 0 and span.end >= len(cell.plain)
+        for span in cell.spans
+    )
+
+
+class TestHideAndShowHidden:
+    async def test_x_hides_the_highlighted_run_and_dot_shows_it_dimmed(
+        self, fleet_env: Path, tmp_path: Path
+    ) -> None:
+        _seed_three(tmp_path)
+
+        app = FleetApp()
+        async with app.run_test() as pilot:
+            await settle(pilot)
+            screen = _runs(app)
+            table = screen.query_one(DataTable)
+            table.move_cursor(row=1)
+            await pilot.pause()
+
+            await pilot.press("x")
+            await settle(pilot)
+            assert app.hidden_run_ids == {"run-mid"}
+            assert _row_keys(screen) == ["run-new", "run-old"]
+            # The whole fleet is still collected: only the table changed.
+            assert set(screen._displayed_records) == {"run-new", "run-mid", "run-old"}
+
+            await pilot.press("full_stop")
+            await settle(pilot)
+            assert app.show_hidden is True
+            # Recency order is kept: the hidden run returns to its own place.
+            assert _row_keys(screen) == ["run-new", "run-mid", "run-old"]
+            hidden_row = table.get_row("run-mid")
+            assert "hidden" in hidden_row[0].plain
+            assert all(_is_dim(cell) for cell in hidden_row), hidden_row
+            shown_row = table.get_row("run-new")
+            assert "hidden" not in shown_row[0].plain
+            assert not _is_dim(shown_row[0])
+
+            await pilot.press("full_stop")
+            await settle(pilot)
+            assert _row_keys(screen) == ["run-new", "run-old"]
+
+    async def test_x_on_a_shown_hidden_run_unhides_it(
+        self, fleet_env: Path, tmp_path: Path
+    ) -> None:
+        _seed_three(tmp_path)
+
+        app = FleetApp()
+        async with app.run_test() as pilot:
+            await settle(pilot)
+            screen = _runs(app)
+            table = screen.query_one(DataTable)
+
+            await pilot.press("x")  # hides run-new
+            await settle(pilot)
+            await pilot.press("full_stop")
+            await settle(pilot)
+            table.move_cursor(row=0)
+            await pilot.pause()
+            assert screen._selected_key() == "run-new"
+            assert screen.check_action("unhide", ()) is True
+            assert screen.check_action("hide", ()) is False
+
+            await pilot.press("x")
+            await settle(pilot)
+            assert app.hidden_run_ids == set()
+            assert screen._selected_key() == "run-new"
+            assert "hidden" not in table.get_row("run-new")[0].plain
+            assert screen.check_action("hide", ()) is True
+
+            # Unhidden for good: leaving show-hidden mode keeps it listed.
+            await pilot.press("full_stop")
+            await settle(pilot)
+            assert _row_keys(screen) == ["run-new", "run-mid", "run-old"]
+
+    async def test_hiding_selects_the_next_row_then_the_previous_at_the_end(
+        self, fleet_env: Path, tmp_path: Path
+    ) -> None:
+        _seed_three(tmp_path)
+
+        app = FleetApp()
+        async with app.run_test() as pilot:
+            await settle(pilot)
+            screen = _runs(app)
+            screen.query_one(DataTable).move_cursor(row=1)
+            await pilot.pause()
+
+            await pilot.press("x")  # run-mid -> the row that slid up
+            await settle(pilot)
+            assert screen._selected_key() == "run-old"
+
+            await pilot.press("x")  # run-old was last -> the one before it
+            await settle(pilot)
+            assert screen._selected_key() == "run-new"
+
+            await pilot.press("x")  # nothing left to select
+            await settle(pilot)
+            assert screen._selected_key() is None
+            assert screen.query_one(DataTable).display is False
+
+    async def test_toggling_keeps_a_selection_that_stays_visible(
+        self, fleet_env: Path, tmp_path: Path
+    ) -> None:
+        _seed_three(tmp_path)
+
+        app = FleetApp()
+        async with app.run_test() as pilot:
+            await settle(pilot)
+            screen = _runs(app)
+            await pilot.press("x")  # hide run-new; selection moves to run-mid
+            await settle(pilot)
+            assert screen._selected_key() == "run-mid"
+
+            await pilot.press("full_stop")
+            await settle(pilot)
+            # run-new is back above it, but the cursor stays on run-mid.
+            assert screen._selected_key() == "run-mid"
+
+            screen.query_one(DataTable).move_cursor(row=0)
+            await pilot.pause()
+            assert screen._selected_key() == "run-new"
+            await pilot.press("full_stop")  # the selected hidden run leaves
+            await settle(pilot)
+            assert screen._selected_key() == "run-mid"
+
+    async def test_preview_and_gate_follow_the_new_selection(
+        self, fleet_env: Path, tmp_path: Path
+    ) -> None:
+        _write_record(
+            tmp_path,
+            "run-gate",
+            workflow_name="gatewf",
+            event_log_path=str(_gated_log(tmp_path, "gatewf")),
+            started_at="2026-03-01T00:00:00+00:00",
+        )
+        _write_record(tmp_path, "run-plain", workflow_name="plainwf")
+
+        app = FleetApp()
+        async with app.run_test() as pilot:
+            await settle(pilot)
+            screen = _runs(app)
+            panel = screen.query_one("#run-preview", Static)
+            assert screen.check_action("resolve_gate", ()) is True
+            assert "Approve?" in str(panel.render())
+
+            await pilot.press("x")
+            await settle(pilot)
+            assert screen._selected_key() == "run-plain"
+            assert "Approve?" not in str(panel.render())
+            assert screen.check_action("resolve_gate", ()) is False
+
+            with patch("conductor.fleet.tui.screens.runs.resolve_gate") as resolve:
+                await pilot.press("g")
+                await settle(pilot)
+            resolve.assert_not_called()
+            assert not isinstance(app.screen, GateOptionsModal)
+
+    async def test_hiding_while_a_scan_is_in_flight(self, fleet_env: Path, tmp_path: Path) -> None:
+        """The hide lands immediately, from the cached scan, and the
+        in-flight scan's later render keeps it hidden."""
+        _seed_three(tmp_path)
+
+        release = threading.Event()
+        release.set()
+        entered = threading.Event()
+
+        def _blocking_collect():
+            entered.set()
+            release.wait(timeout=10)
+            return _collect_runs()
+
+        with patch("conductor.fleet.tui.screens.runs._collect_runs", side_effect=_blocking_collect):
+            app = FleetApp()
+            async with app.run_test() as pilot:
+                await settle(pilot)
+                screen = _runs(app)
+
+                release.clear()
+                entered.clear()
+                screen.refresh_runs()
+                await wait_for(pilot, entered.is_set, message="the second scan never started")
+                assert screen._refreshing is True
+
+                await pilot.press("x")
+                await pilot.pause()
+                assert _row_keys(screen) == ["run-mid", "run-old"]
+
+                release.set()
+                await settle(pilot)
+                assert _row_keys(screen) == ["run-mid", "run-old"]
+                assert app.hidden_run_ids == {"run-new"}
+
+    async def test_a_stale_mouse_selection_does_not_open_a_hidden_run(
+        self, fleet_env: Path, tmp_path: Path
+    ) -> None:
+        _seed_three(tmp_path)
+
+        app = FleetApp()
+        async with app.run_test() as pilot:
+            await settle(pilot)
+            screen = _runs(app)
+            table = screen.query_one(DataTable)
+            stale = DataTable.RowSelected(table, 0, RowKey("run-new"))
+
+            await pilot.press("x")
+            await settle(pilot)
+            depth = len(app.screen_stack)
+            # Still in the full map (K needs it), but no longer a row.
+            assert "run-new" in screen._displayed_records
+            screen.on_data_table_row_selected(stale)
+            await pilot.pause()
+            assert len(app.screen_stack) == depth
+
+            # A row that *is* in the table still opens.
+            screen.on_data_table_row_selected(DataTable.RowSelected(table, 0, RowKey("run-mid")))
+            await pilot.pause()
+            assert len(app.screen_stack) == depth + 1
+
+    async def test_legacy_empty_id_rows_cannot_be_hidden(
+        self, fleet_env: Path, tmp_path: Path
+    ) -> None:
+        for port, name in ((9001, "legacy-a"), (9002, "legacy-b")):
+            log = tmp_path / f"{name}.events.jsonl"
+            log.write_text("")
+            _write_legacy_pid_file(
+                os.getpid(), port, f"/tmp/{name}.yaml", run_id="", log_file=str(log)
+            )
+
+        app = FleetApp()
+        async with app.run_test(size=(80, 30)) as pilot:
+            await settle(pilot)
+            screen = _runs(app)
+            keys = _row_keys(screen)
+            assert len(keys) == 2
+            assert all(key.startswith("_no-run-id-") for key in keys)
+            assert len(set(keys)) == 2
+            assert screen.check_action("hide", ()) is False
+            assert screen.check_action("unhide", ()) is False
+            line = await _rendered_footer(pilot, app)
+            assert "Hide" not in line
+
+            await pilot.press("x")
+            await settle(pilot)
+            assert app.hidden_run_ids == set()
+            assert _row_keys(screen) == keys
+
+    async def test_footer_shows_only_new_keys_and_quit_when_all_are_hidden(
+        self, fleet_env: Path, tmp_path: Path
+    ) -> None:
+        _write_record(tmp_path, "run-a", workflow_name="alpha")
+
+        app = FleetApp()
+        async with app.run_test(size=(80, 30)) as pilot:
+            await settle(pilot)
+            await pilot.press("x")
+            await settle(pilot)
+            line = await _rendered_footer(pilot, app)
+            assert line.split() == ["n", "New", "?", "Keys", "q", "Quit"], line
+            assert _BLOCK_RULE not in line
+
+
+class TestHiddenRunsAnimation:
+    async def test_the_hidden_tag_and_dimming_survive_animation_frames(
+        self, fleet_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("CONDUCTOR_FLEET_NO_ANIM", raising=False)
+        monkeypatch.setenv("CONDUCTOR_FLEET_ANIM", "1")
+        monkeypatch.setattr(RunsScreen, "POLL_INTERVAL_SECONDS", 60.0)
+        _write_record(
+            tmp_path,
+            "run-gate",
+            workflow_name="gatewf",
+            event_log_path=str(_gated_log(tmp_path, "gatewf")),
+            started_at="2026-03-01T00:00:00+00:00",
+        )
+        _write_record(tmp_path, "run-plain", workflow_name="plainwf")
+
+        app = FleetApp()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await pilot.press("z")  # unbound: dismisses the splash only
+            for _ in range(40):
+                await pilot.pause()
+                if isinstance(app.screen, RunsScreen):
+                    break
+                await asyncio.sleep(0.05)
+            await settle(pilot)
+            screen = _runs(app)
+            table = screen.query_one(DataTable)
+
+            await pilot.press("x")  # hide the gated (animated) run
+            await settle(pilot)
+
+            # Not shown: no frame may try to paint a row that is not there.
+            with patch.object(table, "update_cell", wraps=table.update_cell) as painted:
+                for _ in range(3):
+                    screen._tick()
+            assert all(call.args[0] != "run-gate" for call in painted.call_args_list)
+
+            await pilot.press("full_stop")
+            await settle(pilot)
+            for _ in range(5):
+                screen._tick()
+                cell = table.get_row("run-gate")[0]
+                assert "hidden" in cell.plain
+                assert _is_dim(cell), cell.spans
+
+
+class TestHiddenRunsSummaryAndStates:
+    async def test_totals_still_cover_hidden_runs(self, fleet_env: Path, tmp_path: Path) -> None:
+        _seed_billing_run(
+            tmp_path,
+            "run-billed",
+            [_completed_event(mode="subscription", tokens=124226, cost=0.65)],
+            started_at="2026-03-01T00:00:00+00:00",
+        )
+        _write_record(
+            tmp_path, "run-plain", workflow_name="plainwf", started_at="2025-01-01T00:00:00+00:00"
+        )
+
+        app = FleetApp()
+        async with app.run_test(size=(80, 30)) as pilot:
+            await settle(pilot)
+            screen = _runs(app)
+            before = _summary_bar(screen).plain
+            assert "2 running" in before
+            assert "124k tok" in before
+            assert "$0.65 est." in before
+
+            screen.query_one(DataTable).move_cursor(row=0)
+            await pilot.pause()
+            assert screen._selected_key() == "run-billed"
+            await pilot.press("x")
+            await settle(pilot)
+
+            after = _summary_bar(screen).plain
+            # Hiding takes a run off the table, not off the bill.
+            assert after.startswith(before), (before, after)
+            assert "2 running" in after
+            assert "$0.65 est." in after
+            assert "1 hidden" in after
+
+    async def test_hidden_attention_is_coloured_and_survives_show_hidden(
+        self, fleet_env: Path, tmp_path: Path
+    ) -> None:
+        _write_record(
+            tmp_path,
+            "run-gate",
+            workflow_name="gatewf",
+            event_log_path=str(_gated_log(tmp_path, "gatewf")),
+            started_at="2026-03-01T00:00:00+00:00",
+        )
+        _write_record(
+            tmp_path,
+            "run-fail",
+            workflow_name="failwf",
+            event_log_path=str(_failed_log(tmp_path, "failwf")),
+            started_at="2026-02-01T00:00:00+00:00",
+        )
+        _write_record(tmp_path, "run-plain", workflow_name="plainwf")
+
+        app = FleetApp()
+        async with app.run_test(size=(80, 30)) as pilot:
+            await settle(pilot)
+            screen = _runs(app)
+            await pilot.press("x")  # run-gate
+            await settle(pilot)
+            await pilot.press("x")  # run-fail
+            await settle(pilot)
+
+            for show in (False, True):
+                bar = _summary_bar(screen)
+                segment = bar.plain[bar.plain.index("2 hidden") :]
+                assert "1 at gate" in segment and "1 failed" in segment
+                gate_at = bar.plain.index("1 at gate", bar.plain.index("2 hidden"))
+                fail_at = bar.plain.index("1 failed", bar.plain.index("2 hidden"))
+                gate_styles = [str(s.style) for s in bar.spans if s.start <= gate_at < s.end]
+                fail_styles = [str(s.style) for s in bar.spans if s.start <= fail_at < s.end]
+                assert "yellow" in gate_styles, gate_styles
+                assert "red" in fail_styles, fail_styles
+                assert ("shown" in segment) is show
+                if not show:
+                    await pilot.press("full_stop")
+                    await settle(pilot)
+
+            # The bar wraps rather than clipping the hidden segment at 80 cols.
+            bar_widget = screen.query_one("#summary-bar", Static)
+            assert bar_widget.size.height >= 1
+            painted = "\n".join(
+                "".join(seg.text for seg in strip)
+                for strip in list(app.screen._compositor.render_strips())[
+                    bar_widget.region.y : bar_widget.region.bottom
+                ]
+            )
+            assert "1 failed" in painted.split("2 hidden", 1)[-1]
+
+    async def test_absent_hidden_ids_do_not_inflate_the_count(
+        self, fleet_env: Path, tmp_path: Path
+    ) -> None:
+        _write_record(tmp_path, "run-a", workflow_name="alpha")
+
+        app = FleetApp()
+        async with app.run_test() as pilot:
+            app.hide_run("ghost-run")
+            await settle(pilot)
+            screen = _runs(app)
+            assert "hidden" not in _summary_bar(screen).plain
+            await pilot.press("x")
+            await settle(pilot)
+            assert "1 hidden" in _summary_bar(screen).plain
+            text = str(screen.query_one("#all-hidden", Static).render())
+            assert "All 1 live run is hidden" in text
+
+    async def test_all_hidden_is_distinct_from_an_empty_fleet(
+        self, fleet_env: Path, tmp_path: Path
+    ) -> None:
+        _write_record(tmp_path, "run-a", workflow_name="alpha")
+        _write_record(tmp_path, "run-b", workflow_name="beta")
+
+        app = FleetApp()
+        async with app.run_test() as pilot:
+            await settle(pilot)
+            screen = _runs(app)
+            empty_state = screen.query_one("#empty-state", Static)
+            all_hidden = screen.query_one("#all-hidden", Static)
+            assert all_hidden.display is False
+
+            await pilot.press("x")
+            await settle(pilot)
+            await pilot.press("x")
+            await settle(pilot)
+            assert empty_state.display is False
+            assert all_hidden.display is True
+            assert "All 2 live runs are hidden" in str(all_hidden.render())
+            assert screen.query_one("#preview-pane").display is False
+
+        from conductor.fleet.records import remove_run_record
+
+        assert remove_run_record("run-a") and remove_run_record("run-b")
+        empty_app = FleetApp()
+        async with empty_app.run_test() as pilot:
+            await settle(pilot)
+            screen = _runs(empty_app)
+            assert screen.query_one("#empty-state", Static).display is True
+            assert screen.query_one("#all-hidden", Static).display is False
+
+    async def test_a_partial_derivation_failure_makes_no_all_claim(
+        self, fleet_env: Path, tmp_path: Path
+    ) -> None:
+        _write_record(tmp_path, "run-ok", workflow_name="okwf")
+        _write_record(tmp_path, "run-bad", workflow_name="badwf")
+
+        def _flaky_derive(record: RunRecord):
+            if record.run_id == "run-bad":
+                raise RuntimeError("boom")
+            return derive_run_summary(record)
+
+        with patch(
+            "conductor.fleet.tui.screens.runs.derive_run_summary", side_effect=_flaky_derive
+        ):
+            app = FleetApp()
+            async with app.run_test() as pilot:
+                await settle(pilot)
+                screen = _runs(app)
+                await pilot.press("x")
+                await settle(pilot)
+                text = str(screen.query_one("#all-hidden", Static).render())
+                assert "All" not in text
+                assert "1 live run(s) hidden" in text
+                assert "1 more could not be read" in text
+
+    async def test_a_total_scan_failure_with_everything_hidden_says_it_is_stale(
+        self, fleet_env: Path, tmp_path: Path
+    ) -> None:
+        _write_record(tmp_path, "run-a", workflow_name="alpha")
+
+        app = FleetApp()
+        async with app.run_test() as pilot:
+            await settle(pilot)
+            screen = _runs(app)
+            await pilot.press("x")
+            await settle(pilot)
+
+            with patch(
+                "conductor.fleet.tui.screens.runs.read_run_records",
+                side_effect=OSError("transient"),
+            ):
+                screen.refresh_runs()
+                await settle(pilot)
+
+            loading = screen.query_one("#runs-loading", Static)
+            assert loading.display is True
+            assert "showing the last successful scan" in str(loading.render())
+
+            # A local visibility change must not clear the stale notice.
+            await pilot.press("full_stop")
+            await settle(pilot)
+            assert loading.display is True
+            assert "showing the last successful scan" in str(loading.render())
+            assert _row_keys(screen) == ["run-a"]
+
+    async def test_dot_while_loading_does_not_claim_an_empty_fleet(
+        self, fleet_env: Path, tmp_path: Path
+    ) -> None:
+        _write_record(tmp_path, "run-a", workflow_name="alpha")
+        release = threading.Event()
+
+        def _blocking_collect():
+            release.wait(timeout=10)
+            return _collect_runs()
+
+        with patch("conductor.fleet.tui.screens.runs._collect_runs", side_effect=_blocking_collect):
+            app = FleetApp()
+            async with app.run_test() as pilot:
+                await pilot.pause()
+                screen = _runs(app)
+                await pilot.press("full_stop")
+                await pilot.pause()
+                assert app.show_hidden is True
+                loading = screen.query_one("#runs-loading", Static)
+                assert loading.display is True
+                assert "Loading" in str(loading.render())
+                assert screen.query_one("#empty-state", Static).display is False
+                assert screen.query_one("#all-hidden", Static).display is False
+                assert screen.query_one(DataTable).display is False
+
+                release.set()
+                await settle(pilot)
+                assert _row_keys(screen) == ["run-a"]
+
+    async def test_dot_after_a_failed_first_load_keeps_the_error(
+        self, fleet_env: Path, tmp_path: Path
+    ) -> None:
+        _write_record(tmp_path, "run-a", workflow_name="alpha")
+
+        with patch(
+            "conductor.fleet.tui.screens.runs.read_run_records",
+            side_effect=OSError("unreadable"),
+        ):
+            app = FleetApp()
+            async with app.run_test() as pilot:
+                await settle(pilot)
+                screen = _runs(app)
+                await pilot.press("full_stop")
+                await settle(pilot)
+                loading = screen.query_one("#runs-loading", Static)
+                rendered = str(loading.render())
+                assert loading.display is True
+                assert "Could not read run records" in rendered
+                assert "see the log" in rendered
+                assert screen.query_one("#empty-state", Static).display is False
+                assert screen.query_one("#all-hidden", Static).display is False
+
+
+class TestHiddenRunsNotifications:
+    async def test_a_hidden_gate_notifies_exactly_once(
+        self, fleet_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Hidden runs are still observed on every poll -- so a hidden run
+        reaching a gate or failing notifies -- and exactly once per
+        transition, however often the view is rebuilt locally or the screen
+        is covered by the Keys list."""
+        monkeypatch.setattr(RunsScreen, "POLL_INTERVAL_SECONDS", 0.05)
+        log = tmp_path / "late.events.jsonl"
+        _write_events(log, [_event("workflow_started", {"workflow_name": "latewf"})])
+        _write_record(tmp_path, "run-late", workflow_name="latewf", event_log_path=str(log))
+        _write_record(
+            tmp_path, "run-other", workflow_name="otherwf", started_at="2025-01-01T00:00:00+00:00"
+        )
+
+        with patch("conductor.fleet.tui.screens.runs.emit_terminal_notification") as emitted:
+            app = FleetApp()
+            async with app.run_test() as pilot:
+                await settle(pilot)
+                screen = _runs(app)
+                assert screen._selected_key() == "run-late"
+                await pilot.press("x")
+                await pilot.pause()
+                assert app.hidden_run_ids == {"run-late"}
+                emitted.assert_not_called()
+
+                with log.open("a") as f:
+                    f.write(_event("agent_started", {"agent_name": "a"}) + "\n")
+                    f.write(_event("gate_presented", {"agent_name": "a", "prompt": "Go?"}) + "\n")
+                await wait_for(
+                    pilot, lambda: emitted.call_count >= 1, message="a hidden gate never notified"
+                )
+
+                renders = 0
+                real_render = RunsScreen._render_runs
+
+                def _counting(self_: RunsScreen, scan: RunScan) -> None:
+                    nonlocal renders
+                    renders += 1
+                    real_render(self_, scan)
+
+                with patch.object(RunsScreen, "_render_runs", _counting):
+                    for key in ("full_stop", "full_stop", "x", "full_stop"):
+                        await pilot.press(key)
+                        await pilot.pause()
+                    # Polls beneath the Keys list keep running.
+                    await pilot.press("question_mark")
+                    target = renders + 3
+                    await wait_for(
+                        pilot, lambda: renders >= target, message="no polls under the Keys list"
+                    )
+                    await pilot.press("escape")
+                    await pilot.pause()
+                assert emitted.call_count == 1
+                assert "waiting at gate" in emitted.call_args.args[1]
+
+                with log.open("a") as f:
+                    f.write(_event("workflow_failed", {"error": "boom"}) + "\n")
+                await wait_for(
+                    pilot,
+                    lambda: emitted.call_count >= 2,
+                    message="a hidden failure never notified",
+                )
+                await asyncio.sleep(0.3)
+                assert emitted.call_count == 2
+                assert "run failed" in emitted.call_args.args[1]
+
+    async def test_local_rebuilds_take_no_burn_samples_and_read_nothing(
+        self, fleet_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(RunsScreen, "POLL_INTERVAL_SECONDS", 3600)
+        _seed_three(tmp_path)
+
+        app = FleetApp()
+        async with app.run_test() as pilot:
+            await settle(pilot)
+            screen = _runs(app)
+            with (
+                patch.object(RunsScreen, "_sample_burn") as sampled,
+                patch("conductor.fleet.tui.screens.runs._collect_runs") as collected,
+            ):
+                # Hide run-new, then show and leave out hidden runs again.
+                for key in ("x", "full_stop", "full_stop"):
+                    await pilot.press(key)
+                    await pilot.pause()
+            sampled.assert_not_called()
+            collected.assert_not_called()
+            assert _row_keys(screen) == ["run-mid", "run-old"]
+            # The first scan did sample every collected run, hidden or not.
+            assert set(screen._burn_totals) == {"run-new", "run-mid", "run-old"}
+
+
+class TestHiddenRunIdentity:
+    async def test_a_recreated_record_with_the_same_id_stays_hidden(
+        self, fleet_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from conductor.fleet.records import remove_run_record
+
+        monkeypatch.setattr(RunsScreen, "POLL_INTERVAL_SECONDS", 0.05)
+        _write_record(
+            tmp_path, "run-a", workflow_name="alpha", started_at="2026-03-01T00:00:00+00:00"
+        )
+        _write_record(tmp_path, "run-b", workflow_name="beta")
+
+        app = FleetApp()
+        async with app.run_test() as pilot:
+            await settle(pilot)
+            screen = _runs(app)
+            await pilot.press("x")
+            await pilot.pause()
+            assert app.hidden_run_ids == {"run-a"}
+
+            assert remove_run_record("run-a") is True
+            await wait_for(
+                pilot,
+                lambda: "run-a" not in screen._displayed_records,
+                message="the removed record never left the snapshot",
+            )
+            assert "hidden" not in _summary_bar(screen).plain
+            # Never pruned: the ID is remembered for when it comes back.
+            assert app.hidden_run_ids == {"run-a"}
+
+            # Same run_id, different PID and start time (a resume, say).
+            write_run_record(
+                RunRecord(
+                    run_id="run-a",
+                    pid=os.getppid(),
+                    workflow_path="/tmp/alpha.yaml",
+                    workflow_name="alpha",
+                    started_at="2026-04-01T00:00:00+00:00",
+                    event_log_path=str(tmp_path / "run-a.events.jsonl"),
+                    port=8080,
+                    mode="bg",
+                    checkpoint_dir=None,
+                )
+            )
+            await wait_for(
+                pilot,
+                lambda: "run-a" in screen._displayed_records,
+                message="the recreated record was never collected",
+            )
+            assert _row_keys(screen) == ["run-b"]
+            assert "1 hidden" in _summary_bar(screen).plain
+
+    async def test_a_continue_as_new_generation_stays_hidden(
+        self, fleet_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(RunsScreen, "POLL_INTERVAL_SECONDS", 0.05)
+        log = tmp_path / "loop.events.jsonl"
+        _write_events(
+            log,
+            [
+                _event("workflow_started", {"workflow_name": "loopwf", "generation": 1}),
+                _event("agent_started", {"agent_name": "a"}),
+            ],
+        )
+        _write_record(tmp_path, "run-loop", workflow_name="loopwf", event_log_path=str(log))
+        _write_record(
+            tmp_path, "run-b", workflow_name="beta", started_at="2025-01-01T00:00:00+00:00"
+        )
+
+        app = FleetApp()
+        async with app.run_test() as pilot:
+            await settle(pilot)
+            screen = _runs(app)
+            await pilot.press("x")
+            await pilot.pause()
+
+            with log.open("a") as f:
+                f.write(_event("run_continued", {"generation": 2}) + "\n")
+            await wait_for(
+                pilot,
+                lambda: screen._displayed_summaries["run-loop"].generation == 2,
+                message="the next generation was never collected",
+            )
+            assert _row_keys(screen) == ["run-b"]
+            assert app.hidden_run_ids == {"run-loop"}
+
+
+class TestSummaryBarHiddenSegment:
+    """`_summary_bar_text` unit tests: hidden runs add an explanatory
+    segment only, never to the totals (issue #684)."""
+
+    def test_hidden_runs_add_a_segment_but_not_to_the_totals(self) -> None:
+        priced = _run_summary(total_cost_usd=1.0, billing=None)
+        hidden = _run_summary(total_cost_usd=2.0, billing=None)
+        without = _summary_bar_text([priced, hidden]).plain
+        with_hidden = _summary_bar_text([priced, hidden], [hidden]).plain
+        assert with_hidden.startswith(without)
+        assert "~$3.00" in with_hidden
+        assert with_hidden.endswith("1 hidden · . to show")
+        shown = _summary_bar_text([priced, hidden], [hidden], show_hidden=True).plain
+        assert shown.endswith("1 hidden · shown")
+
+    def test_no_hidden_runs_leaves_the_line_unchanged(self) -> None:
+        summary = _run_summary(total_cost_usd=1.0, billing=None)
+        assert _summary_bar_text([summary], []).plain == _summary_bar_text([summary]).plain
+        assert "hidden" not in _summary_bar_text([summary], [], show_hidden=True).plain

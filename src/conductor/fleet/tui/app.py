@@ -11,14 +11,17 @@ one on top.
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from textual.app import App
+from textual.binding import BindingType
 from textual.reactive import reactive
 
 from conductor.fleet.records import RunRecord
 from conductor.fleet.tui.anim import animations_enabled, disabled_reason
 from conductor.fleet.tui.screens.history import HistoryScreen
+from conductor.fleet.tui.screens.keys import KeysScreen
 from conductor.fleet.tui.screens.new_run import NewRunScreen
 from conductor.fleet.tui.screens.providers import ProvidersScreen
 from conductor.fleet.tui.screens.registries import RegistriesScreen
@@ -64,12 +67,14 @@ class FleetApp(App):
     **Process-lifetime only.** There is no ``config.toml`` key and no state
     file backing this -- it starts at the process's cwd
     (:func:`_initial_launch_dir`) every time ``conductor fleet`` runs, and a
-    change made via the footer's ``d``/``ctrl+d`` picker (see
+    change made via the Runs screen's ``d`` key or New Run's ``ctrl+d`` (see
     ``fleet/tui/actions.py::DirectoryPickerModal``) is gone the moment this
     process exits. It does **not** affect ``runtime.working_dir`` /
     ``agent.working_dir`` or sub-workflow references, which always resolve
-    against the *workflow file's* directory, and it is not a filter on what
-    Runs/History display -- the Fleet Manager always shows the whole fleet.
+    against the *workflow file's* directory, and it is not a filter on run
+    discovery -- Runs always collects every live run and History every
+    retained one. The only thing that narrows the Runs table is
+    :attr:`hidden_run_ids`, which is chosen per run, never by directory.
 
     A Textual ``reactive`` (not a plain attribute) so screens can
     ``self.watch(self.app, "launch_dir", callback)`` the same way
@@ -163,6 +168,28 @@ class FleetApp(App):
     }
     """
 
+    def __init__(self) -> None:
+        super().__init__()
+        self.hidden_run_ids: set[str] = set()
+        """Run IDs the operator hid from the Runs table (issue #684).
+
+        **Process-lifetime only**, like :attr:`launch_dir`: never persisted,
+        and a fresh ``FleetApp`` starts with nothing hidden. Deliberately an
+        instance attribute rather than a class-level default, so two apps
+        (or two pilot tests) never share one mutable set.
+
+        Never pruned automatically. A hidden run whose record briefly
+        disappears -- a resume, a continue-as-new generation, a record
+        rewritten with a new PID -- is still hidden when it comes back under
+        the same ``run_id``; only :meth:`unhide_run` removes an ID. That is
+        why the Runs screen counts *currently collected* hidden runs rather
+        than ``len()`` of this set. Mutate it only through
+        :meth:`hide_run` / :meth:`unhide_run`."""
+        self.show_hidden = False
+        """Whether the Runs table shows hidden runs (dimmed and tagged)
+        instead of leaving them out. Process-lifetime only; flipped by
+        :meth:`toggle_show_hidden`."""
+
     def on_mount(self) -> None:
         """Apply the default theme and push the Runs (home) screen (E7-T3)."""
         self.theme = self.DEFAULT_THEME
@@ -204,6 +231,45 @@ class FleetApp(App):
         screens assign ``self.app.launch_dir`` directly.
         """
         self.launch_dir = path
+
+    def hide_run(self, run_id: str) -> bool:
+        """Hide ``run_id`` from the Runs table -- one of the named mutation
+        sites for :attr:`hidden_run_ids` (issue #684).
+
+        An empty ID is rejected: a legacy record without a ``run_id`` has no
+        identity that survives the next poll, so there is nothing stable to
+        remember. Returns whether the set changed.
+        """
+        if not run_id or run_id in self.hidden_run_ids:
+            return False
+        self.hidden_run_ids.add(run_id)
+        return True
+
+    def unhide_run(self, run_id: str) -> bool:
+        """Stop hiding ``run_id`` -- the only way an ID ever leaves
+        :attr:`hidden_run_ids`. Returns whether the set changed."""
+        if not run_id or run_id not in self.hidden_run_ids:
+            return False
+        self.hidden_run_ids.discard(run_id)
+        return True
+
+    def toggle_show_hidden(self) -> bool:
+        """Flip :attr:`show_hidden` and return its new value."""
+        self.show_hidden = not self.show_hidden
+        return self.show_hidden
+
+    def push_keys(
+        self, bindings: Sequence[BindingType], notes: Mapping[str, str] | None = None
+    ) -> None:
+        """Push the grouped key list (``?``) for ``bindings``.
+
+        Mirrors the other ``push_*`` helpers' centralization rationale. The
+        caller passes its own *declared* bindings so the list is generated
+        from them rather than from a second, hand-maintained copy; ``notes``
+        carries per-action live state (the show-hidden toggle, the hidden
+        count) keyed by action name.
+        """
+        self.push_screen(KeysScreen(bindings, notes))
 
     def push_run_detail(self, record: RunRecord) -> None:
         """Push the run-detail screen (E9) for ``record`` onto the screen stack.

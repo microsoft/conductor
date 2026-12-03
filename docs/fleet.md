@@ -13,6 +13,7 @@ same run-discovery mechanism.
 - [Animation and remote sessions](#animation-and-remote-sessions)
 - [Screens](#screens)
 - [Key bindings](#key-bindings)
+- [Hiding runs](#hiding-runs)
 - [Launch directory](#launch-directory)
 - [Status vocabulary](#status-vocabulary)
 - [Gates: display vs. resolve](#gates-display-vs-resolve)
@@ -184,7 +185,10 @@ stack rather than each managing its own navigation state.
   tick arriving while the previous scan is still running is skipped rather
   than started alongside it, so the UI stays responsive even against a
   large fleet. If the scan itself fails, the screen says so rather than
-  silently showing you a stale table or an empty-looking fleet.
+  silently showing you a stale table or an empty-looking fleet. Individual
+  runs can be [hidden](#hiding-runs) from this table for the rest of the
+  session; if every live run is hidden, the screen says so ("All N live
+  runs are hidden") instead of showing the launch affordance.
 - **Run detail** (`enter` on a Runs row) — topology from `workflow_started`,
   per-agent status/elapsed/tokens/cost from the event log, with the
   currently-running agent highlighted. Deliberately **not a DAG**: no agent
@@ -261,23 +265,36 @@ stack rather than each managing its own navigation state.
 Bindings shown are the Runs (home) screen's; each drill-down screen binds
 `escape` to pop back to whatever pushed it.
 
-| Key | Action |
-|-----|--------|
-| `enter` | Open run detail for the selected row |
-| `w` | Open the selected run's dashboard in a browser |
-| `k` | Kill the selected run (confirms first) |
-| `K` | Kill every displayed run (confirms once) |
-| `g` | Resolve the selected run's open gate (see [below](#gates-display-vs-resolve)) |
-| `n` | New run |
-| `d` | Change the [launch directory](#launch-directory) |
-| `p` | Providers |
-| `r` | Registries |
-| `h` | History |
-| `q` | Quit |
+The Runs footer is a single line, so it carries only the keys you reach for
+constantly — and the row keys only while they apply to the highlighted run.
+Every other key still works; press `?` for the full list.
 
-The Runs footer also hides the docked `^p palette` key to make room for the
-above (`ctrl+p` still opens the command palette — only the footer key is
-hidden, not the palette itself).
+| Key | Action | In footer |
+|-----|--------|-----------|
+| `enter` | Open run detail for the selected row | While a row is selected |
+| `w` | Open the selected run's dashboard in a browser | While a row is selected |
+| `k` | Kill the selected run (confirms first) | While a row is selected |
+| `g` | Resolve the selected run's open gate (see [below](#gates-display-vs-resolve)) | While the selected run is at a gate |
+| `x` | [Hide](#hiding-runs) the selected run, or unhide it if it is hidden | While the selected run has a run ID |
+| `n` | New run | Always |
+| `d` | Change the [launch directory](#launch-directory) | No |
+| `K` | Kill **every live run, hidden runs included** (confirms once) | No |
+| `h` | History | No |
+| `p` | Providers | No |
+| `r` | Registries | No |
+| `.` | Show or leave out hidden runs | No |
+| `?` | List every key on this screen | Always |
+| `ctrl+p` | Command palette | No |
+| `q` | Quit | Always |
+
+`?` opens a scrollable list of every Runs key, grouped into **Row** (acts
+on the highlighted run), **Fleet** (whole-fleet commands and the other
+screens) and **View** (what this screen shows, and the app itself). It lists
+keys that are unavailable right now too, with a note on when each one is
+offered, and shows beside `.` whether hidden runs are being shown and how
+many live runs are hidden. `escape` or `?` closes it. The list is generated
+from the screen's own key declarations, so it cannot drift from what the
+keys actually do.
 
 Screens with a row-scoped `enter` advertise it in their own footer:
 
@@ -309,6 +326,36 @@ specifically in the confirmation, since a plain `SIGTERM` on a foreground
 run discards in-flight progress unless periodic checkpoints are enabled
 for it (the same warning `conductor stop`'s own confirmation shows — one
 policy, two presentations, sharing the same underlying implementation).
+`K` targets every live run, including hidden ones and even when every run
+is hidden; the confirmation counts and marks them (for example
+`Kill 5 run(s) (2 hidden): …, nightly (hidden), …?`).
+
+## Hiding runs
+
+`x` hides the highlighted run from the Runs table — useful for a
+long-running loop or a run you are deliberately leaving at a gate. Hiding is
+purely a view setting:
+
+- **Session only.** Hidden runs are remembered by this `conductor fleet`
+  process and forgotten when it exits; nothing is written to disk, and
+  History, `conductor fleet list` and every other interface are unaffected.
+- **By run ID.** A hidden run stays hidden for the rest of the session even
+  if its record is rewritten — a resume or a continue-as-new generation
+  keeps its run ID, so it comes back hidden. Only `x` on the run itself
+  unhides it. A legacy `.pid`-only record with no run ID cannot be hidden.
+- **Still counted.** Every scan still reads the whole fleet. The summary
+  bar's status counts, tokens and cost include hidden runs, and a trailing
+  `N hidden` segment names any hidden run that is waiting at a gate or has
+  failed, in that status's colour. Gate and failure notifications (terminal
+  bell / OSC 9) still fire for hidden runs, once per transition, and `K`
+  still kills them.
+
+`.` toggles showing hidden runs: they return to their usual place in the
+list, dimmed and tagged `hidden`, and `x` on one unhides it. When every
+live run is hidden, the screen says "All N live runs are hidden" with the
+keys to bring them back — distinct from the empty-fleet launch screen, so
+it never reads as "nothing is running". If some records could not be read
+on that scan, it says how many instead of claiming "all".
 
 ## Launch directory
 
@@ -331,9 +378,11 @@ The launch directory affects two things:
 It does **not** affect `runtime.working_dir` / `agent.working_dir` or a
 sub-workflow's own workflow-file reference — those always resolve against
 the *workflow file's* directory, unrelated to where the TUI itself was
-launched from or later pointed at. It is also not a filter: the Runs and
-History screens always show the whole fleet, regardless of the current
-launch directory.
+launched from or later pointed at. It is also not a filter on discovery:
+Runs always collects every live run and History every retained one,
+regardless of the current launch directory. (The only way to take a live
+run off the Runs table is to [hide](#hiding-runs) it, which is per run, and
+a hidden run that needs attention is still called out in the summary bar.)
 
 **Process-lifetime only** — there is no `config.toml` key and no state file
 behind it. It starts at `conductor fleet`'s own working directory every

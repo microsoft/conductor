@@ -9,7 +9,7 @@ covering E8-T4:
   right URL.
 - ``k`` signals exactly the selected PID and does not report success until
   the process is confirmed gone (E3-T10's verify-then-report contract).
-- ``K`` prompts exactly once and signals every displayed run.
+- ``K`` prompts exactly once and signals every live run, hidden ones included.
 - Declining the confirmation modal signals nothing.
 - A kill on an already-dead PID does not raise.
 - The TUI and CLI resolve to the same shared implementation
@@ -482,6 +482,180 @@ class TestKillAllAction:
 # ---------------------------------------------------------------------------
 # Shared implementation (E8-T1)
 # ---------------------------------------------------------------------------
+
+
+class TestKillAllWithHiddenRuns:
+    """`K` kills every live run, hidden ones included, and the single
+    confirmation says which of them are hidden (issue #684)."""
+
+    @staticmethod
+    def _capture_messages() -> tuple[list[str], Any]:
+        messages: list[str] = []
+        original_init = tui_actions.ConfirmKillModal.__init__
+
+        def _capture_init(self, message: str) -> None:
+            messages.append(message)
+            original_init(self, message)
+
+        return messages, patch.object(tui_actions.ConfirmKillModal, "__init__", _capture_init)
+
+    @staticmethod
+    def _fake_outcome(targets: list[RunRecord]) -> Mock:
+        outcome = Mock()
+        outcome.declined = False
+        outcome.stopped = list(targets)
+        outcome.failed = []
+        return outcome
+
+    async def test_mixed_visible_and_hidden_fleet(self, fleet_env: Path, tmp_path: Path) -> None:
+        _write_record(
+            tmp_path, "run-a", workflow_name="alpha", started_at="2026-03-01T00:00:00+00:00"
+        )
+        _write_record(
+            tmp_path, "run-b", workflow_name="beta", started_at="2026-02-01T00:00:00+00:00"
+        )
+        _write_record(tmp_path, "run-c", workflow_name="gamma")
+
+        messages, capture = self._capture_messages()
+        with (
+            capture,
+            patch.object(
+                tui_actions, "stop_records", side_effect=lambda t, _c: self._fake_outcome(t)
+            ) as stop,
+        ):
+            app = FleetApp()
+            async with app.run_test() as pilot:
+                await settle(pilot)
+                await pilot.press("x")  # hide alpha
+                await settle(pilot)
+                app.hide_run("ghost")  # remembered, but not a live run
+                await pilot.press("K")
+                await pilot.pause()
+                await pilot.press("y")
+                await settle(pilot)
+
+        assert len(messages) == 1
+        (message,) = messages
+        assert message.startswith("Kill 3 run(s) (1 hidden): ")
+        assert "alpha (hidden)" in message
+        assert "beta (hidden)" not in message and "gamma (hidden)" not in message
+        stop.assert_called_once()
+        assert sorted(r.run_id for r in stop.call_args.args[0]) == ["run-a", "run-b", "run-c"]
+
+    async def test_an_entirely_hidden_fleet_is_still_killed(
+        self, fleet_env: Path, tmp_path: Path
+    ) -> None:
+        _write_record(
+            tmp_path, "run-a", workflow_name="alpha", started_at="2026-03-01T00:00:00+00:00"
+        )
+        _write_record(tmp_path, "run-b", workflow_name="beta")
+
+        messages, capture = self._capture_messages()
+        with (
+            capture,
+            patch.object(
+                tui_actions, "stop_records", side_effect=lambda t, _c: self._fake_outcome(t)
+            ) as stop,
+        ):
+            app = FleetApp()
+            async with app.run_test() as pilot:
+                await settle(pilot)
+                await pilot.press("x")
+                await settle(pilot)
+                await pilot.press("x")
+                await settle(pilot)
+                screen = app.screen
+                assert isinstance(screen, RunsScreen)
+                assert screen.check_action("kill_all", ()) is True
+                await pilot.press("K")
+                await pilot.pause()
+                await pilot.press("y")
+                await settle(pilot)
+
+        assert len(messages) == 1
+        assert messages[0].startswith("Kill 2 run(s) (2 hidden): ")
+        assert "alpha (hidden)" in messages[0] and "beta (hidden)" in messages[0]
+        stop.assert_called_once()
+        assert sorted(r.run_id for r in stop.call_args.args[0]) == ["run-a", "run-b"]
+
+    async def test_cancelling_an_all_hidden_kill_signals_nothing(
+        self, fleet_env: Path, tmp_path: Path
+    ) -> None:
+        _write_record(tmp_path, "run-a", pid=os.getpid(), mode="bg")
+        _write_record(tmp_path, "run-b", pid=os.getpid() + 1, mode="bg")
+
+        with (
+            patch("conductor.cli.pid.is_process_alive", return_value=True),
+            patch("conductor.cli.app.os.kill") as mock_kill,
+        ):
+            app = FleetApp()
+            async with app.run_test() as pilot:
+                await settle(pilot)
+                await pilot.press("x")
+                await settle(pilot)
+                await pilot.press("x")
+                await settle(pilot)
+                await pilot.press("K")
+                await pilot.pause()
+                await pilot.press("n")
+                await settle(pilot)
+
+        mock_kill.assert_not_called()
+
+    async def test_a_single_kill_of_a_shown_hidden_run_is_annotated(
+        self, fleet_env: Path, tmp_path: Path
+    ) -> None:
+        _write_record(tmp_path, "run-a", workflow_name="alpha")
+
+        messages, capture = self._capture_messages()
+        with capture, patch("conductor.cli.app.os.kill") as mock_kill:
+            app = FleetApp()
+            async with app.run_test() as pilot:
+                await settle(pilot)
+                await pilot.press("x")
+                await settle(pilot)
+                await pilot.press("full_stop")
+                await settle(pilot)
+                await pilot.press("k")
+                await pilot.pause()
+                await pilot.press("n")
+                await settle(pilot)
+
+        assert messages == ["Kill 1 run(s) (1 hidden): alpha (hidden)?"]
+        # Signal 0 is the liveness probe the poll itself sends; nothing else.
+        assert all(call.args[1] == 0 for call in mock_kill.call_args_list)
+
+
+class TestKillConfirmationHiddenMessage:
+    def _record(self, run_id: str, name: str, mode: str = "bg") -> RunRecord:
+        return RunRecord(
+            run_id=run_id,
+            pid=os.getpid(),
+            workflow_path=f"/tmp/{name}.yaml",
+            workflow_name=name,
+            started_at="2026-01-01T00:00:00+00:00",
+            event_log_path=None,
+            port=None if mode == "fg" else 8080,
+            mode=mode,
+            checkpoint_dir=None,
+        )
+
+    def test_without_hidden_ids_the_message_is_unchanged(self) -> None:
+        targets = [self._record("a", "alpha"), self._record("b", "beta")]
+        expected = "Kill 2 run(s): alpha, beta?"
+        assert tui_actions.build_kill_confirmation_message(targets) == expected
+        assert tui_actions.build_kill_confirmation_message(targets, set()) == expected
+
+    def test_only_hidden_targets_are_counted(self) -> None:
+        targets = [self._record("a", "alpha"), self._record("", "legacy")]
+        message = tui_actions.build_kill_confirmation_message(targets, {"a", "ghost", ""})
+        assert message == "Kill 2 run(s) (1 hidden): alpha (hidden), legacy?"
+
+    def test_foreground_warnings_survive_the_annotation(self) -> None:
+        targets = [self._record("a", "alpha", mode="fg")]
+        message = tui_actions.build_kill_confirmation_message(targets, {"a"})
+        assert message.splitlines()[0] == "Kill 1 run(s) (1 hidden): alpha (hidden)?"
+        assert "progress will be lost" in message
 
 
 class TestSharedImplementation:
@@ -1710,6 +1884,38 @@ class TestKillConfirmationRendering:
 
             await pilot.press("n")
             await pilot.pause()
+
+    async def test_a_hidden_bracketed_foreground_run_renders_whole(
+        self, fleet_env: Path, tmp_path: Path
+    ) -> None:
+        """The hidden annotation (issue #684) must not disturb markup
+        safety, the foreground warning or the fixed-width layout."""
+        _write_record(
+            tmp_path, "run-a", pid=os.getpid(), workflow_name="plan[wip]", port=None, mode="fg"
+        )
+
+        with patch("conductor.cli.app.os.kill"):
+            app = FleetApp()
+            async with app.run_test(size=(80, 24)) as pilot:
+                await settle(pilot)
+                await pilot.press("x")
+                await settle(pilot)
+                await pilot.press("K")
+                await pilot.pause()
+
+                dialog = app.screen.query_one("#confirm-dialog")
+                message = app.screen.query_one("#confirm-message")
+                scroll = app.screen.query_one("#confirm-message-scroll")
+                painted = self._painted_within(app, message.region, clip_to=scroll.region)
+                assert "plan[wip] (hidden)" in painted
+                assert "(1 hidden)" in painted
+                assert "progress" in painted.lower()
+                assert dialog.region.width == 60
+                hint = app.screen.query_one("#confirm-hint")
+                assert "Confirm" in self._painted_within(app, hint.region)
+
+                await pilot.press("n")
+                await pilot.pause()
 
     async def test_the_foreground_warning_is_visible_not_just_constructed(
         self, fleet_env: Path, tmp_path: Path
