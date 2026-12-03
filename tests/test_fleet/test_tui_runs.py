@@ -3256,7 +3256,7 @@ class TestHiddenRunsSummaryAndStates:
             event_log_path=str(_failed_log(tmp_path, "failwf")),
             started_at="2026-02-01T00:00:00+00:00",
         )
-        _write_record(tmp_path, "run-plain", workflow_name="plainwf")
+        _seed_billing_run(tmp_path, "run-plain", [_completed_event(tokens=124226, cost=123.45)])
 
         app = FleetApp()
         async with app.run_test(size=(80, 30)) as pilot:
@@ -3284,14 +3284,62 @@ class TestHiddenRunsSummaryAndStates:
 
             # The bar wraps rather than clipping the hidden segment at 80 cols.
             bar_widget = screen.query_one("#summary-bar", Static)
-            assert bar_widget.size.height >= 1
+            assert bar_widget.size.height > 1
             painted = "\n".join(
                 "".join(seg.text for seg in strip)
                 for strip in list(app.screen._compositor.render_strips())[
                     bar_widget.region.y : bar_widget.region.bottom
                 ]
             )
-            assert "1 failed" in painted.split("2 hidden", 1)[-1]
+            assert len([line for line in painted.splitlines() if line.strip()]) > 1
+            painted = " ".join(painted.split())
+            assert "2 hidden" in painted
+            segment = painted.split("2 hidden", 1)[1]
+            assert "1 at gate" in segment
+            assert "1 failed" in segment
+
+    async def test_revealing_an_entirely_hidden_fleet_restores_keyboard_navigation(
+        self, fleet_env: Path, tmp_path: Path
+    ) -> None:
+        _seed_three(tmp_path)
+        app = FleetApp()
+        async with app.run_test() as pilot:
+            await settle(pilot)
+            screen = _runs(app)
+            table = screen.query_one(DataTable)
+            for _ in range(3):
+                await pilot.press("x")
+                await settle(pilot)
+            assert table.display is False
+            assert app.focused is None
+
+            await pilot.press("full_stop")
+            await settle(pilot)
+            assert app.focused is table
+            assert screen._selected_key() == "run-new"
+            await pilot.press("down")
+            await pilot.pause()
+            assert screen._selected_key() == "run-mid"
+
+    async def test_rebuilding_a_hidden_table_does_not_take_modal_focus(
+        self, fleet_env: Path, tmp_path: Path
+    ) -> None:
+        _seed_three(tmp_path)
+        app = FleetApp()
+        async with app.run_test() as pilot:
+            await settle(pilot)
+            screen = _runs(app)
+            for _ in range(3):
+                await pilot.press("x")
+                await settle(pilot)
+            app.push_screen(GateOptionsModal(_gate_info()))
+            await pilot.pause()
+            focused = app.focused
+            assert focused is not None
+            app.toggle_show_hidden()
+            screen._rebuild_view(follow_selection=True)
+            await pilot.pause()
+            assert app.focused is focused
 
     async def test_absent_hidden_ids_do_not_inflate_the_count(
         self, fleet_env: Path, tmp_path: Path
@@ -3367,6 +3415,24 @@ class TestHiddenRunsSummaryAndStates:
                 assert "All" not in text
                 assert "1 live run(s) hidden" in text
                 assert "1 more could not be read" in text
+                loading = screen.query_one("#runs-loading", Static)
+                for key in ("full_stop", "x"):
+                    await pilot.press(key)
+                    await settle(pilot)
+                    assert loading.display is True
+                    assert "totals are incomplete" in str(loading.render())
+                screen.refresh_runs(explicit=True)
+                await settle(pilot)
+                assert loading.display is True
+                assert "Could not read 1 run(s)" in str(loading.render())
+
+                with patch(
+                    "conductor.fleet.tui.screens.runs.derive_run_summary",
+                    side_effect=derive_run_summary,
+                ):
+                    screen.refresh_runs(explicit=True)
+                    await settle(pilot)
+                assert loading.display is False
 
     async def test_a_total_scan_failure_with_everything_hidden_says_it_is_stale(
         self, fleet_env: Path, tmp_path: Path
@@ -3452,6 +3518,36 @@ class TestHiddenRunsSummaryAndStates:
 
 
 class TestHiddenRunsNotifications:
+    async def test_hidden_runs_keep_sampling_burn_on_each_poll(
+        self, fleet_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(RunsScreen, "POLL_INTERVAL_SECONDS", 3600)
+        _seed_billing_run(tmp_path, "run-burn", [_completed_event(tokens=100, cost=0.05)])
+        log = tmp_path / "run-burn.events.jsonl"
+
+        app = FleetApp()
+        async with app.run_test() as pilot:
+            await settle(pilot)
+            screen = _runs(app)
+            await pilot.press("x")
+            await settle(pilot)
+            assert _row_keys(screen) == []
+
+            for name, tokens, total in (("b", 200, 300), ("c", 500, 800)):
+                with log.open("a") as stream:
+                    stream.write(_completed_event(name=name, tokens=tokens, cost=0.05) + "\n")
+                screen.refresh_runs(explicit=True)
+                await settle(pilot)
+                assert screen._burn_totals["run-burn"] == total
+                assert f"{total} tok" in _summary_bar(screen).plain
+            assert list(screen._burn_history["run-burn"]) == [200, 500]
+            assert "$0.15 est." in _summary_bar(screen).plain
+
+            await pilot.press("full_stop")
+            await settle(pilot)
+            assert _row_keys(screen) == ["run-burn"]
+            assert list(screen._burn_history["run-burn"]) == [200, 500]
+
     async def test_a_hidden_gate_notifies_exactly_once(
         self, fleet_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

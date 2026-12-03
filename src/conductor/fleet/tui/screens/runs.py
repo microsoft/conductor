@@ -348,10 +348,9 @@ def _summary_bar_text(
     hiding a run takes it off the table, not off the bill (issue #684).
     ``hidden`` -- the subset of ``summaries`` currently hidden -- therefore
     adds only an explanatory trailing segment, never to the totals, and
-    that segment names any hidden run waiting at a gate or failed in its
-    status colour, so attention a hidden row would have drawn is still
-    drawn here. It stays while hidden rows are shown (``show_hidden``) too,
-    marked as such.
+    that segment shows counts by attention status in each status's colour.
+    Pressing ``.`` reveals the individual runs. The segment stays while
+    hidden rows are shown (``show_hidden``) too, marked as such.
     """
     parts: list[Text] = []
     for status in ("running", "at-gate", "paused", "failed", "completed"):
@@ -870,7 +869,10 @@ class RunsScreen(Screen):
             "kill_all",
             "Kill all",
             show=False,
-            tooltip="Kill every live run, hidden ones included. Confirms once.",
+            tooltip=(
+                "Kill all runs in the latest usable snapshot, including hidden runs. "
+                "Unreadable summaries are excluded. Confirms once."
+            ),
             help_group="Fleet",
         ),
         KeyBinding(
@@ -1594,7 +1596,14 @@ class RunsScreen(Screen):
             self._notify_scan_trouble(f"Could not read {scan.failed} run(s); the table is stale.")
             return
 
-        loading.display = False
+        if scan.failed:
+            loading.update(
+                styled(
+                    "[red]Could not read {} run(s)[/red] -- totals are incomplete; see the log.",
+                    str(scan.failed),
+                )
+            )
+        loading.display = bool(scan.failed)
         self._scan_trouble_notified = False
 
         # Ingest the whole snapshot before anything is filtered or drawn:
@@ -1696,6 +1705,7 @@ class RunsScreen(Screen):
             self._update_gate_detail()
             return
 
+        was_hidden = not table.display
         table.display = True
         empty_state.display = False
         all_hidden.display = False
@@ -1725,6 +1735,9 @@ class RunsScreen(Screen):
         if target is not None:
             with contextlib.suppress(Exception):
                 table.move_cursor(row=table.get_row_index(target))
+
+        if was_hidden and self.app.screen is self and self.app.focused is None:
+            table.focus()
 
         # Refreshed explicitly rather than left to `RowHighlighted`: a
         # cursor that lands on the same row index posts no message, and a
@@ -1928,7 +1941,7 @@ class RunsScreen(Screen):
 
         Fleet-scoped actions (navigation, ``K``, ``q``) return ``True``
         unchanged — they never depend on a selection. ``K`` in particular
-        stays available while every run is hidden: it kills every live run.
+        stays available while every run is hidden: it targets the latest usable snapshot.
         """
         if action in self._VISIBILITY_ACTIONS:
             summary = self._selected_summary()
@@ -2116,11 +2129,10 @@ class RunsScreen(Screen):
 
     @work
     async def action_kill_all(self) -> None:
-        """Kill every live run -- bound to ``K``. Confirms exactly once (D1).
+        """Kill all runs in the latest usable snapshot, including hidden runs.
 
-        Targets the whole collected fleet, hidden runs included (issue
-        #684), even when no row is visible; the confirmation says how many
-        of them are hidden.
+        Unreadable summaries are excluded. Bound to ``K``; confirms once,
+        even when no row is visible, and counts hidden targets.
         """
         targets = list(self._displayed_records.values())
         if not targets:

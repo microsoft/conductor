@@ -269,9 +269,10 @@ records, and retention are in [CLI and runs](cli-and-runs.md); user-facing behav
       on the data poll.
 - [ ] New event type the summary scanner reads: add it to `_SUMMARY_EVENT_TYPES` and cover it in
       `tests/test_fleet/test_summary.py`.
-- [ ] New binding: declare it as a `KeyBinding` with `help_group` and a full `tooltip` (the `?`
+- [ ] New Runs-screen binding: declare it as a `KeyBinding` with `help_group` and a full `tooltip` (the `?`
       list picks it up), keep it `show=False` unless it is used constantly, check footer width on an
       80-column terminal, and update `docs/fleet.md` key bindings.
+      Other screens must retain footer discoverability unless they provide equivalent key help.
 - [ ] Pilot tests: follow the test cautions above; run `uv run pytest tests/test_fleet`.
 
 ## Rationale and evidence

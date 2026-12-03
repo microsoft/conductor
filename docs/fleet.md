@@ -278,7 +278,7 @@ Every other key still works; press `?` for the full list.
 | `x` | [Hide](#hiding-runs) the selected run, or unhide it if it is hidden | While the selected run has a run ID |
 | `n` | New run | Always |
 | `d` | Change the [launch directory](#launch-directory) | No |
-| `K` | Kill **every live run, hidden runs included** (confirms once) | No |
+| `K` | Kill **all runs in the latest usable snapshot, including hidden runs** (confirms once) | No |
 | `h` | History | No |
 | `p` | Providers | No |
 | `r` | Registries | No |
@@ -326,8 +326,9 @@ specifically in the confirmation, since a plain `SIGTERM` on a foreground
 run discards in-flight progress unless periodic checkpoints are enabled
 for it (the same warning `conductor stop`'s own confirmation shows — one
 policy, two presentations, sharing the same underlying implementation).
-`K` targets every live run, including hidden ones and even when every run
-is hidden; the confirmation counts and marks them (for example
+`K` targets all runs in the latest usable snapshot, including hidden ones
+and even when every run is hidden. Runs whose summaries could not be read
+are excluded. The confirmation counts and marks hidden targets (for example
 `Kill 5 run(s) (2 hidden): …, nightly (hidden), …?`).
 
 ## Hiding runs
@@ -345,8 +346,9 @@ purely a view setting:
   unhides it. A legacy `.pid`-only record with no run ID cannot be hidden.
 - **Still counted.** Every scan still reads the whole fleet. The summary
   bar's status counts, tokens and cost include hidden runs, and a trailing
-  `N hidden` segment names any hidden run that is waiting at a gate or has
-  failed, in that status's colour. Gate and failure notifications (terminal
+  `N hidden` segment shows counts by attention status (at gate or failed),
+  in that status's colour. Press `.` to reveal the individual runs.
+  Gate and failure notifications (terminal
   bell / OSC 9) still fire for hidden runs, once per transition, and `K`
   still kills them.
 
