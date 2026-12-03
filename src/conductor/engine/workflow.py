@@ -63,6 +63,7 @@ from conductor.engine.run_manifest import (
 )
 from conductor.engine.secrets import SecretValueCache
 from conductor.engine.usage import PricingSource, UsageTracker, WorkflowUsage
+from conductor.engine.validator import ValidatorInterrupted
 from conductor.engine.workspace_claim import WorkspaceClaim, acquire_workspace_claim
 from conductor.events import WorkflowEvent, WorkflowEventEmitter
 from conductor.exceptions import (
@@ -6164,13 +6165,16 @@ class WorkflowEngine:
             except (TypeError, ValueError):
                 last_output_preview = str(last_output)[:500]
 
-        # Suspend keyboard listener so stdin works normally for the prompt
+        return await self._prompt_for_interrupt(current_agent_name, last_output_preview)
+
+    async def _prompt_for_interrupt(self, step_name: str, preview: str | None) -> InterruptResult:
+        """Collect a decision for an already observed interrupt."""
         await self._suspend_listener()
         try:
             return await self._interrupt_handler.handle_interrupt(
-                current_agent=current_agent_name,
+                current_agent=step_name,
                 iteration=self.context.current_iteration,
-                last_output_preview=last_output_preview,
+                last_output_preview=preview,
                 available_agents=self._get_top_level_agent_names(),
                 accumulated_guidance=list(self.context.user_guidance),
             )
@@ -6205,6 +6209,24 @@ class WorkflowEngine:
                 raise InterruptError(agent_name=current_agent_name)
             case InterruptAction.CANCEL:
                 return current_agent_name
+
+    async def _resume_interrupted_step(self, step_name: str) -> str:
+        """Pause an interrupted step that has no result to accept."""
+        if self._interrupt_event is not None:
+            self._interrupt_event.clear()
+        pause = await self._handle_web_pause(step_name, None)
+        if pause.handled and pause.reason != "disconnect":
+            if self._interrupt_event is not None:
+                self._interrupt_event.clear()
+            return step_name
+        if self._web_dashboard is None:
+            decision = await self._prompt_for_interrupt(step_name, None)
+            if decision.explicit_resume or decision.action in (
+                InterruptAction.CONTINUE,
+                InterruptAction.SKIP,
+            ):
+                return await self._handle_interrupt_result(decision, step_name)
+        raise InterruptError(agent_name=step_name)
 
     async def _handle_web_pause(
         self, agent_name: str, partial_output: AgentOutput | None
@@ -6910,7 +6932,7 @@ class WorkflowEngine:
                     )
             else:
                 outcome = await self._execution_session.invoke(validate_coro)
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, ValidatorInterrupted):
             raise
         except Exception as exc:
             if self._execution_session.sealed:
@@ -7046,6 +7068,8 @@ class WorkflowEngine:
         # A re-run interrupted mid-flight returns partial output; keep the
         # original so the caller's partial / pause-resume handling (which ran
         # against the non-partial original) isn't bypassed.
+        if new_output is not None and new_output.partial and not new_output.content:
+            raise ValidatorInterrupted
         if new_output is None or new_output.partial:
             return output
 
@@ -7150,10 +7174,16 @@ class WorkflowEngine:
                         _group_start = _time.time()
                         if self._workspace_persistence() is not None:
                             self._mint_attempt(for_each_group.name)
-                        for_each_output = await self.limits.wait_for_with_timeout(
-                            self._execute_for_each_group(for_each_group),
-                            operation_name=f"for-each group '{for_each_group.name}'",
-                        )
+                        try:
+                            for_each_output = await self.limits.wait_for_with_timeout(
+                                self._execute_for_each_group(for_each_group),
+                                operation_name=f"for-each group '{for_each_group.name}'",
+                            )
+                        except ValidatorInterrupted:
+                            current_agent_name = await self._resume_interrupted_step(
+                                for_each_group.name
+                            )
+                            continue
                         _group_elapsed = _time.time() - _group_start
 
                         # Store for-each group output in context
@@ -7232,10 +7262,16 @@ class WorkflowEngine:
                         _group_start = _time.time()
                         if self._workspace_persistence() is not None:
                             self._mint_attempt(parallel_group.name)
-                        parallel_output = await self.limits.wait_for_with_timeout(
-                            self._execute_parallel_group(parallel_group),
-                            operation_name=f"parallel group '{parallel_group.name}'",
-                        )
+                        try:
+                            parallel_output = await self.limits.wait_for_with_timeout(
+                                self._execute_parallel_group(parallel_group),
+                                operation_name=f"parallel group '{parallel_group.name}'",
+                            )
+                        except ValidatorInterrupted:
+                            current_agent_name = await self._resume_interrupted_step(
+                                parallel_group.name
+                            )
+                            continue
                         _group_elapsed = _time.time() - _group_start
 
                         # Store parallel group output in context
@@ -8146,17 +8182,25 @@ class WorkflowEngine:
                         executor = await self._get_executor_for_agent(resolved_agent, agent_realm)
                         guidance_section = self.context.get_guidance_prompt_section()
                         event_callback = self._make_event_callback(agent.name)
-                        output, validated = await self._execute_primary_agent(
-                            resolved_agent,
-                            executor,
-                            agent_context,
-                            guidance_section,
-                            event_callback,
-                            agent_realm,
-                            started_at=_agent_start,
-                            interrupt_signal=self._interrupt_event,
-                        )
+                        try:
+                            output, validated = await self._execute_primary_agent(
+                                resolved_agent,
+                                executor,
+                                agent_context,
+                                guidance_section,
+                                event_callback,
+                                agent_realm,
+                                started_at=_agent_start,
+                                interrupt_signal=self._interrupt_event,
+                            )
+                        except ValidatorInterrupted:
+                            current_agent_name = await self._resume_interrupted_step(agent.name)
+                            continue
                         _agent_elapsed = _time.time() - _agent_start
+
+                        if output.partial and not output.content:
+                            current_agent_name = await self._resume_interrupted_step(agent.name)
+                            continue
 
                         # Handle mid-agent interrupt (partial output)
                         if output.partial:
@@ -8231,16 +8275,20 @@ class WorkflowEngine:
 
                         # Validator: grade output and re-run once on failure
                         if agent.validator and not output.partial and not validated:
-                            output = await self._apply_validator(
-                                resolved_agent,
-                                output,
-                                _agent_elapsed,
-                                agent_context,
-                                executor,
-                                guidance_section,
-                                event_callback,
-                                realm=agent_realm,
-                            )
+                            try:
+                                output = await self._apply_validator(
+                                    resolved_agent,
+                                    output,
+                                    _agent_elapsed,
+                                    agent_context,
+                                    executor,
+                                    guidance_section,
+                                    event_callback,
+                                    realm=agent_realm,
+                                )
+                            except ValidatorInterrupted:
+                                current_agent_name = await self._resume_interrupted_step(agent.name)
+                                continue
                             _agent_elapsed = _time.time() - _agent_start
 
                         # Record usage and calculate cost
@@ -9386,6 +9434,8 @@ class WorkflowEngine:
                 # Individual parallel agents are counted toward iteration limit
                 # at the parallel group level after all agents complete
                 return (agent.name, output.content)
+            except ValidatorInterrupted:
+                raise
             except Exception as e:
                 _agent_elapsed = _time.time() - _agent_start
 
@@ -9454,7 +9504,7 @@ class WorkflowEngine:
                 # or from external cancellation, GeneratorExit) unchanged —
                 # converting them to a group failure would defeat the
                 # engine's cancellation handling upstream.
-                if not isinstance(e, Exception):
+                if isinstance(e, ValidatorInterrupted) or not isinstance(e, Exception):
                     raise
 
                 # Extract agent name and exception type from wrapped exception
@@ -9502,6 +9552,8 @@ class WorkflowEngine:
             for i, result in enumerate(results):
                 agent_name = agent_names[i]
 
+                if isinstance(result, (asyncio.CancelledError, ValidatorInterrupted)):
+                    raise result
                 if isinstance(result, Exception):
                     # Agent failed - store error
                     parallel_output.errors[agent_name] = ParallelAgentError(
@@ -9557,6 +9609,8 @@ class WorkflowEngine:
             for i, result in enumerate(results):
                 agent_name = agent_names[i]
 
+                if isinstance(result, (asyncio.CancelledError, ValidatorInterrupted)):
+                    raise result
                 if isinstance(result, Exception):
                     # Agent failed - store error
                     parallel_output.errors[agent_name] = ParallelAgentError(
@@ -10013,6 +10067,8 @@ class WorkflowEngine:
                 )
 
                 return (key, output.content)
+            except ValidatorInterrupted:
+                raise
             except Exception as e:
                 _item_elapsed = _time.time() - _item_start
 
@@ -10087,7 +10143,7 @@ class WorkflowEngine:
 
                     # Preserve cancellation semantics (see the parallel
                     # fail_fast branch).
-                    if not isinstance(e, Exception):
+                    if isinstance(e, ValidatorInterrupted) or not isinstance(e, Exception):
                         raise
 
                     # Extract item key from wrapped exception
@@ -10119,6 +10175,8 @@ class WorkflowEngine:
                 for i, result in enumerate(results):
                     item_key = batch_keys[i]
 
+                    if isinstance(result, (asyncio.CancelledError, ValidatorInterrupted)):
+                        raise result
                     if isinstance(result, Exception):
                         # Item failed - store error
                         for_each_output.errors[item_key] = ForEachError(
@@ -10151,6 +10209,8 @@ class WorkflowEngine:
                 for i, result in enumerate(results):
                     item_key = batch_keys[i]
 
+                    if isinstance(result, (asyncio.CancelledError, ValidatorInterrupted)):
+                        raise result
                     if isinstance(result, Exception):
                         # Item failed - store error
                         for_each_output.errors[item_key] = ForEachError(

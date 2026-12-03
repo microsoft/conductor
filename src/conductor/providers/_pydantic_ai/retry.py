@@ -69,6 +69,10 @@ logger = logging.getLogger(__name__)
 EventCallback = Callable[[str, dict[str, Any]], None]
 
 
+class _RetryWaitInterrupted(Exception):
+    """A soft interrupt stopped the retry wait before another attempt."""
+
+
 class RetryConfig:
     """Configuration for retry behavior.
 
@@ -266,12 +270,18 @@ def _is_retryable_error(exception: Exception) -> bool:
 
 
 def _parse_retry_after(value: Any) -> Decimal | None:
-    """Keep the wait exact until it has been checked against the limit."""
+    """Parse the server minimum, preserving positive overflow as unschedulable."""
     if not isinstance(value, (str, int, float, Decimal)) or isinstance(value, bool):
         return None
     try:
         parsed = Decimal(str(value)) if isinstance(value, float) else Decimal(value)
     except InvalidOperation:
+        # Decimal can reject an otherwise valid numeric string with an enormous
+        # exponent. Distinguish positive overflow from malformed or tiny values.
+        if isinstance(value, str):
+            with contextlib.suppress(ValueError):
+                if float(value) == math.inf:
+                    return Decimal("Infinity")
         return None
     return parsed if parsed.is_finite() and parsed > 0 else None
 
@@ -466,7 +476,7 @@ async def execute_with_retry[T](
             ``UnexpectedModelBehavior`` (schema-shape failures name the field
             and expected type, per the issue #343 parity contract).
         ProviderError: On fatal or exhausted retry errors.
-        asyncio.CancelledError: If interrupted while waiting to retry.
+        _RetryWaitInterrupted: If a soft interrupt stops the retry wait.
     """
     last_error: Exception | None = None
 
@@ -610,13 +620,14 @@ async def execute_with_retry[T](
                 await asyncio.sleep(delay)
             else:
                 # The outer agent/workflow deadline still cancels this wait.
-                with contextlib.suppress(TimeoutError):
+                try:
                     async with asyncio.timeout(delay):
                         await interrupt_signal.wait()
-                if interrupt_signal.is_set():
-                    interrupt_signal.clear()
+                except TimeoutError:
+                    pass
+                else:
                     logger.info("Agent '%s' interrupted while waiting to retry", agent_name)
-                    raise asyncio.CancelledError from None
+                    raise _RetryWaitInterrupted from None
 
     if last_error is not None and type(last_error).__name__ == "UnexpectedModelBehavior":
         # Issue #343 parity contract: once the retry budget is exhausted on a

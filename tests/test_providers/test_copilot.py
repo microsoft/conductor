@@ -4,12 +4,12 @@ import contextlib
 import logging
 import os
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from conductor.config.schema import AgentDef, ProviderSettings, ToolOutputConfig
+from conductor.config.schema import AgentDef, ProviderSettings, RetryPolicy, ToolOutputConfig
 from conductor.exceptions import ProviderError
 from conductor.providers._recovery_prompt import build_parse_recovery_prompt
 from conductor.providers.copilot import CopilotProvider, RetryConfig, SDKResponse
@@ -224,10 +224,14 @@ class TestCopilotProviderToolsSupport:
 class TestCopilotProviderRetryLogic:
     """Tests for retry logic in CopilotProvider."""
 
-    async def test_sdk_rate_limit_preserves_error_metadata_after_retry(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(("retry_on", "attempts"), [("provider_error", 2), ("timeout", 1)])
+    async def test_sdk_rate_limit_status_takes_precedence_over_timeout_message(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        retry_on: Literal["provider_error", "timeout"],
+        attempts: int,
     ) -> None:
-        # A terminal SDK 429 uses local backoff and retains its identifiers on exhaustion.
+        # SDK status 429 uses only the provider-error retry policy, even with timeout wording.
         from copilot.session_events import SessionEvent
 
         event = SessionEvent.from_dict(
@@ -240,7 +244,7 @@ class TestCopilotProviderRetryLogic:
                     "errorType": "rate_limit",
                     "errorCode": "rate_limited",
                     "providerErrorCode": "upstream_quota",
-                    "message": "Gateway rejected the call",
+                    "message": "Gateway rejected the call: retry timeout",
                     "statusCode": 429,
                 },
             }
@@ -256,6 +260,7 @@ class TestCopilotProviderRetryLogic:
             timeout_seconds=None,
             max_session_seconds=None,
             max_agent_iterations=None,
+            retry=RetryPolicy(max_attempts=2, delay_seconds=2, retry_on=[retry_on]),
         )
 
         with (
@@ -264,8 +269,8 @@ class TestCopilotProviderRetryLogic:
         ):
             await provider.execute(agent, {}, "Test")
 
-        sleep.assert_awaited_once_with(2.0)
-        assert session.send.await_count == 2
+        assert [call.args for call in sleep.await_args_list] == [(2.0,)] * (attempts - 1)
+        assert session.send.await_count == attempts
         assert exc_info.value.status_code == 429
         assert "rate_limited" in str(exc_info.value)
         assert "upstream_quota" in str(exc_info.value)

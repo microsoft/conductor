@@ -282,8 +282,10 @@ For HTTP 429 responses from the `openai` and `claude` providers, a valid numeric
 An allowed retry waits for the longer of that minimum and the local backoff.
 There is no fixed time limit on this wait. Set `timeout_seconds` on the agent
 or `workflow.limits.timeout_seconds` to bound the total runtime, including
-the wait. A timeout or an interrupt delivered to the agent stops the wait
-without sending another request. A delay too large for the timer is reported
+the wait. A timeout ends the wait, while an interrupt delivered to the agent
+pauses the step without sending another request. If you stop instead of
+resuming, a file-backed workflow saves a checkpoint at the interrupted step.
+A delay too large for the timer is reported
 as a rate limit without retrying. If no structured delay is available,
 Conductor uses local backoff; it does not infer delays from error messages.
 The `copilot` provider uses local backoff and reports the HTTP status and error

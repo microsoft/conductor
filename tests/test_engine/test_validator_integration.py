@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -31,7 +32,9 @@ from conductor.config.schema import (
 )
 from conductor.engine.workflow import WorkflowEngine
 from conductor.events import WorkflowEvent, WorkflowEventEmitter
+from conductor.exceptions import InterruptError
 from conductor.executor.agent import AgentExecutor
+from conductor.gates.interrupt import InterruptAction, InterruptResult
 from conductor.providers.base import AgentOutput
 from conductor.providers.copilot import CopilotProvider
 
@@ -305,6 +308,89 @@ class TestValidatorMainLoop:
 
 
 class TestValidatorParallel:
+    @pytest.mark.parametrize("failure_mode", ["fail_fast", "continue_on_error", "all_or_nothing"])
+    async def test_interrupted_grader_pauses_group_without_verdict(self, failure_mode: str) -> None:
+        # A backoff waiter and an in-flight grader both stop, even if the shared flag was consumed.
+        from pydantic_ai import Agent
+        from pydantic_ai.exceptions import ModelHTTPError
+        from pydantic_ai.models.test import TestModel
+
+        from conductor.providers._pydantic_ai.interrupt import RunOutcome
+        from conductor.providers.claude import ClaudeProvider
+
+        config = WorkflowConfig.model_validate(
+            {
+                "workflow": {
+                    "name": "grader-stop",
+                    "entry_point": "team",
+                    "runtime": {"provider": "claude"},
+                },
+                "agents": [
+                    {"name": "worker", "prompt": "Work", "validator": {"criteria": "Check"}},
+                    {"name": "peer", "prompt": "Help", "validator": {"criteria": "Check"}},
+                ],
+                "parallel": [
+                    {
+                        "name": "team",
+                        "agents": ["worker", "peer"],
+                        "failure_mode": failure_mode,
+                        "routes": [{"to": "$end"}],
+                    }
+                ],
+            }
+        )
+        interrupt = asyncio.Event()
+        peer_waiting = asyncio.Event()
+        emitter, events = _collect()
+        provider = ClaudeProvider(api_key="test-key", resolve_environment=False)
+        engine = WorkflowEngine(config, provider, event_emitter=emitter, interrupt_event=interrupt)
+        grader_calls: list[str] = []
+
+        async def run_model(**kwargs: Any) -> RunOutcome:
+            prompt = kwargs["user_prompt"]
+            if prompt in {"Work", "Help"}:
+                return RunOutcome(result=await kwargs["agent"].run(prompt))
+            if "peer" in prompt:
+                grader_calls.append("peer")
+                peer_waiting.set()
+                await interrupt.wait()
+                interrupt.clear()
+                return RunOutcome(is_cancelled=True)
+            assert "worker" in prompt
+            grader_calls.append("worker")
+            await peer_waiting.wait()
+            asyncio.get_running_loop().call_soon(interrupt.set)
+            raise ModelHTTPError(429, "test-model", {"retry_after": 3600})
+
+        with (
+            patch.object(provider, "get_max_prompt_tokens", return_value=None),
+            patch.object(provider, "get_max_output_tokens", return_value=None),
+            patch(
+                "conductor.providers._pydantic_ai.agent_builder.build_agent",
+                return_value=Agent(TestModel(custom_output_text="draft")),
+            ),
+            patch("conductor.providers._pydantic_ai.interrupt.run_with_interrupt", new=run_model),
+            patch.object(
+                engine._interrupt_handler,
+                "handle_interrupt",
+                return_value=InterruptResult(action=InterruptAction.STOP),
+            ) as pause,
+            pytest.raises(InterruptError) as stopped,
+        ):
+            async with asyncio.timeout(3):
+                await engine.run({})
+
+        assert stopped.value.agent_name == "team"
+        assert sorted(grader_calls) == ["peer", "worker"]
+        pause.assert_awaited_once()
+        assert not {
+            "agent_validator_complete",
+            "agent_validation_failed",
+            "parallel_agent_failed",
+            "route_taken",
+            "workflow_completed",
+        }.intersection(_types(events))
+
     @pytest.mark.asyncio
     async def test_validator_runs_in_parallel_group(self) -> None:
         """Validator on a parallel-group member grades and re-runs once."""
