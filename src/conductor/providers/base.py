@@ -619,6 +619,63 @@ class AgentProvider(ABC):
             is_retryable=False,
         )
 
+    async def reset_for_generation(self) -> None:
+        """Clear generation-local state at a root continue-as-new boundary.
+
+        Called only while the provider is quiescent (no execution or dialog
+        call in flight) when the root workflow starts a new generation of the
+        same run. An implementation MUST clear every piece of run-owned state
+        that would otherwise carry the previous generation into the next one:
+        session and conversation maps, restored checkpoint resume maps,
+        diagnostic histories and per-cwd MCP managers. It MUST preserve
+        configuration and reusable HTTP clients, MUST NOT delete user or shared
+        transcripts, and MUST NOT tear down retained workspaces.
+
+        This is distinct from :attr:`supports_continuation` (in-memory
+        validator continuation), checkpoint session resume, and terminal
+        :meth:`close`. A provider supporting it declares
+        ``CAPABILITIES.generation_reset=True``.
+
+        Raises:
+            ProviderError: The provider cannot reset (the default), or a reset
+                step failed. Failures are never swallowed; the engine must not
+                start the next generation on a partially reset provider.
+        """
+        raise ProviderError(
+            self.generation_reset_refusal()
+            or f"provider {self._generation_reset_label()} does not implement "
+            "continue-as-new generation reset",
+            is_retryable=False,
+        )
+
+    def generation_reset_refusal(self) -> str | None:
+        """Return why this instance cannot honor :meth:`reset_for_generation`, if it cannot.
+
+        Synchronous and side-effect free so the engine can refuse a
+        continue-as-new workflow before dispatching its first step. The default
+        derives the answer from ``CAPABILITIES.generation_reset``; a provider
+        whose support depends on instance state (such as runtime ownership)
+        narrows it further. :meth:`reset_for_generation` raises
+        :class:`ProviderError` with this reason whenever it is not ``None``.
+
+        Returns:
+            ``None`` when the reset can be honored, else a human-readable reason.
+        """
+        capabilities = type(self).CAPABILITIES
+        if capabilities is None or not capabilities.generation_reset:
+            return (
+                f"provider {self._generation_reset_label()} does not support "
+                "continue-as-new generation reset"
+            )
+        return None
+
+    def _generation_reset_label(self) -> str:
+        """Name this provider by its YAML name when registered, else its class name."""
+        from conductor.providers.capabilities import provider_name_for_class
+
+        name = provider_name_for_class(type(self))
+        return repr(name) if name is not None else type(self).__name__
+
     @abstractmethod
     async def validate_connection(self) -> bool:
         """Verify the provider can connect to its backend.

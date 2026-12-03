@@ -25,6 +25,8 @@ from conductor import redaction
 from conductor.billing import BillingMode, aggregate_label
 from conductor.config.environment import ResolvedEnvironment, builtin_local_environment
 from conductor.config.schema import (
+    CONTINUE_TARGET,
+    RESERVED_ROUTE_TARGETS,
     AgentDef,
     HumanGateStepDef,
     MCPStepDef,
@@ -38,7 +40,12 @@ from conductor.config.schema import (
 )
 from conductor.duration import parse_duration
 from conductor.engine.bundle_prep import prepare_run_bundle
-from conductor.engine.checkpoint import CheckpointData, CheckpointManager, CheckpointTrigger
+from conductor.engine.checkpoint import (
+    ACCOUNTING_VERSION,
+    CheckpointData,
+    CheckpointManager,
+    CheckpointTrigger,
+)
 from conductor.engine.context import WorkflowContext
 from conductor.engine.execution_resolution import ExecutionResolver, ExecutionResolverSession
 from conductor.engine.guidance import GuidanceChannel
@@ -66,6 +73,7 @@ from conductor.exceptions import (
     ConfigurationError,
     ExecutionError,
     InterruptError,
+    MaxGenerationsError,
     MaxIterationsError,
     SubworkflowTerminatedError,
     ValidationError,
@@ -119,8 +127,9 @@ from conductor.gates.human import (
 from conductor.gates.interrupt import InterruptAction, InterruptHandler, InterruptResult
 from conductor.mcp_auth import resolve_mcp_server_config
 from conductor.providers.base import AgentOutput, EventCallback
-from conductor.providers.capabilities import native_otel_spans_active
+from conductor.providers.capabilities import get_capabilities, native_otel_spans_active
 from conductor.redaction import RunRedactor
+from conductor.run_id import new_run_id
 from conductor.telemetry import guards
 
 if TYPE_CHECKING:
@@ -129,6 +138,16 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _McpStepPoolKey = tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _CheckpointSnapshot:
+    """Prepared next-generation state written by a continuation checkpoint."""
+
+    context: WorkflowContext
+    limits: LimitEnforcer
+    current_agent: str
+    accounting: dict[str, Any] | None
 
 
 def _release_workspace_claim(claim: WorkspaceClaim) -> None:
@@ -640,6 +659,7 @@ class WorkflowEngine:
         _workspace_lease: WorkspaceLease | None = None,
         *,
         _inherited_bg_log_paths: tuple[str | None, str | None] = (None, None),
+        _continuation_local_only: bool = False,
     ) -> None:
         """Initialize the WorkflowEngine.
 
@@ -712,6 +732,9 @@ class WorkflowEngine:
                 engines. Each child still compiles its own resolution view.
             _workspace_lease: Compatibility lease paired with
                 ``execution_backend``. Callers should not set this directly.
+            _continuation_local_only: Set on child engines of a root that routes
+                to ``$continue``: the child must run on ordinary local execution
+                with resettable providers. Callers should not set this directly.
 
         Note:
             If both provider and registry are provided, registry takes precedence.
@@ -982,6 +1005,17 @@ class WorkflowEngine:
         # a sub-workflow agent paused mid-call can receive guidance submitted
         # via the dashboard or ``conductor guide`` too.
         self._guidance: GuidanceChannel = _guidance_channel or GuidanceChannel()
+
+        # Continue-as-new (issue #669). Only the root engine may continue; a
+        # root that does restricts its whole run (children included) to
+        # ordinary local execution with resettable providers.
+        self._continuation_enabled = _subworkflow_depth == 0 and config.uses_continuation
+        self._continuation_local_only = _continuation_local_only or self._continuation_enabled
+        self._accounting_restored = False
+        if self._continuation_enabled and not self._run_id:
+            # Continuation checkpoints are retained per exact run id; a direct
+            # engine user without a RunContext still needs a provable owner.
+            self._run_id = new_run_id()
 
     @property
     def _workflow_dir(self) -> Path | None:
@@ -1642,6 +1676,13 @@ class WorkflowEngine:
                 budget_usd=budget,  # type: ignore[arg-type]  # non-None when exceeded
                 spent_usd=spent,
                 current_agent=self.limits.current_agent,
+                suggestion=(
+                    f"Increase limits.budget_usd (currently ${budget:.2f}). This run "
+                    "continues as new, so its budget is cumulative across generations "
+                    "and resumes"
+                    if self._continuation_enabled
+                    else None
+                ),
             )
 
         if result.should_emit:
@@ -2064,6 +2105,15 @@ class WorkflowEngine:
             "system": self._system_metadata,
             "run_id": self._run_id,
             "log_file": self._log_file,
+            **(
+                {
+                    "generation": self.context.generation,
+                    "max_generations": self.config.workflow.limits.max_generations,
+                    "continuation_enabled": True,
+                }
+                if self._continuation_enabled
+                else {}
+            ),
         }
 
     def suppress_workflow_started_emit(self) -> None:
@@ -3412,6 +3462,7 @@ class WorkflowEngine:
             _inherited_bg_mode=self._bg_mode,
             _inherited_bg_log_paths=(self._bg_stderr_log, self._bg_stdout_log),
             _execution_session=self._execution_session,
+            _continuation_local_only=self._continuation_local_only,
         )
 
         output = await self._run_child_engine(child_engine, sub_inputs, agent)
@@ -3436,7 +3487,7 @@ class WorkflowEngine:
             "input_tokens": usage.total_input_tokens,
             "output_tokens": usage.total_output_tokens,
             "cost_usd": usage.total_cost_usd,
-            "unpriced_agent_count": len(usage.unpriced_agents),
+            "unpriced_agent_count": usage.unpriced_count,
             "execution_count": usage.billing.total,
             **({"billing": billing} if billing is not None else {}),
         }
@@ -3521,6 +3572,7 @@ class WorkflowEngine:
             "_inherited_bg_mode": self._bg_mode,
             "_inherited_bg_log_paths": (self._bg_stderr_log, self._bg_stdout_log),
             "_execution_session": self._execution_session,
+            "_continuation_local_only": self._continuation_local_only,
         }
         # Thread the dashboard context path into the child engine when the
         # field exists on this engine (added by the breadcrumb-navigation PR).
@@ -4139,6 +4191,9 @@ class WorkflowEngine:
         # Apply defaults from input schema for optional inputs not provided
         merged_inputs = self._apply_input_defaults(inputs)
         self.context.set_workflow_inputs(merged_inputs)
+        if self._continuation_enabled:
+            self.context.set_original_inputs(merged_inputs)
+            self._sync_generation_annotation()
         self.limits.start()
         current_agent_name = self.config.workflow.entry_point
 
@@ -4152,6 +4207,7 @@ class WorkflowEngine:
         try:
             if self._subworkflow_depth == 0:
                 self._execution_resolver.refresh_manifest()
+            self._enforce_continuation_scope()
             persistence = self._workspace_persistence()
             if self._subworkflow_depth == 0 and persistence is not None:
                 if not self._run_id:
@@ -4290,6 +4346,15 @@ class WorkflowEngine:
         # Fresh timeout window for resumed execution
         self.limits.start_time = _time.monotonic()
 
+        if self._continuation_enabled:
+            # A checkpoint from before the workflow could continue has no
+            # recorded baseline; the restored inputs become the original ones.
+            if self.context.original_inputs is None:
+                self.context.set_original_inputs(self.context.workflow_inputs)
+            if checkpoint is not None and not self._accounting_restored:
+                self.restore_accounting(checkpoint.accounting)
+            self._sync_generation_annotation()
+
         # Same outcome tracking as :meth:`run` — resume must lifecycle the
         # execution backend identically, or resumed runs would silently skip
         # prepare/finalize (run/resume parity).
@@ -4299,6 +4364,7 @@ class WorkflowEngine:
         try:
             if self._subworkflow_depth == 0:
                 self._execution_resolver.refresh_manifest()
+            self._enforce_continuation_scope()
             persistence = self._workspace_persistence()
             root_spec = self._execution_session._root_run_spec
             if persistence is not None or (
@@ -4569,6 +4635,7 @@ class WorkflowEngine:
             self.context.workflow_dir = str(Path(self.workflow_path).resolve().parent)
             self.context.workflow_file = str(Path(self.workflow_path).resolve())
         self.context.workflow_name = self.config.workflow.name
+        self._sync_generation_annotation()
 
     def set_limits(self, limits: LimitEnforcer) -> None:
         """Replace the engine's limit enforcer with a restored one.
@@ -4582,7 +4649,11 @@ class WorkflowEngine:
         self.limits = limits
 
     def _write_checkpoint(
-        self, error: BaseException | None, trigger: CheckpointTrigger
+        self,
+        error: BaseException | None,
+        trigger: CheckpointTrigger,
+        *,
+        snapshot: _CheckpointSnapshot | None = None,
     ) -> Path | None:
         """Serialize the current workflow state to a checkpoint file.
 
@@ -4595,7 +4666,10 @@ class WorkflowEngine:
         Args:
             error: The exception that triggered the save, or ``None`` for a
                 periodic checkpoint.
-            trigger: ``"failure"`` or ``"periodic"``.
+            trigger: ``"failure"``, ``"periodic"``, or ``"continuation"``.
+            snapshot: Prepared next-generation state to persist instead of the
+                live state (continuation boundary). Its session maps are empty:
+                the new generation never resumes a previous generation's session.
 
         Returns:
             Path to the saved checkpoint, or ``None`` when no ``workflow_path``
@@ -4622,11 +4696,16 @@ class WorkflowEngine:
         copilot_session_cwds: dict[str, str] | None = None
         try:
             provider = self._single_provider
+            if snapshot is not None:
+                # A new generation starts without any provider session.
+                provider = None
+                copilot_session_ids = {}
+                copilot_session_cwds = {}
             if provider is not None and hasattr(provider, "get_session_ids"):
                 copilot_session_ids = provider.get_session_ids()  # type: ignore[union-attr]
                 if hasattr(provider, "get_session_cwds"):
                     copilot_session_cwds = provider.get_session_cwds()  # type: ignore[union-attr]
-            elif self._registry is not None:
+            elif snapshot is None and self._registry is not None:
                 # Merge every active provider rather than stopping at the
                 # first, which dropped the others' sessions depending on which
                 # agent ran earliest. (copilot and hermes both key by bare
@@ -4685,13 +4764,20 @@ class WorkflowEngine:
                 "status": "unknown",
                 "attempt_id": self._in_flight_attempts.get(self._current_agent_name),
             }
+        context = snapshot.context if snapshot is not None else self.context
+        limits = snapshot.limits if snapshot is not None else self.limits
+        current_agent = (
+            snapshot.current_agent
+            if snapshot is not None
+            else (self._current_agent_name or "unknown")
+        )
         return CheckpointManager.save_checkpoint(
             workflow_path=self.workflow_path,
-            context=self.context,
-            limits=self.limits,
-            current_agent=self._current_agent_name or "unknown",
+            context=context,
+            limits=limits,
+            current_agent=current_agent,
             error=error,
-            inputs=self.context.workflow_inputs,
+            inputs=context.workflow_inputs,
             copilot_session_ids=copilot_session_ids,
             copilot_session_cwds=copilot_session_cwds,
             system_metadata=self._system_metadata,
@@ -4713,6 +4799,10 @@ class WorkflowEngine:
                 self._resume_contract(self._run_bundle) if persistence is not None else None
             ),
             interrupted_step=interrupted,
+            generation=context.generation if self._continuation_enabled else None,
+            accounting=(
+                snapshot.accounting if snapshot is not None else self._accounting_payload()
+            ),
         )
 
     def _save_checkpoint_on_failure(self, error: BaseException) -> Path | None:
@@ -4884,11 +4974,388 @@ class WorkflowEngine:
         so periodic checkpoints remain alongside the failure checkpoint for
         diagnosis and resume if the run crashed.
         """
+        if self._subworkflow_depth != 0 or self.workflow_path is None:
+            return
+        if self._continuation_enabled:
+            # Continuation checkpoints exist whether or not periodic
+            # checkpointing is configured; clear both kinds for this run.
+            CheckpointManager.cleanup_recovery_for_run(self.workflow_path, self._run_id)
+            if self._run_context.run_id and self._run_context.run_id != self._run_id:
+                CheckpointManager.cleanup_periodic_for_run(
+                    self.workflow_path, self._run_context.run_id
+                )
+            return
         if not self._periodic_checkpoints_active:
             return
-        if self.workflow_path is None:
-            return
         CheckpointManager.cleanup_periodic_for_run(self.workflow_path, self._run_context.run_id)
+
+    # ------------------------------------------------------------------
+    # Continue-as-new (issue #669)
+    # ------------------------------------------------------------------
+
+    def _sync_generation_annotation(self) -> None:
+        """Point the emitter's root-owned generation annotation at this context."""
+        if not self._continuation_enabled or self._event_emitter is None:
+            return
+        set_generation = getattr(self._event_emitter, "set_generation", None)
+        if callable(set_generation):
+            set_generation(self.context.generation)
+
+    def _provider_backed_agents(self) -> list[AgentDef]:
+        """Every provider-backed agent, including for-each inline agents."""
+        agents = [agent for agent in self.config.agents if isinstance(agent, AgentDef)]
+        agents.extend(
+            group.agent for group in self.config.for_each if isinstance(group.agent, AgentDef)
+        )
+        return agents
+
+    @staticmethod
+    def _provider_refusal(provider: Any) -> str | None:
+        """Ask a provider instance whether it can reset for a new generation."""
+        probe = getattr(provider, "generation_reset_refusal", None)
+        if not callable(probe):
+            return None
+        refusal = probe()
+        return refusal if isinstance(refusal, str) and refusal else None
+
+    def _active_provider_reset_refusals(self) -> list[str]:
+        """Refusals from provider instances already active in this run."""
+        refusals: list[str] = []
+        if self._registry is not None:
+            probe = getattr(self._registry, "generation_reset_refusals", None)
+            if callable(probe):
+                found = probe()
+                if isinstance(found, dict):
+                    refusals.extend(f"provider '{name}': {why}" for name, why in found.items())
+        elif self._single_provider is not None:
+            refusal = self._provider_refusal(self._single_provider)
+            if refusal is not None:
+                refusals.append(refusal)
+        return refusals
+
+    def _continuation_scope_errors(self) -> list[str]:
+        """Describe why this engine cannot take part in a continue-as-new run.
+
+        Uses resolved placements and effective providers rather than profile
+        names: retained workspaces, non-local placements (Docker, ACA), and
+        providers that cannot reset their sessions are refused, and a
+        sub-workflow may never route to ``$continue`` itself.
+        """
+        errors: list[str] = []
+        config = self.config
+        if self._subworkflow_depth and config.uses_continuation:
+            sources = ", ".join(sorted({source for source, _ in config.continuation_routes}))
+            errors.append(
+                f"sub-workflow '{config.workflow.name}' routes to '$continue' from {sources}; "
+                "continue-as-new is supported only in the root workflow"
+            )
+        if not self._continuation_local_only:
+            return errors
+        if config.workflow.workspace is not None:
+            errors.append(
+                "workflow.workspace (retained workspaces) cannot be combined with '$continue'"
+            )
+        for key, profile in self._execution_resolver.manifest.profiles.items():
+            if profile.backend != "local":
+                errors.append(
+                    f"step '{key}' is placed on the '{profile.backend}' execution backend; "
+                    "continue-as-new requires ordinary local execution"
+                )
+        for agent in self._provider_backed_agents():
+            provider_type = self._provider_name_for(agent)
+            if self._registry is not None:
+                # Settings-aware and never instantiates: an external Copilot
+                # runtime is refused here, before the first dispatch.
+                supported = self._registry.supports_generation_reset(provider_type)
+            elif self._single_provider is not None:
+                # The instance itself answers below via generation_reset_refusal.
+                supported = True
+            else:
+                try:
+                    supported = get_capabilities(provider_type).generation_reset
+                except Exception as exc:  # noqa: BLE001 - reported as a scope error
+                    errors.append(f"agent '{agent.name}' provider '{provider_type}': {exc}")
+                    continue
+            if not supported:
+                errors.append(
+                    f"agent '{agent.name}' uses provider '{provider_type}', which cannot "
+                    "reset its sessions for a new generation"
+                )
+        errors.extend(self._active_provider_reset_refusals())
+        return errors
+
+    def _enforce_continuation_scope(self) -> None:
+        """Refuse an unsupported continue-as-new configuration before dispatch.
+
+        ``conductor run`` never calls the static validator, so the restriction
+        is enforced here too.
+
+        Raises:
+            ConfigurationError: If the run cannot honor continue-as-new.
+        """
+        if not (self._continuation_local_only or self.config.uses_continuation):
+            return
+        errors = self._continuation_scope_errors()
+        if errors:
+            raise ConfigurationError(
+                "Continue-as-new ('$continue') is not supported for this run:\n  - "
+                + "\n  - ".join(errors),
+                suggestion=(
+                    "Continuation supports only the root workflow on ordinary local "
+                    "execution: remove workflow.workspace and Docker/ACA placements, "
+                    "and keep '$continue' routes out of sub-workflows."
+                ),
+            )
+
+    def restore_accounting(self, accounting: dict[str, Any] | None) -> None:
+        """Restore cumulative usage and budget state from a checkpoint.
+
+        Continuation-enabled checkpoints carry an ``accounting`` block so a
+        resumed run keeps its lifetime cost and budget-warning state rather than
+        silently resetting safeguards. ``None`` (legacy checkpoints) keeps the
+        fresh-window defaults.
+
+        Args:
+            accounting: The checkpoint's ``accounting`` block, or ``None``.
+
+        Raises:
+            CheckpointError: If the block is malformed.
+        """
+        if accounting is None:
+            return
+        if (
+            not isinstance(accounting, dict)
+            or type(accounting.get("version")) is not int
+            or accounting["version"] != ACCOUNTING_VERSION
+        ):
+            raise CheckpointError("Checkpoint accounting block is malformed or unsupported.")
+        candidate = UsageTracker(pricing_overrides=self._build_pricing_overrides())
+        try:
+            candidate.restore(accounting.get("usage"))
+            self.limits.restore_accounting_state(accounting.get("limits"))
+        except ValueError as exc:
+            raise CheckpointError(f"Checkpoint accounting block is malformed: {exc}") from exc
+        self.usage_tracker = candidate
+        self._accounting_restored = True
+
+    def _accounting_payload(
+        self,
+        *,
+        usage: dict[str, Any] | None = None,
+        limits: LimitEnforcer | None = None,
+    ) -> dict[str, Any] | None:
+        """Build the checkpoint ``accounting`` block (continuation-enabled runs only)."""
+        if not self._continuation_enabled:
+            return None
+        return {
+            "version": ACCOUNTING_VERSION,
+            "usage": usage if usage is not None else self.usage_tracker.to_dict(),
+            "limits": (limits or self.limits).accounting_state(),
+        }
+
+    @staticmethod
+    def _lifetime_usage_fields(usage: WorkflowUsage) -> dict[str, Any]:
+        """Lifetime usage totals for a ``run_continued`` marker."""
+        return {
+            "input_tokens": usage.total_input_tokens,
+            "output_tokens": usage.total_output_tokens,
+            "total_tokens": usage.total_tokens,
+            "cache_read_tokens": usage.total_cache_read_tokens,
+            "cache_write_tokens": usage.total_cache_write_tokens,
+            "cost_usd": usage.total_cost_usd,
+            "execution_count": usage.execution_count,
+            "unpriced_count": usage.unpriced_count,
+            "billing": usage.billing.to_wire(),
+        }
+
+    async def _close_mcp_step_managers_strict(self) -> None:
+        """Close pooled MCP step servers at a generation boundary, raising on failure."""
+        managers = list(self._mcp_step_managers.items())
+        failures: list[tuple[_McpStepPoolKey, BaseException]] = []
+        cancellation: asyncio.CancelledError | None = None
+        for key, manager in managers:
+            try:
+                if isinstance(manager, McpStepEntry):
+                    await manager.aclose()
+                else:
+                    await manager.close(strict=True)
+            except asyncio.CancelledError as exc:
+                cancellation = exc
+            except Exception as exc:  # noqa: BLE001 - collected and re-raised below
+                failures.append((key, exc))
+            else:
+                self._mcp_step_managers.pop(key, None)
+        remaining_servers = {key[0] for key in self._mcp_step_managers}
+        for server_name in tuple(self._mcp_step_locks):
+            if server_name not in remaining_servers:
+                self._mcp_step_locks.pop(server_name)
+        if cancellation is not None:
+            raise cancellation
+        if failures:
+            names = ", ".join(sorted({key[0] for key, _ in failures}))
+            raise ExecutionError(
+                f"MCP step server cleanup failed at the generation boundary ({names}); "
+                "the next generation was not started.",
+                suggestion="Inspect the MCP server processes, then resume from the checkpoint.",
+            ) from failures[0][1]
+
+    async def _reset_generation_resources(self) -> None:
+        """Reset the run's quiescent local provider and session resources.
+
+        Backend leases, the run redactor, the root task, and registry
+        configuration are preserved: the run is still live. Failures raise so
+        the next generation never starts on uncertain state.
+        """
+        await self._close_mcp_step_managers_strict()
+        if self._registry is not None:
+            reset = getattr(self._registry, "reset_for_generation", None)
+            if not callable(reset):
+                raise ExecutionError(
+                    "Provider registry cannot reset sessions for a new generation."
+                )
+            await reset()
+        elif self._single_provider is not None:
+            refusal = self._provider_refusal(self._single_provider)
+            if refusal is not None:
+                raise ExecutionError(refusal)
+            reset = getattr(self._single_provider, "reset_for_generation", None)
+            if not callable(reset):
+                raise ExecutionError("Provider cannot reset sessions for a new generation.")
+            result = reset()
+            if asyncio.iscoroutine(result) or isinstance(result, asyncio.Future):
+                await result
+        self._execution_session.discard_completed_generation_views()
+        self._pricing_resolved.clear()
+        self._pricing_locks.clear()
+        self.usage_tracker.clear_provider_pricing()
+        self._in_flight_attempts.clear()
+
+    async def _follow_route(self, source: str, route_result: RouteResult) -> str:
+        """Return the next step for a non-``$end`` route, continuing the run if asked.
+
+        Every routable step and group passes through here, so a ``$continue``
+        route is handled identically wherever it is selected.
+
+        Args:
+            source: The step or group whose route was selected.
+            route_result: The selected route.
+
+        Returns:
+            The next step name: the route's target, or the entry point of the
+            newly committed generation.
+        """
+        if route_result.target != CONTINUE_TARGET:
+            return route_result.target
+        return await self._continue_as_new(source, route_result.carried_inputs or {})
+
+    async def _continue_as_new(self, source: str, carried: dict[str, Any]) -> str:
+        """Commit a new generation of this run and return its entry point.
+
+        Order matters: safeguards are checked and the candidate state is built
+        against the completed generation; provider and session resources are
+        reset; the boundary checkpoint is persisted (file-backed workflows);
+        only then is the candidate state installed — synchronously, with no
+        intervening await — and ``run_continued`` emitted.
+
+        Args:
+            source: The step or group whose route selected ``$continue``.
+            carried: Rendered ``with:`` values of the selected route.
+
+        Returns:
+            The workflow entry point, to run as the new generation's first step.
+
+        Raises:
+            ExecutionError: If continuation is attempted outside the root or
+                the boundary cannot be committed safely.
+            MaxGenerationsError: If ``limits.max_generations`` is reached.
+        """
+        if self._subworkflow_depth != 0 or not self._continuation_enabled:
+            raise ExecutionError(
+                f"'{source}' routed to '$continue', but continue-as-new is supported only "
+                "in the root workflow."
+            )
+        self.limits.check_timeout()
+        self._check_budget()
+        generation = self.context.generation
+        limits_cfg = self.config.workflow.limits
+        if limits_cfg.max_generations is not None and generation >= limits_cfg.max_generations:
+            raise MaxGenerationsError(
+                f"Workflow reached its generation ceiling ({limits_cfg.max_generations}); "
+                f"'{source}' requested generation {generation + 1}",
+                generation=generation,
+                max_generations=limits_cfg.max_generations,
+                current_agent=source,
+            )
+
+        entry_point = self.config.workflow.entry_point
+        lifetime_usage = self._lifetime_usage_fields(self.usage_tracker.get_summary())
+        lifetime_iterations = self.limits.total_iterations
+        candidate_inputs = self.context.next_generation_inputs(carried)
+        candidate_context = self.context.for_next_generation(candidate_inputs)
+        candidate_limits = replace(
+            self.limits, execution_history=list(self.limits.execution_history)
+        )
+        candidate_limits.reset_for_generation(limits_cfg.max_iterations)
+        compacted = self.usage_tracker.to_dict()
+        totals = UsageTracker()
+        totals.restore(compacted)
+        totals.compact_generation()
+        candidate_usage = totals.to_dict()
+
+        await self._reset_generation_resources()
+
+        checkpoint_path: Path | None = None
+        if self.workflow_path is not None:
+            checkpoint_path = self._write_checkpoint(
+                None,
+                trigger="continuation",
+                snapshot=_CheckpointSnapshot(
+                    context=candidate_context,
+                    limits=candidate_limits,
+                    current_agent=entry_point,
+                    accounting=self._accounting_payload(
+                        usage=candidate_usage, limits=candidate_limits
+                    ),
+                ),
+            )
+            if checkpoint_path is None:
+                raise CheckpointError(
+                    f"Could not save the continuation checkpoint for generation "
+                    f"{generation + 1}; the next generation was not started.",
+                    suggestion="Check free space and permissions of the checkpoint directory.",
+                )
+
+        # Commit: synchronous from here to the marker so no await can observe
+        # a half-installed generation.
+        self.context = candidate_context
+        self.limits = candidate_limits
+        self.usage_tracker.compact_generation()
+        self._resuming_questions = False
+        self._current_agent_name = entry_point
+        if checkpoint_path is not None:
+            self._last_checkpoint_path = checkpoint_path
+        self._sync_generation_annotation()
+        self._emit(
+            "run_continued",
+            {
+                "generation": candidate_context.generation,
+                "previous_generation": generation,
+                "from_agent": source,
+                "entry_point": entry_point,
+                "carried_inputs": sorted(carried),
+                "max_generations": limits_cfg.max_generations,
+                "lifetime_iterations": lifetime_iterations,
+                "elapsed": self.limits.get_elapsed_time(),
+                "checkpoint_path": str(checkpoint_path) if checkpoint_path else None,
+                "lifetime_usage": lifetime_usage,
+            },
+        )
+        if checkpoint_path is not None and self.workflow_path is not None:
+            CheckpointManager.retain_latest_continuation(
+                self.workflow_path, self._run_id, checkpoint_path
+            )
+        await asyncio.sleep(0)
+        return entry_point
 
     def handle_dashboard_stop(self, message: str) -> Path | None:
         """Give a dashboard-cancelled run the same terminal treatment as an
@@ -6585,6 +7052,9 @@ class WorkflowEngine:
 
                 _workflow_start = _time.time()
 
+                self._current_agent_name = current_agent_name
+                self._check_budget()
+
                 while True:
                     if self._execution_session.sealed:
                         raise ExecutionError("Managed root cannot continue after teardown.")
@@ -6692,7 +7162,9 @@ class WorkflowEngine:
 
                             return result
 
-                        current_agent_name = route_result.target
+                        current_agent_name = await self._follow_route(
+                            for_each_group.name, route_result
+                        )
 
                     # Handle parallel group execution
                     if parallel_group is not None:
@@ -6770,7 +7242,9 @@ class WorkflowEngine:
                             )
                             return result
 
-                        current_agent_name = route_result.target
+                        current_agent_name = await self._follow_route(
+                            parallel_group.name, route_result
+                        )
 
                     # Handle regular agent execution
                     if agent is not None:
@@ -7069,12 +7543,11 @@ class WorkflowEngine:
                             self.limits.check_timeout()
 
                             if questions_output["outcome"] == questions_mod.OUTCOME_ABORTED:
-                                route_target = agent.abort_route or "$end"
-                                output_transform = None
+                                route_result = RouteResult(target=agent.abort_route or "$end")
                             else:
                                 route_result = self._evaluate_routes(agent, questions_output)
-                                route_target = route_result.target
-                                output_transform = route_result.output_transform
+                            route_target = route_result.target
+                            output_transform = route_result.output_transform
 
                             self._emit(
                                 "route_taken",
@@ -7095,7 +7568,7 @@ class WorkflowEngine:
                                 )
                                 return result
 
-                            current_agent_name = route_target
+                            current_agent_name = await self._follow_route(agent.name, route_result)
                             continue
 
                         # Handle script steps
@@ -7237,7 +7710,7 @@ class WorkflowEngine:
                                 )
                                 return result
 
-                            current_agent_name = route_result.target
+                            current_agent_name = await self._follow_route(agent.name, route_result)
 
                             # Check for interrupt after script step
                             interrupt_result = await self._check_interrupt(current_agent_name)
@@ -7369,7 +7842,7 @@ class WorkflowEngine:
                                 )
                                 return result
 
-                            current_agent_name = route_result.target
+                            current_agent_name = await self._follow_route(agent.name, route_result)
 
                             # Check for interrupt after wait step. If the
                             # sleep was cut short by ``interrupt_event``,
@@ -7422,7 +7895,7 @@ class WorkflowEngine:
                                 )
                                 return result
 
-                            current_agent_name = route_result.target
+                            current_agent_name = await self._follow_route(agent.name, route_result)
 
                             interrupt_result = await self._check_interrupt(current_agent_name)
                             if interrupt_result is not None:
@@ -7506,7 +7979,7 @@ class WorkflowEngine:
                                 )
                                 return result
 
-                            current_agent_name = route_result.target
+                            current_agent_name = await self._follow_route(agent.name, route_result)
 
                             interrupt_result = await self._check_interrupt(current_agent_name)
                             if interrupt_result is not None:
@@ -7594,7 +8067,7 @@ class WorkflowEngine:
                                 )
                                 return result
 
-                            current_agent_name = route_result.target
+                            current_agent_name = await self._follow_route(agent.name, route_result)
 
                             # Check for interrupt after sub-workflow step
                             interrupt_result = await self._check_interrupt(current_agent_name)
@@ -7794,7 +8267,7 @@ class WorkflowEngine:
                             )
                             return result
 
-                        current_agent_name = route_result.target
+                        current_agent_name = await self._follow_route(agent.name, route_result)
 
                     # Check for interrupt between agents (deferred for parallel/for-each)
                     interrupt_result = await self._check_interrupt(current_agent_name)
@@ -7823,6 +8296,25 @@ class WorkflowEngine:
                 "output": e.output,
             }
             self._emit("workflow_failed", fail_data)
+            raise
+        except MaxGenerationsError as e:
+            # An intentional terminal failure: the run reached its lifetime
+            # ceiling. No failure checkpoint (resuming would only hit the
+            # ceiling again) and this run's recovery checkpoints are stale.
+            self._explicit_terminal_failure = True
+            self._cleanup_run_periodic_checkpoints()
+            self._last_checkpoint_path = None
+            ceiling_data: dict[str, Any] = {
+                "error_type": type(e).__name__,
+                "message": str(e),
+                "agent_name": e.current_agent,
+                "generation": e.generation,
+                "max_generations": e.max_generations,
+            }
+            if self._subworkflow_depth == 0 and self._execution_session.coordinated:
+                self._pending_terminal_event = ("workflow_failed", ceiling_data)
+            else:
+                self._emit("workflow_failed", ceiling_data)
             raise
         except ConductorError as e:
             fail_data = {
@@ -9751,6 +10243,7 @@ class WorkflowEngine:
             eval_context,
             source_name=agent.name,
             diagnostic_context=diagnostic_context,
+            input_schema=self.config.workflow.input,
         )
 
     def _evaluate_parallel_routes(
@@ -9776,7 +10269,11 @@ class WorkflowEngine:
         eval_context = self.context.get_for_template()
 
         return self.router.evaluate(
-            parallel_group.routes, output, eval_context, source_name=parallel_group.name
+            parallel_group.routes,
+            output,
+            eval_context,
+            source_name=parallel_group.name,
+            input_schema=self.config.workflow.input,
         )
 
     def _evaluate_for_each_routes(
@@ -9802,7 +10299,11 @@ class WorkflowEngine:
         eval_context = self.context.get_for_template()
 
         return self.router.evaluate(
-            for_each_group.routes, output, eval_context, source_name=for_each_group.name
+            for_each_group.routes,
+            output,
+            eval_context,
+            source_name=for_each_group.name,
+            input_schema=self.config.workflow.input,
         )
 
     def _build_final_output(
@@ -9931,6 +10432,12 @@ class WorkflowEngine:
             "max_iterations": self.limits.max_iterations,
             "timeout_seconds": self.limits.timeout_seconds,
         }
+        if self._continuation_enabled:
+            # ``iterations`` / ``agents_executed`` / usage ``agents`` describe the
+            # current generation; these fields describe the whole run.
+            summary["generation"] = self.context.generation
+            summary["max_generations"] = self.config.workflow.limits.max_generations
+            summary["total_iterations"] = self.limits.total_iterations
 
         # Add parallel group stats if any were executed
         if parallel_groups_executed:
@@ -9954,7 +10461,7 @@ class WorkflowEngine:
             # summary prints a confident number sourced from a possibly stale
             # table while the explanation goes only to stderr.
             "live_pricing_degraded": self._pricing_hook_silent_warned,
-            "unpriced_agent_count": len(usage.unpriced_agents),
+            "unpriced_agent_count": usage.unpriced_count,
             "unpriced_models": usage.unpriced_models,
             # Always present; ``None`` when no execution stated its billing source.
             "billing": usage.billing.to_wire(),
@@ -9971,6 +10478,9 @@ class WorkflowEngine:
                 for a in usage.agents
             ],
         }
+        if self._continuation_enabled:
+            summary["usage"]["agents_scope"] = "generation"
+            summary["usage"]["generation"] = self.context.generation
 
         return summary
 
@@ -10026,7 +10536,7 @@ class WorkflowEngine:
             visited: Set of already visited names (to detect loops).
             loop_targets: Set of names that are targets of loop-back routes.
         """
-        if agent_name == "$end":
+        if agent_name in RESERVED_ROUTE_TARGETS:
             return
 
         # Try to find agent first, then parallel group
@@ -10057,6 +10567,15 @@ class WorkflowEngine:
                             "to": route.to,
                             "when": route.when,
                             "is_conditional": route.when is not None,
+                            **(
+                                {
+                                    "continues_as_new": True,
+                                    "restarts_at": self.config.workflow.entry_point,
+                                    "carries": sorted(route.with_ or {}),
+                                }
+                                if route.to == CONTINUE_TARGET
+                                else {}
+                            ),
                         }
                     )
                     route_targets.append(route.to)
@@ -10075,7 +10594,7 @@ class WorkflowEngine:
 
             # Trace routes from parallel group
             for target in route_targets:
-                if target != "$end":
+                if target not in RESERVED_ROUTE_TARGETS:
                     self._trace_path(target, plan, visited, loop_targets)
 
             return
@@ -10093,6 +10612,15 @@ class WorkflowEngine:
                             "to": route.to,
                             "when": route.when,
                             "is_conditional": route.when is not None,
+                            **(
+                                {
+                                    "continues_as_new": True,
+                                    "restarts_at": self.config.workflow.entry_point,
+                                    "carries": sorted(route.with_ or {}),
+                                }
+                                if route.to == CONTINUE_TARGET
+                                else {}
+                            ),
                         }
                     )
                     route_targets.append(route.to)
@@ -10121,5 +10649,5 @@ class WorkflowEngine:
 
             # Trace routes
             for target in route_targets:
-                if target != "$end":
+                if target not in RESERVED_ROUTE_TARGETS:
                     self._trace_path(target, plan, visited, loop_targets)

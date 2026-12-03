@@ -302,9 +302,20 @@ class TestStreamEventLog:
                 ),
                 _event("subworkflow_failed", {"agent_name": "m"}),
                 _event("agent_failed", {"agent_name": "n"}),
+                _event("agent_started", {"agent_name": "o", "generation": 1}, ts=11.5),
+                _event(
+                    "run_continued",
+                    {
+                        "generation": 2,
+                        "previous_generation": 1,
+                        "entry_point": "a",
+                        "lifetime_usage": {"total_tokens": 999, "cost_usd": 9.0},
+                    },
+                    ts=11.8,
+                ),
                 _event(
                     "workflow_started",
-                    {"name": "wf", "agents": [{"name": "z", "type": "agent"}]},
+                    {"name": "wf", "agents": [{"name": "z", "type": "agent"}], "generation": 2},
                     ts=12.0,
                 ),
                 _event("agent_started", {"agent_name": "z"}, ts=13.0),
@@ -322,6 +333,9 @@ class TestStreamEventLog:
         unfiltered = _scan_events(stream_event_log(path))
 
         assert filtered == unfiltered
+        assert filtered.generation == 2
+        # The marker's lifetime totals restate completion events already summed.
+        assert filtered.total_tokens == 13
         # The billing counters ride the same prefiltered stream as the cost they label.
         assert filtered.billing == unfiltered.billing
         assert filtered.billing is not None
@@ -2232,6 +2246,183 @@ class TestResumedRunGenerations:
 
         assert detail.current_step == "a"
         assert [a.name for a in detail.agents] == ["a"]
+
+
+# ---------------------------------------------------------------------------
+# Continue-as-new generations (issue #669)
+# ---------------------------------------------------------------------------
+
+
+def _continued_run_log(path: Path) -> None:
+    """Generation 1 runs `plan` and gates `review`; generation 2 is running `plan` again."""
+    _write_jsonl(
+        path,
+        [
+            _event(
+                "workflow_started",
+                {
+                    "name": "wf",
+                    "entry_point": "plan",
+                    "agents": [{"name": "plan"}, {"name": "review"}],
+                    "inputs": {"topic": "first"},
+                    "generation": 1,
+                },
+                ts=100.0,
+            ),
+            _event("agent_started", {"agent_name": "plan", "generation": 1}, ts=101.0),
+            _event("agent_message", {"agent_name": "plan", "content": "old", "generation": 1}),
+            _event(
+                "agent_completed",
+                {
+                    "agent_name": "plan",
+                    "tokens": 100,
+                    "cost_usd": 0.5,
+                    "output": {"v": 1},
+                    "elapsed": 1.0,
+                    "generation": 1,
+                },
+                ts=102.0,
+            ),
+            _event("agent_started", {"agent_name": "review", "generation": 1}, ts=103.0),
+            _event(
+                "gate_presented",
+                {"agent_name": "review", "prompt": "OK?", "generation": 1},
+                ts=104.0,
+            ),
+            _event(
+                "run_continued",
+                {
+                    "generation": 2,
+                    "previous_generation": 1,
+                    "from_agent": "review",
+                    "entry_point": "plan",
+                    "carried_inputs": ["topic"],
+                    "lifetime_usage": {"total_tokens": 100, "cost_usd": 0.5},
+                },
+                ts=110.0,
+            ),
+            _event("agent_started", {"agent_name": "plan", "generation": 2}, ts=111.0),
+        ],
+    )
+
+
+class TestContinuedRunGenerations:
+    def test_summary_resets_status_gate_and_steps_but_keeps_topology_and_usage(
+        self, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "run.events.jsonl"
+        _continued_run_log(path)
+        record = _make_record(tmp_path, event_log_path=str(path))
+
+        summary = derive_run_summary(record)
+
+        assert summary.generation == 2
+        assert summary.status == "running"
+        assert summary.gate is None
+        assert summary.current_step == "plan"
+        assert summary.current_step_started_at == 111.0
+        assert summary.topology is not None
+        assert [a.name for a in summary.topology.agents] == ["plan", "review"]
+        assert summary.inputs == {"topic": "first"}
+        # The marker's lifetime totals are not added to the completions already summed.
+        assert summary.total_tokens == 100
+        assert summary.total_cost_usd == pytest.approx(0.5)
+
+    def test_marker_after_an_open_gate_with_no_further_events_is_running(
+        self, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "run.events.jsonl"
+        _write_jsonl(
+            path,
+            [
+                _workflow_started_event(["a"], ts=1.0),
+                _event("agent_started", {"agent_name": "a"}, ts=2.0),
+                _event("gate_presented", {"agent_name": "a", "prompt": "OK?"}, ts=3.0),
+                _event("run_continued", {"generation": 2}, ts=4.0),
+            ],
+        )
+
+        summary = derive_run_summary(_make_record(tmp_path, event_log_path=str(path)))
+
+        assert summary.status == "running"
+        assert summary.gate is None
+        assert summary.current_step is None
+
+    def test_run_detail_shows_the_latest_generation_with_lifetime_usage(
+        self, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "run.events.jsonl"
+        _continued_run_log(path)
+
+        detail = derive_run_detail(_make_record(tmp_path, event_log_path=str(path)))
+
+        assert detail.current_step == "plan"
+        plan, review = detail.agents
+        assert plan.status == "running"
+        assert plan.started_at == 111.0
+        assert plan.tokens == 100
+        # `review` was gated in generation 1; generation 2 has not reached it.
+        assert review.status == "pending"
+        assert review.tokens is None
+
+    def test_a_completed_step_reads_pending_with_lifetime_usage_after_continuing(
+        self, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "run.events.jsonl"
+        _write_jsonl(
+            path,
+            [
+                _workflow_started_event(["a"], ts=1.0),
+                _event("agent_started", {"agent_name": "a"}, ts=2.0),
+                _event(
+                    "agent_completed",
+                    {"agent_name": "a", "tokens": 7, "cost_usd": 0.07, "elapsed": 1.0},
+                    ts=3.0,
+                ),
+                _event("run_continued", {"generation": 2}, ts=4.0),
+            ],
+        )
+
+        [row] = derive_run_detail(_make_record(tmp_path, event_log_path=str(path))).agents
+
+        assert row.status == "pending"
+        assert row.tokens == 7
+        assert row.cost_usd == pytest.approx(0.07)
+
+    def test_step_detail_drops_the_previous_generations_prompt_output_and_activity(
+        self, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "run.events.jsonl"
+        _continued_run_log(path)
+        record = _make_record(tmp_path, event_log_path=str(path))
+
+        plan = derive_step_detail(record, "plan")
+        review = derive_step_detail(record, "review")
+
+        assert plan.status == "running"
+        assert plan.output is None
+        assert plan.activity == []
+        assert review.status == "pending"
+
+    def test_run_detail_prefilter_matches_an_unfiltered_scan(self, tmp_path: Path) -> None:
+        path = tmp_path / "run.events.jsonl"
+        _continued_run_log(path)
+
+        filtered = _scan_agent_details(stream_event_log(path, keep_types=_SUMMARY_EVENT_TYPES))
+        unfiltered = _scan_agent_details(stream_event_log(path))
+
+        assert filtered == unfiltered
+        assert _scan_events(
+            stream_event_log(path, keep_types=_SUMMARY_EVENT_TYPES)
+        ) == _scan_events(stream_event_log(path))
+
+    def test_a_legacy_log_has_no_generation(self, tmp_path: Path) -> None:
+        path = tmp_path / "run.events.jsonl"
+        _write_jsonl(path, [_workflow_started_event(["a"], ts=1.0)])
+
+        summary = derive_run_summary(_make_record(tmp_path, event_log_path=str(path)))
+
+        assert summary.generation is None
 
 
 # ---------------------------------------------------------------------------

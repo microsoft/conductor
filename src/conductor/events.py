@@ -72,6 +72,26 @@ class WorkflowEventEmitter:
         self._subscribers: list[Callable[[WorkflowEvent], None]] = []
         self._lock = threading.Lock()
         self._redactor: RunRedactor | None = None
+        self._generation: int | None = None
+
+    @property
+    def generation(self) -> int | None:
+        """The root generation annotated onto events, or ``None`` when inactive."""
+        return self._generation
+
+    def set_generation(self, generation: int | None) -> None:
+        """Activate (or clear) root-owned generation annotation.
+
+        While active, every emitted event's payload carries ``generation`` —
+        including events emitted directly by dialog handlers or the dashboard,
+        and by sub-workflow engines sharing this emitter. Only the root engine of
+        a continuation-enabled workflow sets it; legacy runs never do, so their
+        events pass through unchanged.
+
+        Args:
+            generation: The current generation (>= 1), or ``None`` to deactivate.
+        """
+        self._generation = generation
 
     def set_redactor(self, redactor: RunRedactor | None) -> None:
         """Attach (or clear) the run-scoped redactor used to sanitize event payloads.
@@ -112,7 +132,9 @@ class WorkflowEventEmitter:
         whose payload is scrubbed *before* the subscriber snapshot, and the
         caller's original event object is never mutated. When no redactor is
         attached, or the attached redactor is inactive, the original event
-        object reaches subscribers unchanged (identity passthrough).
+        object reaches subscribers unchanged (identity passthrough) unless
+        generation annotation is active (see :meth:`set_generation`), in which
+        case subscribers receive an annotated copy.
 
         Callbacks are invoked synchronously in registration order. If a
         callback raises an exception, it is logged and the remaining
@@ -121,6 +143,16 @@ class WorkflowEventEmitter:
         Args:
             event: The event to broadcast.
         """
+        generation = self._generation
+        if generation is not None:
+            # Copy so the caller's event and payload are never mutated; annotate
+            # before redaction so the scrub sees the final payload.
+            event = WorkflowEvent(
+                type=event.type,
+                timestamp=event.timestamp,
+                data={**event.data, "generation": generation},
+            )
+
         redactor = self._redactor
         if redactor is not None and redactor.active:
             event = WorkflowEvent(

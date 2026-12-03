@@ -1,9 +1,9 @@
 # Workflow Engine
 
 How a workflow YAML becomes a running loop: config loading and validation, context modes,
-routing, the engine-local step types, output validation, checkpoints and resume state, the
-`validator:` block, mid-run guidance, and the terminal human-in-the-loop surfaces (gates and the
-Esc/Ctrl+G interrupt listener).
+routing, the engine-local step types, output validation, checkpoints and resume state,
+continue-as-new generations, the `validator:` block, mid-run guidance, and the terminal
+human-in-the-loop surfaces (gates and the Esc/Ctrl+G interrupt listener).
 
 ## When to read
 
@@ -14,8 +14,11 @@ Esc/Ctrl+G interrupt listener).
   `src/conductor/engine/checkpoint.py`, `src/conductor/engine/validator.py` or
   `src/conductor/engine/guidance.py`.
 - Editing `src/conductor/executor/output.py`, `src/conductor/executor/set_step.py`,
-  `src/conductor/executor/wait.py` or `src/conductor/executor/template.py`.
+  `src/conductor/executor/wait.py`, `src/conductor/executor/template.py` or
+  `src/conductor/executor/template_values.py`.
 - Adding a field to `LimitEnforcer` or to the checkpoint payload.
+- Touching routing, `$continue` / continue-as-new, generations, or anything the
+  generation boundary resets or preserves.
 - Editing `src/conductor/gates/` or `src/conductor/interrupt/listener.py`.
 - Execution backends, bundles and secret resolution are covered in
   [execution backends](execution-backends.md); skills and plugins in
@@ -62,7 +65,13 @@ Esc/Ctrl+G interrupt listener).
   lists). `step.output` returns a scalar verbatim; `step.output.field` on a non-dict output MUST
   raise a clear `KeyError` (`_add_agent_input`).
 - Routes (`src/conductor/engine/router.py::Router`): the first matching `when` wins; a route with
-  no `when` always matches. Conditions are Jinja2 first, then `simpleeval` arithmetic.
+  no `when` always matches. Conditions are Jinja2 first, then `simpleeval` arithmetic. Only the
+  selected route's `output` or `with` templates are rendered.
+- `$end` and `$continue` are reserved targets (`src/conductor/config/schema.py`,
+  `RESERVED_ROUTE_TARGETS`) and cannot name a step. `RouteDef.validate_continuation` allows
+  `with` only on `$continue` and forbids `output` there; `WorkflowConfig.validate_references`
+  rejects `$continue` where the engine never evaluates it (parallel members, for-each inline
+  agents, human gate `routes` / option `route`, questions `abort_route`).
 - Parallel / for-each `failure_mode`: `fail_fast` (default), `continue_on_error`,
   `all_or_nothing`.
 - Tool resolution (`src/conductor/executor/agent.py::resolve_agent_tools`): omitted `tools:` = all
@@ -130,11 +139,14 @@ Esc/Ctrl+G interrupt listener).
   checkpoints and other runs are never touched. `rotate_periodic_checkpoints` is a no-op for
   `keep_last < 1` (schema bounds it to 1..100); `cleanup_periodic_for_run` deletes all.
 - `_cleanup_run_periodic_checkpoints()` runs only at non-resumable terminal outcomes: clean
-  completion of `run()`/`resume()` and an explicit `status: failed` terminate. An unexpected
-  failure leaves periodic checkpoints next to the failure checkpoint.
-- `trigger` (`CheckpointTrigger = Literal["failure", "periodic"]`) is additive: no
-  `CHECKPOINT_VERSION` bump, and a missing/unknown on-disk value normalizes to `"failure"`. Keep
-  new checkpoint fields additive the same way.
+  completion of `run()`/`resume()`, an explicit `status: failed` terminate, and
+  `MaxGenerationsError`. An unexpected failure leaves periodic checkpoints next to the failure
+  checkpoint. For a continuation-enabled root it calls
+  `CheckpointManager.cleanup_recovery_for_run`, which deletes the run's `continuation` and
+  `periodic` checkpoints (never `failure` ones) whether or not periodic checkpointing is on.
+- `trigger` (`CheckpointTrigger = Literal["failure", "periodic", "continuation"]`) is additive:
+  no `CHECKPOINT_VERSION` bump, and a missing/unknown on-disk value normalizes to `"failure"`.
+  Keep new checkpoint fields additive the same way.
 - `find_latest_checkpoint` returns the newest by microsecond `created_at`, never by filename
   (same-second periodic files would otherwise win).
 - Dashboard Stop/Kill can cancel the engine task from
@@ -163,11 +175,87 @@ Esc/Ctrl+G interrupt listener).
 
 - Persistent fields (survive resume) go in both
   `src/conductor/engine/limits.py::LimitEnforcer.to_dict` and `from_dict` deserialization: today
-  `current_iteration`, `max_iterations`, `execution_history`.
+  `current_iteration`, `max_iterations`, `execution_history`, and `lifetime_iterations` (written
+  only when non-zero; iterations of completed generations).
 - Transient fields (fresh each run) are NOT serialized; they are keyword-only, required
   `from_dict` parameters sourced from the current config: today `timeout_seconds`, `budget_usd`,
   `budget_mode`. Do not give them defaults. Update the single call site in
   `src/conductor/cli/run.py::resume_workflow_async`.
+- The budget-warning state (`_budget_last_emitted_usd`) is not in `to_dict`; continuation-enabled
+  runs persist it in the checkpoint `accounting` block via `accounting_state()` /
+  `restore_accounting_state()` (see [continue-as-new](#continue-as-new)).
+
+### Continue-as-new
+
+A root route to `$continue` starts a new generation of the same run
+(`src/conductor/engine/workflow.py::WorkflowEngine._continue_as_new`). User contract:
+[workflow syntax](../workflow-syntax.md#continue-as-new).
+
+- **One transition point.** Every routable step and group hands its selected route to
+  `_follow_route`; only it calls `_continue_as_new`. Do not add a second continuation path.
+- **Boundary ordering.** `_continue_as_new` MUST, in this order: (1) check timeout, budget and
+  `max_generations` against the completed generation; (2) build the candidate state (context via
+  `WorkflowContext.next_generation_inputs` / `for_next_generation`, limits via
+  `LimitEnforcer.reset_for_generation`, compacted usage) before any reset; (3) await
+  `_reset_generation_resources`; (4) save the `continuation` checkpoint from the candidate
+  snapshot (file-backed workflows); (5) install the candidate, sync the emitter annotation and
+  emit `run_continued` synchronously, with no `await` in between. A failed reset or checkpoint
+  save raises before the entry point runs.
+- **Resource reset.** `_reset_generation_resources` closes pooled MCP step servers strictly
+  (`close(strict=True)`, failures raise), calls `ProviderRegistry.reset_for_generation` (or the
+  single provider's `reset_for_generation`; contract in [providers](providers.md)), and calls
+  `ExecutionSession.discard_completed_generation_views`. It MUST NOT call `begin_generation` or
+  `finalize_leases`: the run, its leases, redactor and root task are still live.
+- **Carries.** `src/conductor/executor/template_values.py::render_carried_inputs` renders only the
+  selected route. Next inputs are a deep copy of `context.original_inputs` (default-applied
+  first-generation inputs) overlaid with that route's carries, never the previous generation's
+  inputs. A declared `string` input keeps the rendered text verbatim; other types use the
+  set-step `auto` rule, then are type-checked.
+- **Reset vs. preserved.** Reset: outputs, context history, iteration counter/history, human
+  max-iteration extensions (`max_iterations` returns to the configured value), applied guidance,
+  provider sessions, MCP step servers. Preserved: run id, event log, dashboard, instructions
+  preamble, queued (not yet applied) guidance in the `GuidanceChannel`, the timeout deadline,
+  cumulative usage and budget-warning state.
+- **Checkpoint fields.** Additive, no `CHECKPOINT_VERSION` bump, written only by
+  continuation-enabled roots: top-level `generation` and `accounting`
+  (`{version: ACCOUNTING_VERSION, usage, limits: {budget_last_emitted_usd}}`), context
+  `generation` and `original_inputs`, limits `lifetime_iterations`. All are in
+  `_CHECKPOINT_PROTOCOL_KEYS`. Loading normalizes a generation recorded at either level into both
+  checkpoint metadata and context; conflicting values are rejected. Accounting-v1 requires
+  `usage.agents`, `usage.lifetime`, every serialized row and totals field, and a `limits` object
+  containing `budget_last_emitted_usd`; monetary values and durations must be finite and
+  nonnegative (nullable fields may be null). Only an absent legacy accounting block gets
+  fresh-window defaults; malformed present state is rejected as corrupt before installation
+  (`_validate_continuation_blocks`), never silently reset. A legacy generation defaults to 1.
+- **Boundary checkpoint.** The `continuation` checkpoint is mandatory, independent of
+  `runtime.checkpoint`, has empty provider session maps and `current_agent` = entry point, and
+  does not emit `checkpoint_saved`. `CheckpointManager.retain_latest_continuation` keeps only the
+  newest one per exact run id, after `run_continued` is emitted. The periodic iteration-zero skip
+  also applies at the first boundary of a new generation.
+- **Terminal cleanup.** Success, an explicit failed terminate and `MaxGenerationsError` delete the
+  run's continuation and periodic checkpoints, preserving older failure checkpoints.
+  `MaxGenerationsError` occurs only on an attempt to continue beyond the configured ceiling:
+  `workflow_failed` with `generation` / `max_generations`, no new failure checkpoint.
+  Older failure checkpoints remain selectable; successful resume also deletes the selected
+  checkpoint, regardless of trigger.
+- **Scope enforcement.** `_enforce_continuation_scope` runs in `run()` and `resume()` before
+  dispatch, because `conductor run` skips the static validator; it uses resolved placements and
+  effective providers (`supports_generation_reset`, which refuses an external Copilot runtime).
+  Child engines of a continuing root get `_continuation_local_only=True` and are checked before
+  they dispatch; a sub-workflow that routes to `$continue` is always refused. Keep
+  `src/conductor/config/validator.py::_validate_continuation` in sync.
+- **Interruption.** Post-route `_check_interrupt` calls run after `_follow_route` returns, so they
+  see the committed new generation and its entry point; a SKIP cannot replace a pending
+  `$continue` with a target from the old generation.
+- **Resume.** `resume()` restores (never increments) the generation, backfills
+  `original_inputs` for pre-continuation checkpoints, and calls `restore_accounting` when the
+  caller has not. Current inputs include carries; original default-applied inputs remain a
+  separate base for future generations. Accounting restores only the selected snapshot, not
+  later spending. Delivery is at-least-once: recovery uses the latest successfully written
+  checkpoint unless another is selected; resource resets already performed are not rolled back.
+- **Events.** For continuation-enabled roots, `WorkflowEventEmitter.set_generation` annotates
+  every event with `data.generation` before redaction; legacy runs get no key. `run_continued`
+  is not terminal and not a second `workflow_started`.
 
 ### Validator block
 
@@ -216,6 +304,9 @@ Esc/Ctrl+G interrupt listener).
 - `_handle_web_pause` returns `WebPauseOutcome(handled, guidance)` so the caller can try
   `_send_guidance_followup` before re-executing.
 - Parallel and for-each members render with the current `guidance_section`.
+- Applied guidance lives in `WorkflowContext.user_guidance` and is dropped at a continue-as-new
+  boundary; text still queued in the channel is not drained there and is applied at the new
+  generation's first loop-top drain.
 - HTTP and CLI surfaces are described in [dashboard](dashboard.md) and
   [CLI and runs](cli-and-runs.md).
 
@@ -249,6 +340,11 @@ Esc/Ctrl+G interrupt listener).
       `resume_workflow_async` and `_CHECKPOINT_PROTOCOL_KEYS` updated as needed.
 - [ ] New checkpoint field is additive (no `CHECKPOINT_VERSION` bump) and has a load default.
 - [ ] Periodic checkpoint behavior changed only at the loop-top choke point; root-only gate kept.
+- [ ] New per-run state classified as reset or preserved at a continue-as-new boundary; reset
+      state is rebuilt in the candidate before `_reset_generation_resources`, and the install
+      after the boundary checkpoint stays free of `await`.
+- [ ] New continuation restriction enforced in both `_validate_continuation` and
+      `_enforce_continuation_scope`.
 - [ ] Validator change keeps fail-open, the retry cap of 1, and the three wiring sites in sync;
       frontend event types updated if payloads change ([dashboard](dashboard.md)).
 - [ ] Guidance change routes through `add_user_guidance`; bounds stay in
@@ -292,6 +388,19 @@ the parent's failure handling uniform while preserving the child's rendered outp
 silently disable the budget on resume; they are now keyword-only and required
 (`tests/test_engine/test_limits.py`, `tests/test_engine/test_resume.py`).
 
+**Continue-as-new (#669).** Long-lived loops hit `max_iterations` and grow context and
+conversations without bound; a generation boundary bounds per-generation state while keeping one
+run identity. The candidate is built before any reset so a failed reset or checkpoint save
+leaves its context, limits and usage intact, but does not roll back resource resets already
+performed. The synchronous install means no task can observe a half-installed generation.
+The mandatory boundary checkpoint is what makes an indefinite run
+recoverable at all. Accounting is persisted because resetting cost on resume would silently
+disarm `budget_usd` for a run meant to live forever. Scope is local-only because retained
+workspaces, remote placements and externally owned sessions cannot be proven reset. Tests:
+`tests/test_engine/test_continue_as_new.py` (`TestBoundaryCheckpoints`, `TestScope`,
+`TestCeilingAndSafeguards`, `TestInterruptOrdering`), `tests/test_config/test_continue_as_new.py`,
+`tests/test_executor/test_template_values.py`.
+
 **Validator (#220).** One retry is the cap by design: beyond that the problem is prompt design.
 Fail-open keeps a flaky grader from blocking a valid run. The grader runs with
 `suppress_mcp_servers=True` because `tools=[]` alone does not stop MCP servers attaching on
@@ -315,7 +424,8 @@ stripped-text guards close that and the Ctrl-D-as-submission trap
   [set steps](../workflow-syntax.md#set-steps),
   [terminate steps](../workflow-syntax.md#terminate-steps),
   [validator](../workflow-syntax.md#validator),
-  [periodic checkpoints](../workflow-syntax.md#periodic-checkpoints)
+  [periodic checkpoints](../workflow-syntax.md#periodic-checkpoints),
+  [continue-as-new](../workflow-syntax.md#continue-as-new)
 - [CLI reference: conductor resume](../cli-reference.md#conductor-resume),
   [conductor guide](../cli-reference.md#conductor-guide)
 - [Execution backends](execution-backends.md) (secrets, redaction, environments, bundles)

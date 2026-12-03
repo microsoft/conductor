@@ -154,6 +154,15 @@ records, and retention are in [CLI and runs](cli-and-runs.md); user-facing behav
   (a resume always writes another) resets status, gate, and open steps and replaces topology, name,
   cwd, and inputs, but does NOT reset token/cost totals, which accumulate across generations
   (`tests/test_fleet/test_summary.py::TestResumedRunGenerations`).
+- Continue-as-new (#669): a root `run_continued` marker (in `_SUMMARY_EVENT_TYPES`) starts the
+  next generation in the same process. `_scan_events` resets status, gate, and open steps but keeps
+  topology, name, cwd, and inputs; `_scan_agent_details` also resets every row's status to
+  `pending`, and `_scan_step_events` drops the step's stale prompt, output, and activity. Lifetime
+  tokens, cost, and billing still come only from summing completion events: NEVER add the marker's
+  `lifetime_usage`, which restates them. `RunSummary.generation` and `HistoryEntry.generation` come
+  only from root `workflow_started`/`run_continued` `data.generation` (`None` for an unannotated
+  log), so the prefiltered and unfiltered scans agree
+  (`tests/test_fleet/test_summary.py::TestContinuedRunGenerations`).
 - Status comes only from explicit markers (`gate_presented`, `gate_resolved`,
   `workflow_completed`, `workflow_failed`), never from timing.
 - Usage accounting (#599): only root-context completions in
@@ -177,7 +186,9 @@ records, and retention are in [CLI and runs](cli-and-runs.md); user-facing behav
   `$TMPDIR/conductor/*.events.jsonl` directly (run records are gone by then). A log with no terminal
   event is `"unknown"`, NEVER `"running"`. The list is bounded by `[fleet.retention].keep_last` and
   independently by `_MAX_HISTORY_ENTRIES` (200). `_scan_history_events` MUST remain a single forward
-  pass and use the LATEST root `workflow_started` as `started_at`. Entries are enriched with output
+  pass and use the LATEST root `workflow_started` as `started_at`. `run_continued` is neither
+  terminal nor a new attempt: it never moves `started_at`
+  (`tests/test_fleet/test_history.py::TestContinuedRunGenerations`). Entries are enriched with output
   and error from the terminal record when one exists; a missing terminal record is not corruption.
 - `src/conductor/fleet/resume.py::correlate_checkpoints` joins history rows to checkpoints by
   normalized (`realpath`) event-log path, with `run_id` as a fallback refused when ambiguous. Resume

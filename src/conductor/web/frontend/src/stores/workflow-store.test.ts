@@ -1882,3 +1882,265 @@ describe('workflow-store - billing provenance', () => {
     expect(counts()).toEqual({ ...zero, subscription: 1, metered_api: 1 });
   });
 });
+
+describe('workflow-store — continue-as-new generations (#669)', () => {
+  const topology = {
+    name: 'forever',
+    entry_point: 'worker',
+    agents: [
+      { name: 'worker' },
+      { name: 'judge' },
+      {
+        name: 'sub',
+        type: 'workflow',
+        subworkflow: { name: 'child', entry_point: 'c1', agents: [{ name: 'c1' }], routes: [] },
+      },
+    ],
+    routes: [
+      { from: 'worker', to: 'judge' },
+      { from: 'judge', to: 'worker', when: 'retry' },
+      { from: 'judge', to: '$continue' },
+    ],
+    parallel_groups: [],
+    for_each_groups: [],
+  };
+
+  function marker(generation: number, usage: Record<string, unknown> = {}): WorkflowEvent {
+    return event(
+      'run_continued',
+      {
+        generation,
+        previous_generation: generation - 1,
+        from_agent: 'judge',
+        entry_point: 'worker',
+        carried_inputs: ['topic'],
+        max_generations: null,
+        lifetime_iterations: 4,
+        elapsed: 12,
+        checkpoint_path: null,
+        lifetime_usage: {
+          total_tokens: 1000,
+          cost_usd: 0.5,
+          execution_count: 3,
+          unpriced_count: 1,
+          billing: { state: 'metered_api', breakdown: { metered_api: 2 } },
+          ...usage,
+        },
+      },
+      200,
+    );
+  }
+
+  function generationOne(): WorkflowEvent[] {
+    return [
+      event('workflow_started', { ...topology, generation: 1 }, 100),
+      event('agent_started', { agent_name: 'worker', iteration: 1, generation: 1 }, 101),
+      event('agent_completed', { agent_name: 'worker', tokens: 100, cost_usd: 0.1, output: { n: 1 }, generation: 1 }, 102),
+      event('agent_started', { agent_name: 'worker', iteration: 2, generation: 1 }, 103),
+      event('agent_completed', { agent_name: 'worker', tokens: 100, cost_usd: 0.1, generation: 1 }, 104),
+      event('agent_paused', { agent_name: 'judge', generation: 1 }, 105),
+      event('guidance_received', { text: 'focus', pending: 1, generation: 1 }, 106),
+      event('dialog_started', { agent_name: 'judge', dialog_id: 'd1', generation: 1 }, 107),
+      event('subworkflow_started', { agent_name: 'sub', workflow: 'child.yaml', iteration: 1, slot_key: 'sub', parent_path: [], generation: 1 }, 108),
+      event('workflow_started', { name: 'child', entry_point: 'c1', agents: [{ name: 'c1' }], routes: [], subworkflow_path: ['sub'], generation: 1 }, 109),
+      event('workflow_completed', { subworkflow_path: ['sub'], generation: 1 }, 110),
+      event('subworkflow_completed', { agent_name: 'sub', parent_path: [], generation: 1 }, 111),
+      event('route_taken', { from_agent: 'judge', to_agent: '$continue', generation: 1 }, 112),
+    ];
+  }
+
+  it('clears generation-local state but keeps topology, identity and connection state', () => {
+    const { processEvent } = useWorkflowStore.getState();
+    useWorkflowStore.setState({ wsStatus: 'connected' });
+    for (const e of generationOne()) processEvent(e);
+    useWorkflowStore.setState({ selectedNode: '0::c1' });
+    const before = useWorkflowStore.getState();
+    expect(before.continuationEnabled).toBe(true);
+    expect(before.wfDepth).toBe(1);
+    expect(before.nodes.worker?.iterationHistory).toHaveLength(1);
+    expect(before.isPaused).toBe(true);
+
+    processEvent(marker(2));
+    const s = useWorkflowStore.getState();
+
+    expect(s.generation).toBe(2);
+    expect(s.generationStartTime).toBe(200);
+    expect(s.workflowStartTime).toBe(100);
+    expect(s.workflowName).toBe('forever');
+    expect(s.routes).toBe(before.routes);
+    expect(s.agents).toBe(before.agents);
+    expect(s.wsStatus).toBe('connected');
+    expect(s.wfDepth).toBe(1);
+    expect(s.workflowStatus).toBe('running');
+
+    expect(s.nodes.worker?.status).toBe('pending');
+    expect(s.nodes.worker?.iterationHistory).toBeUndefined();
+    expect(s.nodes.worker?.activity).toEqual([]);
+    expect(s.nodes.$start?.status).toBe('running');
+    expect(s.agentsCompleted).toBe(0);
+    expect(s.highlightedEdges).toEqual([]);
+    expect(s.isPaused).toBe(false);
+    expect(s.activeDialog).toBeNull();
+    expect(s.userGuidance).toEqual([]);
+    expect(s.selectedNode).toBeNull();
+    // Only the static preview of the sub-workflow step survives, re-seeded fresh.
+    expect(s.subworkflowContexts).toHaveLength(1);
+    expect(s.subworkflowContexts[0]!.status).toBe('pending');
+    expect(s.eventLog.map((l) => l.message)).toEqual([
+      'Generation 2 started: judge continued the run as new at worker',
+    ]);
+    expect(s.lastContinuation?.carried_inputs).toEqual(['topic']);
+  });
+
+  it('replaces lifetime totals from the marker, then keeps summing later completions', () => {
+    const { processEvent } = useWorkflowStore.getState();
+    for (const e of generationOne()) processEvent(e);
+    expect(useWorkflowStore.getState().totalTokens).toBe(200);
+
+    processEvent(marker(2));
+    let s = useWorkflowStore.getState();
+    expect(s.totalTokens).toBe(1000);
+    expect(s.totalCost).toBeCloseTo(0.5);
+    expect(s.unpricedCount).toBe(1);
+    expect(s.billingCounts).toEqual({ subscription: 0, metered_api: 2, unknown: 0, unstated: 1 });
+
+    processEvent(event('agent_completed', { agent_name: 'worker', tokens: 50, cost_usd: 0.25, billing_mode: 'metered_api', generation: 2 }, 201));
+    s = useWorkflowStore.getState();
+    expect(s.totalTokens).toBe(1050);
+    expect(s.totalCost).toBeCloseTo(0.75);
+    expect(s.billingCounts.metered_api).toBe(3);
+  });
+
+  it('ignores obsolete and repeated markers', () => {
+    const { processEvent } = useWorkflowStore.getState();
+    for (const e of generationOne()) processEvent(e);
+    processEvent(marker(3));
+    processEvent(event('agent_started', { agent_name: 'worker', iteration: 1, generation: 3 }, 201));
+
+    processEvent(marker(2));
+    processEvent(marker(3));
+
+    const s = useWorkflowStore.getState();
+    expect(s.generation).toBe(3);
+    expect(s.nodes.worker?.status).toBe('running');
+  });
+
+  it.each(['missing archive', 'missing boundary', 'mid-generation'])(
+    'reconciles checkpoint accounting after %s reconstruction without clearing nodes',
+    (scenario) => {
+      const historical: WorkflowEvent[] = [
+        event('workflow_started', { ...topology, generation: 2 }, 100),
+      ];
+      if (scenario === 'mid-generation') historical.push(marker(2));
+      historical.push(
+        event('agent_started', { agent_name: 'worker', iteration: 1, generation: 2 }, 201),
+        event('agent_completed', {
+          agent_name: 'worker', output: { n: 1 }, tokens: scenario === 'missing archive' ? 0 : 50,
+          cost_usd: scenario === 'missing archive' ? null : 0.25, generation: 2,
+        }, 202),
+        event('accounting_restored', {
+          generation: 2,
+          lifetime_usage: {
+            total_tokens: 1050, cost_usd: 0.75, unpriced_count: 2,
+            execution_count: 4, billing: { state: 'metered_api', breakdown: { metered_api: 3 } },
+          },
+        }, 203),
+        event('guidance_applied', { text: 'resume instruction', source: 'cli', generation: 2 }, 204),
+      );
+      const { replayState, processEvent } = useWorkflowStore.getState();
+      replayState(historical);
+      let s = useWorkflowStore.getState();
+      expect(s.totalTokens).toBe(1050);
+      expect(s.totalCost).toBeCloseTo(0.75);
+      expect(s.unpricedCount).toBe(2);
+      expect(s.billingCounts).toEqual({ subscription: 0, metered_api: 3, unknown: 0, unstated: 1 });
+      expect(s.nodes.worker?.status).toBe('completed');
+      expect(s.nodes.worker?.output).toEqual({ n: 1 });
+      expect(s.routes).toEqual(topology.routes);
+      expect(s.wfDepth).toBe(1);
+      expect(s.agentsCompleted).toBe(1);
+      expect(s.userGuidance).toHaveLength(1);
+
+      processEvent(event('agent_completed', {
+        agent_name: 'judge', tokens: 10, cost_usd: 0.1, billing_mode: 'subscription', generation: 2,
+      }, 205));
+      s = useWorkflowStore.getState();
+      expect(s.totalTokens).toBe(1060);
+      expect(s.totalCost).toBeCloseTo(0.85);
+      expect(s.billingCounts.subscription).toBe(1);
+      replayState(historical);
+      expect(useWorkflowStore.getState().totalTokens).toBe(1050);
+    },
+  );
+
+  it('keeps wfDepth balanced so the root completion after a continuation finishes the run', () => {
+    const { processEvent } = useWorkflowStore.getState();
+    for (const e of generationOne()) processEvent(e);
+    processEvent(marker(2));
+    processEvent(event('workflow_completed', { output: { done: true }, generation: 2 }, 300));
+
+    const s = useWorkflowStore.getState();
+    expect(s.wfDepth).toBe(0);
+    expect(s.workflowStatus).toBe('completed');
+    expect(s.workflowOutput).toEqual({ done: true });
+  });
+
+  it('seeds a late-join snapshot (bootstrap + marker + current generation)', () => {
+    useWorkflowStore.getState().replayState([
+      event('workflow_started', { ...topology, generation: 1 }, 100),
+      marker(4),
+      event('agent_started', { agent_name: 'worker', iteration: 1, generation: 4 }, 201),
+      event('agent_completed', { agent_name: 'worker', tokens: 10, cost_usd: 0.01, generation: 4 }, 202),
+    ]);
+
+    const s = useWorkflowStore.getState();
+    expect(s.generation).toBe(4);
+    expect(s.wfDepth).toBe(1);
+    expect(s.totalTokens).toBe(1010);
+    expect(s.nodes.worker?.status).toBe('completed');
+    expect(s.workflowStartTime).toBe(100);
+  });
+
+  it('restores a resumed generation from workflow_started', () => {
+    useWorkflowStore.getState().replayState([event('workflow_started', { ...topology, generation: 5 }, 100)]);
+    expect(useWorkflowStore.getState().generation).toBe(5);
+  });
+
+  it('treats a legacy run as generation 1 without continuation', () => {
+    useWorkflowStore.getState().processEvent(
+      event('workflow_started', { ...topology, routes: [{ from: 'worker', to: '$end' }] }),
+    );
+    const s = useWorkflowStore.getState();
+    expect(s.generation).toBe(1);
+    expect(s.continuationEnabled).toBe(false);
+  });
+
+  it('replays across generations on one timeline and seeks back before a marker', () => {
+    const events = [
+      ...generationOne(),
+      marker(2),
+      event('agent_started', { agent_name: 'worker', iteration: 1, generation: 2 }, 201),
+    ];
+    const store = useWorkflowStore.getState();
+    store.setReplayMode(events);
+    let s = useWorkflowStore.getState();
+    expect(s.replayTotalEvents).toBe(events.length);
+    expect(s.replayPosition).toBe(events.length);
+    expect(s.generation).toBe(2);
+    expect(s.nodes.worker?.status).toBe('running');
+
+    store.setReplayPosition(5);
+    s = useWorkflowStore.getState();
+    expect(s.replayPosition).toBe(5);
+    expect(s.replayTotalEvents).toBe(events.length);
+    expect(s.generation).toBe(1);
+    expect(s.nodes.worker?.iterationHistory).toHaveLength(1);
+    expect(s.totalTokens).toBe(200);
+
+    store.setReplayPosition(events.length);
+    s = useWorkflowStore.getState();
+    expect(s.generation).toBe(2);
+    expect(s.wfDepth).toBe(1);
+    expect(s.totalTokens).toBe(1000);
+  });
+});

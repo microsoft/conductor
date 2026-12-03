@@ -357,6 +357,11 @@ class RunSummary:
     when no event contributed; an all-legacy log gives an *unstated* aggregate, for which
     every renderer shows no label."""
 
+    generation: int | None = None
+    """The run's current continue-as-new generation (issue #669), from the latest root
+    ``workflow_started``/``run_continued`` marker. ``None`` for a run whose events carry no
+    ``generation`` annotation (a workflow without a ``$continue`` route)."""
+
     @property
     def has_unpriced(self) -> bool:
         """``True`` when at least one completed agent had no cost data."""
@@ -575,9 +580,29 @@ _SUMMARY_EVENT_TYPES: frozenset[str] = (
             "for_each_completed",
             "gate_presented",
             "agent_paused",
+            "run_continued",
         }
     )
 )
+
+
+def annotated_generation(data: Any) -> int | None:
+    """Return an event payload's ``generation`` annotation, or ``None`` when absent/invalid.
+
+    Only a continuation-enabled run (one whose root declares a ``$continue`` route) stamps
+    ``data.generation``; a legacy log carries no annotation at all.
+    """
+    if not isinstance(data, dict):
+        return None
+    value = data.get("generation")
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return None
+    return value
+
+
+def event_generation(evt: dict[str, Any]) -> int:
+    """Return the generation an event belongs to; an unannotated event is generation 1."""
+    return annotated_generation(evt.get("data")) or 1
 
 
 @dataclass
@@ -595,6 +620,7 @@ class _ScanResult:
     cwd: str | None = None
     inputs: dict[str, Any] | None = None
     billing_counts: dict[BillingClass, int] = field(default_factory=dict)
+    generation: int | None = None
 
     @property
     def billing(self) -> AggregateBilling | None:
@@ -650,6 +676,17 @@ def _scan_events(events: Iterable[dict[str, Any]]) -> _ScanResult:
     generation. Token/cost totals are the one exception: they are **not**
     reset here, and keep accumulating across every generation in the log --
     a resumed run's lifetime usage, not just its latest attempt's.
+
+    **Continue-as-new (issue #669):** a root ``run_continued`` marker starts
+    a fresh generation of the *same* run in-process. It resets the same
+    per-generation state (``status``, gate, open steps) but keeps
+    ``topology``/``workflow_name``/``cwd``/``inputs`` (same workflow, same
+    launch) and, like a resume, never touches the token/cost totals. The
+    marker's own ``lifetime_usage`` is deliberately ignored: those totals are
+    already the sum of the completion events counted here, so adding them
+    would double count. :attr:`_ScanResult.generation` is the latest root
+    ``workflow_started``/``run_continued`` ``data.generation`` (``None`` for
+    a legacy, unannotated log).
     """
     result = _ScanResult()
 
@@ -668,6 +705,19 @@ def _scan_events(events: Iterable[dict[str, Any]]) -> _ScanResult:
         if data.get("subworkflow_path"):
             continue
         ts = evt.get("timestamp")
+
+        if etype in ("workflow_started", "run_continued"):
+            # Only the two generation markers set this, so the prefiltered
+            # Runs scan and an unfiltered scan agree exactly.
+            generation = annotated_generation(data)
+            if generation is not None:
+                result.generation = generation
+
+        if etype == "run_continued":
+            result.status = "running"
+            result.gate = None
+            result.open_steps = []
+            continue
 
         if etype == "workflow_started":
             # The workflow's *declared* name (`workflow.name`), which is not
@@ -838,6 +888,11 @@ def _scan_agent_details(
     again), consistent with :func:`_scan_events`'s Q1
     totals-accumulate-across-generations rule.
 
+    A root ``run_continued`` marker (continue-as-new, issue #669) resets
+    more than a resume does: every row's per-generation status returns to
+    ``"pending"`` because the run restarts at its entry point, while the
+    topology and each row's cumulative usage carry over.
+
     Args:
         events: Event dicts, oldest first (see :func:`stream_event_log`).
 
@@ -900,6 +955,16 @@ def _scan_agent_details(
             open_steps.clear()
             gated.clear()
             started_at_by_name.clear()
+            continue
+
+        elif etype == "run_continued":
+            # A continued run starts its entry point again with fresh state,
+            # so every row's status (not just open steps) belongs to the
+            # previous generation. Topology and cumulative usage persist.
+            open_steps.clear()
+            gated.clear()
+            started_at_by_name.clear()
+            closed.clear()
             continue
 
         elif etype in ("agent_started", "parallel_agent_started"):
@@ -1046,6 +1111,8 @@ def _scan_agent_details(
 
         info = closed.get(ta.name)
         if info is None:
+            # Pending in this generation; an agent that ran in an earlier
+            # generation of a continued run keeps its lifetime usage.
             agent_details.append(
                 AgentDetail(
                     name=ta.name,
@@ -1055,8 +1122,10 @@ def _scan_agent_details(
                     status="pending",
                     started_at=None,
                     reported_elapsed_seconds=None,
-                    tokens=None,
-                    cost_usd=None,
+                    tokens=cum_tokens,
+                    cost_usd=cum_cost,
+                    billing=AggregateBilling.from_counts(cumulative_billing.get(ta.name, {})),
+                    unpriced_agent_count=cumulative_unpriced.get(ta.name, 0),
                 )
             )
             continue
@@ -1143,6 +1212,7 @@ def derive_run_summary(record: RunRecord) -> RunSummary:
         cwd=scan.cwd,
         inputs=scan.inputs,
         billing=scan.billing,
+        generation=scan.generation,
     )
 
 
@@ -1224,6 +1294,16 @@ def _scan_step_events(
             # left alone.
             if status == "running":
                 status = "pending"
+            continue
+
+        if etype == "run_continued":
+            # A continued run re-executes from its entry point, so this
+            # step's previous-generation prompt, output and activity are
+            # stale even when it completed.
+            status = "pending"
+            prompt = None
+            output = None
+            activity.clear()
             continue
 
         if data.get("agent_name") != agent_name:

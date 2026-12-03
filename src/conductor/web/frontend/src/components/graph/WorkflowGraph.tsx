@@ -371,7 +371,9 @@ function WorkflowGraphInner() {
     setFlowEdges((eds) =>
       eds.map((edge) => {
         const { contextPath, name: fromName } = parseNodeKey(edge.source);
-        const toName = parseNodeKey(edge.target).name;
+        // A `$continue` edge is drawn into `$start` but highlights by its route target.
+        const routeTarget = (edge.data as Record<string, unknown> | undefined)?.routeTarget;
+        const toName = typeof routeTarget === 'string' ? routeTarget : parseNodeKey(edge.target).name;
         const ctx = contextPath.length === 0 ? null : resolveContextByPath(rootSubContexts, contextPath);
         const highlights = contextPath.length === 0 ? rootHighlightedEdges : (ctx?.highlightedEdges ?? []);
         const match = highlights.find((h) => h.from === fromName && h.to === toName);

@@ -575,3 +575,89 @@ class TestBudgetSubworkflowRollup:
 
         # The overshoot is entirely attributable to delegated child spend.
         assert exc_info.value.spent_usd > 0.001
+
+
+class TestContinuationBudget:
+    """Budgets are cumulative across generations and continuation-enabled resumes (#669)."""
+
+    @staticmethod
+    def _config(mode: str = "enforce", budget: float = 0.001) -> WorkflowConfig:
+        return WorkflowConfig(
+            workflow=WorkflowDef(
+                name="cont-budget",
+                entry_point="agent1",
+                limits=LimitsConfig(budget_usd=budget, budget_mode=mode, max_generations=5),
+            ),
+            agents=[
+                AgentDef(
+                    name="agent1",
+                    prompt="hi",
+                    output={"result": OutputField(type="string")},
+                    routes=[RouteDef(to="$continue")],
+                ),
+            ],
+        )
+
+    @pytest.mark.asyncio
+    async def test_restored_accounting_trips_enforced_budget_on_resume(self) -> None:
+        provider = CopilotProvider(mock_handler=lambda *_a, **_kw: {})
+        engine = WorkflowEngine(self._config(), provider)
+        calls = 0
+
+        async def cheap(*_a, **_kw):
+            nonlocal calls
+            calls += 1
+            return _make_cheap_output()
+
+        provider.execute = cheap  # type: ignore[assignment]
+        engine.usage_tracker.record("agent1", _make_expensive_output(), 1.0)
+        snapshot = engine._accounting_payload()
+        assert snapshot is not None
+
+        for _ in range(2):
+            emitter = WorkflowEventEmitter()
+            events: list = []
+            emitter.subscribe(events.append)
+            resumed = WorkflowEngine(self._config(), provider, event_emitter=emitter)
+            resumed.restore_accounting(snapshot)
+            before = resumed.usage_tracker.to_dict()
+            with pytest.raises(BudgetExceededError):
+                await resumed.resume("agent1")
+            assert calls == 0
+            assert resumed.usage_tracker.to_dict() == before
+            assert resumed.context.generation == 1
+            assert any(event.type == "workflow_failed" for event in events)
+
+    @pytest.mark.asyncio
+    async def test_audit_warning_state_does_not_rearm_at_continuation(self) -> None:
+        provider = CopilotProvider(mock_handler=lambda *_a, **_kw: {})
+        emitter = WorkflowEventEmitter()
+        events: list = []
+        emitter.subscribe(events.append)
+        engine = WorkflowEngine(self._config("audit", 10.0), provider, event_emitter=emitter)
+        calls = {"n": 0}
+
+        async def execute(*_a, **_kw):
+            calls["n"] += 1
+            return _make_expensive_output() if calls["n"] == 1 else _make_cheap_output()
+
+        provider.execute = execute  # type: ignore[assignment]
+        from conductor.exceptions import MaxGenerationsError
+
+        with pytest.raises(MaxGenerationsError):
+            await engine.run({})
+        # One overshoot ($18 against $10) re-arms only per full increment;
+        # starting a new generation never resets the latch.
+        exceeded = [e for e in events if e.type == "budget_exceeded"]
+        assert len(exceeded) == 1
+
+    def test_delegated_child_usage_counts_toward_lifetime(self) -> None:
+        from conductor.engine.usage import UsageTracker
+
+        parent = UsageTracker()
+        child = UsageTracker()
+        child.record("c", _make_expensive_output(), 1.0)
+        parent.merge(child.get_summary())
+        before = parent.get_summary().total_cost_usd
+        parent.compact_generation()
+        assert parent.get_summary().total_cost_usd == before

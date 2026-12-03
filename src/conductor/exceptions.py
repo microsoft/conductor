@@ -549,6 +549,47 @@ class BudgetExceededError(ExecutionError):
         self.current_agent = current_agent
 
 
+class MaxGenerationsError(ExecutionError):
+    """Raised when a ``$continue`` route would exceed ``limits.max_generations``.
+
+    An intentional terminal failure: the run reached its configured lifetime
+    ceiling. It is not offered as another human gate, not retried, and not
+    checkpointed for resume.
+
+    Attributes:
+        generation: The generation that completed and requested continuation.
+        max_generations: The configured ceiling (counting the first generation).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        generation: int,
+        max_generations: int,
+        current_agent: str | None = None,
+        suggestion: str | None = None,
+    ) -> None:
+        """Initialize a MaxGenerationsError.
+
+        Args:
+            message: The error message.
+            generation: The generation that requested continuation.
+            max_generations: The configured ceiling.
+            current_agent: The step or group whose route selected ``$continue``.
+            suggestion: Optional advice; an actionable default is generated.
+        """
+        self.generation = generation
+        self.max_generations = max_generations
+        self.current_agent = current_agent
+        if suggestion is None:
+            suggestion = (
+                f"Increase workflow.limits.max_generations (currently {max_generations}) "
+                "or remove it to allow the run to continue indefinitely"
+            )
+        super().__init__(message, suggestion, agent_name=current_agent)
+
+
 class HumanGateError(ExecutionError):
     """Raised when a human gate encounters an error.
 

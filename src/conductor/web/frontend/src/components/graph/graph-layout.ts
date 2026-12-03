@@ -51,6 +51,11 @@ export interface GraphNodeData {
   [key: string]: unknown;
 }
 
+/** Reserved route target that continues the run as new (issue #669). */
+export const CONTINUE_TARGET = '$continue';
+/** Suffix that keeps a continuation edge's id and pair key distinct from a plain edge. */
+const CONTINUE_EDGE_SUFFIX = '@continue';
+
 const NODE_WIDTH = 200;
 const NODE_HEIGHT = 56;
 const GROUP_PADDING_X = 20;
@@ -646,18 +651,25 @@ function layoutContext(
   // order and the first match wins, so multiple entries between the same pair
   // represent ONE visual transition. When collapsing routes with different
   // `when` conditions, the label is cleared to avoid implying only one applies.
+  //
+  // A `$continue` route (continue-as-new, issue #669) restarts the run at its
+  // entry point in a new generation, so it is drawn as a distinctly marked
+  // restart edge into `$start` rather than dropped as an unknown target or
+  // drawn as `$end`. It keeps its own pair key so it never merges with an
+  // ordinary edge between the same nodes.
   const seenPairs = new Map<string, { when: string | undefined; idx: number }>();
   for (const r of ctx.routes) {
+    const isContinuation = r.to === CONTINUE_TARGET;
     const from = childToParent.get(nid(r.from)) ?? nid(r.from);
-    const to = childToParent.get(nid(r.to)) ?? nid(r.to);
+    const to = isContinuation ? nid('$start') : (childToParent.get(nid(r.to)) ?? nid(r.to));
     if (!nodeIds.has(from) || !nodeIds.has(to)) continue;
     // Skip self-loops created by remapping (e.g. group member → group member)
     if (from === to) continue;
-    const pairKey = `${from}->${to}`;
+    const pairKey = `${from}->${to}${isContinuation ? CONTINUE_EDGE_SUFFIX : ''}`;
     const existing = seenPairs.get(pairKey);
     if (existing) {
       if (existing.when !== r.when) {
-        flowEdges[existing.idx]!.data = { when: undefined };
+        flowEdges[existing.idx]!.data = { ...flowEdges[existing.idx]!.data, when: undefined };
       }
       continue;
     }
@@ -669,7 +681,9 @@ function layoutContext(
       source: from,
       target: to,
       type: 'animatedEdge',
-      data: { when: r.when },
+      data: isContinuation
+        ? { when: r.when, continuation: true, routeTarget: CONTINUE_TARGET }
+        : { when: r.when },
       animated: false,
     });
   }

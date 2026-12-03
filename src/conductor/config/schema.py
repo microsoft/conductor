@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 
 import regex
 from pydantic import (
+    AliasChoices,
     BaseModel,
     BeforeValidator,
     ConfigDict,
@@ -45,6 +46,15 @@ BudgetMode = Literal["audit", "enforce"]
 Shared between :class:`LimitsConfig` and :class:`conductor.engine.limits.LimitEnforcer`
 so the literal type is defined in exactly one place.
 """
+
+END_TARGET = "$end"
+"""Reserved route target that ends the workflow."""
+
+CONTINUE_TARGET = "$continue"
+"""Reserved route target that starts a new generation of the same run (continue-as-new)."""
+
+RESERVED_ROUTE_TARGETS = frozenset({END_TARGET, CONTINUE_TARGET})
+"""Route targets that are not step names."""
 
 # Maximum allowed wait-step duration (24 hours). Anything longer almost
 # certainly wants ``limits.timeout_seconds`` reconsidered first.
@@ -354,6 +364,17 @@ class RouteDef(BaseModel):
     output: dict[str, str] | None = None
     """Optional output transformation (template expressions)."""
 
+    with_: dict[str, Any] | None = Field(
+        default=None,
+        validation_alias=AliasChoices("with", "with_"),
+        serialization_alias="with",
+    )
+    """Workflow inputs carried into the next generation (``$continue`` routes only).
+
+    Values are templates or native structures whose string leaves are templates,
+    rendered against the completed generation when the route is selected.
+    """
+
     @field_validator("to")
     @classmethod
     def validate_target(cls, v: str) -> str:
@@ -361,6 +382,33 @@ class RouteDef(BaseModel):
         if not v:
             raise ValueError("Route target cannot be empty")
         return v
+
+    @model_validator(mode="after")
+    def validate_continuation(self) -> RouteDef:
+        """Restrict ``with`` to continuation routes and ``output`` to the others."""
+        if self.to == CONTINUE_TARGET:
+            if self.output is not None:
+                raise ValueError(
+                    "Routes to '$continue' cannot declare 'output'; the run continues "
+                    "instead of producing final output. Carry values with 'with' instead."
+                )
+            for key in self.with_ or {}:
+                if not isinstance(key, str) or not key.isidentifier():
+                    raise ValueError(
+                        f"'$continue' route carries invalid input name {key!r}; "
+                        "carried input names must be identifiers"
+                    )
+        elif self.with_ is not None:
+            raise ValueError(
+                f"Route to '{self.to}' declares 'with', which is only allowed on "
+                "routes to '$continue'"
+            )
+        return self
+
+    @property
+    def is_continuation(self) -> bool:
+        """True when this route starts a new generation of the run."""
+        return self.to == CONTINUE_TARGET
 
 
 class ParallelGroup(BaseModel):
@@ -562,6 +610,15 @@ class LimitsConfig(BaseModel):
     ``budget_mode`` when the budget is exceeded. Must be strictly positive
     (a zero budget would trip after the first priced token, which is never
     a useful limit). Default is None (no budget tracking).
+    """
+
+    max_generations: int | None = Field(default=None, ge=1)
+    """Maximum number of generations a continue-as-new run may start, counting the first.
+
+    ``None`` (default) allows a ``$continue`` route to start generations
+    indefinitely. Reaching the ceiling ends the run with a terminal failure
+    rather than another gate or retry. Ignored by workflows that never route to
+    ``$continue``.
     """
 
     budget_mode: BudgetMode = "audit"
@@ -3326,10 +3383,21 @@ class WorkflowConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_references(self) -> WorkflowConfig:
-        """Validate all agent references exist."""
+        """Validate all agent references exist.
+
+        ``$end`` and ``$continue`` are reserved targets rather than step names.
+        ``$continue`` is accepted only where the engine evaluates the route: on
+        ordinary routable steps and on parallel / for-each group routes. Routes the
+        engine ignores (parallel members, for-each inline agents, human gate
+        ``routes``) and raw gate / abort destinations must not name it.
+        """
         agent_names = {a.name for a in self.agents}
         parallel_names = {p.name for p in self.parallel}
         for_each_names = {f.name for f in self.for_each}
+
+        for name in (*agent_names, *parallel_names, *for_each_names):
+            if name in RESERVED_ROUTE_TARGETS:
+                raise ValueError(f"'{name}' is a reserved route target and cannot name a step")
 
         # Validate entry_point exists
         all_names = agent_names | parallel_names | for_each_names
@@ -3339,14 +3407,40 @@ class WorkflowConfig(BaseModel):
                 f"agents, parallel groups, or for-each groups"
             )
 
+        parallel_members = {name for group in self.parallel for name in group.agents}
+
         # Validate route targets exist
         for agent in self.agents:
-            for route in getattr(agent, "routes", []):
+            routes = getattr(agent, "routes", [])
+            for route in routes:
+                if route.to == CONTINUE_TARGET:
+                    if agent.name in parallel_members:
+                        raise ValueError(
+                            f"Agent '{agent.name}' in a parallel group cannot route to "
+                            "'$continue'; route to '$continue' from the parallel group instead"
+                        )
+                    if getattr(agent, "type", None) == "human_gate":
+                        raise ValueError(
+                            f"Human gate '{agent.name}' routes are not evaluated; "
+                            "'$continue' is not a valid gate destination"
+                        )
+                    continue
                 if route.to != "$end" and route.to not in all_names:
                     raise ValueError(
                         f"Agent '{agent.name}' routes to unknown agent, "
                         f"parallel group, or for-each group '{route.to}'"
                     )
+            for option in getattr(agent, "options", None) or []:
+                if option.route == CONTINUE_TARGET:
+                    raise ValueError(
+                        f"Human gate '{agent.name}' option '{option.value}' cannot route to "
+                        "'$continue'; route to a step whose routes continue the run instead"
+                    )
+            if getattr(agent, "abort_route", None) == CONTINUE_TARGET:
+                raise ValueError(
+                    f"Questions step '{agent.name}' abort_route cannot be '$continue'; "
+                    "use a routed step to continue the run instead"
+                )
 
         # Validate parallel group agent references exist
         for parallel_group in self.parallel:
@@ -3358,7 +3452,7 @@ class WorkflowConfig(BaseModel):
                     )
             # Validate parallel group route targets
             for route in parallel_group.routes:
-                if route.to != "$end" and route.to not in all_names:
+                if route.to not in RESERVED_ROUTE_TARGETS and route.to not in all_names:
                     raise ValueError(
                         f"Parallel group '{parallel_group.name}' "
                         f"routes to unknown target '{route.to}'"
@@ -3373,16 +3467,42 @@ class WorkflowConfig(BaseModel):
                     f"For-each group '{for_each_group.name}' references "
                     f"another for-each group '{for_each_group.agent.name}'"
                 )
+            for route in getattr(for_each_group.agent, "routes", []):
+                if route.to == CONTINUE_TARGET:
+                    raise ValueError(
+                        f"For-each group '{for_each_group.name}' inline agent "
+                        f"'{for_each_group.agent.name}' cannot route to '$continue'; "
+                        "route to '$continue' from the for-each group instead"
+                    )
 
             # Validate for-each group route targets
             for route in for_each_group.routes:
-                if route.to != "$end" and route.to not in all_names:
+                if route.to not in RESERVED_ROUTE_TARGETS and route.to not in all_names:
                     raise ValueError(
                         f"For-each group '{for_each_group.name}' "
                         f"routes to unknown target '{route.to}'"
                     )
 
         return self
+
+    @property
+    def continuation_routes(self) -> list[tuple[str, RouteDef]]:
+        """Return ``(source, route)`` for every evaluated route that targets ``$continue``."""
+        found: list[tuple[str, RouteDef]] = []
+        for agent in self.agents:
+            for route in getattr(agent, "routes", []) or []:
+                if route.to == CONTINUE_TARGET:
+                    found.append((agent.name, route))
+        for group in (*self.parallel, *self.for_each):
+            for route in group.routes:
+                if route.to == CONTINUE_TARGET:
+                    found.append((group.name, route))
+        return found
+
+    @property
+    def uses_continuation(self) -> bool:
+        """True when any route in this workflow targets ``$continue``."""
+        return bool(self.continuation_routes)
 
     @model_validator(mode="after")
     def validate_root_level_output_required(self) -> WorkflowConfig:

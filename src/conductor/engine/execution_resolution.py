@@ -263,6 +263,32 @@ class ExecutionResolverSession:
         self._registry = None
         self.root_task = None
 
+    def discard_completed_generation_views(self) -> None:
+        """Drop per-generation preflight and cache views at a continue-as-new boundary.
+
+        Ordinary local execution only, and only once every child of the
+        completed generation has finished. Unlike :meth:`begin_generation`, the
+        root's ownership, backend instances, leases, root task, secrets, and
+        current manifest are preserved: the run is still live.
+
+        Raises:
+            ExecutionError: If this session owns retained-workspace or managed
+                state, which continuation does not support.
+        """
+        persistence = (
+            self._root_run_spec.workspace_persistence if self._root_run_spec is not None else None
+        )
+        if self.managed or persistence is not None or self.retained_participants:
+            raise ExecutionError(
+                "Continue-as-new requires ordinary local execution; this run owns "
+                "retained-workspace state."
+            )
+        if self.sealed:
+            raise ExecutionError("Managed root cannot continue after teardown.")
+        # The root's own preflight (first) stays; child views are re-derived on demand.
+        del self._preflights[1:]
+        self._file_consumers.clear()
+
     @property
     def quarantined(self) -> bool:
         """Whether either root resources or later CLI-owned leaves need a retained scrubber."""

@@ -30,8 +30,9 @@ from conductor.config.schema import (
 from conductor.engine.checkpoint import CheckpointManager
 from conductor.engine.context import WorkflowContext
 from conductor.engine.limits import LimitEnforcer
+from conductor.engine.usage import UsageTracker
 from conductor.engine.workflow import WorkflowEngine
-from conductor.exceptions import ProviderError
+from conductor.exceptions import CheckpointError, ProviderError
 from conductor.providers.copilot import CopilotProvider
 
 # ---------------------------------------------------------------------------
@@ -978,3 +979,109 @@ class TestBuildAndSuppressWorkflowStarted:
 
         assert engine._web_dashboard is None
         assert engine._dialog_handler.web_dashboard is None
+
+
+class TestResumeLaterGeneration:
+    """Failure in a later generation resumes that generation (#669)."""
+
+    @pytest.mark.asyncio
+    async def test_failure_checkpoint_records_generation_and_resumes(self, tmp_path) -> None:
+        import sys as _sys
+
+        from conductor.config import load_config
+        from conductor.engine.checkpoint import CheckpointManager
+        from conductor.engine.context import WorkflowContext
+        from conductor.engine.limits import LimitEnforcer
+        from conductor.engine.workflow import RunContext, WorkflowEngine
+
+        flag = tmp_path / "fail-once"
+        flag.write_text("x")
+        path = tmp_path / "wf.yaml"
+        path.write_text(
+            "workflow:\n  name: later\n  entry_point: s\n"
+            "  input:\n    note: {type: string, required: false, default: orig}\n"
+            "  limits: {max_generations: 3}\n"
+            "agents:\n  - name: s\n    type: script\n"
+            f"    command: {_sys.executable!r}\n"
+            "    args: ['-c', 'print(1)']\n"
+            "    routes:\n"
+            "      - to: $continue\n        when: '{{ workflow.generation < 3 }}'\n"
+            "        with: {note: 'gen{{ workflow.generation }}'}\n"
+            "      - to: $end\n"
+        )
+        engine = WorkflowEngine(
+            load_config(path), workflow_path=path, run_context=RunContext(run_id="later001")
+        )
+        original = engine._execute_script
+
+        async def failing(agent, ctx):
+            if engine.context.generation == 2 and flag.exists():
+                flag.unlink()
+                raise RuntimeError("transient")
+            return await original(agent, ctx)
+
+        engine._execute_script = failing  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="transient"):
+            await engine.run({})
+        cp_path = engine._last_checkpoint_path
+        assert cp_path is not None
+        cp = CheckpointManager.load_checkpoint(cp_path)
+        assert cp.trigger == "failure"
+        assert cp.generation == 2
+        assert cp.context["workflow_inputs"]["note"] == "gen1"
+        assert cp.accounting is not None
+
+        resumed = WorkflowEngine(
+            load_config(path), workflow_path=path, run_context=RunContext(run_id="later001")
+        )
+        resumed.set_context(WorkflowContext.from_dict(cp.context))
+        resumed.set_limits(
+            LimitEnforcer.from_dict(
+                cp.limits, timeout_seconds=None, budget_usd=None, budget_mode="audit"
+            )
+        )
+        await resumed.resume(cp.current_agent, checkpoint=cp)
+        assert resumed.context.generation == 3
+        assert resumed.context.workflow_inputs["note"] == "gen2"
+        assert resumed.context.original_inputs == {"note": "orig"}
+
+
+class TestRestoreAccounting:
+    def test_absent_accounting_keeps_legacy_defaults(self) -> None:
+        engine = WorkflowEngine(_multi_agent_config())
+        tracker = engine.usage_tracker
+        engine.restore_accounting(None)
+        assert engine.usage_tracker is tracker
+        assert engine.limits.accounting_state() == {"budget_last_emitted_usd": None}
+
+    @pytest.mark.parametrize(
+        ("section", "value"),
+        [
+            ("usage", {}),
+            ("usage", {"agents": []}),
+            ("limits", {"budget_last_emitted_usd": float("nan")}),
+            ("limits", {"budget_last_emitted_usd": float("inf")}),
+            ("limits", {"budget_last_emitted_usd": -1}),
+            ("limits", None),
+            ("limits", []),
+            ("limits", [1]),
+            ("limits", "bad"),
+            ("limits", 1),
+            ("limits", {}),
+        ],
+    )
+    def test_malformed_accounting_rejected_before_installing(self, section, value) -> None:
+        engine = WorkflowEngine(_multi_agent_config())
+        tracker = engine.usage_tracker
+        engine.limits.restore_accounting_state({"budget_last_emitted_usd": 2.0})
+        accounting = {
+            "version": 1,
+            "usage": UsageTracker().to_dict(),
+            "limits": {"budget_last_emitted_usd": 3.0},
+        }
+        accounting[section] = value
+        with pytest.raises(CheckpointError, match="accounting block is malformed"):
+            engine.restore_accounting(accounting)
+        assert engine.usage_tracker is tracker
+        assert engine.limits.accounting_state() == {"budget_last_emitted_usd": 2.0}
+        assert engine._accounting_restored is False

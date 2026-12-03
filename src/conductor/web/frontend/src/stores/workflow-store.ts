@@ -67,8 +67,12 @@ import type {
   IterationLimitResponseTarget,
   GuidanceReceivedData,
   GuidanceAppliedData,
+  RunContinuedData,
+  AccountingRestoredData,
+  LifetimeUsage,
 } from '@/types/events';
 import { mergeGuidance, type GuidanceEntry } from '@/lib/guidance';
+import { parseNodeKey } from '@/lib/node-id';
 import { authHeaders } from '@/lib/auth';
 
 export interface ActivityEntry {
@@ -434,6 +438,16 @@ interface WorkflowState {
   iterationLimitGate: IterationLimitReachedData | null;
   /** Accumulated mid-run guidance entries, in submission/application order (issue #400). */
   userGuidance: GuidanceEntry[];
+
+  // --- Continue-as-new generations (issue #669) ---
+  /** Current generation of the run; 1 for legacy runs and before any continuation. */
+  generation: number;
+  /** The run can continue as new: its events carry `generation` or a route targets `$continue`. */
+  continuationEnabled: boolean;
+  /** When the current generation began (the root start time for generation 1). */
+  generationStartTime: number | null;
+  /** The latest `run_continued` marker, or null before the first continuation. */
+  lastContinuation: RunContinuedData | null;
 
   // --- Subworkflow depth tracking ---
   /** Current nesting depth: 0 = root workflow events are active */
@@ -853,6 +867,14 @@ function _getActiveChildState(state: WorkflowState): { nodes: Record<string, Nod
 }
 void _getActiveChildState; // suppress unused warning
 
+/** Generation fields every full re-derivation (snapshot, replay seek) starts from. */
+const GENERATION_RESET = {
+  generation: 1,
+  continuationEnabled: false,
+  generationStartTime: null,
+  lastContinuation: null,
+} as const;
+
 export const useWorkflowStore = create<WorkflowState>((set, get) => ({
   workflowName: '',
   workflowStatus: 'pending',
@@ -891,6 +913,10 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
   isPaused: false,
   iterationLimitGate: null,
   userGuidance: [],
+  generation: 1,
+  continuationEnabled: false,
+  generationStartTime: null,
+  lastContinuation: null,
   wfDepth: 0,
   subworkflowContexts: [],
   activeContextPath: [],
@@ -1063,6 +1089,7 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
         workflowTermination: null,
         activeDialog: null,
         dialogEngaged: false,
+        ...GENERATION_RESET,
         wfDepth: 0,
         subworkflowContexts: [],
         activeContextPath: [],
@@ -1162,6 +1189,7 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
         workflowTermination: null,
         activeDialog: null,
         dialogEngaged: false,
+        ...GENERATION_RESET,
         wfDepth: 0,
         subworkflowContexts: [],
         activeContextPath: [],
@@ -1214,6 +1242,7 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
         lastEventTime: null,
         activeDialog: null,
         dialogEngaged: false,
+        ...GENERATION_RESET,
         wfDepth: 0,
         subworkflowContexts: [],
         activeContextPath: [],
@@ -1484,6 +1513,80 @@ function placeChildContext(children: SubworkflowContext[], ctx: SubworkflowConte
   return children.length - 1;
 }
 
+/**
+ * (Re)build the root graph's per-node state from its static topology: `$start`
+ * running, every declared step pending, group progress zeroed, static
+ * sub-workflow previews seeded. Shared by the root `workflow_started` and by
+ * `run_continued`, which re-enters the same topology for a new generation.
+ */
+function seedRootTopology(
+  state: MutableState,
+  providerTier: (agent: WorkflowAgent) => 'stable' | 'experimental' | null | undefined,
+): void {
+  ensureNode(state.nodes, '$start', 'start');
+  state.nodes['$start']!.status = 'running';
+  replaceNode(state.nodes, '$start');
+
+  const groupAgents = new Set<string>();
+  const agentNames = new Set<string>();
+  const agentTypes = new Map<string, NodeType>(state.agents.map((a) => [a.name, (a.type || 'agent') as NodeType]));
+
+  for (const pg of state.parallelGroups) {
+    for (const a of pg.agents) groupAgents.add(a);
+    agentNames.add(pg.name);
+    ensureNode(state.nodes, pg.name, 'parallel_group');
+    state.groupProgress[pg.name] = { total: pg.agents.length, completed: 0, failed: 0 };
+    for (const agentName of pg.agents) ensureNode(state.nodes, agentName, agentTypes.get(agentName) || 'agent');
+  }
+  for (const fg of state.forEachGroups) {
+    agentNames.add(fg.name);
+    ensureNode(state.nodes, fg.name, 'for_each_group');
+    state.groupProgress[fg.name] = { total: 0, completed: 0, failed: 0 };
+  }
+  for (const a of state.agents) {
+    if (!agentNames.has(a.name) && !groupAgents.has(a.name)) {
+      const nodeType = (a.type || 'agent') as NodeType;
+      ensureNode(state.nodes, a.name, nodeType);
+      if (a.model) state.nodes[a.name]!.model = a.model;
+      if (a.reasoning_effort) state.nodes[a.name]!.reasoning_effort = a.reasoning_effort;
+      // Decorate the node with provider tier so the graph can render
+      // the experimental badge without crawling the providers block.
+      if (a.provider_name) {
+        state.nodes[a.name]!.provider_name = a.provider_name;
+        const tier = providerTier(a);
+        if (tier) {
+          state.nodes[a.name]!.provider_tier = tier;
+        }
+      }
+      agentNames.add(a.name);
+    }
+  }
+  state.agentsTotal = agentNames.size;
+
+  // Eagerly seed static sub-workflow previews (see
+  // `buildStaticChildContext`) so `type: workflow` steps are
+  // expandable in the dashboard before the engine ever reaches them.
+  resolveMutableContext(state, []);
+  seedStaticSubworkflowChildren(state.agents, state.subworkflowContexts);
+}
+
+function nonNegativeNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+/**
+ * Billing breakdown from a marker's lifetime aggregate. Executions that consumed
+ * tokens but are not in the stated breakdown count as `unstated`, matching how
+ * `agent_completed` counts an execution with no `billing_mode`.
+ */
+function lifetimeBillingCounts(usage: LifetimeUsage): BillingCounts {
+  const counts = billingFromWire(usage.billing) ?? emptyBillingCounts();
+  const counted = counts.subscription + counts.metered_api + counts.unknown + counts.unstated;
+  const executions = nonNegativeNumber(usage.execution_count) ?? counted;
+  if (executions > counted) counts.unstated += executions - counted;
+  return counts;
+}
+
 const eventHandlers: Record<string, (state: MutableState, data: Record<string, unknown>, timestamp?: number) => void> = {
   workflow_started: (state, _data, timestamp) => {
     const data = _data as unknown as WorkflowStartedData;
@@ -1514,51 +1617,15 @@ const eventHandlers: Record<string, (state: MutableState, data: Record<string, u
       // guidance_applied events, not this reset.
       state.userGuidance = [];
 
-      ensureNode(state.nodes, '$start', 'start');
-      state.nodes['$start']!.status = 'running';
-      replaceNode(state.nodes, '$start');
+      // Continue-as-new (issue #669): a resumed run restores its generation.
+      const generation = (_data as Record<string, unknown>).generation;
+      state.generation = typeof generation === 'number' && generation >= 1 ? generation : 1;
+      state.continuationEnabled =
+        typeof generation === 'number' || state.routes.some((r) => r.to === '$continue');
+      state.generationStartTime = state.workflowStartTime;
+      state.lastContinuation = null;
 
-      const groupAgents = new Set<string>();
-      const agentNames = new Set<string>();
-      const agentTypes = new Map<string, NodeType>(state.agents.map((a) => [a.name, (a.type || 'agent') as NodeType]));
-
-      for (const pg of state.parallelGroups) {
-        for (const a of pg.agents) groupAgents.add(a);
-        agentNames.add(pg.name);
-        ensureNode(state.nodes, pg.name, 'parallel_group');
-        state.groupProgress[pg.name] = { total: pg.agents.length, completed: 0, failed: 0 };
-        for (const agentName of pg.agents) ensureNode(state.nodes, agentName, agentTypes.get(agentName) || 'agent');
-      }
-      for (const fg of state.forEachGroups) {
-        agentNames.add(fg.name);
-        ensureNode(state.nodes, fg.name, 'for_each_group');
-        state.groupProgress[fg.name] = { total: 0, completed: 0, failed: 0 };
-      }
-      for (const a of state.agents) {
-        if (!agentNames.has(a.name) && !groupAgents.has(a.name)) {
-          const nodeType = (a.type || 'agent') as NodeType;
-          ensureNode(state.nodes, a.name, nodeType);
-          if (a.model) state.nodes[a.name]!.model = a.model;
-          if (a.reasoning_effort) state.nodes[a.name]!.reasoning_effort = a.reasoning_effort;
-          // Decorate the node with provider tier so the graph can render
-          // the experimental badge without crawling the providers block.
-          if (a.provider_name) {
-            state.nodes[a.name]!.provider_name = a.provider_name;
-            const providerMeta = data.providers?.[a.provider_name];
-            if (providerMeta?.tier) {
-              state.nodes[a.name]!.provider_tier = providerMeta.tier;
-            }
-          }
-          agentNames.add(a.name);
-        }
-      }
-      state.agentsTotal = agentNames.size;
-
-      // Eagerly seed static sub-workflow previews (see
-      // `buildStaticChildContext`) so `type: workflow` steps are
-      // expandable in the dashboard before the engine ever reaches them.
-      resolveMutableContext(state, []);
-      seedStaticSubworkflowChildren(state.agents, state.subworkflowContexts);
+      seedRootTopology(state, (a) => (a.provider_name ? data.providers?.[a.provider_name]?.tier : undefined));
     } else {
       // Child workflow — populate the owning child context. Locate it via
       // the engine-supplied subworkflow_path (slot-key path) when present,
@@ -1634,6 +1701,74 @@ const eventHandlers: Record<string, (state: MutableState, data: Record<string, u
       }
     }
     state.wfDepth++;
+  },
+
+  // Continue-as-new (issue #669): the same run re-enters its entry point with
+  // fresh generation-local state. Topology, run identity, connection state and
+  // replay controls are kept; everything the previous generation produced
+  // (node results, iteration snapshots, nested contexts, logs, dialogs, pauses,
+  // guidance) is cleared. The marker's lifetime totals REPLACE the running
+  // totals; later completion events keep adding on top of them.
+  run_continued: (state, _data, timestamp) => {
+    const data = _data as unknown as RunContinuedData;
+    const generation = typeof data.generation === 'number' ? data.generation : state.generation + 1;
+    // A late, obsolete or repeated marker must not wipe live generation state.
+    if (generation < state.generation) return;
+    if (generation === state.generation && state.lastContinuation?.generation === generation) return;
+
+    const previousNodes = state.nodes;
+    state.generation = generation;
+    state.continuationEnabled = true;
+    state.generationStartTime = timestamp ?? Date.now() / 1000;
+    state.lastContinuation = data;
+
+    state.nodes = {};
+    state.groupProgress = {};
+    state.highlightedEdges = [];
+    state.subworkflowContexts = [];
+    state.activeContextPath = [];
+    state.viewContextPath = [];
+    state.eventLog = [];
+    state.activityLog = [];
+    state.workflowStatus = 'running';
+    state.workflowOutput = null;
+    state.workflowFailure = null;
+    state.workflowFailedAgent = null;
+    state.workflowTermination = null;
+    state.isPaused = false;
+    state.iterationLimitGate = null;
+    state.activeDialog = null;
+    state.dialogEngaged = false;
+    state.userGuidance = [];
+    state.agentsCompleted = 0;
+    // The marker is a root event and no root `workflow_started` follows it,
+    // so exactly the root level stays open.
+    state.wfDepth = 1;
+
+    const usage = data.lifetime_usage;
+    if (usage && typeof usage === 'object') {
+      state.totalTokens = nonNegativeNumber(usage.total_tokens) ?? 0;
+      state.totalCost = nonNegativeNumber(usage.cost_usd) ?? 0;
+      state.unpricedCount = nonNegativeNumber(usage.unpriced_count) ?? 0;
+      state.billingCounts = lifetimeBillingCounts(usage);
+    }
+
+    seedRootTopology(state, (a) => previousNodes[a.name]?.provider_tier);
+
+    if (state.selectedNode) {
+      const { contextPath, name } = parseNodeKey(state.selectedNode);
+      if (contextPath.length > 0 || !state.nodes[name]) state.selectedNode = null;
+    }
+  },
+
+  accounting_restored: (state, _data) => {
+    const data = _data as unknown as AccountingRestoredData;
+    if (data.generation != null && data.generation !== state.generation) return;
+    const usage = data.lifetime_usage;
+    state.totalTokens = nonNegativeNumber(usage.total_tokens) ?? 0;
+    state.totalCost = nonNegativeNumber(usage.cost_usd) ?? 0;
+    state.unpricedCount = nonNegativeNumber(usage.unpriced_count) ?? 0;
+    state.billingCounts = lifetimeBillingCounts(usage);
   },
 
   agent_started: (state, _data, timestamp) => {
@@ -2849,6 +2984,12 @@ function buildLogEntry(event: WorkflowEvent): LogEntry | null {
   switch (event.type) {
     case 'workflow_started':
       return { timestamp: ts, level: 'info', source: 'workflow', message: `Workflow "${d.name || ''}" started` };
+
+    case 'run_continued':
+      return {
+        timestamp: ts, level: 'info', source: 'workflow',
+        message: `Generation ${d.generation ?? '?'} started: ${d.from_agent || 'a route'} continued the run as new at ${d.entry_point || 'the entry point'}`,
+      };
 
     case 'agent_started':
       return { timestamp: ts, level: 'info', source: String(d.agent_name), message: `Agent started${d.iteration != null ? ` (iteration ${d.iteration})` : ''}` };

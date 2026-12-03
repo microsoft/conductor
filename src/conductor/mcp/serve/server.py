@@ -89,7 +89,9 @@ _INTROSPECT_TOOLS: tuple[Tool, ...] = (
         description=(
             "Query a run's event log, optionally filtered by event type and bounded "
             "by limit. A tool call's arguments/result are redacted by default (R4) "
-            "unless the server was started with --introspect-full."
+            "unless the server was started with --introspect-full. For a long-lived "
+            'run that continues as new, pass generation: "latest" to see only its '
+            "current generation."
         ),
         inputSchema={
             "type": "object",
@@ -104,6 +106,17 @@ _INTROSPECT_TOOLS: tuple[Tool, ...] = (
                     "type": "integer",
                     "description": "Maximum number of events to return.",
                     "default": DEFAULT_EVENTS_LIMIT,
+                },
+                "generation": {
+                    "description": (
+                        "Only return events from this generation of a run that continues "
+                        'as new: a positive integer, or "latest" for the newest '
+                        "generation in the log. Omit to return every generation."
+                    ),
+                    "oneOf": [
+                        {"type": "integer", "minimum": 1},
+                        {"type": "string", "enum": ["latest"]},
+                    ],
                 },
             },
             "required": ["run_id"],
@@ -175,7 +188,8 @@ _RUNS_TOOLS: tuple[Tool, ...] = (
         description=(
             "Look up a run's current status by run_id -- live, finished, or recovered "
             "from its event log if the process crashed. At a gate, includes the gate's "
-            "prompt, options, and a dashboard approval_url."
+            "prompt, options, and a dashboard approval_url. Includes generation when "
+            "available from live or event-log data; terminal records omit it."
         ),
         inputSchema={
             "type": "object",
@@ -220,7 +234,11 @@ _RUNS_TOOLS: tuple[Tool, ...] = (
     ),
     Tool(
         name="conductor_list_runs",
-        description="List live and recently finished runs, optionally filtered by status/workflow.",
+        description=(
+            "List live and recently finished runs, optionally filtered by status/workflow. "
+            "Generation is included only for live entries when available; use "
+            "conductor_run_status for current-step, gate, token and cost details."
+        ),
         inputSchema={
             "type": "object",
             "properties": {
@@ -382,6 +400,7 @@ async def _dispatch_extra_tool(
                 event_types=tuple(event_types) if event_types is not None else None,
                 limit=arguments.get("limit", DEFAULT_EVENTS_LIMIT),
                 introspect_full=options.introspect_full,
+                generation=arguments.get("generation"),
             )
         if name == "conductor_node_detail":
             return _node_detail(arguments["run_id"], arguments["agent"])

@@ -810,3 +810,100 @@ class TestFleetBasisStatusPayloadBilling:
         assert result["total_cost_usd"] == 0.1
         assert "billing" in result
         assert result["billing"] is None
+
+
+# ---------------------------------------------------------------------------
+# Continue-as-new generations and streamed event-log reads (issue #669)
+# ---------------------------------------------------------------------------
+
+
+def _continued_lines() -> list[str]:
+    return [
+        _event("workflow_started", {"name": "review-pr", "generation": 1}),
+        _event("agent_completed", {"agent_name": "a", "tokens": 5, "generation": 1}),
+        _event(
+            "run_continued",
+            {"generation": 2, "previous_generation": 1, "lifetime_usage": {"total_tokens": 5}},
+        ),
+        _event("agent_started", {"agent_name": "a", "generation": 2}),
+    ]
+
+
+class TestGenerationAwareStatus:
+    def test_live_status_reports_the_current_generation(self, conductor_home: Path) -> None:
+        log = conductor_home / "live.events.jsonl"
+        log.write_text("\n".join(_continued_lines()) + "\n")
+        write_run_record(dataclasses.replace(_live_record("gen00001"), event_log_path=str(log)))
+
+        status = conductor_run_status("gen00001")
+        [listed] = conductor_list_runs()
+
+        assert status["generation"] == 2
+        assert status["current_step"] == "a"
+        assert status["total_tokens"] == 5
+        assert listed["generation"] == 2
+
+    def test_a_legacy_live_run_reports_no_generation(self, conductor_home: Path) -> None:
+        log = conductor_home / "live.events.jsonl"
+        log.write_text(_event("workflow_started", {"name": "wf"}) + "\n")
+        write_run_record(dataclasses.replace(_live_record("gen00002"), event_log_path=str(log)))
+
+        assert "generation" not in conductor_run_status("gen00002")
+        assert "generation" not in conductor_list_runs()[0]
+
+    def test_crash_fallback_reports_generation_without_double_counting(
+        self, conductor_home: Path, event_log_dir: Path
+    ) -> None:
+        _write_event_log(event_log_dir, run_id="gencrash1", lines=_continued_lines())
+
+        result = conductor_run_status("gencrash1")
+
+        assert result["source"] == "event_log"
+        assert result["status"] == "unknown"
+        assert result["generation"] == 2
+        assert result["total_tokens"] == 5
+
+    def test_crash_fallback_discards_a_partial_read(
+        self, conductor_home: Path, event_log_dir: Path
+    ) -> None:
+        """A read that fails midway reports the same empty scan as an unreadable log."""
+        _write_event_log(event_log_dir, run_id="gencrash2", lines=_continued_lines())
+
+        def _failing_stream(path: Path, *, keep_types: Any = None) -> Any:
+            yield {"type": "workflow_started", "data": {"name": "review-pr"}}
+            yield {"type": "agent_completed", "data": {"agent_name": "a", "tokens": 5}}
+            raise OSError("disk went away")
+
+        with patch("conductor.mcp.serve.runs.stream_event_log", _failing_stream):
+            result = conductor_run_status("gencrash2")
+
+        assert result["source"] == "event_log"
+        assert result["status"] == "unknown"
+        assert result["workflow_name"] == ""
+        assert result["total_tokens"] == 0
+        assert "generation" not in result
+
+    def test_crash_fallback_streams_instead_of_materializing(
+        self, conductor_home: Path, event_log_dir: Path
+    ) -> None:
+        """The scan consumes one event at a time rather than a pre-built list."""
+        _write_event_log(event_log_dir, run_id="gencrash3", lines=_continued_lines())
+        consumed: list[str] = []
+
+        def _scan(events: Any) -> Any:
+            from conductor.fleet.summary import _scan_events
+
+            assert not isinstance(events, list)
+
+            def _tracking() -> Any:
+                for evt in events:
+                    consumed.append(evt["type"])
+                    yield evt
+
+            return _scan_events(_tracking())
+
+        with patch("conductor.mcp.serve.runs._scan_events", _scan):
+            result = conductor_run_status("gencrash3")
+
+        assert result["generation"] == 2
+        assert "run_continued" in consumed

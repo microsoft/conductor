@@ -26,6 +26,8 @@ export const AnimatedEdge = memo(function AnimatedEdge({
   });
 
   const whenExpr = (data as Record<string, unknown> | undefined)?.when as string | undefined;
+  // A `$continue` route: restarts the run at `$start` in a new generation.
+  const isContinuation = (data as Record<string, unknown> | undefined)?.continuation === true;
   // Highlight state is resolved per context and stamped onto edge.data by
   // WorkflowGraph, since a single viewed-context lookup can't disambiguate
   // edges rendered inside inline-expanded subworkflows.
@@ -35,6 +37,12 @@ export const AnimatedEdge = memo(function AnimatedEdge({
     | 'failed'
     | undefined;
   const hasWhen = !!whenExpr;
+  const labelText = isContinuation
+    ? `↻ continue as new${whenExpr ? ` · ${whenExpr}` : ''}`
+    : whenExpr;
+  const labelTitle = isContinuation
+    ? `Continue as new: restart at the entry point in a new generation${whenExpr ? ` when ${whenExpr}` : ''}`
+    : whenExpr;
   const isTaken = highlightState === 'taken';
   const isHighlighted = highlightState === 'highlighted';
   const isFailed = highlightState === 'failed';
@@ -54,7 +62,10 @@ export const AnimatedEdge = memo(function AnimatedEdge({
     strokeWidth = 3;
   }
 
-  if (hasWhen && !isTaken && !isHighlighted && !isFailed) {
+  if (isContinuation && !isTaken && !isHighlighted && !isFailed) {
+    strokeColor = 'var(--running)';
+    strokeDasharray = '2 4';
+  } else if (hasWhen && !isTaken && !isHighlighted && !isFailed) {
     strokeDasharray = '6 3';
   }
 
@@ -74,7 +85,7 @@ export const AnimatedEdge = memo(function AnimatedEdge({
         markerEnd={`url(#arrow-${markerSuffix})`}
       />
       {/* Condition label for conditional edges */}
-      {hasWhen && (
+      {labelText && (
         <EdgeLabelRenderer>
           <div
             className="nodrag nopan"
@@ -93,11 +104,11 @@ export const AnimatedEdge = memo(function AnimatedEdge({
                     ? 'var(--edge-taken)'
                     : 'var(--surface)',
                 color: isFailed || isTaken ? 'var(--bg)' : 'var(--text-muted)',
-                border: `1px solid ${isFailed ? 'var(--failed)' : isTaken ? 'var(--edge-taken)' : 'var(--border)'}`,
+                border: `1px solid ${isFailed ? 'var(--failed)' : isTaken ? 'var(--edge-taken)' : isContinuation ? 'var(--running)' : 'var(--border)'}`,
               }}
-              title={whenExpr}
+              title={labelTitle}
             >
-              {whenExpr}
+              {labelText}
             </span>
           </div>
         </EdgeLabelRenderer>

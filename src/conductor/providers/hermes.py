@@ -98,6 +98,8 @@ class HermesProvider(AgentProvider):
         interrupt=False,
         max_session_seconds=True,
         checkpoint_resume=True,
+        # ``reset_for_generation`` drops current and restored conversation references.
+        generation_reset=True,
         usage_tracking=True,
         concurrent_safe=True,
         # Hermes has no native skill surface, but skills are not an allowed
@@ -599,6 +601,15 @@ class HermesProvider(AgentProvider):
 
     async def close(self) -> None:
         """No-op — the hermes provider is stateless (no persistent sessions)."""
+
+    async def reset_for_generation(self) -> None:
+        """Drop conversation references so the next generation starts new conversations.
+
+        Session files are left in place: the session directory is shared, not
+        owned by this run, so :meth:`cleanup_sessions` is deliberately not used.
+        """
+        self._session_ids.clear()
+        self._resume_session_ids.clear()
 
     # ------------------------------------------------------------------
     # Structured output: parse with recovery (mirrors Copilot pattern)

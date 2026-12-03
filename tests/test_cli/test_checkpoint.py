@@ -280,3 +280,33 @@ class TestCheckpointsDeprecatedAlias:
         assert alias.hidden is True  # but out of --help
         # The canonical group stays visible.
         assert group.get_command(ctx, "checkpoint").hidden is False
+
+
+class TestContinuationCheckpointListing:
+    """Continuation triggers and generations are visible (#669)."""
+
+    def test_continuation_trigger_and_generation_shown(self) -> None:
+        cp = CheckpointData(
+            version=1,
+            workflow_path="/path/to/poller.yaml",
+            workflow_hash="sha256:abc",
+            created_at="2026-02-24T17:00:00+00:00",
+            failure={"error_type": None, "message": None, "agent": "poll", "iteration": 0},
+            inputs={},
+            current_agent="poll",
+            context={},
+            limits={},
+            file_path=Path("/tmp/conductor/checkpoints/poller-20260224-170000.json"),
+            trigger="continuation",
+            generation=7,
+        )
+        with patch.object(CheckpointManager, "list_checkpoints", return_value=[cp]):
+            result = runner.invoke(app, ["checkpoint", "list"])
+        assert result.exit_code == 0
+        assert "continuation" in result.output
+        assert "gen 7" in result.output
+
+    def test_help_distinguishes_clean_boundaries(self) -> None:
+        result = runner.invoke(app, ["checkpoint", "list", "--help"])
+        assert result.exit_code == 0
+        assert "clean boundary" in result.output

@@ -246,6 +246,17 @@ class ProviderCapabilities(BaseModel):
     session_continuity: bool = False
     """``True`` when the provider supports per-agent ``session_key``."""
 
+    generation_reset: bool = False
+    """``True`` when the provider implements
+    :meth:`~conductor.providers.base.AgentProvider.reset_for_generation`.
+
+    A root ``$continue`` route starts a new generation of the same run; every
+    provider the run may use must clear its generation-local state (sessions,
+    restored resume maps, diagnostics, per-cwd MCP managers) at that boundary.
+    Distinct from ``supports_continuation`` (in-memory validator retry),
+    ``checkpoint_resume`` and ``session_continuity``. Defaults to ``False``
+    (conservative): a provider that cannot honor the reset refuses it."""
+
     idle_recovery: bool = False
     """``True`` when the provider honors ``runtime.idle_timeout_seconds`` /
     ``runtime.max_idle_recovery_attempts`` (#488). These are Copilot-only
@@ -477,6 +488,23 @@ def get_capabilities(provider_type: str) -> ProviderCapabilities:
     return capabilities
 
 
+def provider_name_for_class(provider_cls: type) -> str | None:
+    """Return the YAML provider name registered for ``provider_cls``, if any.
+
+    Args:
+        provider_cls: A provider class.
+
+    Returns:
+        The name from ``_PROVIDER_CLASS_PATHS``, or ``None`` for unregistered
+        classes such as test fakes.
+    """
+    dotted = f"{provider_cls.__module__}:{provider_cls.__qualname__}"
+    for name, path in _PROVIDER_CLASS_PATHS.items():
+        if path == dotted:
+            return name
+    return None
+
+
 def known_provider_names() -> tuple[str, ...]:
     """Tuple of all provider names the resolver knows about.
 
@@ -608,6 +636,48 @@ def native_otel_spans_active(
     return not (runtime_url or os.environ.get("COPILOT_PROVIDER_RUNTIME_URL"))
 
 
+def generation_reset_supported(
+    provider_name: str,
+    provider_settings: ProviderSettings | None,
+    *,
+    resolve_environment: bool = True,
+) -> bool:
+    """Return whether a provider can reset for continue-as-new under these settings.
+
+    Starts from ``CAPABILITIES.generation_reset`` and narrows it for settings
+    that make the reset refuse at run time: a Copilot provider attached to an
+    external runtime (``runtime_url`` or ``COPILOT_PROVIDER_RUNTIME_URL``) does
+    not own its native sessions. Never instantiates the provider; an unknown or
+    unresolvable provider reads as unsupported.
+
+    Args:
+        provider_name: Provider name as it appears in workflow YAML.
+        provider_settings: Structured settings the provider is built with, or
+            ``None``. Settings naming another provider are ignored.
+        resolve_environment: Whether the provider falls back to environment
+            variables (the registry builds providers with ``True``).
+
+    Returns:
+        ``True`` only when the reset is expected to succeed.
+    """
+    try:
+        if not get_capabilities(provider_name).generation_reset:
+            return False
+    except (AttributeError, ImportError, KeyError):
+        return False
+    if provider_name != "copilot":
+        return True
+    settings = (
+        provider_settings
+        if provider_settings is not None and provider_settings.name == provider_name
+        else None
+    )
+    runtime_url = settings.runtime_url if settings is not None else None
+    if not runtime_url and resolve_environment:
+        runtime_url = os.environ.get("COPILOT_PROVIDER_RUNTIME_URL")
+    return not runtime_url
+
+
 def uses_native_plugins(provider_type: str) -> bool | None:
     """Whether a provider can register a plugin's subagents.
 
@@ -665,11 +735,13 @@ __all__ = [
     "ProviderTier",
     "ReasoningEffortLevel",
     "StructuredOutputMode",
+    "generation_reset_supported",
     "get_capabilities",
     "has_native_otel_spans",
     "known_provider_names",
     "native_otel_spans_active",
     "plugin_flavor_for",
+    "provider_name_for_class",
     "requires_plugin_root_for_skills",
     "uses_native_plugins",
     "uses_native_skills",

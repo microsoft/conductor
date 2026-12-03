@@ -101,7 +101,9 @@ class EventLogSubscriber:
                 resume generations.
             existing_run_id: The run identifier associated with
                 ``existing_path``. Reused (not regenerated) so log /
-                timeline correlation tools see one continuous run.
+                timeline correlation tools see one continuous run. When
+                replacing a log, a valid id is reused unless an explicit
+                fallback id is supplied.
             fallback_run_id: Run id to adopt when the existing log is not
                 used. The CLI removes the launcher's ``CONDUCTOR_RUN_ID``
                 from the environment at entry (so nested ``conductor``
@@ -151,9 +153,17 @@ class EventLogSubscriber:
         # child will take (``_peek_resume_run_id``) could poll for a key
         # this branch would silently fold into a different one (issue #435).
         if isinstance(fallback_run_id, _EnvFallback):
-            candidate = os.environ.get(RUN_ID_ENV, "")
+            candidate = (
+                existing_run_id
+                if isinstance(existing_run_id, str)
+                and existing_run_id
+                and is_valid_run_id(existing_run_id)
+                else os.environ.get(RUN_ID_ENV, "")
+            )
+        elif fallback_run_id is None:
+            candidate = existing_run_id or ""
         else:
-            candidate = fallback_run_id or ""
+            candidate = fallback_run_id
         if candidate and is_valid_run_id(candidate):
             self._run_id = candidate
         else:

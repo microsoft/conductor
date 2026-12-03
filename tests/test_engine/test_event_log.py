@@ -260,18 +260,57 @@ class TestEventLogSubscriber:
         assert json.loads(lines[1])["type"] == "agent_completed"
 
     def test_falls_back_to_new_log_when_existing_path_missing(self, tmp_path, monkeypatch):
-        """If the existing path is missing, create a fresh log."""
+        """If the existing path is missing, create a replacement log under the same id."""
         monkeypatch.setenv("TMPDIR", str(tmp_path))
+        monkeypatch.setenv("CONDUCTOR_RUN_ID", "feedface")
         missing = tmp_path / "does-not-exist.events.jsonl"
 
         sub = EventLogSubscriber("fallback", existing_path=missing, existing_run_id="abc12345")
         try:
             assert sub.path != missing
             assert sub.path.exists()
-            # When falling back, a fresh random run_id is used (not the supplied one)
-            assert sub.run_id != "abc12345"
+            # Log availability must not change the run's identity.
+            assert sub.run_id == "abc12345"
+            assert "abc12345" in sub.path.name
         finally:
             sub.close()
+
+    def test_invalid_existing_run_id_gets_fresh_id(self, tmp_path, monkeypatch):
+        """A path-unsafe checkpoint id is never adopted for a replacement log."""
+        monkeypatch.setenv("TMPDIR", str(tmp_path))
+        monkeypatch.delenv("CONDUCTOR_RUN_ID", raising=False)
+        missing = tmp_path / "does-not-exist.events.jsonl"
+
+        sub = EventLogSubscriber("fallback", existing_path=missing, existing_run_id="../etc")
+        try:
+            assert sub.run_id != "../etc"
+        finally:
+            sub.close()
+
+    def test_generation_markers_append_to_one_log(self, tmp_path, monkeypatch):
+        """Generations of one run share a single append-only log and run id."""
+        monkeypatch.setenv("TMPDIR", str(tmp_path))
+        sub = EventLogSubscriber("gens")
+        try:
+            sub.on_event(WorkflowEvent("workflow_started", 1.0, {"generation": 1}))
+            sub.on_event(WorkflowEvent("run_continued", 2.0, {"generation": 2}))
+            sub.on_event(WorkflowEvent("agent_started", 3.0, {"generation": 2}))
+        finally:
+            sub.close()
+        resumed = EventLogSubscriber("gens", existing_path=sub.path, existing_run_id=sub.run_id)
+        try:
+            resumed.on_event(WorkflowEvent("workflow_started", 4.0, {"generation": 2}))
+        finally:
+            resumed.close()
+        lines = [json.loads(line) for line in sub.path.read_text().splitlines()]
+        assert resumed.run_id == sub.run_id
+        assert [line["type"] for line in lines] == [
+            "workflow_started",
+            "run_continued",
+            "agent_started",
+            "workflow_started",
+        ]
+        assert [line["data"]["generation"] for line in lines] == [1, 2, 2, 2]
 
     def test_falls_back_when_no_existing_run_id(self, tmp_path, monkeypatch):
         """Without a paired run_id, ignore the existing path."""
