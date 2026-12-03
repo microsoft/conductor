@@ -800,8 +800,8 @@ class TestHelperCleanup:
         tree_kill.assert_called_once_with(
             _TASKKILL_ARGV,
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             timeout=bg_launcher._WINDOWS_TREE_KILL_TIMEOUT_SECONDS,
             check=False,
         )
@@ -809,6 +809,29 @@ class TestHelperCleanup:
         assert outcome.confirmed
         assert "exit and reaping confirmed; process tree kill succeeded" in outcome.diagnostic
         assert not caplog.records
+
+    @pytest.mark.parametrize(
+        ("output", "expected"),
+        [
+            (b"ERROR: Access denied for PID 5678.\r\n", "ERROR: Access denied for PID 5678."),
+            (b"ERROR: \xff PID 5678", "ERROR: \ufffd PID 5678"),
+            (b"x" * 2048, "x" * 1024 + " [truncated]"),
+        ],
+        ids=["access-denied", "non-utf8", "truncated"],
+    )
+    def test_windows_tree_kill_includes_bounded_failure_output(
+        self, tree_kill: Mock, output: bytes, expected: str
+    ) -> None:
+        tree_kill.return_value = subprocess.CompletedProcess(_TASKKILL_ARGV, 1, stdout=output)
+        helper = Mock(pid=1234)
+
+        with _on_platform("win32"):
+            outcome = bg_launcher._kill_and_reap(helper, run_id=_RUN_ID)
+
+        assert outcome.diagnostic.endswith(f"tree kill exited with code 1: {expected}")
+        helper.kill.assert_called_once_with()
+        helper.communicate.assert_called_once_with(timeout=bg_launcher._REAP_AFTER_KILL_SECONDS)
+        assert tree_kill.call_args.kwargs["timeout"] == 5.0
 
     @pytest.mark.parametrize(
         ("tree_result", "expected"),
@@ -985,6 +1008,57 @@ class TestHelperCleanup:
         _assert_cleanup_policy(tree_kill, platform)
         if platform == "win32":
             assert "process tree kill succeeded" in caplog.text
+
+    @pytest.mark.parametrize("caller", ["watchdog", "communication-error", "interruption"])
+    @pytest.mark.parametrize("interrupt_again", [False, True])
+    def test_tree_cleanup_interruption_defers_to_cleanup_and_recovery_logging(
+        self,
+        tree_kill: Mock,
+        tmp_path: Path,
+        caller: str,
+        interrupt_again: bool,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        failure: BaseException = {
+            "watchdog": subprocess.TimeoutExpired("helper", 2),
+            "communication-error": BrokenPipeError("pipe"),
+            "interruption": KeyboardInterrupt("handoff"),
+        }[caller]
+        cleanup_interruption = KeyboardInterrupt("tree cleanup")
+        tree_kill.side_effect = cleanup_interruption
+        helper = Mock(pid=1234)
+        helper.communicate.side_effect = [
+            failure,
+            KeyboardInterrupt("drain") if interrupt_again else (b"", None),
+        ]
+        if interrupt_again:
+            helper.kill.side_effect = KeyboardInterrupt("direct kill")
+            helper.wait.side_effect = KeyboardInterrupt("wait")
+
+        with (
+            _on_platform("win32"),
+            patch.object(bg_launcher.subprocess, "Popen", return_value=helper),
+            pytest.raises(KeyboardInterrupt) as excinfo,
+        ):
+            _via_helper(tmp_path)
+
+        expected = failure if caller == "interruption" else cleanup_interruption
+        assert excinfo.value is expected
+        if caller != "interruption":
+            assert excinfo.value.__cause__ is failure
+        helper.kill.assert_called_once_with()
+        assert helper.communicate.call_count == 2
+        assert helper.communicate.call_args.kwargs == {
+            "timeout": bg_launcher._REAP_AFTER_KILL_SECONDS
+        }
+        if interrupt_again:
+            helper.wait.assert_called_once_with(timeout=bg_launcher._REAP_AFTER_KILL_SECONDS)
+        assert "process tree kill UNRESOLVED" in caplog.text
+        assert "tree kill interrupted: KeyboardInterrupt: tree cleanup" in caplog.text
+        assert "1234" in caplog.text
+        assert _RUN_ID in caplog.text
+        assert "may still be running" in caplog.text
+        assert f"conductor stop --run-id {_RUN_ID}" in caplog.text
 
     @pytest.mark.parametrize("caller", ["watchdog", "communication-error", "interruption"])
     def test_every_failure_path_kills_the_windows_tree_first(

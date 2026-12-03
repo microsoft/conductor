@@ -38,7 +38,8 @@ its own capture logs, so it never holds the helper's response pipe.
 
 The helper and, through :func:`conductor.cli.bg_runner._build_bg_env`, the
 workflow run with ``PYTHONUTF8=1`` in copies of the launcher's environment,
-so non-ASCII paths and output survive redirected stdio on Windows.
+avoiding Windows locale-code-page failures. An explicit ``PYTHONIOENCODING``
+still overrides standard-stream encoding.
 
 A helper that crashes, times out, or returns anything other than a
 well-formed result for the requested run ID is an *unconfirmed* launch:
@@ -300,6 +301,7 @@ class _HelperCleanupOutcome:
     confirmed: bool
     """Whether the helper's own exit and reaping were confirmed."""
     diagnostic: str
+    interruption: BaseException | None = None
 
 
 def _kill_windows_tree(pid: int) -> str | None:
@@ -308,8 +310,8 @@ def _kill_windows_tree(pid: int) -> str | None:
         result = subprocess.run(  # noqa: S603 - fixed argv, no shell
             ["taskkill", "/PID", str(pid), "/T", "/F"],
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             timeout=_WINDOWS_TREE_KILL_TIMEOUT_SECONDS,
             check=False,
         )
@@ -318,7 +320,13 @@ def _kill_windows_tree(pid: int) -> str | None:
     except Exception as exc:
         return f"tree kill failed: {type(exc).__name__}: {exc}"
     if result.returncode != 0:
-        return f"tree kill exited with code {result.returncode}"
+        diagnostic = f"tree kill exited with code {result.returncode}"
+        if result.stdout:
+            excerpt = result.stdout[:1024].decode("utf-8", errors="replace").strip()
+            if len(result.stdout) > 1024:
+                excerpt += " [truncated]"
+            diagnostic += f": {excerpt}"
+        return diagnostic
     return None
 
 
@@ -331,30 +339,41 @@ def _kill_and_reap(helper: subprocess.Popen[bytes], *, run_id: str) -> _HelperCl
     helper. Every step is bounded and runs regardless of earlier failures.
     """
     failures: list[str] = []
+    interruption: BaseException | None = None
     tree_status = ""
     if sys.platform == "win32":
-        tree_failure = _kill_windows_tree(helper.pid)
+        try:
+            tree_failure = _kill_windows_tree(helper.pid)
+        except BaseException as exc:
+            interruption = exc
+            tree_failure = f"tree kill interrupted: {type(exc).__name__}: {exc}"
         if tree_failure is None:
             tree_status = "; process tree kill succeeded"
         else:
             tree_status = "; process tree kill UNRESOLVED"
             failures.append(tree_failure)
-    kill_error: Exception | None = None
+    kill_error: BaseException | None = None
     try:
         helper.kill()
-    except Exception as exc:
+    except BaseException as exc:
         kill_error = exc
+        if not isinstance(exc, Exception) and interruption is None:
+            interruption = exc
     confirmed = False
     try:
         helper.communicate(timeout=_REAP_AFTER_KILL_SECONDS)
         confirmed = True
-    except Exception as exc:
+    except BaseException as exc:
+        if not isinstance(exc, Exception) and interruption is None:
+            interruption = exc
         failures.append(f"pipe draining failed: {type(exc).__name__}: {exc}")
         # A broken pipe must not prevent an independent attempt to reap the helper.
         try:
             helper.wait(timeout=_REAP_AFTER_KILL_SECONDS)
             confirmed = True
-        except Exception as wait_exc:
+        except BaseException as wait_exc:
+            if not isinstance(wait_exc, Exception) and interruption is None:
+                interruption = wait_exc
             failures.append(f"reaping failed: {type(wait_exc).__name__}: {wait_exc}")
     if kill_error is not None and not (isinstance(kill_error, ProcessLookupError) and confirmed):
         failures.insert(0, f"kill failed: {type(kill_error).__name__}: {kill_error}")
@@ -363,7 +382,9 @@ def _kill_and_reap(helper: subprocess.Popen[bytes], *, run_id: str) -> _HelperCl
     if failures:
         diagnostic += "; " + "; ".join(failures)
         logging.getLogger(__name__).warning("%s", diagnostic)
-    return _HelperCleanupOutcome(confirmed=confirmed, diagnostic=diagnostic)
+    return _HelperCleanupOutcome(
+        confirmed=confirmed, diagnostic=diagnostic, interruption=interruption
+    )
 
 
 def _launch_from_payload(payload: Any, *, run_id: str, web_port: int) -> BackgroundLaunch | None:
@@ -460,7 +481,7 @@ def launch_via_helper(
         BackgroundLaunchUnconfirmedError: The helper crashed, timed out, or
             returned an untrustworthy result. A timeout, communication
             failure, or interruption first runs :func:`_kill_and_reap`,
-            which on Windows also kills any workflow the helper spawned.
+            which on Windows attempts to kill the helper's remaining tree.
     """
     request = encode_request(
         cmd=cmd, web_port=web_port, pid_workflow_ref=pid_workflow_ref, run_id=run_id, cwd=cwd
@@ -482,20 +503,28 @@ def launch_via_helper(
         stdout, _ = helper.communicate(request, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         cleanup = _kill_and_reap(helper, run_id=run_id)
-        raise _unconfirmed(
+        error = _unconfirmed(
             run_id,
             web_port,
             f"the launch helper did not finish within {exc.timeout:.0f} seconds. "
             f"{cleanup.diagnostic}",
-        ) from None
+        )
+        if cleanup.interruption is not None:
+            logging.getLogger(__name__).error("%s", error)
+            raise cleanup.interruption from exc
+        raise error from None
     except Exception as exc:
         cleanup = _kill_and_reap(helper, run_id=run_id)
-        raise _unconfirmed(
+        error = _unconfirmed(
             run_id,
             web_port,
             f"communication with the launch helper failed: {type(exc).__name__}: {exc}. "
             f"{cleanup.diagnostic}",
-        ) from exc
+        )
+        if cleanup.interruption is not None:
+            logging.getLogger(__name__).error("%s", error)
+            raise cleanup.interruption from exc
+        raise error from exc
     except BaseException as exc:
         cleanup = _kill_and_reap(helper, run_id=run_id)
         logging.getLogger(__name__).error(

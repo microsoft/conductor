@@ -2056,9 +2056,7 @@ class TestLaunchBackgroundDiagnostics:
     def test_build_bg_env_forces_utf8_on_an_inherited_copy(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inherited: str | None
     ) -> None:
-        """Captured stdio is UTF-8 on every platform (issue #674); the parent's
-        environment is copied, never mutated, and explicit
-        ``PYTHONIOENCODING`` still passes through."""
+        """Enforce UTF-8 mode in a copy while preserving PYTHONIOENCODING overrides."""
         if inherited is None:
             monkeypatch.delenv("PYTHONUTF8", raising=False)
         else:
