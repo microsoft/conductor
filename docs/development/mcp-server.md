@@ -22,8 +22,8 @@ user sees them, read the [MCP server user guide](../mcp-server.md). The MCP *cli
   invocation forks a real detached `conductor run`; NEVER execute a workflow in-process), and
   `src/conductor/fleet/` (every status/event/log query reads the same run records, terminal
   records, and event logs as the TUI).
-- Every invocation MUST pass `reparent=True` to `launch_background` (#668) so the workflow leaves
-  this long-lived server's process tree through the short-lived helper in
+- Every invocation MUST pass `reparent=True` to `launch_background` (#668) to protect the workflow
+  from ordinary live-descendant traversal after successful handoff through the short-lived helper in
   `src/conductor/cli/bg_launcher.py`; see [CLI and runs](cli-and-runs.md#background-launch---web-bg).
   The call returns only after the helper has exited, so `_wait_seconds` polling starts only after
   the handoff completes. Pinned by
@@ -33,7 +33,9 @@ user sees them, read the [MCP server user guide](../mcp-server.md). The MCP *cli
 - `src/conductor/mcp/serve/invoke.py::LaunchTracker` enforces `--max-concurrent-runs` in-process
   and resets on restart; that is intended, not a gap. A
   `src/conductor/exceptions.py::BackgroundLaunchUnconfirmedError` registers its preallocated run ID
-  before it propagates, so a run that may have survived a lost handoff still counts.
+  before it propagates as a separate unconfirmed reservation. Missing records never release that
+  reservation, even after a live record has appeared. A terminal record or a confirmed dead PID
+  releases it; manual recovery requires verifying termination before restarting the server.
 - `src/conductor/mcp/serve/runs.py::resolve_run` answers a `run_id` from exactly three sources in
   order, and reports which one answered: live run record, else
   `src/conductor/fleet/records.py::TerminalRunRecord`, else an event-log fallback for a crashed

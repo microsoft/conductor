@@ -20,12 +20,14 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import textwrap
 import time
+from asyncio import CancelledError
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -457,21 +459,79 @@ class TestLaunchViaFakeHelper:
     ) -> None:
         import psutil
 
-        _, state = _install_fake_helper(tmp_path, monkeypatch, "time.sleep(120)")
+        _, state = _install_fake_helper(
+            tmp_path,
+            monkeypatch,
+            """
+            import subprocess
+            subprocess.Popen(
+                [sys.executable, str(state / "child.py"), str(state)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                start_new_session=True,
+            )
+            time.sleep(120)
+            """,
+        )
+        (state / "child.py").write_text(
+            textwrap.dedent(
+                """\
+                import os, sys, time
+                from pathlib import Path
+                state = Path(sys.argv[1])
+                (state / "child-pid").write_text(str(os.getpid()))
+                deadline = time.monotonic() + 60
+                while not (state / "release").exists():
+                    if time.monotonic() >= deadline:
+                        sys.exit(1)
+                    time.sleep(0.05)
+                (state / "completed").write_text("done")
+                """
+            ),
+            encoding="utf-8",
+        )
         monkeypatch.setattr(bg_launcher, "handoff_timeout", lambda: 2.0)
         _write_live_record()
 
-        start = time.monotonic()
-        with pytest.raises(BackgroundLaunchUnconfirmedError, match="did not finish within 2"):
-            _via_helper(tmp_path)
-        assert time.monotonic() - start < 60
+        try:
+            start = time.monotonic()
+            with pytest.raises(BackgroundLaunchUnconfirmedError, match="did not finish within 2"):
+                _via_helper(tmp_path)
+            assert time.monotonic() - start < 60
 
-        pids = _invocations(state)
-        assert len(pids) == 1
-        assert not psutil.pid_exists(pids[0]) or (
-            psutil.Process(pids[0]).status() == psutil.STATUS_ZOMBIE
-        )
-        assert read_run_record(_RUN_ID) is not None
+            pids = _invocations(state)
+            assert len(pids) == 1
+            assert not psutil.pid_exists(pids[0])
+            child = psutil.Process(int((state / "child-pid").read_text()))
+            assert child.is_running()
+            assert child.status() != psutil.STATUS_ZOMBIE
+            assert not (state / "completed").exists()
+            assert read_run_record(_RUN_ID) is not None
+
+            (state / "release").write_text("go")
+            deadline = time.monotonic() + 10
+            while not (state / "completed").exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert (state / "completed").read_text() == "done"
+        finally:
+            (state / "release").write_text("go")
+            cleanup_pids = _invocations(state)
+            child_pid_file = state / "child-pid"
+            if child_pid_file.exists():
+                cleanup_pids.append(int(child_pid_file.read_text()))
+            for pid in cleanup_pids:
+                try:
+                    process = psutil.Process(pid)
+                    try:
+                        process.wait(timeout=3)
+                    except psutil.TimeoutExpired:
+                        if process.status() != psutil.STATUS_ZOMBIE:
+                            process.kill()
+                            process.wait(timeout=3)
+                except psutil.NoSuchProcess:
+                    pass
 
     def test_helper_that_cannot_start_is_a_plain_launch_error(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -482,6 +542,137 @@ class TestLaunchViaFakeHelper:
         with pytest.raises(RuntimeError, match="Failed to start background launch helper") as ei:
             _via_helper(tmp_path)
         assert not isinstance(ei.value, BackgroundLaunchUnconfirmedError)
+
+
+class TestHelperCleanup:
+    def test_failed_kill_is_reported_even_when_reaping_succeeds(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        helper = Mock(pid=1234)
+        helper.kill.side_effect = PermissionError("kill denied")
+
+        outcome = bg_launcher._kill_and_reap(helper, run_id=_RUN_ID)
+
+        assert outcome.confirmed
+        assert "kill failed: PermissionError: kill denied" in outcome.diagnostic
+        assert "1234" in caplog.text
+        assert _RUN_ID in caplog.text
+        helper.communicate.assert_called_once_with(timeout=bg_launcher._REAP_AFTER_KILL_SECONDS)
+
+    def test_failed_pipe_draining_still_attempts_bounded_wait(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        helper = Mock(pid=1234)
+        helper.communicate.side_effect = OSError("pipe broken")
+
+        outcome = bg_launcher._kill_and_reap(helper, run_id=_RUN_ID)
+
+        assert outcome.confirmed
+        helper.wait.assert_called_once_with(timeout=bg_launcher._REAP_AFTER_KILL_SECONDS)
+        assert "pipe draining failed: OSError: pipe broken" in outcome.diagnostic
+        assert "1234" in caplog.text
+        assert _RUN_ID in caplog.text
+
+    @pytest.mark.parametrize("already_exited", [False, True])
+    def test_only_confirmed_already_exited_races_are_ignored(
+        self, already_exited: bool, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        helper = Mock(pid=1234)
+        helper.kill.side_effect = ProcessLookupError("already gone")
+        if not already_exited:
+            helper.communicate.side_effect = subprocess.TimeoutExpired("helper", 10)
+            helper.wait.side_effect = subprocess.TimeoutExpired("helper", 10)
+
+        outcome = bg_launcher._kill_and_reap(helper, run_id=_RUN_ID)
+
+        assert outcome.confirmed is already_exited
+        if already_exited:
+            assert "failed" not in outcome.diagnostic
+            assert not caplog.records
+        else:
+            assert "cleanup UNRESOLVED" in outcome.diagnostic
+            assert "kill failed: ProcessLookupError" in outcome.diagnostic
+            assert "reaping failed: TimeoutExpired" in outcome.diagnostic
+            assert "1234" in caplog.text
+            assert _RUN_ID in caplog.text
+
+    def test_watchdog_reports_failed_kill_and_reap_timeout(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        helper = Mock(pid=1234)
+        helper.kill.side_effect = PermissionError("kill denied")
+        helper.communicate.side_effect = subprocess.TimeoutExpired("helper", 2)
+        helper.wait.side_effect = subprocess.TimeoutExpired("helper", 10)
+        _write_live_record()
+
+        with (
+            patch.object(bg_launcher.subprocess, "Popen", return_value=helper) as spawn,
+            pytest.raises(BackgroundLaunchUnconfirmedError) as excinfo,
+        ):
+            _via_helper(tmp_path)
+
+        reason = excinfo.value.reason
+        assert "did not finish within 2" in reason
+        assert "1234" in reason
+        assert _RUN_ID in reason
+        assert "cleanup UNRESOLVED" in reason
+        assert "kill failed: PermissionError: kill denied" in reason
+        assert "reaping failed: TimeoutExpired" in reason
+        assert "cleanup UNRESOLVED" in caplog.text
+        helper.wait.assert_called_once_with(timeout=bg_launcher._REAP_AFTER_KILL_SECONDS)
+        spawn.assert_called_once()
+        assert read_run_record(_RUN_ID) is not None
+
+    @pytest.mark.parametrize("error_type", [BrokenPipeError, OSError, ValueError])
+    @pytest.mark.parametrize("cleanup_confirmed", [False, True])
+    def test_communication_errors_are_unconfirmed_with_cause_and_cleanup(
+        self, tmp_path: Path, error_type: type[Exception], cleanup_confirmed: bool
+    ) -> None:
+        error = error_type("communication failed")
+        helper = Mock(pid=1234)
+        helper.communicate.side_effect = [error, OSError("drain failed")]
+        if not cleanup_confirmed:
+            helper.wait.side_effect = subprocess.TimeoutExpired("helper", 10)
+        _write_live_record()
+
+        with (
+            patch.object(bg_launcher.subprocess, "Popen", return_value=helper) as spawn,
+            pytest.raises(BackgroundLaunchUnconfirmedError) as excinfo,
+        ):
+            _via_helper(tmp_path)
+
+        assert excinfo.value.__cause__ is error
+        assert excinfo.value.run_id == _RUN_ID
+        assert excinfo.value.web_port == _PORT
+        assert "communication failed" in excinfo.value.reason
+        assert "1234" in excinfo.value.reason
+        expected = "exit and reaping confirmed" if cleanup_confirmed else "cleanup UNRESOLVED"
+        assert expected in excinfo.value.reason
+        helper.kill.assert_called_once()
+        helper.wait.assert_called_once_with(timeout=bg_launcher._REAP_AFTER_KILL_SECONDS)
+        spawn.assert_called_once()
+        assert read_run_record(_RUN_ID) is not None
+
+    @pytest.mark.parametrize("error", [KeyboardInterrupt(), SystemExit(7), CancelledError()])
+    def test_base_exceptions_preserve_identity_and_emit_recovery_diagnostics(
+        self, tmp_path: Path, error: BaseException, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        helper = Mock(pid=1234)
+        helper.communicate.side_effect = [error, (b"", None)]
+
+        with (
+            patch.object(bg_launcher.subprocess, "Popen", return_value=helper),
+            pytest.raises(type(error)) as excinfo,
+        ):
+            _via_helper(tmp_path)
+
+        assert excinfo.value is error
+        helper.kill.assert_called_once()
+        assert "1234" in caplog.text
+        assert _RUN_ID in caplog.text
+        assert "exit and reaping confirmed" in caplog.text
+        assert "may still be running" in caplog.text
+        assert f"conductor stop --run-id {_RUN_ID}" in caplog.text
 
 
 class TestHandoffTimeout:
@@ -497,11 +688,28 @@ class TestHandoffTimeout:
         assert timeout is not None
         assert timeout > 15 + 16 + bg_runner._START_TIMEOUT_DEFAULT
 
-    def test_infinite_start_timeout_disables_the_watchdog(
+    @pytest.mark.parametrize("value", ["inf", "nan"])
+    def test_nonfinite_start_timeout_disables_the_watchdog(
+        self, monkeypatch: pytest.MonkeyPatch, value: str
+    ) -> None:
+        monkeypatch.setenv("CONDUCTOR_WEB_BG_START_TIMEOUT", value)
+        assert bg_launcher.handoff_timeout() is None
+
+    def test_watchdog_tracks_shared_readiness_budgets(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("CONDUCTOR_WEB_BG_START_TIMEOUT", "inf")
-        assert bg_launcher.handoff_timeout() is None
+        before = bg_launcher.handoff_timeout()
+        assert before is not None
+        monkeypatch.setattr(
+            bg_runner, "_DASHBOARD_WAIT_SECONDS", bg_runner._DASHBOARD_WAIT_SECONDS + 1
+        )
+        monkeypatch.setattr(
+            bg_runner, "_RUN_RECORD_WAIT_SECONDS", bg_runner._RUN_RECORD_WAIT_SECONDS + 2
+        )
+        monkeypatch.setattr(
+            bg_runner, "_RUN_RECORD_REPROBE_SECONDS", bg_runner._RUN_RECORD_REPROBE_SECONDS + 3
+        )
+        assert bg_launcher.handoff_timeout() == before + 6
 
 
 class TestHelperArgv:

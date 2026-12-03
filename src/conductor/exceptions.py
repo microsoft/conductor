@@ -799,12 +799,9 @@ class RetryableError(ConductorError):
 class BackgroundLaunchUnconfirmedError(ConductorError, RuntimeError):
     """Raised when a background launch handoff ends without a confirmed result.
 
-    The short-lived launch helper (``conductor.cli.bg_launcher``) crashed,
-    timed out, or returned a response that could not be trusted, so the
-    launcher cannot say whether the workflow started. The run ID and port
-    were allocated before the handoff, so a surviving workflow is still
-    discoverable under them. This is never evidence that no workflow
-    exists, and nothing is retried or cleaned up on this path.
+    The run ID and port identify the attempted launch, not a confirmed record.
+    Records and capture logs may appear later; an absent status entry does not
+    prove the workflow stopped. The workflow is never retried or terminated here.
 
     Also a ``RuntimeError`` so callers that already treat a failed
     background launch as ``RuntimeError`` keep catching it.
@@ -843,6 +840,7 @@ class BackgroundLaunchUnconfirmedError(ConductorError, RuntimeError):
         suggestion = (
             f"Check `conductor status` for run {run_id}; stop it if needed with "
             f"`conductor stop --run-id {run_id}` or `conductor stop --port {web_port}`. "
-            f"Its captured output, if any, is in {log_pattern}."
+            f"Records and captured output may appear later; an absent status entry does not "
+            f"prove the workflow stopped. Its captured output, if any, is in {log_pattern}."
         )
         super().__init__(message, suggestion)

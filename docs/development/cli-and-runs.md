@@ -356,11 +356,13 @@ because `os.killpg` on a stale or reused pid could kill an unrelated process gro
 **Leaving the launcher's ancestry (#668).** An MCP host that tears down its process tree by
 walking descendants killed MCP-launched runs, although `--web-bg` runs launched from a shell
 survived: the server is long-lived, so the workflow stayed its child despite having its own
-session. A short-lived helper lets the workflow be adopted outside the server's ancestry. Running
+session. A short-lived helper protects against ordinary live-descendant traversal after successful
+handoff: POSIX adopts the orphaned workflow, while Windows does not reparent it. Running
 the whole gate in the helper keeps real exit codes and process ownership; double-forking inside
 the server would lose both, and `conductor run --web-bg` prints human-readable notices rather than
 a structured result. Host-wide containment (cgroup teardown, subreapers, Windows jobs that deny
-breakaway) can still reach an adopted process.
+breakaway) can still reach the workflow; an ancestor Linux subreaper may adopt it within the host's
+tree.
 
 **Mode normalisation.** A newer Conductor's mode value would otherwise make an older one delete a
 live run's record; folding an unknown foreground variant into `bg` would silently drop the

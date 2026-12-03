@@ -106,8 +106,11 @@ the launcher's *child*, though, so a long-lived launcher such as
 tears down the tree by walking descendants takes it down too. Those
 callers pass ``reparent=True``, which runs this module's whole
 spawn-and-readiness operation in the short-lived helper in
-:mod:`conductor.cli.bg_launcher`; the child is adopted outside the
-launcher's ancestry once the helper exits. The default path is unchanged.
+:mod:`conductor.cli.bg_launcher`. After successful handoff, ordinary
+live-descendant traversal no longer reaches the workflow through the helper.
+POSIX reparents the orphan; Windows has no adoption. An ancestor Linux
+subreaper may keep the workflow in the launcher's tree, and ancestor
+Windows jobs or cgroups may still contain it. The default path is unchanged.
 """
 
 from __future__ import annotations
@@ -147,6 +150,9 @@ logger = logging.getLogger(__name__)
 # module docstring's "Two-stage readiness contract" section.
 _START_TIMEOUT_DEFAULT = 30.0
 _START_TIMEOUT_ENV = "CONDUCTOR_WEB_BG_START_TIMEOUT"
+_DASHBOARD_WAIT_SECONDS = 15.0
+_RUN_RECORD_WAIT_SECONDS = 15.0
+_RUN_RECORD_REPROBE_SECONDS = 1.0
 
 # Windows process creation flags. Exposed via ``getattr`` with documented
 # fallbacks so this module can be imported on POSIX (where these attributes do
@@ -820,7 +826,7 @@ def _find_free_port() -> int:
 
 
 def _wait_for_server(
-    port: int, timeout: float = 15.0, *, proc: _DetachedChild | None = None
+    port: int, timeout: float = _DASHBOARD_WAIT_SECONDS, *, proc: _DetachedChild | None = None
 ) -> bool:
     """Wait until the web server is accepting connections on *port*.
 
@@ -1697,7 +1703,7 @@ def _finalize_background_launch(
             this launch was able to confirm as *not* its own -- already
             holds the port.
     """
-    if not _wait_for_server(web_port, timeout=15.0, proc=proc):
+    if not _wait_for_server(web_port, timeout=_DASHBOARD_WAIT_SECONDS, proc=proc):
         retcode = proc.poll()
         if retcode is not None:
             if retcode == 0:
@@ -1713,7 +1719,8 @@ def _finalize_background_launch(
         outcome = _terminate_child(proc, confirmed_child_pid=pid)
         _cleanup_record_after_termination(run_id, outcome, pid)
         raise RuntimeError(
-            f"Dashboard did not start within 15 seconds on port {web_port}. "
+            f"Dashboard did not start within {_DASHBOARD_WAIT_SECONDS:g} seconds "
+            f"on port {web_port}. "
             f"{_termination_note(outcome, web_port=web_port)}"
             f"See child stderr log: {stderr_log}{_tail_log(stderr_log)}"
         )
@@ -1727,7 +1734,7 @@ def _finalize_background_launch(
     # #435 downgrade path, where no record was ever confirmed and hence
     # there is no trustworthy identity for stage two to compare against.
     confirmed_child_pid: int | None = None
-    deadline = time.monotonic() + 15.0
+    deadline = time.monotonic() + _RUN_RECORD_WAIT_SECONDS
     while True:
         retcode = proc.poll()
         if retcode is not None:
@@ -1753,7 +1760,9 @@ def _finalize_background_launch(
             # proceed rather than killing a working run. Only when the
             # child is dead or its port has gone unreachable is this
             # still fatal.
-            if proc.poll() is None and _wait_for_server(web_port, timeout=1.0, proc=proc):
+            if proc.poll() is None and _wait_for_server(
+                web_port, timeout=_RUN_RECORD_REPROBE_SECONDS, proc=proc
+            ):
                 # One more read before declaring the record missing: the
                 # child may have written it in the instant between the
                 # deadline check above and this re-probe, and re-reading
@@ -1768,17 +1777,19 @@ def _finalize_background_launch(
                     break
                 logger.warning(
                     "Background process (run_id=%s) did not report a run record within "
-                    "15 seconds, but is still running and its dashboard is still "
+                    "%g seconds, but is still running and its dashboard is still "
                     "reachable. It will not appear in `conductor status` / `fleet list` "
                     "and cannot be stopped with `conductor stop`. See child stderr log: %s",
                     run_id,
+                    _RUN_RECORD_WAIT_SECONDS,
                     stderr_log,
                 )
                 run_record_written = False
                 break
             outcome = _terminate_child(proc)
             raise RuntimeError(
-                f"Background process did not report a run record within 15 seconds "
+                f"Background process did not report a run record within "
+                f"{_RUN_RECORD_WAIT_SECONDS:g} seconds "
                 f"(run_id={run_id}). {_termination_note(outcome, web_port=web_port)}"
                 f"See child stderr log: {stderr_log}{_tail_log(stderr_log)}"
             )

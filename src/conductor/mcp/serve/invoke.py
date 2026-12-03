@@ -31,8 +31,8 @@ Flow, in order (data flows A/B in the design doc):
    MCP-launched metadata stamp (E9-T3), and ``cwd=options.launch_dir`` --
    the operator-configured execution directory frozen at server startup
    (issue #544), never a per-invocation value -- through the
-   ``reparent=True`` helper handoff (issue #668), so the run is never a
-   descendant of this server once the call returns.
+   ``reparent=True`` helper handoff, protecting the run from ordinary
+   live-descendant traversal after successful handoff (subject to host containment).
 6. Resolve ``_wait_seconds`` (FR5, E9-T4) and either return the run handle
    immediately, or poll -- emitting ``notifications/progress`` when a
    token was supplied (E9-T5) -- until a terminal status, ``at-gate``, or
@@ -120,30 +120,35 @@ class LaunchTracker:
     """
 
     launched_run_ids: set[str] = field(default_factory=set)
+    unconfirmed_run_ids: set[str] = field(default_factory=set)
 
     def register(self, run_id: str) -> None:
         """Record that this process just launched ``run_id``."""
         self.launched_run_ids.add(run_id)
 
-    def live_count(self) -> int:
-        """Count tracked ``run_id``s that are still live.
+    def register_unconfirmed(self, run_id: str) -> None:
+        """Reserve a slot until a record confirms completion or a dead process."""
+        self.unconfirmed_run_ids.add(run_id)
 
-        A tracked ``run_id`` is "live" when its :class:`RunRecord` still
-        exists *and* its process passes :func:`is_process_alive` -- the
-        same liveness test ``fleet/records.py::read_run_records`` applies
-        to every record it surfaces. A ``run_id`` that no longer satisfies
-        that (the run finished, crashed, or its record was pruned) is
-        dropped from the tracked set as a side effect of this call, so a
-        completed run frees its slot rather than counting against the cap
-        for the rest of the server's lifetime.
+    def live_count(self) -> int:
+        """Count live launches and unresolved reservations.
+
+        Missing records never release an unconfirmed reservation. After manually
+        verifying termination, operators can restart the server to reset its ledger.
         """
+        for run_id in self.unconfirmed_run_ids.copy():
+            record = read_run_record(run_id)
+            if record is not None and is_process_alive(record.pid):
+                continue
+            if record is not None or read_terminal_record(run_id) is not None:
+                self.unconfirmed_run_ids.remove(run_id)
         alive: set[str] = set()
         for run_id in self.launched_run_ids:
             record = read_run_record(run_id)
             if record is not None and is_process_alive(record.pid):
                 alive.add(run_id)
         self.launched_run_ids = alive
-        return len(alive)
+        return len(alive | self.unconfirmed_run_ids)
 
 
 def _enforce_concurrency_cap(tracker: LaunchTracker, options: ServeOptions) -> None:
@@ -160,11 +165,20 @@ def _enforce_concurrency_cap(tracker: LaunchTracker, options: ServeOptions) -> N
     if options.max_concurrent_runs <= 0:
         return
     if tracker.live_count() >= options.max_concurrent_runs:
+        recovery = ""
+        if tracker.unconfirmed_run_ids:
+            recovery = (
+                " Unconfirmed launch reservations: "
+                f"{', '.join(sorted(tracker.unconfirmed_run_ids))}. "
+                "Missing status entries do not prove these workflows stopped. "
+                "Check their capture logs and processes; after verifying termination, "
+                "restart this MCP server to clear unresolved reservations."
+            )
         raise ConcurrentRunLimitError(
             f"This server is already running its --max-concurrent-runs="
             f"{options.max_concurrent_runs} limit of MCP-launched workflow(s). "
             "Call conductor_list_runs to see what is running, and "
-            "conductor_cancel_run to free a slot before retrying."
+            "conductor_cancel_run to free a slot before retrying." + recovery
         )
 
 
@@ -821,8 +835,7 @@ async def invoke_workflow_tool(
             reparent=True,
         )
     except BackgroundLaunchUnconfirmedError as exc:
-        # The run may be alive under this ID; keep it under the R3 cap.
-        tracker.register(exc.run_id)
+        tracker.register_unconfirmed(exc.run_id)
         raise
     tracker.register(launch.run_id)
 

@@ -17,7 +17,13 @@ import pytest
 from conductor.cli.bg_runner import BackgroundLaunch
 from conductor.exceptions import BackgroundLaunchUnconfirmedError
 from conductor.fleet.launch import LaunchError
-from conductor.fleet.records import RunRecord, write_run_record
+from conductor.fleet.records import (
+    RunRecord,
+    TerminalRunRecord,
+    remove_run_record,
+    write_run_record,
+    write_terminal_record,
+)
 from conductor.fleet.summary import GateInfo, RunSummary
 from conductor.mcp.serve.catalogue import build_catalogue
 from conductor.mcp.serve.invoke import (
@@ -190,64 +196,24 @@ class TestDispatch:
 
 
 class TestAlwaysDetached:
-    async def test_detached_with_identical_launch_args_for_immediate_and_bounded_wait(
-        self, conductor_home: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The run is detached in *every* mode: `launch_background` is
-        called with the same kwargs whether `_wait_seconds` is 0 or a
-        large bounded value (G3/DD2) -- `_wait_seconds` only changes
-        whether *this call* waits, never whether the run itself runs
-        inside this process."""
-        registries_config, catalogue = _build_catalogue(conductor_home)
-        calls: list[dict[str, Any]] = []
-        monkeypatch.setattr(
-            "conductor.mcp.serve.invoke.launch_background", _make_fake_launch_background(calls)
-        )
-        # A completed status on the very first poll means the `_wait_seconds:
-        # 120` call returns immediately too, without a real sleep.
-        monkeypatch.setattr(
-            "conductor.mcp.serve.invoke.derive_run_summary",
-            lambda record: _summary(record.run_id, status="completed"),
-        )
-        options = ServeOptions()
-
-        for wait_seconds in (0, 120):
-            content, structured = await invoke_workflow_tool(
-                "review_pr",
-                {"pr_number": 7, "_wait_seconds": wait_seconds},
-                catalogue=catalogue,
-                options=options,
-                tracker=LaunchTracker(),
-                registries_config=registries_config,
-            )
-            assert content and structured
-
-        assert len(calls) == 2
-        for call in calls:
-            assert call["skip_gates"] is False
-            assert call["web_port"] == 0
-            assert call["provider_override"] is None
-            assert call["metadata"] == {
-                "conductor_mcp_server": "true",
-                "conductor_mcp_tool": "review_pr",
-            }
-            assert call["inputs"] == {"pr_number": 7, "depth": "standard"}
-            # issue #544: every launch, immediate or bounded-wait, carries
-            # the server's frozen launch directory.
-            assert call["cwd"] == options.launch_dir
-            # issue #668: every launch leaves this server's process tree.
-            assert call["reparent"] is True
-
     @pytest.mark.parametrize(
         ("tool", "arguments"),
         [
             ("review_pr", {"pr_number": 7}),
             ("review_pr", {"pr_number": 7, "_wait_seconds": 0}),
             ("review_pr", {"pr_number": 7, "_wait_seconds": 30}),
+            ("review_pr", {"pr_number": 7, "_wait_seconds": 120}),
             ("sync_job", {"topic": "x"}),
             ("sync_job", {"topic": "x", "_wait_seconds": 0}),
         ],
-        ids=["async-omitted", "async-zero", "async-positive", "sync-omitted", "sync-zero"],
+        ids=[
+            "async-omitted",
+            "async-zero",
+            "async-positive",
+            "async-large",
+            "sync-omitted",
+            "sync-zero",
+        ],
     )
     async def test_every_invocation_requests_the_reparenting_handoff(
         self,
@@ -256,8 +222,7 @@ class TestAlwaysDetached:
         tool: str,
         arguments: dict[str, Any],
     ) -> None:
-        """Issue #668: the handoff is requested before both the immediate
-        and bounded-wait paths, including a `mode: sync` default wait."""
+        """Immediate and bounded-wait calls share the detached launch contract."""
         registries_config, catalogue = _build_catalogue(conductor_home)
         calls: list[dict[str, Any]] = []
         monkeypatch.setattr(
@@ -268,19 +233,32 @@ class TestAlwaysDetached:
             lambda record: _summary(record.run_id, status="completed"),
         )
 
-        await invoke_workflow_tool(
+        options = ServeOptions()
+        content, structured = await invoke_workflow_tool(
             tool,
             arguments,
             catalogue=catalogue,
-            options=ServeOptions(),
+            options=options,
             tracker=LaunchTracker(),
             registries_config=registries_config,
         )
 
+        assert content and structured
         assert len(calls) == 1
-        assert calls[0]["reparent"] is True
-        assert calls[0]["skip_gates"] is False
-        assert calls[0]["workflow_path"].is_absolute()
+        call = calls[0]
+        assert call["reparent"] is True
+        assert call["skip_gates"] is False
+        assert call["web_port"] == 0
+        assert call["provider_override"] is None
+        assert call["metadata"] == {
+            "conductor_mcp_server": "true",
+            "conductor_mcp_tool": tool,
+        }
+        assert call["inputs"] == (
+            {"pr_number": 7, "depth": "standard"} if tool == "review_pr" else {"topic": "x"}
+        )
+        assert call["cwd"] == options.launch_dir
+        assert call["workflow_path"].is_absolute()
 
     async def test_result_always_carries_a_dashboard_url(
         self, conductor_home: Path, monkeypatch: pytest.MonkeyPatch
@@ -752,20 +730,22 @@ class TestUnconfirmedLaunch:
     """Issue #668: a handoff the server cannot confirm is surfaced, and its
     preallocated run ID still counts against `--max-concurrent-runs`."""
 
+    @pytest.mark.parametrize("record_before_failure", [False, True])
     async def test_unconfirmed_launch_is_tracked_and_raised(
-        self, conductor_home: Path, monkeypatch: pytest.MonkeyPatch
+        self,
+        conductor_home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        record_before_failure: bool,
     ) -> None:
         registries_config, catalogue = _build_catalogue(conductor_home)
         calls: list[dict[str, Any]] = []
 
-        def _unconfirmed(**kwargs: Any) -> BackgroundLaunch:
-            calls.append(kwargs)
-            # The helper may have started the workflow before it was lost.
+        def _write_record() -> None:
             write_run_record(
                 RunRecord(
                     run_id="lost0001",
                     pid=os.getpid(),
-                    workflow_path=str(kwargs["workflow_path"]),
+                    workflow_path="wf.yaml",
                     workflow_name="review-pr",
                     started_at="2026-01-01T00:00:00+00:00",
                     event_log_path="",
@@ -774,6 +754,11 @@ class TestUnconfirmedLaunch:
                     checkpoint_dir=None,
                 )
             )
+
+        def _unconfirmed(**kwargs: Any) -> BackgroundLaunch:
+            calls.append(kwargs)
+            if record_before_failure:
+                _write_record()
             raise BackgroundLaunchUnconfirmedError(
                 run_id="lost0001",
                 web_port=9555,
@@ -801,10 +786,10 @@ class TestUnconfirmedLaunch:
             "conductor_mcp_server": "true",
             "conductor_mcp_tool": "review_pr",
         }
-        assert tracker.launched_run_ids == {"lost0001"}
+        assert tracker.unconfirmed_run_ids == {"lost0001"}
         assert tracker.live_count() == 1
         # The possibly-live run still occupies the only slot.
-        with pytest.raises(ConcurrentRunLimitError):
+        with pytest.raises(ConcurrentRunLimitError, match="verifying termination.*restart"):
             await invoke_workflow_tool(
                 "review_pr",
                 {"pr_number": 2, "_wait_seconds": 0},
@@ -814,6 +799,26 @@ class TestUnconfirmedLaunch:
                 registries_config=registries_config,
             )
         assert len(calls) == 1
+        _write_record()
+        assert tracker.live_count() == 1
+        remove_run_record("lost0001")
+        assert tracker.live_count() == 1
+        _write_record()
+        monkeypatch.setattr("conductor.mcp.serve.invoke.is_process_alive", lambda pid: False)
+        assert tracker.live_count() == 0
+        assert tracker.unconfirmed_run_ids == set()
+        monkeypatch.setattr(
+            "conductor.mcp.serve.invoke.launch_background", _make_fake_launch_background(calls)
+        )
+        await invoke_workflow_tool(
+            "review_pr",
+            {"pr_number": 3, "_wait_seconds": 0},
+            catalogue=catalogue,
+            options=options,
+            tracker=tracker,
+            registries_config=registries_config,
+        )
+        assert len(calls) == 2
 
     async def test_ordinary_launch_error_registers_nothing(
         self, conductor_home: Path, monkeypatch: pytest.MonkeyPatch
@@ -838,6 +843,16 @@ class TestUnconfirmedLaunch:
 
 
 class TestLaunchTracker:
+    def test_terminal_record_releases_unconfirmed_reservation(self, conductor_home: Path) -> None:
+        tracker = LaunchTracker()
+        tracker.register_unconfirmed("lost0001")
+        assert tracker.live_count() == 1
+        write_terminal_record(
+            TerminalRunRecord.from_dict({"run_id": "lost0001", "status": "success"})
+        )
+        assert tracker.live_count() == 0
+        assert tracker.unconfirmed_run_ids == set()
+
     def test_live_count_prunes_run_ids_that_are_no_longer_alive(self, conductor_home: Path) -> None:
         write_run_record(
             RunRecord(

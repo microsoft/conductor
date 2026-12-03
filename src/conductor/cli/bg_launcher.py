@@ -22,8 +22,12 @@ reparenting disabled, so it owns the real ``Popen``/job-object handle for
 the full readiness gate (genuine exit codes, process-group or job
 termination, record cleanup), reports the resulting
 :class:`~conductor.cli.bg_runner.BackgroundLaunch` and exits. The workflow
-is then orphaned and adopted outside the launcher's ancestry. The launcher
-waits for the helper to exit and be reaped before it accepts a result.
+is then protected from ordinary live-descendant traversal after a successful
+handoff. POSIX reparents the orphan; Windows does not adopt processes, but
+the helper is no longer a live intermediate parent. An ancestor Linux
+subreaper may adopt the workflow within the launcher's tree, and ancestor
+Windows jobs or cgroups may still contain it. The launcher waits for the
+helper to exit and be reaped before it accepts a result.
 
 The request and response are versioned JSON documents carried over the
 helper's private stdin and stdout pipes, never the command line or the
@@ -48,6 +52,7 @@ import math
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -65,11 +70,6 @@ _EXIT_LAUNCH_FAILED = 1
 Python also exits 1 on an uncaught exception, but that path writes no
 response, so the launcher distinguishes the two by the payload."""
 
-# Readiness budget mirrored from ``bg_runner._finalize_background_launch``:
-# up to 15s for the dashboard port, 15s for the run record plus a 1s
-# re-probe, then ``CONDUCTOR_WEB_BG_START_TIMEOUT`` for the start probe.
-_DASHBOARD_WAIT_SECONDS = 15.0
-_RUN_RECORD_WAIT_SECONDS = 16.0
 _STARTUP_ALLOWANCE_SECONDS = 30.0
 """Interpreter start and imports for the helper and its child (cold Windows CI)."""
 _CLEANUP_ALLOWANCE_SECONDS = 30.0
@@ -253,8 +253,9 @@ def handoff_timeout() -> float | None:
     """
     total = (
         _STARTUP_ALLOWANCE_SECONDS
-        + _DASHBOARD_WAIT_SECONDS
-        + _RUN_RECORD_WAIT_SECONDS
+        + bg_runner._DASHBOARD_WAIT_SECONDS
+        + bg_runner._RUN_RECORD_WAIT_SECONDS
+        + bg_runner._RUN_RECORD_REPROBE_SECONDS
         + bg_runner._resolve_start_timeout()
         + _CLEANUP_ALLOWANCE_SECONDS
     )
@@ -271,12 +272,40 @@ def _unconfirmed(run_id: str, web_port: int, reason: str) -> BackgroundLaunchUnc
     )
 
 
-def _kill_and_reap(helper: subprocess.Popen[bytes]) -> None:
-    """Kill the helper (never the workflow) and reap it, best-effort."""
-    with contextlib.suppress(OSError):
+@dataclass(frozen=True)
+class _HelperCleanupOutcome:
+    confirmed: bool
+    diagnostic: str
+
+
+def _kill_and_reap(helper: subprocess.Popen[bytes], *, run_id: str) -> _HelperCleanupOutcome:
+    """Kill only the helper, returning whether its exit and reaping were confirmed."""
+    failures: list[str] = []
+    kill_error: Exception | None = None
+    try:
         helper.kill()
-    with contextlib.suppress(Exception):
+    except Exception as exc:
+        kill_error = exc
+    confirmed = False
+    try:
         helper.communicate(timeout=_REAP_AFTER_KILL_SECONDS)
+        confirmed = True
+    except Exception as exc:
+        failures.append(f"pipe draining failed: {type(exc).__name__}: {exc}")
+        # A broken pipe must not prevent an independent attempt to reap the helper.
+        try:
+            helper.wait(timeout=_REAP_AFTER_KILL_SECONDS)
+            confirmed = True
+        except Exception as wait_exc:
+            failures.append(f"reaping failed: {type(wait_exc).__name__}: {wait_exc}")
+    if kill_error is not None and not (isinstance(kill_error, ProcessLookupError) and confirmed):
+        failures.insert(0, f"kill failed: {type(kill_error).__name__}: {kill_error}")
+    status = "exit and reaping confirmed" if confirmed else "cleanup UNRESOLVED"
+    diagnostic = f"Launch helper PID {helper.pid} (run_id={run_id}): {status}"
+    if failures:
+        diagnostic += "; " + "; ".join(failures)
+        logging.getLogger(__name__).warning("%s", diagnostic)
+    return _HelperCleanupOutcome(confirmed=confirmed, diagnostic=diagnostic)
 
 
 def _launch_from_payload(payload: Any, *, run_id: str, web_port: int) -> BackgroundLaunch | None:
@@ -353,8 +382,9 @@ def launch_via_helper(
 ) -> BackgroundLaunch:
     """Run the background spawn and readiness gate in a short-lived helper process.
 
-    Returns only after the helper has exited and been reaped, so the
-    workflow is no longer a descendant of this process.
+    Returns only after the helper exits and is reaped, protecting the workflow from
+    ordinary live-descendant traversal. POSIX adoption (not present on Windows)
+    may remain under an ancestor Linux subreaper; ancestor jobs or cgroups still apply.
 
     Args:
         cmd: The fully assembled workflow argv.
@@ -390,12 +420,32 @@ def launch_via_helper(
     try:
         stdout, _ = helper.communicate(request, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
-        _kill_and_reap(helper)
+        cleanup = _kill_and_reap(helper, run_id=run_id)
         raise _unconfirmed(
-            run_id, web_port, f"the launch helper did not finish within {exc.timeout:.0f} seconds"
+            run_id,
+            web_port,
+            f"the launch helper did not finish within {exc.timeout:.0f} seconds. "
+            f"{cleanup.diagnostic}",
         ) from None
-    except BaseException:
-        _kill_and_reap(helper)
+    except Exception as exc:
+        cleanup = _kill_and_reap(helper, run_id=run_id)
+        raise _unconfirmed(
+            run_id,
+            web_port,
+            f"communication with the launch helper failed: {type(exc).__name__}: {exc}. "
+            f"{cleanup.diagnostic}",
+        ) from exc
+    except BaseException as exc:
+        cleanup = _kill_and_reap(helper, run_id=run_id)
+        logging.getLogger(__name__).error(
+            "%s",
+            _unconfirmed(
+                run_id,
+                web_port,
+                f"the launch helper handoff was interrupted by {type(exc).__name__}. "
+                f"{cleanup.diagnostic}",
+            ),
+        )
         raise
 
     return interpret_response(stdout, helper.returncode, run_id=run_id, web_port=web_port)
