@@ -632,13 +632,14 @@ class WorkflowEngine:
         plugin_marketplaces: Mapping[str, Marketplace] | None = None,
         _guidance_channel: GuidanceChannel | None = None,
         _inherited_bg_mode: bool = False,
-        _inherited_bg_log_paths: tuple[str | None, str | None] = (None, None),
         execution_backend: RunnerBackend | None = None,
         execution_environment: ResolvedEnvironment | None = None,
         secret_cache: SecretValueCache | None = None,
         redactor: RunRedactor | None = None,
         _execution_session: ExecutionResolverSession | None = None,
         _workspace_lease: WorkspaceLease | None = None,
+        *,
+        _inherited_bg_log_paths: tuple[str | None, str | None] = (None, None),
     ) -> None:
         """Initialize the WorkflowEngine.
 

@@ -210,23 +210,12 @@ def verbose_log(message: str | Text, style: str = "dim") -> None:
         _file_console.print(renderable)
 
 
-# Written by ``bg_runner._build_bg_env`` for one child only; consumed at entry
-# so descendants never inherit them (issue #671).
-_LAUNCHER_HANDOFF_ENV_NAMES = (
-    "CONDUCTOR_WEB_BG",
-    "CONDUCTOR_WEB_PORT",
-    "CONDUCTOR_RUN_ID",
-    "CONDUCTOR_BG_STDERR_LOG",
-    "CONDUCTOR_BG_STDOUT_LOG",
-)
-
-
 @dataclass(frozen=True, slots=True)
 class _LauncherHandoff:
     """Launcher-supplied values captured once by a single run/resume invocation.
 
-    Each field holds the raw value of one ``_LAUNCHER_HANDOFF_ENV_NAMES``
-    variable, or ``None`` when it was unset.
+    Fields hold raw environment values from ``bg_runner._build_bg_env``,
+    or ``None`` when unset.
     """
 
     web_bg: str | None = None
@@ -248,32 +237,20 @@ def _consume_launcher_handoff() -> _LauncherHandoff:
     and overwrite its records (issue #671). The variables are never restored;
     ``CONDUCTOR_SELF_RUN_ID`` is unaffected.
     """
-    web_bg, web_port, run_id, stderr_log, stdout_log = (
-        os.environ.pop(name, None) for name in _LAUNCHER_HANDOFF_ENV_NAMES
-    )
     return _LauncherHandoff(
-        web_bg=web_bg,
-        web_port=web_port,
-        run_id=run_id,
-        bg_stderr_log=stderr_log,
-        bg_stdout_log=stdout_log,
+        web_bg=os.environ.pop("CONDUCTOR_WEB_BG", None),
+        web_port=os.environ.pop("CONDUCTOR_WEB_PORT", None),
+        run_id=os.environ.pop("CONDUCTOR_RUN_ID", None),
+        bg_stderr_log=os.environ.pop("CONDUCTOR_BG_STDERR_LOG", None),
+        bg_stdout_log=os.environ.pop("CONDUCTOR_BG_STDOUT_LOG", None),
     )
 
 
 def _is_scoped_bg_child(web_bg: bool, web_port: int, handoff: _LauncherHandoff) -> bool:
-    """Whether this invocation is genuinely the ``--web-bg`` child the launcher tracks.
+    """Scope fatal dashboard-start handling by the flag or matching marker and port.
 
-    ``web_bg=True`` (the CLI flag on *this* invocation) is authoritative on
-    its own. Otherwise, a ``CONDUCTOR_WEB_BG=1`` marker alone is not: a
-    process launched with an environment copied from a bg child (by an older
-    conductor, or a wrapper that re-exports it) could carry the marker
-    without being the child the launcher is watching.
-
-    Cross-checking the captured ``CONDUCTOR_WEB_PORT`` (also set by
-    ``_build_bg_env``, to the exact port ``--web-port`` binds on the tracked
-    child) against this invocation's own *web_port* mirrors
-    ``self_run.py``'s signal 2: only the literal child ``_spawn_bg_child``
-    launched has both values agreeing with its own port.
+    Matching launcher values do not prove process identity: a wrapper can
+    re-export them and request the same port.
     """
     if web_bg:
         return True

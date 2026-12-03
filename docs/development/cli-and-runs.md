@@ -236,13 +236,14 @@ Implementation parity:
   `is_process_alive`, the repository's single liveness probe.
 - `conductor stop` excludes the run it is executing inside unless `--allow-self` is passed
   (#399). `src/conductor/cli/self_run.py::partition_own_run` uses three signals, first match wins:
-  (1) `CONDUCTOR_RUN_ID` or `CONDUCTOR_SELF_RUN_ID` equals the record's `run_id`; (2)
+  (1) the nonempty `CONDUCTOR_RUN_ID`, otherwise `CONDUCTOR_SELF_RUN_ID`, equals the record's
+  `run_id` (only the selected value is compared); (2)
   `CONDUCTOR_WEB_BG` + `CONDUCTOR_WEB_PORT` match the record's port ONLY when the record has no
   `run_id`; (3) POSIX process ancestry (`/proc` `PPid:` walk plus `os.getsid(0)`). Every run
   exports `CONDUCTOR_SELF_RUN_ID` for its descendants, and that is the normal descendant signal:
   the bg child consumes the launcher's `CONDUCTOR_RUN_ID`, `CONDUCTOR_WEB_BG`, and
-  `CONDUCTOR_WEB_PORT` at entry, so signal 1's `CONDUCTOR_RUN_ID` arm and signal 2 only match
-  environments carried over from older versions. The names differ because the event log treats
+  `CONDUCTOR_WEB_PORT` at entry, so signal 1's `CONDUCTOR_RUN_ID` arm and signal 2 support
+  legacy or explicitly supplied environments. The names differ because the event log treats
   `CONDUCTOR_RUN_ID` as "adopt this id", which a nested `conductor run` must not do; a nested run
   overwrites `CONDUCTOR_SELF_RUN_ID` with its own id for its own descendants. Pinned by
   `tests/test_cli/test_self_run.py`.

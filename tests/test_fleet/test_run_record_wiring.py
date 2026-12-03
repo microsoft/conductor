@@ -36,6 +36,7 @@ import contextlib
 import os
 import signal
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1301,6 +1302,7 @@ class TestLauncherHandoffConsumption:
         from conductor.cli.self_run import partition_own_run
 
         _set_launcher_env(monkeypatch)
+        monkeypatch.setenv(SELF_RUN_ID_ENV, "outer-run")
         monkeypatch.setenv("CONDUCTOR_UNRELATED_SETTING", "keep-me")
         # Ancestry stubbed out: only the inherited env can identify the run.
         monkeypatch.setattr("conductor.cli.self_run.own_run_pids", lambda: frozenset())
@@ -1315,7 +1317,9 @@ class TestLauncherHandoffConsumption:
             seen["unrelated"] = os.environ.get("CONDUCTOR_UNRELATED_SETTING")
             records = read_run_records()
             seen["records"] = records
-            seen["partition"] = partition_own_run(records)
+            outer_record = replace(records[0], run_id="outer-run", pid=os.getpid() + 1)
+            seen["outer_record"] = outer_record
+            seen["partition"] = partition_own_run([*records, outer_record])
             return {"result": "done"}
 
         mock_engine = MagicMock()
@@ -1342,6 +1346,7 @@ class TestLauncherHandoffConsumption:
         assert seen["self_run_id"] == "feedf00d"
         partition = seen["partition"]
         assert partition.own == [record]
+        assert partition.others == [seen["outer_record"]]
         assert partition.reasons[record.pid] == "run id"
         assert seen["unrelated"] == "keep-me"
 
@@ -1372,11 +1377,10 @@ class TestLauncherHandoffConsumption:
         monkeypatch: pytest.MonkeyPatch,
         log_available: bool,
     ) -> None:
-        """``bg_runner`` passes the checkpoint's id; the child keeps it either way.
+        """Resume keeps the id captured by a successful launcher checkpoint peek.
 
-        With the original log present the checkpoint id wins via append;
-        once it has vanished, the consumed launcher id is the fallback --
-        the branch ``bg_runner._peek_resume_run_id`` predicts.
+        The missing-log case models the log disappearing after that peek,
+        making the captured launcher id the fallback.
         """
         from conductor.cli.run import resume_workflow_async
         from conductor.cli.self_run import partition_own_run
@@ -1386,6 +1390,7 @@ class TestLauncherHandoffConsumption:
         if not log_available:
             original_log.unlink()
         _set_launcher_env(monkeypatch, run_id="deadbeef")
+        monkeypatch.setenv(SELF_RUN_ID_ENV, "outer-run")
         monkeypatch.setenv("CONDUCTOR_UNRELATED_SETTING", "keep-me")
         monkeypatch.setattr("conductor.cli.self_run.own_run_pids", lambda: frozenset())
         dashboard = _mock_dashboard(port=_BG_PORT)
@@ -1399,7 +1404,9 @@ class TestLauncherHandoffConsumption:
             seen["self_run_id"] = os.environ.get(SELF_RUN_ID_ENV)
             records = read_run_records()
             seen["records"] = records
-            seen["partition"] = partition_own_run(records)
+            outer_record = replace(records[0], run_id="outer-run", pid=os.getpid() + 1)
+            seen["outer_record"] = outer_record
+            seen["partition"] = partition_own_run([*records, outer_record])
             return {"result": "resumed"}
 
         with _patched_cli(
@@ -1425,6 +1432,7 @@ class TestLauncherHandoffConsumption:
             assert Path(record.event_log_path) != original_log
         assert seen["self_run_id"] == "deadbeef"
         assert seen["partition"].own == [record]
+        assert seen["partition"].others == [seen["outer_record"]]
 
         assert web_module.WebDashboard.call_args.kwargs["bg"] is True
         dashboard.wait_for_clients_disconnect.assert_awaited_once()

@@ -9,9 +9,11 @@ targeting by default.
 
 Three independent signals are tried, in order (first match wins per entry):
 
-1. **``CONDUCTOR_SELF_RUN_ID`` / ``CONDUCTOR_RUN_ID`` env var** matches the
-   record's ``run_id`` (case-insensitively, since a manually-exported env
-   var could differ in case from the minted lowercase id).
+1. **``CONDUCTOR_RUN_ID`` / ``CONDUCTOR_SELF_RUN_ID`` env var** selects
+   nonempty ``CONDUCTOR_RUN_ID`` first, otherwise ``CONDUCTOR_SELF_RUN_ID``.
+   Only the selected value is compared with the record's ``run_id``
+   (case-insensitively, since a manually-exported env var could differ in
+   case from the minted lowercase id).
    ``cli/run.py`` exports ``CONDUCTOR_SELF_RUN_ID`` from *every* run into its
    own environment, so every descendant, including an agent's ``bash`` tool
    and the ``conductor stop`` it spawns, inherits it. This is the normal
@@ -26,7 +28,7 @@ Three independent signals are tried, in order (first match wins per entry):
    ``port``, used *only* when the entry records no ``run_id`` (i.e. ``""``).
    This is the compatibility path for PID files written before #411; like
    ``CONDUCTOR_RUN_ID``, these are consumed by the bg child itself, so this
-   signal only fires for environments carried over from older versions.
+   signal supports legacy or explicitly supplied environments.
    Limiting it to entries with no recorded id means an entry whose id is
    present and *different* from ours is never misidentified as self.
 3. **Process ancestry.** A Linux ``/proc/<pid>/status`` ``PPid:`` walk
@@ -43,7 +45,8 @@ yourself is never the right behaviour.
 
 **Windows caveat**: signal 3 (process ancestry) is POSIX-only. On Windows,
 self-identification relies on the env vars — in practice
-``CONDUCTOR_SELF_RUN_ID`` (signal 1), with signal 2 only for legacy
+``CONDUCTOR_SELF_RUN_ID`` (signal 1), with nonempty ``CONDUCTOR_RUN_ID``
+taking precedence and signal 2 supporting legacy or explicitly supplied
 environments. This is a deliberate limitation rather than an implementation
 gap — a ``CreateToolhelp32Snapshot``-based ancestry walk would be
 unexercised by conductor's ubuntu-only CI, so it is documented here
