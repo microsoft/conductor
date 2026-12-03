@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -27,6 +28,22 @@ from conductor.execution.local_scope_launcher import connect
 from conductor.execution.types import CommandSpec, ManagedWorkspaceContext, ProcessLaunchSpec
 from conductor.executor.script import ScriptExecutor
 from conductor.redaction import REDACTED_MARKER, RunRedactor
+
+
+def native_thread_exited(thread: threading.Thread, timeout: float = 5.0) -> bool:
+    """Wait for a joined thread's ``/proc/self/task`` entry to disappear.
+
+    ``Thread.is_alive()`` turns false before the OS thread finishes exiting, so the kernel's
+    task entry can briefly outlive a successful join.
+    """
+    assert thread.native_id is not None
+    task = Path(f"/proc/self/task/{thread.native_id}")
+    deadline = time.monotonic() + timeout
+    while task.exists():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+    return True
 
 
 class ControlledTimer:
@@ -2215,5 +2232,5 @@ async def test_uncommitted_bootstrap_thread_never_enters_native_accept(tmp_path:
             pass
         assert owner.abort(primary) == "confirmed"
     assert owner.thread is not None and not owner.thread.is_alive()
-    assert not Path(f"/proc/self/task/{owner.thread.native_id}").exists()
+    assert native_thread_exited(owner.thread)
     assert _installation_descriptor_identities() == before
