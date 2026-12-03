@@ -799,6 +799,18 @@ def _require_agent_backend_capability(
             "Remote copilot does not support runtime.max_tokens; remove the output "
             "token limit or use a provider that enforces it."
         )
+    if (
+        backend_name != "local"
+        and effective_provider == "copilot"
+        and runtime.provider.name == "copilot"
+        and runtime.provider.model_limits is not None
+    ):
+        raise ConfigurationError(
+            f"Agent step '{key}' resolves to remote backend '{backend_name}', which does not "
+            "support runtime.provider.model_limits; the remote runner would drop the model "
+            "budgets.",
+            suggestion="Run this agent on a local profile, or remove model_limits.",
+        )
     if backend_name == "docker" and (
         definition.docker is None or not definition.docker.runner_image
     ):

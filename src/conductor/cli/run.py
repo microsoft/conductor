@@ -263,6 +263,8 @@ def _describe_provider(provider: ProviderSettings) -> str:
         parts.append(f"headers={sorted(provider.headers)}")
     if provider.azure is not None and provider.azure.api_version:
         parts.append(f"azure.api_version={provider.azure.api_version}")
+    if provider.model_limits:
+        parts.append(f"model_limits={sorted(provider.model_limits)}")
     if provider.runtime_url:
         parts.append(f"runtime_url={provider.runtime_url}")
     if provider.runtime_token is not None:

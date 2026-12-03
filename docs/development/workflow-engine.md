@@ -176,6 +176,15 @@ Esc/Ctrl+G interrupt listener).
   `provider.execute` with `tools=[]`, `suppress_mcp_servers=True` and a `{passed, issues}` schema.
 - It is fail-open: a raising or unparseable validator call counts as a pass with a logged warning
   (`ValidationOutcome.errored`). Never make it fail-closed.
+- Model configuration preflight precedes that boundary. `_apply_validator` renders a templated
+  agent or `validator.model` (`_render_auxiliary_models`; graders call the provider directly, not
+  through the executor that renders the primary) and calls the shared provider's no-I/O
+  `validate_model` with the grader's effective model before entering the fail-open `try`.
+  `_handle_dialog` does the same for the dialog model before its own fail-open handling. A
+  rejection there (for example a Copilot model missing from an exhaustive
+  `runtime.provider.model_limits`) fails the step instead of becoming a passed validation or a
+  skipped dialog. Invocation, timeout and parsing failures keep the fail-open contract. Pinned by
+  `tests/test_integration/test_copilot_model_limits.py`.
 - `max_retries` is `Field(default=1, ge=0, le=1)`: hard cap of one re-run; `0` = report only.
   The second output is final; there is no second validation loop.
 - On failure with retries left, `WorkflowEngine._apply_validator` re-runs the primary once with a

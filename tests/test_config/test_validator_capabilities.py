@@ -2257,3 +2257,289 @@ class TestSharedSessionKeyConcurrency:
         )
         config.workflow.entry_point = "loop"
         validate_workflow_config(config)
+
+
+_MODEL_LIMITS_RUNTIME = """
+  runtime:
+    provider:
+      name: copilot
+      base_url: http://localhost:8000/v1
+      model_limits:
+        org/large-model:
+          max_context_window_tokens: 1048576
+          max_prompt_tokens: 917504
+          max_output_tokens: 131072
+        small:
+          max_context_window_tokens: 64000
+          max_prompt_tokens: 48000
+          max_output_tokens: 16000
+"""
+
+
+def _write_workflow(path: Any, runtime: str, agents: str, extra: str = "") -> Any:
+    import textwrap
+
+    path.write_text(
+        "workflow:\n"
+        f"  name: {path.stem}\n"
+        "  entry_point: first\n"
+        + runtime
+        + "agents:\n"
+        + textwrap.indent(textwrap.dedent(agents).strip("\n"), "  ")
+        + "\n"
+        + extra
+        + "output: {}\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def _validate_file(path: Any) -> list[str]:
+    from conductor.config.loader import load_config
+
+    return validate_workflow_config(load_config(path), workflow_path=path)
+
+
+class TestModelLimitCoverage:
+    """``model_limits`` is exhaustive for literal Copilot selections (#603)."""
+
+    def test_listed_default_overrides_graders_and_dialogs_pass(self, tmp_path: Any) -> None:
+        runtime = _MODEL_LIMITS_RUNTIME + "    default_model: small\n"
+        path = _write_workflow(
+            tmp_path / "ok.yaml",
+            runtime,
+            """
+            - name: first
+              prompt: p
+              validator: {criteria: c, model: org/large-model}
+              dialog: {trigger_prompt: t}
+              routes: [{to: $end}]
+            - name: second
+              model: org/large-model
+              prompt: p
+              routes: [{to: $end}]
+            """,
+        )
+        _validate_file(path)
+
+    @pytest.mark.parametrize(
+        ("agents", "fragment"),
+        [
+            (
+                """
+                - name: first
+                  model: unlisted
+                  prompt: p
+                  routes: [{to: $end}]
+                """,
+                "'unlisted' (used by Agent 'first')",
+            ),
+            (
+                """
+                - name: first
+                  prompt: p
+                  validator: {criteria: c, model: grader}
+                  routes: [{to: $end}]
+                """,
+                "'grader' (used by Agent 'first' validator)",
+            ),
+            (
+                """
+                - name: first
+                  model: talker
+                  prompt: p
+                  dialog: {trigger_prompt: t}
+                  routes: [{to: $end}]
+                """,
+                "Agent 'first'; Agent 'first' dialog",
+            ),
+        ],
+    )
+    def test_unlisted_literal_selection_is_an_error(
+        self, tmp_path: Any, agents: str, fragment: str
+    ) -> None:
+        runtime = _MODEL_LIMITS_RUNTIME + "    default_model: small\n"
+        path = _write_workflow(tmp_path / "bad.yaml", runtime, agents)
+        with pytest.raises(ConfigurationError) as info:
+            _validate_file(path)
+        assert fragment in str(info.value)
+        assert "runtime.provider.model_limits" in str(info.value)
+
+    def test_unlisted_default_model_is_an_error(self, tmp_path: Any) -> None:
+        runtime = _MODEL_LIMITS_RUNTIME + "    default_model: gpt-4o\n"
+        path = _write_workflow(
+            tmp_path / "bad.yaml",
+            runtime,
+            """
+            - name: first
+              prompt: p
+              routes: [{to: $end}]
+            """,
+        )
+        with pytest.raises(ConfigurationError, match="'gpt-4o' \\(used by Agent 'first'\\)"):
+            _validate_file(path)
+
+    def test_unlisted_built_in_fallback_model_is_an_error(self, tmp_path: Any) -> None:
+        path = _write_workflow(
+            tmp_path / "bad.yaml",
+            _MODEL_LIMITS_RUNTIME,
+            """
+            - name: first
+              prompt: p
+              routes: [{to: $end}]
+            """,
+        )
+        with pytest.raises(ConfigurationError, match="'gpt-4o' \\(used by Agent 'first'\\)"):
+            _validate_file(path)
+
+    def test_listed_built_in_fallback_model_passes(self, tmp_path: Any) -> None:
+        # Mirrors the provider: no agent or runtime model selects its fallback.
+        runtime = _MODEL_LIMITS_RUNTIME + (
+            "        gpt-4o:\n"
+            "          max_context_window_tokens: 128000\n"
+            "          max_prompt_tokens: 100000\n"
+            "          max_output_tokens: 28000\n"
+        )
+        path = _write_workflow(
+            tmp_path / "ok.yaml",
+            runtime,
+            """
+            - name: first
+              prompt: p
+              routes: [{to: $end}]
+            """,
+        )
+        _validate_file(path)
+
+    def test_inline_for_each_agent_is_checked(self, tmp_path: Any) -> None:
+        runtime = _MODEL_LIMITS_RUNTIME + "    default_model: small\n"
+        path = _write_workflow(
+            tmp_path / "bad.yaml",
+            runtime,
+            """
+            - name: first
+              prompt: p
+              output: {items: {type: array}}
+              routes: [{to: fan}]
+            """,
+            extra=(
+                "for_each:\n"
+                "  - name: fan\n"
+                "    type: for_each\n"
+                "    source: first.output.items\n"
+                "    as: item\n"
+                "    agent:\n"
+                "      name: worker\n"
+                "      model: unlisted\n"
+                "      prompt: p\n"
+                "    routes: [{to: $end}]\n"
+            ),
+        )
+        with pytest.raises(ConfigurationError, match="'unlisted' \\(used by Agent 'worker'\\)"):
+            _validate_file(path)
+
+    def test_templated_selections_are_deferred(self, tmp_path: Any) -> None:
+        runtime = (
+            _MODEL_LIMITS_RUNTIME
+            + "    default_model: small\n"
+            + "  input:\n    model: {type: string, default: small}\n"
+        )
+        path = _write_workflow(
+            tmp_path / "ok.yaml",
+            runtime,
+            """
+            - name: first
+              model: "{{ workflow.input.model }}"
+              prompt: p
+              validator: {criteria: c}
+              routes: [{to: $end}]
+            """,
+        )
+        _validate_file(path)
+
+    def test_other_provider_agents_are_exempt(self, tmp_path: Any) -> None:
+        runtime = _MODEL_LIMITS_RUNTIME + "    default_model: small\n"
+        path = _write_workflow(
+            tmp_path / "ok.yaml",
+            runtime,
+            """
+            - name: first
+              provider: claude
+              model: claude-sonnet-4-5
+              prompt: p
+              validator: {criteria: c}
+              routes: [{to: $end}]
+            """,
+        )
+        _validate_file(path)
+
+    def test_omitted_model_limits_impose_no_coverage(self, tmp_path: Any) -> None:
+        path = _write_workflow(
+            tmp_path / "ok.yaml",
+            "  runtime:\n    provider: {name: copilot, base_url: http://x/v1}\n",
+            """
+            - name: first
+              model: anything
+              prompt: p
+              routes: [{to: $end}]
+            """,
+        )
+        _validate_file(path)
+
+    def test_sub_workflow_is_checked_against_root_profiles_and_default(self, tmp_path: Any) -> None:
+        child_agents = """
+            - name: first
+              prompt: p
+              validator: {criteria: c, model: child-grader}
+              routes: [{to: $end}]
+            """
+        # The child's own default model and provider settings are ignored at
+        # run time: it shares the root's provider instance.
+        _write_workflow(
+            tmp_path / "child.yaml",
+            "  runtime:\n    default_model: child-default\n",
+            child_agents,
+        )
+        root = _write_workflow(
+            tmp_path / "root.yaml",
+            _MODEL_LIMITS_RUNTIME + "    default_model: small\n",
+            """
+            - name: first
+              type: workflow
+              workflow: ./child.yaml
+              routes: [{to: $end}]
+            """,
+        )
+        with pytest.raises(ConfigurationError) as info:
+            _validate_file(root)
+        message = str(info.value)
+        assert "sub-workflow 'child.yaml' failed validation" in message
+        assert "'child-grader' (used by Agent 'first' validator)" in message
+        assert "child-default" not in message
+
+        # Validated on its own, the child is its own root: no profiles, no errors.
+        _validate_file(tmp_path / "child.yaml")
+
+    def test_sub_workflow_profiles_do_not_replace_the_roots(self, tmp_path: Any) -> None:
+        _write_workflow(
+            tmp_path / "child.yaml",
+            _MODEL_LIMITS_RUNTIME,
+            """
+            - name: first
+              model: small
+              prompt: p
+              routes: [{to: $end}]
+            """,
+        )
+        root = _write_workflow(
+            tmp_path / "root.yaml",
+            "  runtime:\n    provider: copilot\n    default_model: gpt-4o\n",
+            """
+            - name: first
+              type: workflow
+              workflow: ./child.yaml
+              routes: [{to: $end}]
+            """,
+        )
+        warnings = _validate_file(root)
+        assert any("model_limits in a sub-workflow is ignored" in w for w in warnings)

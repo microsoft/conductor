@@ -42,6 +42,15 @@ def resolve_realm_credentials(
                 provider_name=provider,
                 is_retryable=False,
             )
+        if settings and settings.model_limits is not None:
+            raise ProviderError(
+                "Copilot runtime.provider.model_limits is unsupported in a remote agent realm: "
+                "the remote runner does not receive model budgets, so they would be dropped.",
+                suggestion="Run these agents locally (managed or external Copilot runtime), or "
+                "remove model_limits.",
+                provider_name=provider,
+                is_retryable=False,
+            )
         custom = settings is not None and settings.has_custom_routing()
         if custom:
             base_url = (settings.base_url if settings else None) or _env(

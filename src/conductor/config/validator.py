@@ -39,6 +39,7 @@ from conductor.providers.capabilities import (
     uses_native_skills,
 )
 from conductor.providers.copilot_routing import (
+    COPILOT_FALLBACK_MODEL,
     RoutingPreferenceError,
     check_preference_compatibility,
     is_auto_model,
@@ -65,7 +66,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
 
     from conductor.config.environment import ResolvedEnvironment
-    from conductor.config.schema import StepDef, WorkflowConfig
+    from conductor.config.schema import RuntimeConfig, StepDef, WorkflowConfig
     from conductor.engine.run_manifest import RunPreflight
     from conductor.plugins.registry import ResolvedPlugin
     from conductor.skills import ResolvedSkill
@@ -298,6 +299,7 @@ def validate_workflow_config(
     _visited_subworkflows: frozenset[tuple[int, int]] | None = None,
     _subworkflow_depth: int = 0,
     _environment_context: _EnvironmentValidationContext | None = None,
+    _root_runtime: RuntimeConfig | None = None,
 ) -> list[str]:
     """Perform comprehensive validation of a workflow configuration.
 
@@ -316,6 +318,10 @@ def validate_workflow_config(
             sub-workflow validation. External callers should leave this as 0.
         _environment_context: Internal shared cache for lazy environment
             discovery across recursive sub-workflow validation.
+        _root_runtime: Internal — the root workflow's runtime. Sub-workflows
+            share the root's provider instances, so provider settings and the
+            default model are checked against it. External callers should
+            leave this as ``None``.
 
     Returns:
         A list of warning messages (non-fatal issues).
@@ -325,6 +331,8 @@ def validate_workflow_config(
     """
     errors: list[str] = []
     warnings: list[str] = []
+    if _root_runtime is None:
+        _root_runtime = config.workflow.runtime
     if _environment_context is None:
         _environment_context = {
             "refs_found": False,
@@ -511,6 +519,7 @@ def validate_workflow_config(
             _visited=_visited_subworkflows,
             _depth=_subworkflow_depth,
             _environment_context=_environment_context,
+            _root_runtime=_root_runtime,
         )
         errors.extend(sub_errors)
         warnings.extend(sub_warnings)
@@ -537,6 +546,12 @@ def validate_workflow_config(
     cap_errors, cap_warnings = _validate_provider_capabilities(config, workflow_path)
     errors.extend(cap_errors)
     warnings.extend(cap_warnings)
+
+    limit_errors, limit_warnings = _validate_model_limit_coverage(
+        config, _root_runtime, is_subworkflow=_subworkflow_depth > 0
+    )
+    errors.extend(limit_errors)
+    warnings.extend(limit_warnings)
 
     # Cross-check the workflow against the MCP exposure ladder (DD4, E6).
     # Unconditional: default-on exposure means every workflow is a candidate.
@@ -2363,6 +2378,7 @@ def _validate_subworkflow_refs(
     _visited: frozenset[tuple[int, int]] | None = None,
     _depth: int = 0,
     _environment_context: _EnvironmentValidationContext | None = None,
+    _root_runtime: RuntimeConfig | None = None,
 ) -> tuple[list[str], list[str]]:
     """Validate all ``type: workflow`` agent references in *config*.
 
@@ -2386,12 +2402,17 @@ def _validate_subworkflow_refs(
             truncated.
         _environment_context: Shared lazy environment-discovery cache from
             the root validation call.
+        _root_runtime: The root workflow's runtime, whose provider settings
+            and default model sub-workflow agents share at run time.
+            Defaults to ``config``'s own runtime.
 
     Returns:
         Tuple of (error messages, warning messages).
     """
     if _visited is None:
         _visited = frozenset()
+    if _root_runtime is None:
+        _root_runtime = config.workflow.runtime
 
     errors: list[str] = []
     warnings: list[str] = []
@@ -2476,11 +2497,75 @@ def _validate_subworkflow_refs(
                 _visited_subworkflows=_visited | {canonical},
                 _subworkflow_depth=_depth + 1,
                 _environment_context=_environment_context,
+                _root_runtime=_root_runtime,
             )
             warnings.extend(f"{label} → sub-workflow '{sub_path.name}': {w}" for w in sub_warnings)
         except ConfigurationError as exc:
             errors.append(f"{label}: sub-workflow '{sub_path.name}' failed validation: {exc}")
 
+    return errors, warnings
+
+
+def _validate_model_limit_coverage(
+    config: WorkflowConfig,
+    root_runtime: RuntimeConfig,
+    *,
+    is_subworkflow: bool,
+) -> tuple[list[str], list[str]]:
+    """Require a ``model_limits`` entry for every literal Copilot model selection.
+
+    ``runtime.provider.model_limits`` is exhaustive when set: primary agents,
+    validator graders and dialog turns (including for-each inline agents) on
+    the Copilot provider configured by ``root_runtime`` must each select a
+    listed model. Sub-workflows share the root's provider instance, so they
+    are checked against the root's settings and default model. Templated
+    selections are deferred to the run-time check in the Copilot provider.
+    Extra entries are allowed, since dynamic and nested selections may use
+    them.
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+    own = config.workflow.runtime.provider
+    settings = root_runtime.provider
+    if (
+        is_subworkflow
+        and own.model_limits is not None
+        and own.model_limits != (settings.model_limits if settings.name == own.name else None)
+    ):
+        warnings.append(
+            "runtime.provider.model_limits in a sub-workflow is ignored: sub-workflow agents "
+            "share the root workflow's provider and use its runtime.provider.model_limits."
+        )
+    limits = settings.model_limits if settings.name == "copilot" else None
+    if limits is None:
+        return errors, warnings
+
+    # Same fallback chain as the shared provider instance the registry builds.
+    default_model = root_runtime.default_model or COPILOT_FALLBACK_MODEL
+    uses: dict[str, list[str]] = {}
+    agents = [a for a in config.agents if _is_llm_agent(a)] + [
+        fe.agent for fe in config.for_each if _is_llm_agent(fe.agent)
+    ]
+    for agent in agents:
+        if provider_type_for_agent(agent, settings.name) != "copilot":
+            continue
+        selections = [("agent", agent.model or default_model)]
+        if agent.validator is not None:
+            selections.append(("validator", agent.validator.model or agent.model or default_model))
+        if agent.dialog is not None:
+            selections.append(("dialog", agent.model or default_model))
+        for role, model in selections:
+            label = f"Agent '{agent.name}' {role}" if role != "agent" else f"Agent '{agent.name}'"
+            if not is_jinja_template(model) and model not in limits:
+                uses.setdefault(model, []).append(label)
+
+    listed = ", ".join(sorted(limits))
+    for model, labels in uses.items():
+        errors.append(
+            f"Copilot model '{model}' (used by {'; '.join(labels)}) has no entry in "
+            f"runtime.provider.model_limits; when model_limits is set, every selected model "
+            f"must be listed by exact ID (listed: {listed})."
+        )
     return errors, warnings
 
 

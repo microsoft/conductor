@@ -1459,6 +1459,89 @@ class TestGetMaxPromptTokens:
         assert await provider.get_max_prompt_tokens("claude-3-5-sonnet-20241022") == 200_000
 
 
+class TestConfiguredModelLimitMetadata:
+    """``model_limits`` budgets win over the catalog in the metadata hooks (#603)."""
+
+    _SETTINGS = ProviderSettings.model_validate(
+        {
+            "name": "copilot",
+            "base_url": "http://localhost:8000/v1",
+            "model_limits": {
+                "gpt-4o": {
+                    "max_context_window_tokens": 1_048_576,
+                    "max_prompt_tokens": 917_504,
+                    "max_output_tokens": 131_072,
+                },
+                "org/small": {
+                    "max_context_window_tokens": 64_000,
+                    "max_prompt_tokens": 48_000,
+                    "max_output_tokens": 16_000,
+                },
+            },
+        }
+    )
+
+    @staticmethod
+    def _provider(settings: ProviderSettings | None) -> tuple[CopilotProvider, AsyncMock]:
+        """A provider whose catalog lists a same-named, unrelated ``gpt-4o``."""
+        from types import SimpleNamespace
+
+        catalog = AsyncMock(
+            return_value=[
+                SimpleNamespace(
+                    id="gpt-4o",
+                    capabilities=SimpleNamespace(
+                        limits=SimpleNamespace(
+                            max_prompt_tokens=128_000,
+                            max_output_tokens=4_096,
+                            max_context_window_tokens=128_000,
+                        )
+                    ),
+                    supported_reasoning_efforts=None,
+                    default_reasoning_effort=None,
+                )
+            ]
+        )
+        provider = CopilotProvider(mock_handler=stub_handler, provider_settings=settings)
+        provider._mock_handler = None
+        provider._client = SimpleNamespace(list_models=catalog)
+        provider._started = True
+        return provider, catalog
+
+    @pytest.mark.asyncio
+    async def test_configured_values_beat_a_catalog_name_collision(self) -> None:
+        provider, catalog = self._provider(self._SETTINGS)
+        assert await provider.get_max_prompt_tokens("gpt-4o") == 917_504
+        assert await provider.get_max_output_tokens("gpt-4o") == 131_072
+        assert await provider.get_max_prompt_tokens("org/small") == 48_000
+        assert await provider.get_max_output_tokens("org/small") == 16_000
+        catalog.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_configured_values_need_no_runtime_or_catalog(self) -> None:
+        provider = CopilotProvider(mock_handler=stub_handler, provider_settings=self._SETTINGS)
+        provider._ensure_client_started = AsyncMock(  # type: ignore[method-assign]
+            side_effect=AssertionError("must not start a runtime")
+        )
+        assert await provider.get_max_prompt_tokens("gpt-4o") == 917_504
+        assert await provider.get_max_output_tokens("gpt-4o") == 131_072
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("model", ["gpt-4o-latest", "gpt-4o-2024-08-06", "small", "unlisted"])
+    async def test_unlisted_model_returns_none_without_raising(self, model: str) -> None:
+        provider, catalog = self._provider(self._SETTINGS)
+        assert await provider.get_max_prompt_tokens(model) is None
+        assert await provider.get_max_output_tokens(model) is None
+        catalog.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_without_profiles_the_catalog_is_used(self) -> None:
+        provider, catalog = self._provider(None)
+        assert await provider.get_max_prompt_tokens("gpt-4o") == 128_000
+        assert await provider.get_max_output_tokens("gpt-4o") == 4_096
+        catalog.assert_called()
+
+
 class TestGetModelPricing:
     """Tests for CopilotProvider.get_model_pricing (#265)."""
 

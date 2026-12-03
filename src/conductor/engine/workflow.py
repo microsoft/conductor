@@ -122,6 +122,7 @@ from conductor.providers.base import AgentOutput, EventCallback
 from conductor.providers.capabilities import native_otel_spans_active
 from conductor.redaction import RunRedactor
 from conductor.telemetry import guards
+from conductor.templating import is_jinja_template
 
 if TYPE_CHECKING:
     from conductor.bundle.collector import CollectedAgentDependencies
@@ -6039,6 +6040,26 @@ class WorkflowEngine:
             False,
         )
 
+    @staticmethod
+    def _render_auxiliary_models(
+        agent: AgentDef, executor: AgentExecutor, agent_context: dict[str, Any]
+    ) -> AgentDef:
+        """Render templated model selections used by validator and dialog calls.
+
+        Graders and dialog turns call the provider directly rather than through
+        the executor that renders the primary model, so they would otherwise
+        receive the raw template.
+        """
+        update: dict[str, Any] = {}
+        if is_jinja_template(agent.model):
+            update["model"] = executor.renderer.render(agent.model, agent_context)
+        validator = agent.validator
+        if validator is not None and is_jinja_template(validator.model):
+            update["validator"] = validator.model_copy(
+                update={"model": executor.renderer.render(validator.model, agent_context)}
+            )
+        return agent.model_copy(update=update) if update else agent
+
     async def _handle_dialog(
         self,
         agent: AgentDef,
@@ -6070,6 +6091,12 @@ class WorkflowEngine:
 
         provider = executor.provider
         assert provider is not None
+
+        # Configuration preflight, outside the fail-open boundary below: a
+        # dialog model the provider cannot run is a configuration error, not
+        # a skipped dialog.
+        agent = self._render_auxiliary_models(agent, executor, agent_context)
+        provider.validate_model(agent.model)
 
         # Suspend keyboard listener for interactive dialog
         if self._keyboard_listener is not None:
@@ -6293,6 +6320,15 @@ class WorkflowEngine:
 
         provider = executor.provider
         validator_row = f"{usage_label or agent.name} (validator)"
+
+        # Configuration preflight, outside the fail-open boundary below: a
+        # grader model the provider cannot run is a configuration error, not
+        # a passed validation.
+        agent = self._render_auxiliary_models(agent, executor, agent_context)
+        cfg = agent.validator
+        assert cfg is not None
+        if provider is not None:
+            provider.validate_model(cfg.model or agent.model)
 
         def _emit_v(event_type: str, data: dict[str, Any]) -> None:
             if event_callback is not None:

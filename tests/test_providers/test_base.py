@@ -197,6 +197,26 @@ class TestGetModelCapabilitiesDefault:
         assert await _Fake().get_model_capabilities("any-model") is None
 
 
+class TestValidateModelDefault:
+    """The base AgentProvider.validate_model preflight accepts every model (#603)."""
+
+    @pytest.mark.parametrize("model", [None, "any-model", "{{ not rendered }}"])
+    def test_base_default_accepts_without_io(self, model: str | None) -> None:
+        from conductor.providers.base import AgentProvider
+
+        class _Fake(AgentProvider, abstract=True):
+            async def execute(self, *args: object, **kwargs: object) -> AgentOutput:
+                raise NotImplementedError
+
+            async def validate_connection(self) -> bool:
+                raise AssertionError("preflight must not connect")
+
+            async def close(self) -> None:
+                return None
+
+        assert _Fake().validate_model(model) is None
+
+
 class TestModelCapabilityInfo:
     """Tests for the ModelCapabilityInfo dataclass's to_dict()."""
 

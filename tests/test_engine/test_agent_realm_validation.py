@@ -528,3 +528,44 @@ def test_unsupported_workflow_default_provider_fails_remote_compile(
         ConfigurationError, match="supported inner providers: copilot, openai, claude"
     ):
         compile_run_manifest(config, workflow_path=None, environment=_environment("docker"))
+
+
+def _model_limits_config() -> WorkflowConfig:
+    runtime = RuntimeConfig.model_validate(
+        {
+            "default_model": "m",
+            "provider": {
+                "name": "copilot",
+                "base_url": "https://route.example.test",
+                "api_key": "k",
+                "model_limits": {
+                    "m": {
+                        "max_context_window_tokens": 1000,
+                        "max_prompt_tokens": 800,
+                        "max_output_tokens": 200,
+                    }
+                },
+            },
+        }
+    )
+    return WorkflowConfig(
+        workflow=WorkflowDef(name="limits", entry_point="worker", runtime=runtime),
+        agents=[AgentDef(name="worker", prompt="Answer", routes=[RouteDef(to="$end")])],
+    )
+
+
+@pytest.mark.parametrize("kind", ["docker", "aca"])
+def test_copilot_model_limits_refused_for_remote_agents_on_both_static_gates(kind: str) -> None:
+    # Requirement: the remote runner protocol cannot carry model budgets, so refuse placement.
+    config, environment = _model_limits_config(), _environment(kind)
+    with pytest.raises(ConfigurationError, match="does not support runtime.provider.model_limits"):
+        _validate(config, environment)
+    with pytest.raises(ConfigurationError, match="does not support runtime.provider.model_limits"):
+        compile_run_manifest(config, workflow_path=None, environment=environment)
+
+
+def test_copilot_model_limits_accepted_for_local_agents() -> None:
+    # Requirement: local managed sessions forward model budgets themselves.
+    config, environment = _model_limits_config(), _environment("local")
+    _validate(config, environment)
+    compile_run_manifest(config, workflow_path=None, environment=environment)
