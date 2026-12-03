@@ -390,7 +390,12 @@ class TestSpawnDetachedWindowsTerminateTree:
 class TestLaunchBackgroundRoutesThroughSpawnDetached:
     """End-to-end: ensure both launch helpers actually call ``_spawn_detached``."""
 
-    def test_launch_background_calls_spawn_detached(self, tmp_path: Path) -> None:
+    def test_launch_background_calls_spawn_detached(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("PYTHONUTF8", "0")
+        monkeypatch.setenv("CONDUCTOR_TEST_INHERITED", "kept")
+        before = dict(os.environ)
         wf_path = tmp_path / "wf.yaml"
         wf_path.write_text("workflow: {name: x, entry_point: a}\nagents: []\n")
 
@@ -422,8 +427,17 @@ class TestLaunchBackgroundRoutesThroughSpawnDetached:
         assert "9301" in cmd
         assert env["CONDUCTOR_WEB_BG"] == "1"
         assert env["CONDUCTOR_WEB_PORT"] == "9301"
+        # A direct launch forces UTF-8 itself, without relying on a helper.
+        assert env["PYTHONUTF8"] == "1"
+        assert env["CONDUCTOR_TEST_INHERITED"] == "kept"
+        assert dict(os.environ) == before
 
-    def test_launch_background_resume_calls_spawn_detached(self, tmp_path: Path) -> None:
+    def test_launch_background_resume_calls_spawn_detached(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("PYTHONUTF8", "0")
+        monkeypatch.setenv("CONDUCTOR_TEST_INHERITED", "kept")
+        before = dict(os.environ)
         wf_path = tmp_path / "wf.yaml"
         wf_path.write_text("workflow: {name: x, entry_point: a}\nagents: []\n")
 
@@ -454,6 +468,9 @@ class TestLaunchBackgroundRoutesThroughSpawnDetached:
         assert "9302" in cmd
         assert env["CONDUCTOR_WEB_BG"] == "1"
         assert env["CONDUCTOR_WEB_PORT"] == "9302"
+        assert env["PYTHONUTF8"] == "1"
+        assert env["CONDUCTOR_TEST_INHERITED"] == "kept"
+        assert dict(os.environ) == before
 
     def test_launch_background_resume_forwards_guidance(self, tmp_path: Path) -> None:
         """--guidance texts are forwarded as repeated --guidance argv entries."""
@@ -2059,6 +2076,46 @@ class TestLaunchBackgroundDiagnostics:
         assert env["CONDUCTOR_RUN_ID"] == launch.run_id
         assert env["CONDUCTOR_BG_STDERR_LOG"] == str(launch.stderr_log)
         assert env["CONDUCTOR_BG_STDOUT_LOG"] == str(launch.stdout_log)
+        assert env["PYTHONUTF8"] == "1"
+
+    @pytest.mark.parametrize("inherited", [None, "0", "1"])
+    def test_build_bg_env_forces_utf8_on_an_inherited_copy(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inherited: str | None
+    ) -> None:
+        """Enforce UTF-8 mode in a copy while preserving PYTHONIOENCODING overrides."""
+        if inherited is None:
+            monkeypatch.delenv("PYTHONUTF8", raising=False)
+        else:
+            monkeypatch.setenv("PYTHONUTF8", inherited)
+        monkeypatch.setenv("PYTHONIOENCODING", "utf-16")
+        monkeypatch.setenv("CONDUCTOR_TEST_INHERITED", "kept ✓")
+        before = dict(os.environ)
+        stderr_log = tmp_path / "e.log"
+        stdout_log = tmp_path / "o.log"
+
+        env = bg_runner._build_bg_env("a1b2c3d4", 9305, stderr_log, stdout_log)
+
+        assert env is not os.environ
+        assert env["PYTHONUTF8"] == "1"
+        assert env["PYTHONIOENCODING"] == "utf-16"
+        assert env["CONDUCTOR_TEST_INHERITED"] == "kept ✓"
+        assert env["CONDUCTOR_WEB_BG"] == "1"
+        assert env["CONDUCTOR_WEB_PORT"] == "9305"
+        assert env["CONDUCTOR_RUN_ID"] == "a1b2c3d4"
+        assert env["CONDUCTOR_BG_STDERR_LOG"] == str(stderr_log)
+        assert env["CONDUCTOR_BG_STDOUT_LOG"] == str(stdout_log)
+        added = {
+            "PYTHONUTF8",
+            "CONDUCTOR_WEB_BG",
+            "CONDUCTOR_WEB_PORT",
+            "CONDUCTOR_RUN_ID",
+            "CONDUCTOR_BG_STDERR_LOG",
+            "CONDUCTOR_BG_STDOUT_LOG",
+        }
+        assert {k: v for k, v in env.items() if k not in added} == {
+            k: v for k, v in before.items() if k not in added
+        }
+        assert dict(os.environ) == before
 
     def test_launch_correlates_run_id_and_capture_logs(self, tmp_path: Path) -> None:
         """Regression guard for issue #404: a launch must not ship dead fields.

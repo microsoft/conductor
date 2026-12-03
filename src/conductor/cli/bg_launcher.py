@@ -36,11 +36,25 @@ The helper's stderr is inherited, so its warnings stay visible to the
 launcher's operator. The workflow itself still gets ``DEVNULL`` stdin and
 its own capture logs, so it never holds the helper's response pipe.
 
+The helper and, through :func:`conductor.cli.bg_runner._build_bg_env`, the
+workflow run with ``PYTHONUTF8=1`` in copies of the launcher's environment,
+avoiding Windows locale-code-page failures. An explicit ``PYTHONIOENCODING``
+still overrides standard-stream encoding.
+
 A helper that crashes, times out, or returns anything other than a
 well-formed result for the requested run ID is an *unconfirmed* launch:
 :class:`conductor.exceptions.BackgroundLaunchUnconfirmedError` reports the
 preallocated run ID and port. It is never retried and never treated as
 proof that no workflow exists.
+
+Before reporting it, the launcher cleans up the helper (on watchdog
+timeout, communication failure, or interruption). On POSIX only the helper
+is killed, so a workflow it already spawned in its own session survives.
+On Windows, where ``sys.executable`` may be a venv trampoline whose real
+interpreter is a separate child, the helper's whole remaining process tree
+is killed with ``taskkill /T /F`` first, including any pending workflow.
+Confirming that the helper exited and was reaped never implies that every
+descendant terminated; a failed tree kill is reported in the diagnostic.
 """
 
 from __future__ import annotations
@@ -49,6 +63,7 @@ import contextlib
 import json
 import logging
 import math
+import os
 import subprocess
 import sys
 import tempfile
@@ -76,6 +91,8 @@ _CLEANUP_ALLOWANCE_SECONDS = 30.0
 """``_terminate_child``'s ladder (5s + 2s + per-pid sweeps) plus probe overrun."""
 
 _REAP_AFTER_KILL_SECONDS = 10.0
+_WINDOWS_TREE_KILL_TIMEOUT_SECONDS = 5.0
+"""Bound on ``taskkill /T /F`` so cleanup always reaches the direct kill and reap."""
 
 _LAUNCH_FIELDS = (
     "url",
@@ -243,6 +260,13 @@ def helper_argv() -> list[str]:
     return [sys.executable, "-P", "-m", "conductor.cli.bg_launcher"]
 
 
+def helper_env() -> dict[str, str]:
+    """Return a copy of this environment with UTF-8 mode forced for the helper."""
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    return env
+
+
 def handoff_timeout() -> float | None:
     """Return the watchdog for one helper handoff, or ``None`` for no bound.
 
@@ -275,37 +299,92 @@ def _unconfirmed(run_id: str, web_port: int, reason: str) -> BackgroundLaunchUnc
 @dataclass(frozen=True)
 class _HelperCleanupOutcome:
     confirmed: bool
+    """Whether the helper's own exit and reaping were confirmed."""
     diagnostic: str
+    interruption: BaseException | None = None
+
+
+def _kill_windows_tree(pid: int) -> str | None:
+    """Force-kill *pid* and its descendants, returning a failure description or ``None``."""
+    try:
+        result = subprocess.run(  # noqa: S603 - fixed argv, no shell
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=_WINDOWS_TREE_KILL_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return f"tree kill timed out after {_WINDOWS_TREE_KILL_TIMEOUT_SECONDS:.0f} seconds"
+    except Exception as exc:
+        return f"tree kill failed: {type(exc).__name__}: {exc}"
+    if result.returncode != 0:
+        diagnostic = f"tree kill exited with code {result.returncode}"
+        if result.stdout:
+            excerpt = result.stdout[:1024].decode("utf-8", errors="replace").strip()
+            if len(result.stdout) > 1024:
+                excerpt += " [truncated]"
+            diagnostic += f": {excerpt}"
+        return diagnostic
+    return None
 
 
 def _kill_and_reap(helper: subprocess.Popen[bytes], *, run_id: str) -> _HelperCleanupOutcome:
-    """Kill only the helper, returning whether its exit and reaping were confirmed."""
+    """Kill the helper (its whole remaining tree on Windows) and reap it.
+
+    On Windows the tree is killed before the direct handle, because killing a
+    venv trampoline first would sever the ancestry ``taskkill /T`` follows to
+    the real interpreter and any workflow it spawned. POSIX kills only the
+    helper. Every step is bounded and runs regardless of earlier failures.
+    """
     failures: list[str] = []
-    kill_error: Exception | None = None
+    interruption: BaseException | None = None
+    tree_status = ""
+    if sys.platform == "win32":
+        try:
+            tree_failure = _kill_windows_tree(helper.pid)
+        except BaseException as exc:
+            interruption = exc
+            tree_failure = f"tree kill interrupted: {type(exc).__name__}: {exc}"
+        if tree_failure is None:
+            tree_status = "; process tree kill succeeded"
+        else:
+            tree_status = "; process tree kill UNRESOLVED"
+            failures.append(tree_failure)
+    kill_error: BaseException | None = None
     try:
         helper.kill()
-    except Exception as exc:
+    except BaseException as exc:
         kill_error = exc
+        if not isinstance(exc, Exception) and interruption is None:
+            interruption = exc
     confirmed = False
     try:
         helper.communicate(timeout=_REAP_AFTER_KILL_SECONDS)
         confirmed = True
-    except Exception as exc:
+    except BaseException as exc:
+        if not isinstance(exc, Exception) and interruption is None:
+            interruption = exc
         failures.append(f"pipe draining failed: {type(exc).__name__}: {exc}")
         # A broken pipe must not prevent an independent attempt to reap the helper.
         try:
             helper.wait(timeout=_REAP_AFTER_KILL_SECONDS)
             confirmed = True
-        except Exception as wait_exc:
+        except BaseException as wait_exc:
+            if not isinstance(wait_exc, Exception) and interruption is None:
+                interruption = wait_exc
             failures.append(f"reaping failed: {type(wait_exc).__name__}: {wait_exc}")
     if kill_error is not None and not (isinstance(kill_error, ProcessLookupError) and confirmed):
         failures.insert(0, f"kill failed: {type(kill_error).__name__}: {kill_error}")
     status = "exit and reaping confirmed" if confirmed else "cleanup UNRESOLVED"
-    diagnostic = f"Launch helper PID {helper.pid} (run_id={run_id}): {status}"
+    diagnostic = f"Launch helper PID {helper.pid} (run_id={run_id}): {status}{tree_status}"
     if failures:
         diagnostic += "; " + "; ".join(failures)
         logging.getLogger(__name__).warning("%s", diagnostic)
-    return _HelperCleanupOutcome(confirmed=confirmed, diagnostic=diagnostic)
+    return _HelperCleanupOutcome(
+        confirmed=confirmed, diagnostic=diagnostic, interruption=interruption
+    )
 
 
 def _launch_from_payload(payload: Any, *, run_id: str, web_port: int) -> BackgroundLaunch | None:
@@ -400,7 +479,9 @@ def launch_via_helper(
         RuntimeError: The helper could not be started, or it reported the
             existing launch-gate failure.
         BackgroundLaunchUnconfirmedError: The helper crashed, timed out, or
-            returned an untrustworthy result.
+            returned an untrustworthy result. A timeout, communication
+            failure, or interruption first runs :func:`_kill_and_reap`,
+            which on Windows attempts to kill the helper's remaining tree.
     """
     request = encode_request(
         cmd=cmd, web_port=web_port, pid_workflow_ref=pid_workflow_ref, run_id=run_id, cwd=cwd
@@ -412,6 +493,7 @@ def launch_via_helper(
             stdout=subprocess.PIPE,
             stderr=None,
             close_fds=True,
+            env=helper_env(),
         )
     except OSError as exc:
         raise RuntimeError(f"Failed to start background launch helper: {exc}") from exc
@@ -421,20 +503,28 @@ def launch_via_helper(
         stdout, _ = helper.communicate(request, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         cleanup = _kill_and_reap(helper, run_id=run_id)
-        raise _unconfirmed(
+        error = _unconfirmed(
             run_id,
             web_port,
             f"the launch helper did not finish within {exc.timeout:.0f} seconds. "
             f"{cleanup.diagnostic}",
-        ) from None
+        )
+        if cleanup.interruption is not None:
+            logging.getLogger(__name__).error("%s", error)
+            raise cleanup.interruption from exc
+        raise error from None
     except Exception as exc:
         cleanup = _kill_and_reap(helper, run_id=run_id)
-        raise _unconfirmed(
+        error = _unconfirmed(
             run_id,
             web_port,
             f"communication with the launch helper failed: {type(exc).__name__}: {exc}. "
             f"{cleanup.diagnostic}",
-        ) from exc
+        )
+        if cleanup.interruption is not None:
+            logging.getLogger(__name__).error("%s", error)
+            raise cleanup.interruption from exc
+        raise error from exc
     except BaseException as exc:
         cleanup = _kill_and_reap(helper, run_id=run_id)
         logging.getLogger(__name__).error(
