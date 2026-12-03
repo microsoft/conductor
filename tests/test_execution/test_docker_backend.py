@@ -1107,8 +1107,9 @@ async def test_finalize_during_scratch_removal_cleans_host_staging(
                 await writer.drain()
                 await cleanup
                 assert not staging.exists()
-                with pytest.raises(asyncio.CancelledError):
-                    await command
+                # The test deadline must not count as cancellation by the backend.
+                await asyncio.wait({command})
+                assert command.cancelled()
             finally:
                 writer.close()
                 await writer.wait_closed()
