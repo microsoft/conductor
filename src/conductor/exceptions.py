@@ -801,7 +801,10 @@ class BackgroundLaunchUnconfirmedError(ConductorError, RuntimeError):
 
     The run ID and port identify the attempted launch, not a confirmed record.
     Records and capture logs may appear later; an absent status entry does not
-    prove the workflow stopped. The workflow is never retried or terminated here.
+    prove the workflow stopped. The workflow is never retried, and constructing
+    this exception terminates nothing. On Windows, however, the launch helper's
+    cleanup that precedes it kills the helper's remaining process tree, which
+    may already have terminated a pending workflow.
 
     Also a ``RuntimeError`` so callers that already treat a failed
     background launch as ``RuntimeError`` keep catching it.

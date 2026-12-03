@@ -18,6 +18,7 @@ Three layers:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -29,6 +30,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
 
+import psutil
 import pytest
 
 from conductor.cli import bg_launcher, bg_runner
@@ -370,6 +372,154 @@ def _via_helper(tmp_path: Path) -> BackgroundLaunch:
     )
 
 
+_TREE_WRAPPER = """\
+import os, subprocess, sys
+from pathlib import Path
+
+state = Path(sys.argv[2])
+tmp = state / "wrapper-pid.tmp"
+tmp.write_text(str(os.getpid()), encoding="utf-8")
+os.replace(tmp, state / "wrapper-pid")
+sys.exit(subprocess.call([sys.executable, sys.argv[1], sys.argv[2]]))
+"""
+
+_TREE_HELPER = """\
+import os, subprocess, sys, time
+from pathlib import Path
+
+state = Path(sys.argv[1])
+with open(state / "invocations", "a", encoding="utf-8") as fh:
+    fh.write(f"{os.getpid()}\\n")
+if sys.platform == "win32":
+    detach = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+else:
+    detach = {"start_new_session": True}
+subprocess.Popen(
+    [sys.executable, str(state / "child.py"), str(state)],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    close_fds=True,
+    **detach,
+)
+time.sleep(120)
+"""
+
+_TREE_CHILD = """\
+import os, sys, time
+from pathlib import Path
+
+state = Path(sys.argv[1])
+tmp = state / "child-pid.tmp"
+tmp.write_text(str(os.getpid()), encoding="utf-8")
+os.replace(tmp, state / "child-pid")
+deadline = time.monotonic() + 60
+while not (state / "release").exists():
+    if time.monotonic() >= deadline:
+        sys.exit(1)
+    time.sleep(0.05)
+(state / "completed").write_text("done", encoding="utf-8")
+"""
+
+_READINESS_SECONDS = 60.0
+"""Cold Windows CI can take many seconds to start three interpreters."""
+
+
+def _install_tree_scripts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, wrapped: bool
+) -> Path:
+    """Install a hanging helper that spawns a detached child, optionally under a wrapper.
+
+    The helper spawns its child before reading the request, so the watchdog
+    can be gated on the whole tree being ready (see ``_gate_watchdog_on_readiness``).
+    """
+    state = tmp_path / "helper-state"
+    state.mkdir()
+    helper = tmp_path / "tree_helper.py"
+    helper.write_text(_TREE_HELPER, encoding="utf-8")
+    (state / "child.py").write_text(_TREE_CHILD, encoding="utf-8")
+    if wrapped:
+        wrapper = tmp_path / "tree_wrapper.py"
+        wrapper.write_text(_TREE_WRAPPER, encoding="utf-8")
+        argv = [sys.executable, str(wrapper), str(helper), str(state)]
+    else:
+        argv = [sys.executable, str(helper), str(state)]
+    monkeypatch.setattr(bg_launcher, "helper_argv", lambda: argv)
+    return state
+
+
+def _wait_until(predicate: Any, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.05)
+    return bool(predicate())
+
+
+def _read_pid(path: Path) -> int:
+    return int(path.read_text(encoding="utf-8"))
+
+
+def _gate_watchdog_on_readiness(
+    monkeypatch: pytest.MonkeyPatch, state: Path, markers: tuple[str, ...]
+) -> dict[str, psutil.Process]:
+    """Start the 2-second watchdog only once every test process is running.
+
+    ``launch_via_helper`` asks for the timeout after spawning the helper, so
+    the startup allowance is the readiness wait, not the watchdog itself.
+    The returned mapping is filled with identity-checked process handles.
+    """
+    tracked: dict[str, psutil.Process] = {}
+
+    def _timeout() -> float:
+        ready = _wait_until(
+            lambda: _invocations(state) and all((state / m).exists() for m in markers),
+            _READINESS_SECONDS,
+        )
+        assert ready, f"test processes were not ready within {_READINESS_SECONDS:.0f}s"
+        tracked["helper"] = psutil.Process(_invocations(state)[0])
+        tracked["child"] = psutil.Process(_read_pid(state / "child-pid"))
+        if "wrapper-pid" in markers:
+            tracked["wrapper"] = psutil.Process(_read_pid(state / "wrapper-pid"))
+        return 2.0
+
+    monkeypatch.setattr(bg_launcher, "handoff_timeout", _timeout)
+    return tracked
+
+
+def _assert_exited(processes: list[psutil.Process], timeout: float = 15.0) -> None:
+    """Assert every process exits within *timeout*, tolerating asynchronous exit."""
+    _, alive = psutil.wait_procs(processes, timeout=timeout)
+    assert not alive, f"still running: {alive}"
+
+
+def _cleanup_test_processes(
+    state: Path, started_at: float, tracked: dict[str, psutil.Process]
+) -> None:
+    """Kill any process this test started, never one that merely reuses its PID."""
+    processes = list(tracked.values())
+    pids = list(_invocations(state))
+    for name in ("wrapper-pid", "child-pid"):
+        with contextlib.suppress(OSError, ValueError):
+            pids.append(_read_pid(state / name))
+    for pid in pids:
+        if any(p.pid == pid for p in processes):
+            continue
+        with contextlib.suppress(psutil.Error):
+            process = psutil.Process(pid)
+            if process.create_time() >= started_at - 5:
+                processes.append(process)
+    for process in processes:
+        with contextlib.suppress(psutil.Error):
+            try:
+                process.wait(timeout=3)
+            except psutil.TimeoutExpired:
+                if process.status() != psutil.STATUS_ZOMBIE:
+                    process.kill()
+                    process.wait(timeout=3)
+
+
 class TestLaunchViaFakeHelper:
     def test_success_is_not_returned_until_the_helper_exits(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -457,81 +607,66 @@ class TestLaunchViaFakeHelper:
     def test_watchdog_kills_and_reaps_a_hung_helper(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        import psutil
-
-        _, state = _install_fake_helper(
-            tmp_path,
-            monkeypatch,
-            """
-            import subprocess
-            subprocess.Popen(
-                [sys.executable, str(state / "child.py"), str(state)],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                close_fds=True,
-                start_new_session=True,
-            )
-            time.sleep(120)
-            """,
-        )
-        (state / "child.py").write_text(
-            textwrap.dedent(
-                """\
-                import os, sys, time
-                from pathlib import Path
-                state = Path(sys.argv[1])
-                (state / "child-pid").write_text(str(os.getpid()))
-                deadline = time.monotonic() + 60
-                while not (state / "release").exists():
-                    if time.monotonic() >= deadline:
-                        sys.exit(1)
-                    time.sleep(0.05)
-                (state / "completed").write_text("done")
-                """
-            ),
-            encoding="utf-8",
-        )
-        monkeypatch.setattr(bg_launcher, "handoff_timeout", lambda: 2.0)
+        """The helper always exits; on Windows its pending workflow dies with it,
+        while POSIX leaves the workflow (in its own session) running."""
+        state = _install_tree_scripts(tmp_path, monkeypatch, wrapped=False)
+        tracked = _gate_watchdog_on_readiness(monkeypatch, state, ("child-pid",))
         _write_live_record()
+        started_at = time.time()
 
         try:
             start = time.monotonic()
             with pytest.raises(BackgroundLaunchUnconfirmedError, match="did not finish within 2"):
                 _via_helper(tmp_path)
-            assert time.monotonic() - start < 60
+            assert time.monotonic() - start < 120
 
-            pids = _invocations(state)
-            assert len(pids) == 1
-            assert not psutil.pid_exists(pids[0])
-            child = psutil.Process(int((state / "child-pid").read_text()))
-            assert child.is_running()
-            assert child.status() != psutil.STATUS_ZOMBIE
-            assert not (state / "completed").exists()
+            assert len(_invocations(state)) == 1
+            _assert_exited([tracked["helper"]])
             assert read_run_record(_RUN_ID) is not None
 
-            (state / "release").write_text("go")
-            deadline = time.monotonic() + 10
-            while not (state / "completed").exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
-            assert (state / "completed").read_text() == "done"
+            child = tracked["child"]
+            if sys.platform == "win32":
+                _assert_exited([child])
+                (state / "release").write_text("go")
+                assert not (state / "completed").exists()
+            else:
+                assert child.is_running()
+                assert child.status() != psutil.STATUS_ZOMBIE
+                assert not (state / "completed").exists()
+
+                (state / "release").write_text("go")
+                _wait_until(lambda: (state / "completed").exists(), 10)
+                assert (state / "completed").read_text() == "done"
         finally:
             (state / "release").write_text("go")
-            cleanup_pids = _invocations(state)
-            child_pid_file = state / "child-pid"
-            if child_pid_file.exists():
-                cleanup_pids.append(int(child_pid_file.read_text()))
-            for pid in cleanup_pids:
-                try:
-                    process = psutil.Process(pid)
-                    try:
-                        process.wait(timeout=3)
-                    except psutil.TimeoutExpired:
-                        if process.status() != psutil.STATUS_ZOMBIE:
-                            process.kill()
-                            process.wait(timeout=3)
-                except psutil.NoSuchProcess:
-                    pass
+            _cleanup_test_processes(state, started_at, tracked)
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows helper-tree cleanup")
+    def test_windows_watchdog_kills_a_trampoline_chain_and_its_detached_child(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Explicit wrapper -> helper -> detached child chain, independent of
+        whether this environment's ``sys.executable`` is a venv trampoline."""
+        state = _install_tree_scripts(tmp_path, monkeypatch, wrapped=True)
+        tracked = _gate_watchdog_on_readiness(monkeypatch, state, ("wrapper-pid", "child-pid"))
+        _write_live_record()
+        started_at = time.time()
+
+        try:
+            with pytest.raises(BackgroundLaunchUnconfirmedError) as excinfo:
+                _via_helper(tmp_path)
+
+            assert "did not finish within 2" in excinfo.value.reason
+            assert "process tree kill" in excinfo.value.reason
+            assert len(_invocations(state)) == 1
+            assert tracked["wrapper"].pid != tracked["helper"].pid
+            _assert_exited([tracked["wrapper"], tracked["helper"], tracked["child"]])
+            (state / "release").write_text("go")
+            assert not (state / "completed").exists()
+            assert read_run_record(_RUN_ID) is not None
+        finally:
+            (state / "release").write_text("go")
+            _cleanup_test_processes(state, started_at, tracked)
 
     def test_helper_that_cannot_start_is_a_plain_launch_error(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -544,38 +679,72 @@ class TestLaunchViaFakeHelper:
         assert not isinstance(ei.value, BackgroundLaunchUnconfirmedError)
 
 
+_TASKKILL_ARGV = ["taskkill", "/PID", "1234", "/T", "/F"]
+_PLATFORMS = pytest.mark.parametrize("platform", ["linux", "win32"])
+
+
+def _on_platform(platform: str) -> Any:
+    """Patch ``sys.platform`` (this package's convention) to pick a cleanup policy."""
+    return patch.object(bg_launcher.sys, "platform", platform)
+
+
+def _assert_cleanup_policy(tree_kill: Mock, platform: str) -> None:
+    if platform == "win32":
+        tree_kill.assert_called_once()
+        assert tree_kill.call_args.args[0] == _TASKKILL_ARGV
+    else:
+        tree_kill.assert_not_called()
+
+
 class TestHelperCleanup:
+    @pytest.fixture(autouse=True)
+    def tree_kill(self) -> Any:
+        """Never run a real ``taskkill`` against the fabricated PID 1234."""
+        with patch.object(
+            bg_launcher.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(_TASKKILL_ARGV, 0),
+        ) as run:
+            yield run
+
+    @_PLATFORMS
     def test_failed_kill_is_reported_even_when_reaping_succeeds(
-        self, caplog: pytest.LogCaptureFixture
+        self, platform: str, tree_kill: Mock, caplog: pytest.LogCaptureFixture
     ) -> None:
         helper = Mock(pid=1234)
         helper.kill.side_effect = PermissionError("kill denied")
 
-        outcome = bg_launcher._kill_and_reap(helper, run_id=_RUN_ID)
+        with _on_platform(platform):
+            outcome = bg_launcher._kill_and_reap(helper, run_id=_RUN_ID)
 
         assert outcome.confirmed
         assert "kill failed: PermissionError: kill denied" in outcome.diagnostic
         assert "1234" in caplog.text
         assert _RUN_ID in caplog.text
         helper.communicate.assert_called_once_with(timeout=bg_launcher._REAP_AFTER_KILL_SECONDS)
+        _assert_cleanup_policy(tree_kill, platform)
 
+    @_PLATFORMS
     def test_failed_pipe_draining_still_attempts_bounded_wait(
-        self, caplog: pytest.LogCaptureFixture
+        self, platform: str, tree_kill: Mock, caplog: pytest.LogCaptureFixture
     ) -> None:
         helper = Mock(pid=1234)
         helper.communicate.side_effect = OSError("pipe broken")
 
-        outcome = bg_launcher._kill_and_reap(helper, run_id=_RUN_ID)
+        with _on_platform(platform):
+            outcome = bg_launcher._kill_and_reap(helper, run_id=_RUN_ID)
 
         assert outcome.confirmed
         helper.wait.assert_called_once_with(timeout=bg_launcher._REAP_AFTER_KILL_SECONDS)
         assert "pipe draining failed: OSError: pipe broken" in outcome.diagnostic
         assert "1234" in caplog.text
         assert _RUN_ID in caplog.text
+        _assert_cleanup_policy(tree_kill, platform)
 
+    @_PLATFORMS
     @pytest.mark.parametrize("already_exited", [False, True])
     def test_only_confirmed_already_exited_races_are_ignored(
-        self, already_exited: bool, caplog: pytest.LogCaptureFixture
+        self, platform: str, already_exited: bool, caplog: pytest.LogCaptureFixture
     ) -> None:
         helper = Mock(pid=1234)
         helper.kill.side_effect = ProcessLookupError("already gone")
@@ -583,7 +752,8 @@ class TestHelperCleanup:
             helper.communicate.side_effect = subprocess.TimeoutExpired("helper", 10)
             helper.wait.side_effect = subprocess.TimeoutExpired("helper", 10)
 
-        outcome = bg_launcher._kill_and_reap(helper, run_id=_RUN_ID)
+        with _on_platform(platform):
+            outcome = bg_launcher._kill_and_reap(helper, run_id=_RUN_ID)
 
         assert outcome.confirmed is already_exited
         if already_exited:
@@ -596,8 +766,130 @@ class TestHelperCleanup:
             assert "1234" in caplog.text
             assert _RUN_ID in caplog.text
 
+    def test_posix_kills_only_the_helper(
+        self, tree_kill: Mock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        helper = Mock(pid=1234)
+
+        with _on_platform("linux"):
+            outcome = bg_launcher._kill_and_reap(helper, run_id=_RUN_ID)
+
+        tree_kill.assert_not_called()
+        helper.kill.assert_called_once_with()
+        assert outcome.confirmed
+        assert outcome.diagnostic == (
+            f"Launch helper PID 1234 (run_id={_RUN_ID}): exit and reaping confirmed"
+        )
+        assert not caplog.records
+
+    def test_windows_kills_the_tree_before_the_direct_handle(
+        self, tree_kill: Mock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        order: list[str] = []
+        helper = Mock(pid=1234)
+        tree_kill.side_effect = lambda *a, **k: (
+            order.append("taskkill") or subprocess.CompletedProcess(_TASKKILL_ARGV, 0)
+        )
+        helper.kill.side_effect = lambda: order.append("kill")
+        helper.communicate.side_effect = lambda **k: order.append("communicate") or (b"", None)
+
+        with _on_platform("win32"):
+            outcome = bg_launcher._kill_and_reap(helper, run_id=_RUN_ID)
+
+        assert order == ["taskkill", "kill", "communicate"]
+        tree_kill.assert_called_once_with(
+            _TASKKILL_ARGV,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=bg_launcher._WINDOWS_TREE_KILL_TIMEOUT_SECONDS,
+            check=False,
+        )
+        assert bg_launcher._WINDOWS_TREE_KILL_TIMEOUT_SECONDS == 5.0
+        assert outcome.confirmed
+        assert "exit and reaping confirmed; process tree kill succeeded" in outcome.diagnostic
+        assert not caplog.records
+
+    @pytest.mark.parametrize(
+        ("tree_result", "expected"),
+        [
+            (subprocess.CompletedProcess(_TASKKILL_ARGV, 128), "tree kill exited with code 128"),
+            (subprocess.TimeoutExpired(_TASKKILL_ARGV, 5), "tree kill timed out after 5 seconds"),
+            (
+                FileNotFoundError(2, "taskkill not found"),
+                "tree kill failed: FileNotFoundError",
+            ),
+            (PermissionError(13, "Access is denied"), "tree kill failed: PermissionError"),
+        ],
+        ids=["nonzero", "timeout", "missing-command", "access-denied"],
+    )
+    def test_windows_tree_kill_failure_is_reported_and_cleanup_continues(
+        self,
+        tree_kill: Mock,
+        tree_result: Any,
+        expected: str,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        if isinstance(tree_result, BaseException):
+            tree_kill.side_effect = tree_result
+        else:
+            tree_kill.return_value = tree_result
+        helper = Mock(pid=1234)
+
+        with _on_platform("win32"):
+            outcome = bg_launcher._kill_and_reap(helper, run_id=_RUN_ID)
+
+        helper.kill.assert_called_once_with()
+        helper.communicate.assert_called_once_with(timeout=bg_launcher._REAP_AFTER_KILL_SECONDS)
+        # Reaping the direct helper does not stand in for whole-tree success.
+        assert outcome.confirmed
+        assert "exit and reaping confirmed; process tree kill UNRESOLVED" in outcome.diagnostic
+        assert expected in outcome.diagnostic
+        assert "UNRESOLVED" in caplog.text
+        assert "1234" in caplog.text
+        assert _RUN_ID in caplog.text
+
+    def test_windows_tree_kill_failure_still_reaches_bounded_wait(
+        self, tree_kill: Mock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        tree_kill.side_effect = subprocess.TimeoutExpired(_TASKKILL_ARGV, 5)
+        helper = Mock(pid=1234)
+        helper.kill.side_effect = PermissionError("kill denied")
+        helper.communicate.side_effect = OSError("pipe broken")
+        helper.wait.side_effect = subprocess.TimeoutExpired("helper", 10)
+
+        with _on_platform("win32"):
+            outcome = bg_launcher._kill_and_reap(helper, run_id=_RUN_ID)
+
+        assert not outcome.confirmed
+        helper.wait.assert_called_once_with(timeout=bg_launcher._REAP_AFTER_KILL_SECONDS)
+        for part in (
+            "cleanup UNRESOLVED; process tree kill UNRESOLVED",
+            "kill failed: PermissionError",
+            "tree kill timed out",
+            "pipe draining failed: OSError",
+            "reaping failed: TimeoutExpired",
+        ):
+            assert part in outcome.diagnostic
+        assert "cleanup UNRESOLVED" in caplog.text
+
+    def test_windows_tree_kill_success_does_not_confirm_an_unreaped_helper(
+        self, tree_kill: Mock
+    ) -> None:
+        helper = Mock(pid=1234)
+        helper.communicate.side_effect = subprocess.TimeoutExpired("helper", 10)
+        helper.wait.side_effect = subprocess.TimeoutExpired("helper", 10)
+
+        with _on_platform("win32"):
+            outcome = bg_launcher._kill_and_reap(helper, run_id=_RUN_ID)
+
+        tree_kill.assert_called_once()
+        assert not outcome.confirmed
+        assert "cleanup UNRESOLVED; process tree kill succeeded" in outcome.diagnostic
+
+    @_PLATFORMS
     def test_watchdog_reports_failed_kill_and_reap_timeout(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+        self, platform: str, tree_kill: Mock, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
         helper = Mock(pid=1234)
         helper.kill.side_effect = PermissionError("kill denied")
@@ -606,6 +898,7 @@ class TestHelperCleanup:
         _write_live_record()
 
         with (
+            _on_platform(platform),
             patch.object(bg_launcher.subprocess, "Popen", return_value=helper) as spawn,
             pytest.raises(BackgroundLaunchUnconfirmedError) as excinfo,
         ):
@@ -622,11 +915,18 @@ class TestHelperCleanup:
         helper.wait.assert_called_once_with(timeout=bg_launcher._REAP_AFTER_KILL_SECONDS)
         spawn.assert_called_once()
         assert read_run_record(_RUN_ID) is not None
+        _assert_cleanup_policy(tree_kill, platform)
 
+    @_PLATFORMS
     @pytest.mark.parametrize("error_type", [BrokenPipeError, OSError, ValueError])
     @pytest.mark.parametrize("cleanup_confirmed", [False, True])
     def test_communication_errors_are_unconfirmed_with_cause_and_cleanup(
-        self, tmp_path: Path, error_type: type[Exception], cleanup_confirmed: bool
+        self,
+        platform: str,
+        tree_kill: Mock,
+        tmp_path: Path,
+        error_type: type[Exception],
+        cleanup_confirmed: bool,
     ) -> None:
         error = error_type("communication failed")
         helper = Mock(pid=1234)
@@ -636,6 +936,7 @@ class TestHelperCleanup:
         _write_live_record()
 
         with (
+            _on_platform(platform),
             patch.object(bg_launcher.subprocess, "Popen", return_value=helper) as spawn,
             pytest.raises(BackgroundLaunchUnconfirmedError) as excinfo,
         ):
@@ -652,15 +953,23 @@ class TestHelperCleanup:
         helper.wait.assert_called_once_with(timeout=bg_launcher._REAP_AFTER_KILL_SECONDS)
         spawn.assert_called_once()
         assert read_run_record(_RUN_ID) is not None
+        _assert_cleanup_policy(tree_kill, platform)
 
+    @_PLATFORMS
     @pytest.mark.parametrize("error", [KeyboardInterrupt(), SystemExit(7), CancelledError()])
     def test_base_exceptions_preserve_identity_and_emit_recovery_diagnostics(
-        self, tmp_path: Path, error: BaseException, caplog: pytest.LogCaptureFixture
+        self,
+        platform: str,
+        tree_kill: Mock,
+        tmp_path: Path,
+        error: BaseException,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         helper = Mock(pid=1234)
         helper.communicate.side_effect = [error, (b"", None)]
 
         with (
+            _on_platform(platform),
             patch.object(bg_launcher.subprocess, "Popen", return_value=helper),
             pytest.raises(type(error)) as excinfo,
         ):
@@ -673,6 +982,37 @@ class TestHelperCleanup:
         assert "exit and reaping confirmed" in caplog.text
         assert "may still be running" in caplog.text
         assert f"conductor stop --run-id {_RUN_ID}" in caplog.text
+        _assert_cleanup_policy(tree_kill, platform)
+        if platform == "win32":
+            assert "process tree kill succeeded" in caplog.text
+
+    @pytest.mark.parametrize("caller", ["watchdog", "communication-error", "interruption"])
+    def test_every_failure_path_kills_the_windows_tree_first(
+        self, tree_kill: Mock, tmp_path: Path, caller: str
+    ) -> None:
+        order: list[str] = []
+        tree_kill.side_effect = lambda *a, **k: (
+            order.append("taskkill") or subprocess.CompletedProcess(_TASKKILL_ARGV, 0)
+        )
+        helper = Mock(pid=1234)
+        helper.kill.side_effect = lambda: order.append("kill")
+        failure: BaseException = {
+            "watchdog": subprocess.TimeoutExpired("helper", 2),
+            "communication-error": BrokenPipeError("pipe"),
+            "interruption": KeyboardInterrupt(),
+        }[caller]
+        helper.communicate.side_effect = [failure, (b"", None)]
+
+        with (
+            _on_platform("win32"),
+            patch.object(bg_launcher.subprocess, "Popen", return_value=helper),
+            pytest.raises((BackgroundLaunchUnconfirmedError, KeyboardInterrupt)),
+        ):
+            _via_helper(tmp_path)
+
+        assert order == ["taskkill", "kill"]
+        tree_kill.assert_called_once()
+        assert tree_kill.call_args.args[0] == _TASKKILL_ARGV
 
 
 class TestHandoffTimeout:
@@ -722,6 +1062,67 @@ class TestHelperArgv:
         ]
 
 
+class TestHelperEnvironment:
+    @pytest.mark.parametrize("inherited", [None, "0", "1"])
+    def test_helper_gets_an_inherited_copy_with_utf8_forced(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inherited: str | None
+    ) -> None:
+        if inherited is None:
+            monkeypatch.delenv("PYTHONUTF8", raising=False)
+        else:
+            monkeypatch.setenv("PYTHONUTF8", inherited)
+        monkeypatch.setenv("CONDUCTOR_TEST_INHERITED", "kept ✓")
+        before = dict(os.environ)
+        helper = Mock(pid=1234, returncode=0)
+        helper.communicate.return_value = (_success_bytes(_launch(tmp_path)), None)
+
+        with patch.object(bg_launcher.subprocess, "Popen", return_value=helper) as spawn:
+            launch = _via_helper(tmp_path)
+
+        assert launch.run_id == _RUN_ID
+        spawn.assert_called_once()
+        assert spawn.call_args.args == (bg_launcher.helper_argv(),)
+        kwargs = spawn.call_args.kwargs
+        assert kwargs["stdin"] is subprocess.PIPE
+        assert kwargs["stdout"] is subprocess.PIPE
+        assert kwargs["stderr"] is None
+        assert kwargs["close_fds"] is True
+        assert "cwd" not in kwargs
+        assert "shell" not in kwargs
+        env = kwargs["env"]
+        assert env is not os.environ
+        assert env["PYTHONUTF8"] == "1"
+        assert env["CONDUCTOR_TEST_INHERITED"] == "kept ✓"
+        assert {k: v for k, v in env.items() if k != "PYTHONUTF8"} == {
+            k: v for k, v in before.items() if k != "PYTHONUTF8"
+        }
+        assert dict(os.environ) == before
+
+    def test_real_helper_process_runs_in_utf8_mode(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capfd: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.delenv("PYTHONIOENCODING", raising=False)
+        monkeypatch.setenv("PYTHONUTF8", "0")
+        _, state = _install_fake_helper(
+            tmp_path,
+            monkeypatch,
+            """
+            (state / "utf8-mode").write_text(str(sys.flags.utf8_mode), encoding="utf-8")
+            sys.stderr.write("helper warning for naïve café ✓\\n")
+            sys.stderr.flush()
+            respond({"version": 1, "ok": True, "launch": launch})
+            """,
+        )
+        _via_helper(tmp_path)
+
+        assert (state / "utf8-mode").read_text(encoding="utf-8") == "1"
+        assert "helper warning for naïve café ✓" in capfd.readouterr().err
+        assert os.environ["PYTHONUTF8"] == "0"
+
+
 # ---------------------------------------------------------------------------
 # The real helper module
 # ---------------------------------------------------------------------------
@@ -740,7 +1141,11 @@ def _real_launch(
 
 
 class TestRealHelper:
-    def test_clean_early_exit_reports_not_running(self, tmp_path: Path) -> None:
+    def test_clean_early_exit_reports_not_running(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The child's redirected stdout must encode this cwd without help.
+        monkeypatch.delenv("PYTHONIOENCODING", raising=False)
         cwd = tmp_path / "launch dir ü ✓"
         cwd.mkdir()
         launch = _real_launch(
@@ -764,6 +1169,27 @@ class TestRealHelper:
             )
         assert not isinstance(excinfo.value, BackgroundLaunchUnconfirmedError)
         assert "boom-668" in str(excinfo.value)
+
+    def test_unicode_stdio_reaches_the_capture_logs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _isolated_env: Path
+    ) -> None:
+        monkeypatch.delenv("PYTHONIOENCODING", raising=False)
+        monkeypatch.setenv("PYTHONUTF8", "0")
+        script = (
+            "import sys; "
+            "print('out naïve café ✓ ' + str(sys.flags.utf8_mode)); "
+            "sys.stderr.write('boom-674 naïve café ✓\\n'); "
+            "sys.exit(3)"
+        )
+        with pytest.raises(RuntimeError, match="exited immediately with code 3") as excinfo:
+            _real_launch(tmp_path, [sys.executable, "-c", script])
+
+        assert not isinstance(excinfo.value, BackgroundLaunchUnconfirmedError)
+        assert "boom-674 naïve café ✓" in str(excinfo.value)
+        # The helper subprocess resolves the isolated TMPDIR afresh.
+        stdout_logs = list((_isolated_env / "conductor").glob(f"*{_RUN_ID}.bg.stdout.log"))
+        assert len(stdout_logs) == 1
+        assert stdout_logs[0].read_text(encoding="utf-8") == "out naïve café ✓ 1\n"
 
     def test_live_workflow_does_not_hold_the_response_pipe(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

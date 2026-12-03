@@ -220,7 +220,7 @@ Implementation parity:
   `src/conductor/cli/bg_launcher.py::launch_via_helper`. The default stays `False`; only
   `conductor mcp serve` opts in.
   - The helper (`sys.executable -P -m conductor.cli.bg_launcher`, no shell, inherited environment
-    and cwd) runs the WHOLE existing spawn and readiness gate by calling `_spawn_bg_child` with
+    copy with `PYTHONUTF8=1`, inherited cwd) runs the WHOLE existing spawn and readiness gate by calling `_spawn_bg_child` with
     `reparent=False`. It therefore keeps the real `Popen` / job-object handle, genuine exit codes,
     process-group or job termination and record cleanup throughout readiness. NEVER split
     readiness across the helper boundary or substitute the helper's PID for the workflow's.
@@ -237,8 +237,24 @@ Implementation parity:
     with the preallocated run ID, port and capture-log glob. It says the workflow may still be
     running and names `conductor status` / `conductor stop`. It is never retried and never deletes
     a record. The watchdog (`handoff_timeout`) exceeds the dashboard, run-record and
-    `CONDUCTOR_WEB_BG_START_TIMEOUT` budgets plus startup and cleanup allowance. On timeout only
-    the helper is killed.
+    `CONDUCTOR_WEB_BG_START_TIMEOUT` budgets plus startup and cleanup allowance.
+  - Failed-handoff cleanup (`_kill_and_reap`) runs on watchdog timeout, communication failure and
+    interruption alike, and is platform-specific. On Windows it first runs a bounded
+    (`_WINDOWS_TREE_KILL_TIMEOUT_SECONDS`) `taskkill /PID <helper> /T /F`, killing the helper's
+    whole remaining tree, including a pending workflow, before killing the direct handle:
+    `sys.executable` may be a venv trampoline whose real interpreter is a separate child, and
+    killing the trampoline first would sever the ancestry `taskkill /T` follows. On POSIX only
+    the helper is killed; a workflow it spawned (in its own session) survives. Draining and
+    reaping stay bounded and run even if an earlier step failed. Confirming the helper's exit and
+    reaping NEVER implies every descendant terminated: a nonzero, timed-out or failed tree kill is
+    reported as `process tree kill UNRESOLVED` in the warning and unconfirmed diagnostic.
+    Forced termination can skip checkpoints and terminal records, so records are kept and the
+    recovery guidance stays conservative. Nothing is killed after a successful handoff.
+- Background Python children run in UTF-8 mode. `_build_bg_env` copies the environment and sets
+  `PYTHONUTF8=1` (overriding an inherited `0`; an explicit `PYTHONIOENCODING` still wins for
+  stdio) for direct and helper-mediated run/resume launches alike, and `launch_via_helper` gives
+  the helper its own copy. Without it, Windows encodes redirected stdio with the locale code page
+  and a non-ASCII `print` crashes the workflow (#674). Never mutate the parent's `os.environ`.
   - Pinned by `tests/test_cli/test_bg_runner.py::TestReparentRouting`,
     `tests/test_cli/test_bg_launcher.py` and
     `tests/test_mcp/test_serve_detach_integration.py`.
@@ -383,6 +399,14 @@ the server would lose both, and `conductor run --web-bg` prints human-readable n
 a structured result. Host-wide containment (cgroup teardown, subreapers, Windows jobs that deny
 breakaway) can still reach the workflow; an ancestor Linux subreaper may adopt it within the host's
 tree.
+
+**Windows helper-tree cleanup and UTF-8 (#674).** Killing only the helper's `Popen` handle on
+Windows killed the venv trampoline and left the real helper interpreter, and its pending workflow,
+running. Terminating the whole tree on a failed handoff was chosen over helper-only cleanup there;
+a helper job object was rejected as it would complicate the piped protocol and the workflow's
+own job breakaway. A Windows child redirected to a log file encoded stdio with the locale code
+page, so a non-ASCII `print` killed the workflow; `PYTHONUTF8=1` matches the other Python-child
+launch paths.
 
 **Mode normalisation.** A newer Conductor's mode value would otherwise make an older one delete a
 live run's record; folding an unknown foreground variant into `bg` would silently drop the

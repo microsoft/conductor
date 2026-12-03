@@ -270,6 +270,15 @@ preserves the interruption and emits recovery diagnostics instead. Records and
 capture logs may appear later: an absent status entry does not prove a workflow
 stopped or that `conductor stop` can yet find it.
 
+Before reporting a failed handoff (timeout, communication failure or
+interruption), the server kills the helper. On Windows it kills the helper's
+whole remaining process tree, so a workflow the helper had already started is
+forcibly terminated, possibly without writing a checkpoint or terminal record.
+On POSIX only the helper is killed and such a workflow keeps running. The tree
+kill can still fail or miss a process whose parent already exited, and the
+helper may have exited on its own first; the diagnostic then says the cleanup
+is unresolved. Treat every unconfirmed launch as possibly still running.
+
 Unconfirmed launches reserve a `--max-concurrent-runs` slot even without a run
 record. A later terminal record or a run record with a confirmed dead process
 releases the reservation; missing records alone never do. If a reservation

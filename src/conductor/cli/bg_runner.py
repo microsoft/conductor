@@ -1877,6 +1877,10 @@ def _build_bg_env(
 ) -> dict[str, str]:
     """Compose the child's environment with the bg-diagnostics env vars.
 
+    The copy also forces ``PYTHONUTF8=1`` (overriding an inherited ``0``),
+    so the Python child encodes its captured stdio as UTF-8 on every
+    platform; an explicit ``PYTHONIOENCODING`` still applies.
+
     Args:
         run_id: 8-hex-character run id shared with ``EventLogSubscriber`` so
             the events JSONL and bg log files use the same id in filenames
@@ -1889,6 +1893,9 @@ def _build_bg_env(
         The new environment dict for ``subprocess.Popen``.
     """
     env = os.environ.copy()
+    # Captured stdio goes to log files, which Windows would otherwise encode
+    # with the locale code page; force UTF-8 like other Python children.
+    env["PYTHONUTF8"] = "1"
     env["CONDUCTOR_WEB_BG"] = "1"
     env["CONDUCTOR_WEB_PORT"] = str(web_port)
     env["CONDUCTOR_RUN_ID"] = run_id

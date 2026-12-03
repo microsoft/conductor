@@ -267,7 +267,18 @@ dashboard becomes reachable, or crashes mid-run, check these in order:
    the dashboard or stderr log for slow startup (plugin fetch, MCP server
    startup, provider connection), or raise the timeout (`0` disables the
    wait).
-5. **"could not confirm termination of PID(s) ..."** instead of "The
+5. **`UnicodeEncodeError` in the stderr log.** Background Python children run
+   with `PYTHONUTF8=1`, so captured stdout and stderr are UTF-8 on every
+   platform, including Windows (issue #674). An explicit `PYTHONIOENCODING`
+   in your environment still overrides the stdio encoding.
+6. **"Could not confirm the background launch ..."** from `conductor mcp
+   serve`. The launch helper failed, timed out or was interrupted. On Windows
+   the server then kills the helper's whole process tree, including a
+   workflow it had already started; on POSIX only the helper is killed. If
+   the message says `cleanup UNRESOLVED` or `process tree kill UNRESOLVED`,
+   a process may have survived: check `conductor status` and stop the run
+   explicitly (see the [MCP run lifecycle](mcp-server.md#the-run-lifecycle)).
+7. **"could not confirm termination of PID(s) ..."** instead of "The
    background process was terminated." (issue #447). The launcher's
    process-tree kill could not confirm that every known process exited,
    usually because of a permission error. The survivor is not silently
