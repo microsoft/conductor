@@ -1,0 +1,625 @@
+"""Tests for ``conductor.cli.bg_launcher``: the short-lived helper that runs a
+background launch outside a long-lived launcher's process ancestry (issue
+#668).
+
+Three layers:
+
+- In-process wire round trips (``encode_request`` -> ``handle_request`` ->
+  ``interpret_response``) with ``_spawn_bg_child`` patched, covering every
+  ``BackgroundLaunch`` field, Unicode/spaced paths, typed-input argv and
+  resume run IDs.
+- ``launch_via_helper`` against small fake helper scripts, covering the
+  helper-exit-before-success invariant, inherited stderr, crashes,
+  malformed output, mismatched IDs and the watchdog -- none of which may
+  retry or delete a run record.
+- A few tests that run the real helper module against tiny fake
+  "workflow" processes, so the real readiness gate decides the outcome.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import textwrap
+import time
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+from conductor.cli import bg_launcher, bg_runner
+from conductor.cli.bg_runner import BackgroundLaunch
+from conductor.exceptions import BackgroundLaunchUnconfirmedError
+from conductor.fleet.records import RunRecord, read_run_record, write_run_record
+
+_RUN_ID = "a1b2c3d4"
+_PORT = 9668
+
+
+@pytest.fixture(autouse=True)
+def _isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Isolate run records and capture logs, including for real helper subprocesses."""
+    conductor_home = tmp_path / "conductor_home"
+    conductor_home.mkdir()
+    isolated_tmp = tmp_path / "tmp"
+    isolated_tmp.mkdir()
+    monkeypatch.setenv("CONDUCTOR_HOME", str(conductor_home))
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        monkeypatch.setenv(name, str(isolated_tmp))
+    for key in (
+        "CONDUCTOR_RUN_ID",
+        "CONDUCTOR_BG_STDERR_LOG",
+        "CONDUCTOR_BG_STDOUT_LOG",
+        "CONDUCTOR_WEB_BG",
+        "CONDUCTOR_WEB_PORT",
+        "CONDUCTOR_WEB_BG_START_TIMEOUT",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    return isolated_tmp
+
+
+def _launch(
+    tmp_path: Path,
+    *,
+    run_id: str = _RUN_ID,
+    port: int = _PORT,
+    workflow_started: bool = True,
+    still_running: bool = True,
+    run_record_written: bool = True,
+) -> BackgroundLaunch:
+    log_dir = tmp_path / "logs dir ✓"
+    return BackgroundLaunch(
+        url=f"http://127.0.0.1:{port}",
+        stderr_log=log_dir / f"conductor-wörk-{run_id}.bg.stderr.log",
+        stdout_log=log_dir / f"conductor-wörk-{run_id}.bg.stdout.log",
+        run_id=run_id,
+        workflow_started=workflow_started,
+        still_running=still_running,
+        run_record_written=run_record_written,
+    )
+
+
+def _success_bytes(launch: BackgroundLaunch) -> bytes:
+    return bg_launcher._encode_success(launch)
+
+
+def _write_live_record(run_id: str = _RUN_ID, port: int = _PORT) -> None:
+    write_run_record(
+        RunRecord(
+            run_id=run_id,
+            pid=os.getpid(),
+            workflow_path="wf.yaml",
+            workflow_name="wf",
+            started_at="2026-01-01T00:00:00+00:00",
+            event_log_path="",
+            port=port,
+            mode="bg",
+            checkpoint_dir=None,
+        )
+    )
+
+
+# ---------------------------------------------------------------------------
+# Wire round trips
+# ---------------------------------------------------------------------------
+
+
+class TestRoundTrip:
+    @pytest.mark.parametrize(
+        ("workflow_started", "still_running", "run_record_written"),
+        [(True, True, True), (False, True, False), (True, False, True), (False, False, False)],
+    )
+    def test_request_and_result_survive_the_wire(
+        self,
+        tmp_path: Path,
+        workflow_started: bool,
+        still_running: bool,
+        run_record_written: bool,
+    ) -> None:
+        cmd = [
+            sys.executable,
+            "-P",
+            "-m",
+            "conductor",
+            "run",
+            str(tmp_path / "work flows ✓" / "wörk flow.yaml"),
+            "--input-json",
+            'topic="naïve café ✓"',
+            "--input-json",
+            'items=[1, true, null, {"k": "v w"}]',
+            "--metadata",
+            "conductor_mcp_tool=review_pr",
+            # A lone surrogate, as os.fsdecode yields for undecodable path bytes.
+            "--log-file",
+            "/tmp/bad-\udcff-name.log",
+        ]
+        pid_ref = tmp_path / "work flows ✓" / "wörk flow.yaml"
+        cwd = tmp_path / "launch dir ü"
+        expected = _launch(
+            tmp_path,
+            run_id="custom-run_ID-42",
+            workflow_started=workflow_started,
+            still_running=still_running,
+            run_record_written=run_record_written,
+        )
+        captured: dict[str, Any] = {}
+
+        def _fake_spawn(**kwargs: Any) -> BackgroundLaunch:
+            captured.update(kwargs)
+            return expected
+
+        request = bg_launcher.encode_request(
+            cmd=cmd, web_port=_PORT, pid_workflow_ref=pid_ref, run_id="custom-run_ID-42", cwd=cwd
+        )
+        request.decode("ascii")  # pure ASCII, whatever the pipe encoding
+        with patch.object(bg_runner, "_spawn_bg_child", side_effect=_fake_spawn):
+            exit_code, response = bg_launcher.handle_request(request)
+
+        assert captured == {
+            "cmd": cmd,
+            "web_port": _PORT,
+            "pid_workflow_ref": pid_ref,
+            "forced_run_id": "custom-run_ID-42",
+            "cwd": cwd,
+            "reparent": False,
+        }
+        assert exit_code == 0
+        launch = bg_launcher.interpret_response(
+            response, exit_code, run_id="custom-run_ID-42", web_port=_PORT
+        )
+        assert launch == expected
+
+    def test_inherited_cwd_round_trips_as_none(self, tmp_path: Path) -> None:
+        captured: dict[str, Any] = {}
+
+        def _fake_spawn(**kwargs: Any) -> BackgroundLaunch:
+            captured.update(kwargs)
+            return _launch(tmp_path)
+
+        request = bg_launcher.encode_request(
+            cmd=["x"], web_port=_PORT, pid_workflow_ref=Path("wf.yaml"), run_id=_RUN_ID, cwd=None
+        )
+        with patch.object(bg_runner, "_spawn_bg_child", side_effect=_fake_spawn):
+            bg_launcher.handle_request(request)
+        assert captured["cwd"] is None
+
+    def test_launch_error_round_trips_as_the_existing_diagnostic(self) -> None:
+        message = "Background process exited immediately with code 2. See child stderr log: /x"
+        request = bg_launcher.encode_request(
+            cmd=["x"], web_port=_PORT, pid_workflow_ref=Path("wf.yaml"), run_id=_RUN_ID, cwd=None
+        )
+        with patch.object(bg_runner, "_spawn_bg_child", side_effect=RuntimeError(message)):
+            exit_code, response = bg_launcher.handle_request(request)
+
+        assert exit_code == 1
+        with pytest.raises(RuntimeError) as excinfo:
+            bg_launcher.interpret_response(response, exit_code, run_id=_RUN_ID, web_port=_PORT)
+        assert str(excinfo.value) == message
+        assert not isinstance(excinfo.value, BackgroundLaunchUnconfirmedError)
+
+    def test_unexpected_helper_exception_propagates_without_a_response(self) -> None:
+        request = bg_launcher.encode_request(
+            cmd=["x"], web_port=_PORT, pid_workflow_ref=Path("wf.yaml"), run_id=_RUN_ID, cwd=None
+        )
+        with (
+            patch.object(bg_runner, "_spawn_bg_child", side_effect=KeyError("boom")),
+            pytest.raises(KeyError),
+        ):
+            bg_launcher.handle_request(request)
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            b"",
+            b"not json",
+            b"[]",
+            b'{"version": 99}',
+            b'{"version": 1, "cmd": [], "web_port": 1, "pid_workflow_ref": "a", "run_id": "b"}',
+            b'{"version": 1, "cmd": ["x"], "web_port": true, "pid_workflow_ref": "a",'
+            b' "run_id": "b", "cwd": null}',
+            "caf\u00e9".encode(),
+        ],
+    )
+    def test_invalid_request_is_rejected_without_spawning(self, raw: bytes) -> None:
+        with patch.object(bg_runner, "_spawn_bg_child") as mock_spawn:
+            exit_code, response = bg_launcher.handle_request(raw)
+        mock_spawn.assert_not_called()
+        assert exit_code == 1
+        assert json.loads(response)["ok"] is False
+
+
+# ---------------------------------------------------------------------------
+# interpret_response: anything untrustworthy is unconfirmed
+# ---------------------------------------------------------------------------
+
+
+class TestInterpretResponse:
+    def _assert_unconfirmed(
+        self, stdout: bytes, returncode: int
+    ) -> BackgroundLaunchUnconfirmedError:
+        with pytest.raises(BackgroundLaunchUnconfirmedError) as excinfo:
+            bg_launcher.interpret_response(stdout, returncode, run_id=_RUN_ID, web_port=_PORT)
+        err = excinfo.value
+        assert err.run_id == _RUN_ID
+        assert err.web_port == _PORT
+        text = str(err)
+        assert "may still be running" in text
+        assert "conductor status" in text
+        assert f"conductor stop --run-id {_RUN_ID}" in text
+        assert f"conductor stop --port {_PORT}" in text
+        assert _RUN_ID in err.log_pattern
+        assert err.log_pattern in text
+        return err
+
+    def test_crash_without_output(self) -> None:
+        err = self._assert_unconfirmed(b"", 1)
+        assert "no launch result" in err.reason
+
+    def test_negative_signal_exit_without_output(self) -> None:
+        self._assert_unconfirmed(b"", -9)
+
+    def test_malformed_output(self) -> None:
+        err = self._assert_unconfirmed(b"Traceback (most recent call last):\n", 1)
+        assert "malformed" in err.reason
+
+    def test_truncated_success(self, tmp_path: Path) -> None:
+        full = _success_bytes(_launch(tmp_path))
+        self._assert_unconfirmed(full[: len(full) // 2], 0)
+
+    def test_success_with_nonzero_exit(self, tmp_path: Path) -> None:
+        self._assert_unconfirmed(_success_bytes(_launch(tmp_path)), 3)
+
+    def test_failure_with_zero_exit(self) -> None:
+        self._assert_unconfirmed(bg_launcher._encode_failure("nope"), 0)
+
+    def test_version_mismatch(self, tmp_path: Path) -> None:
+        payload = json.loads(_success_bytes(_launch(tmp_path)))
+        payload["version"] = 2
+        self._assert_unconfirmed(json.dumps(payload).encode(), 0)
+
+    def test_mismatched_run_id(self, tmp_path: Path) -> None:
+        err = self._assert_unconfirmed(_success_bytes(_launch(tmp_path, run_id="ffffffff")), 0)
+        assert "did not match" in err.reason
+
+    def test_mismatched_port(self, tmp_path: Path) -> None:
+        self._assert_unconfirmed(_success_bytes(_launch(tmp_path, port=_PORT + 1)), 0)
+
+    @pytest.mark.parametrize(
+        "mutate",
+        [
+            lambda launch: launch.pop("still_running"),
+            lambda launch: launch.update(extra=1),
+            lambda launch: launch.update(workflow_started="false"),
+            lambda launch: launch.update(run_record_written=0),
+            lambda launch: launch.update(stderr_log=None),
+            lambda launch: launch.update(stdout_log="/tmp/no-run-id-here.log"),
+        ],
+    )
+    def test_malformed_launch_fields(self, tmp_path: Path, mutate: Any) -> None:
+        payload = json.loads(_success_bytes(_launch(tmp_path)))
+        mutate(payload["launch"])
+        self._assert_unconfirmed(json.dumps(payload).encode(), 0)
+
+    def test_unconfirmed_is_still_a_runtime_error(self) -> None:
+        with pytest.raises(RuntimeError):
+            bg_launcher.interpret_response(b"", 1, run_id=_RUN_ID, web_port=_PORT)
+
+
+# ---------------------------------------------------------------------------
+# launch_via_helper against fake helper scripts
+# ---------------------------------------------------------------------------
+
+
+_FAKE_HELPER_PRELUDE = """\
+import json, os, sys, time
+from pathlib import Path
+
+state = Path(sys.argv[1])
+with open(state / "invocations", "a", encoding="utf-8") as fh:
+    fh.write(f"{os.getpid()}\\n")
+request = json.loads(sys.stdin.buffer.read())
+run_id = request["run_id"]
+port = request["web_port"]
+launch = {
+    "url": f"http://127.0.0.1:{port}",
+    "stderr_log": str(state / f"conductor-x-{run_id}.bg.stderr.log"),
+    "stdout_log": str(state / f"conductor-x-{run_id}.bg.stdout.log"),
+    "run_id": run_id,
+    "workflow_started": False,
+    "still_running": True,
+    "run_record_written": False,
+}
+
+def respond(payload):
+    sys.stdout.buffer.write(json.dumps(payload).encode() + b"\\n")
+    sys.stdout.buffer.flush()
+"""
+
+
+def _install_fake_helper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str
+) -> tuple[Path, Path]:
+    state = tmp_path / "helper-state"
+    state.mkdir()
+    script = tmp_path / "fake_helper.py"
+    script.write_text(_FAKE_HELPER_PRELUDE + textwrap.dedent(body), encoding="utf-8")
+    monkeypatch.setattr(
+        bg_launcher, "helper_argv", lambda: [sys.executable, str(script), str(state)]
+    )
+    return script, state
+
+
+def _invocations(state: Path) -> list[int]:
+    path = state / "invocations"
+    if not path.exists():
+        return []
+    return [int(line) for line in path.read_text(encoding="utf-8").split()]
+
+
+def _via_helper(tmp_path: Path) -> BackgroundLaunch:
+    return bg_launcher.launch_via_helper(
+        cmd=[sys.executable, "-c", "pass"],
+        web_port=_PORT,
+        pid_workflow_ref=tmp_path / "wf.yaml",
+        run_id=_RUN_ID,
+        cwd=None,
+    )
+
+
+class TestLaunchViaFakeHelper:
+    def test_success_is_not_returned_until_the_helper_exits(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _, state = _install_fake_helper(
+            tmp_path,
+            monkeypatch,
+            """
+            respond({"version": 1, "ok": True, "launch": launch})
+            sys.stdout.close()
+            time.sleep(1.5)
+            (state / "exiting").write_text("1")
+            """,
+        )
+        start = time.monotonic()
+        launch = _via_helper(tmp_path)
+        elapsed = time.monotonic() - start
+
+        assert elapsed >= 1.5
+        assert (state / "exiting").exists()
+        assert launch.run_id == _RUN_ID
+        assert launch.workflow_started is False
+        assert launch.still_running is True
+        assert launch.run_record_written is False
+        assert _invocations(state) and len(_invocations(state)) == 1
+
+    def test_helper_stderr_stays_visible(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+    ) -> None:
+        _install_fake_helper(
+            tmp_path,
+            monkeypatch,
+            """
+            sys.stderr.write("warning: parent shell forbids Windows job breakaway\\n")
+            sys.stderr.flush()
+            respond({"version": 1, "ok": True, "launch": launch})
+            """,
+        )
+        _via_helper(tmp_path)
+        captured = capfd.readouterr()
+        assert "forbids Windows job breakaway" in captured.err
+        assert "run_record_written" not in captured.out
+
+    def test_reported_launch_error_is_raised_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _, state = _install_fake_helper(
+            tmp_path,
+            monkeypatch,
+            """
+            respond({"version": 1, "ok": False, "error": "Dashboard did not start within 15s"})
+            sys.exit(1)
+            """,
+        )
+        with pytest.raises(RuntimeError, match="Dashboard did not start") as excinfo:
+            _via_helper(tmp_path)
+        assert not isinstance(excinfo.value, BackgroundLaunchUnconfirmedError)
+        assert len(_invocations(state)) == 1
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "sys.exit(3)",
+            "raise RuntimeError('crashed before responding')",
+            'sys.stdout.write(\'{"version": 1, "ok": tr\'); sys.exit(0)',
+            "respond({'version': 1, 'ok': True, 'launch': launch}); sys.exit(4)",
+            "launch['run_id'] = 'ffffffff'; respond({'version': 1, 'ok': True, 'launch': launch})",
+        ],
+        ids=["exit-code", "crash", "truncated", "nonzero-after-success", "mismatched-id"],
+    )
+    def test_untrustworthy_helper_is_unconfirmed_without_retry_or_cleanup(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str
+    ) -> None:
+        _, state = _install_fake_helper(tmp_path, monkeypatch, body)
+        _write_live_record()
+
+        with pytest.raises(BackgroundLaunchUnconfirmedError) as excinfo:
+            _via_helper(tmp_path)
+
+        assert excinfo.value.run_id == _RUN_ID
+        assert excinfo.value.web_port == _PORT
+        assert len(_invocations(state)) == 1
+        assert read_run_record(_RUN_ID) is not None
+
+    def test_watchdog_kills_and_reaps_a_hung_helper(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import psutil
+
+        _, state = _install_fake_helper(tmp_path, monkeypatch, "time.sleep(120)")
+        monkeypatch.setattr(bg_launcher, "handoff_timeout", lambda: 2.0)
+        _write_live_record()
+
+        start = time.monotonic()
+        with pytest.raises(BackgroundLaunchUnconfirmedError, match="did not finish within 2"):
+            _via_helper(tmp_path)
+        assert time.monotonic() - start < 60
+
+        pids = _invocations(state)
+        assert len(pids) == 1
+        assert not psutil.pid_exists(pids[0]) or (
+            psutil.Process(pids[0]).status() == psutil.STATUS_ZOMBIE
+        )
+        assert read_run_record(_RUN_ID) is not None
+
+    def test_helper_that_cannot_start_is_a_plain_launch_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            bg_launcher, "helper_argv", lambda: [str(tmp_path / "missing-interpreter")]
+        )
+        with pytest.raises(RuntimeError, match="Failed to start background launch helper") as ei:
+            _via_helper(tmp_path)
+        assert not isinstance(ei.value, BackgroundLaunchUnconfirmedError)
+
+
+class TestHandoffTimeout:
+    def test_exceeds_every_readiness_budget(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("CONDUCTOR_WEB_BG_START_TIMEOUT", "45")
+        timeout = bg_launcher.handoff_timeout()
+        assert timeout is not None
+        # dashboard (15) + run record (15 + 1s re-probe) + start probe (45)
+        assert timeout > 15 + 16 + 45 + 20
+
+    def test_default_start_timeout(self) -> None:
+        timeout = bg_launcher.handoff_timeout()
+        assert timeout is not None
+        assert timeout > 15 + 16 + bg_runner._START_TIMEOUT_DEFAULT
+
+    def test_infinite_start_timeout_disables_the_watchdog(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("CONDUCTOR_WEB_BG_START_TIMEOUT", "inf")
+        assert bg_launcher.handoff_timeout() is None
+
+
+class TestHelperArgv:
+    def test_runs_this_interpreter_in_safe_path_mode(self) -> None:
+        assert bg_launcher.helper_argv() == [
+            sys.executable,
+            "-P",
+            "-m",
+            "conductor.cli.bg_launcher",
+        ]
+
+
+# ---------------------------------------------------------------------------
+# The real helper module
+# ---------------------------------------------------------------------------
+
+
+def _real_launch(
+    tmp_path: Path, cmd: list[str], *, cwd: Path | None = None, run_id: str = _RUN_ID
+) -> BackgroundLaunch:
+    return bg_launcher.launch_via_helper(
+        cmd=cmd,
+        web_port=bg_runner._find_free_port(),
+        pid_workflow_ref=tmp_path / "wörk flow ✓.yaml",
+        run_id=run_id,
+        cwd=cwd,
+    )
+
+
+class TestRealHelper:
+    def test_clean_early_exit_reports_not_running(self, tmp_path: Path) -> None:
+        cwd = tmp_path / "launch dir ü ✓"
+        cwd.mkdir()
+        launch = _real_launch(
+            tmp_path,
+            [sys.executable, "-c", "import os, sys; sys.stdout.write(os.getcwd())"],
+            cwd=cwd,
+        )
+
+        assert launch.run_id == _RUN_ID
+        assert launch.still_running is False
+        assert launch.workflow_started is True
+        assert launch.stdout_log.exists()
+        assert _RUN_ID in launch.stdout_log.name
+        assert Path(launch.stdout_log.read_text(encoding="utf-8")).resolve() == cwd.resolve()
+
+    def test_nonzero_early_exit_is_the_existing_launch_error(self, tmp_path: Path) -> None:
+        with pytest.raises(RuntimeError, match="exited immediately with code 3") as excinfo:
+            _real_launch(
+                tmp_path,
+                [sys.executable, "-c", "import sys; sys.stderr.write('boom-668'); sys.exit(3)"],
+            )
+        assert not isinstance(excinfo.value, BackgroundLaunchUnconfirmedError)
+        assert "boom-668" in str(excinfo.value)
+
+    def test_live_workflow_does_not_hold_the_response_pipe(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A workflow that outlives the handoff must not keep the helper's
+        stdout open: if it did, the launcher would block until the watchdog
+        instead of returning as soon as the helper exits."""
+        monkeypatch.setenv("CONDUCTOR_WEB_BG_START_TIMEOUT", "0")
+        monkeypatch.setattr(bg_launcher, "handoff_timeout", lambda: 45.0)
+        release = tmp_path / "release"
+        script = tmp_path / "fake_workflow.py"
+        script.write_text(
+            textwrap.dedent(
+                """\
+                import os, socket, sys, time
+                from datetime import UTC, datetime
+                from pathlib import Path
+                from conductor.fleet.records import RunRecord, write_run_record
+
+                port = int(os.environ["CONDUCTOR_WEB_PORT"])
+                server = socket.create_server(("127.0.0.1", port))
+                write_run_record(RunRecord(
+                    run_id=os.environ["CONDUCTOR_RUN_ID"],
+                    pid=os.getpid(),
+                    workflow_path="wf.yaml",
+                    workflow_name="wf",
+                    started_at=datetime.now(UTC).isoformat(),
+                    event_log_path="",
+                    port=port,
+                    mode="bg",
+                    checkpoint_dir=None,
+                ))
+                print("fake-workflow-stdout", flush=True)
+                print("fake-workflow-stderr", file=sys.stderr, flush=True)
+                deadline = time.monotonic() + 60
+                while time.monotonic() < deadline and not Path(sys.argv[1]).exists():
+                    time.sleep(0.1)
+                """
+            ),
+            encoding="utf-8",
+        )
+
+        from conductor.cli.pid import is_process_alive, terminate_process
+
+        workflow_pid: int | None = None
+        try:
+            start = time.monotonic()
+            launch = _real_launch(tmp_path, [sys.executable, str(script), str(release)])
+            elapsed = time.monotonic() - start
+
+            record = read_run_record(_RUN_ID)
+            assert record is not None
+            workflow_pid = record.pid
+            assert elapsed < 30
+            assert launch.still_running is True
+            assert launch.run_record_written is True
+            assert is_process_alive(workflow_pid)
+            assert "fake-workflow-stdout" in launch.stdout_log.read_text(encoding="utf-8")
+            assert "fake-workflow-stderr" in launch.stderr_log.read_text(encoding="utf-8")
+        finally:
+            release.write_text("go")
+            if workflow_pid is not None:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline and is_process_alive(workflow_pid):
+                    time.sleep(0.1)
+                if is_process_alive(workflow_pid):
+                    terminate_process(workflow_pid, timeout=5.0)

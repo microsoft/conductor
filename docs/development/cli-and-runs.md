@@ -196,6 +196,37 @@ Implementation parity:
   (`_peek_resume_run_id`) using the same rule as `EventLogSubscriber`, so the parent polls the key
   the child will actually write. Pinned by
   `tests/test_cli/test_bg_runner.py::TestResumeLaunchPollsCheckpointRunId`.
+- Session detachment is not leaving the launcher's ancestry (#668). `start_new_session=True` or a
+  new Windows process group only shields the child from signals sent to the launcher's group; the
+  child is still the launcher's descendant. A long-lived launcher passes the keyword-only
+  `reparent=True` to `launch_background` / `launch_background_resume`. `_spawn_bg_child` then
+  validates `cwd`, allocates the run ID (`forced_run_id or new_run_id()`, so the resume peek still
+  applies) and hands the already-assembled argv, port, workflow reference and `cwd` to
+  `src/conductor/cli/bg_launcher.py::launch_via_helper`. The default stays `False`; only
+  `conductor mcp serve` opts in.
+  - The helper (`sys.executable -P -m conductor.cli.bg_launcher`, no shell, inherited environment
+    and cwd) runs the WHOLE existing spawn and readiness gate by calling `_spawn_bg_child` with
+    `reparent=False`. It therefore keeps the real `Popen` / job-object handle, genuine exit codes,
+    process-group or job termination and record cleanup throughout readiness. NEVER split
+    readiness across the helper boundary or substitute the helper's PID for the workflow's.
+  - The request and response are versioned ASCII JSON over the helper's private stdin/stdout,
+    never argv or environment variables, which would leak into `type: script` steps. The helper's
+    stderr is inherited, so warnings such as Windows breakaway denial stay visible. The workflow
+    keeps `DEVNULL` stdin and its own capture logs, so it cannot hold the response pipe.
+  - The launcher accepts a result only after the helper has exited and been reaped
+    (`communicate`), with exit status 0, every `BackgroundLaunch` field well-typed and the
+    requested run ID and URL. An `ok: false` response with exit 1 re-raises the existing
+    launch-gate `RuntimeError` text unchanged.
+  - Anything else (a crash, a signal exit, malformed or truncated JSON, a mismatched run ID, or
+    the watchdog firing) raises `src/conductor/exceptions.py::BackgroundLaunchUnconfirmedError`
+    with the preallocated run ID, port and capture-log glob. It says the workflow may still be
+    running and names `conductor status` / `conductor stop`. It is never retried and never deletes
+    a record. The watchdog (`handoff_timeout`) exceeds the dashboard, run-record and
+    `CONDUCTOR_WEB_BG_START_TIMEOUT` budgets plus startup and cleanup allowance. On timeout only
+    the helper is killed.
+  - Pinned by `tests/test_cli/test_bg_runner.py::TestReparentRouting`,
+    `tests/test_cli/test_bg_launcher.py` and
+    `tests/test_mcp/test_serve_detach_integration.py`.
 
 ### Run records, terminal records, and self-exclusion
 
@@ -292,6 +323,8 @@ Implementation parity:
 - [ ] New engine kwarg: pass it in both `run_workflow_async` and `resume_workflow_async`.
 - [ ] Bg-launch change: keep every stage's test in `tests/test_cli/test_bg_runner.py` passing on
       both POSIX and Windows code paths; never reintroduce `DEVNULL` or parent-side PID writes.
+- [ ] Bg-launch readiness change: it runs unchanged inside the `reparent=True` helper, so keep
+      `src/conductor/cli/bg_launcher.py::handoff_timeout` above the new worst-case budget.
 - [ ] Record-format change: keep `RunRecord` at nine fields, keep mode normalisation total, and
       keep terminal records in `terminal/`.
 - [ ] Any new filesystem probe of runs/ uses `rundir.runs_dir()` via the module attribute.
@@ -319,6 +352,15 @@ what a stale-record check actually needs.
 while the message claimed it was terminated. CPython's `Popen` closes the thread handle before
 returning, so suspend-then-assign requires the custom Windows wrapper. The killpg registry exists
 because `os.killpg` on a stale or reused pid could kill an unrelated process group.
+
+**Leaving the launcher's ancestry (#668).** An MCP host that tears down its process tree by
+walking descendants killed MCP-launched runs, although `--web-bg` runs launched from a shell
+survived: the server is long-lived, so the workflow stayed its child despite having its own
+session. A short-lived helper lets the workflow be adopted outside the server's ancestry. Running
+the whole gate in the helper keeps real exit codes and process ownership; double-forking inside
+the server would lose both, and `conductor run --web-bg` prints human-readable notices rather than
+a structured result. Host-wide containment (cgroup teardown, subreapers, Windows jobs that deny
+breakaway) can still reach an adopted process.
 
 **Mode normalisation.** A newer Conductor's mode value would otherwise make an older one delete a
 live run's record; folding an unknown foreground variant into `bg` would silently drop the

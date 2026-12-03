@@ -96,6 +96,18 @@ the outcome rather than assuming it, naming any pid that survives in a
 record once its pid is confirmed dead by that sweep, so a surviving
 orphan keeps the run record that is ``conductor stop``'s only remaining
 handle on it.
+
+**Session detachment is not leaving the launcher's ancestry (issue
+#668):** a new session or process group protects the child from signals
+sent to the launcher's group or terminal, and that is all a launcher that
+exits right away (``conductor run --web-bg``) needs. The child is still
+the launcher's *child*, though, so a long-lived launcher such as
+``conductor mcp serve`` keeps it in its process tree, where a host that
+tears down the tree by walking descendants takes it down too. Those
+callers pass ``reparent=True``, which runs this module's whole
+spawn-and-readiness operation in the short-lived helper in
+:mod:`conductor.cli.bg_launcher`; the child is adopted outside the
+launcher's ancestry once the helper exits. The default path is unchanged.
 """
 
 from __future__ import annotations
@@ -636,6 +648,9 @@ def _spawn_detached_posix(
     child's own ``os.getcwd()`` is what ``engine/workflow.py`` stamps as
     ``system.cwd``, so this is the only seam that needs to change for the
     Directory column and a ``type: script`` step's default cwd to follow.
+
+    A new session does not remove the child from this process's ancestry;
+    see ``reparent`` on :func:`launch_background` for long-lived launchers.
     """
     base: dict[str, Any] = {
         "stdout": stdout,
@@ -1894,6 +1909,7 @@ def _spawn_bg_child(
     pid_workflow_ref: Path,
     forced_run_id: str | None = None,
     cwd: Path | None = None,
+    reparent: bool = False,
 ) -> BackgroundLaunch:
     """Open the bg log files, spawn the detached child, and finalize the launch.
 
@@ -1921,11 +1937,17 @@ def _spawn_bg_child(
             ``subprocess.Popen`` directly would otherwise raise a bare
             ``FileNotFoundError`` indistinguishable from a missing
             interpreter.
+        reparent: When ``True``, run everything after the ``cwd`` check
+            in a short-lived helper process (:mod:`conductor.cli.bg_launcher`)
+            so the workflow ends up outside this process's ancestry. The
+            run id is allocated here first and forced on the helper.
 
     Returns:
         ``BackgroundLaunch`` describing the live launch.
 
     Raises:
+        BackgroundLaunchUnconfirmedError: With ``reparent=True``, if the
+            helper crashed, timed out, or returned an untrustworthy result.
         RuntimeError: If ``cwd`` is given and is not a directory, the log
             files cannot be created, the child fails to start, the
             dashboard doesn't become reachable, or the child is found to
@@ -1942,6 +1964,17 @@ def _spawn_bg_child(
             if cwd.exists():
                 raise RuntimeError(f"Working directory is not a directory: {cwd}")
             raise RuntimeError(f"Working directory does not exist: {cwd}")
+
+    if reparent:
+        from conductor.cli import bg_launcher
+
+        return bg_launcher.launch_via_helper(
+            cmd=cmd,
+            web_port=web_port,
+            pid_workflow_ref=pid_workflow_ref,
+            run_id=forced_run_id or new_run_id(),
+            cwd=cwd,
+        )
 
     try:
         run_id, stderr_path, stdout_path, stderr_handle, stdout_handle = _open_bg_log_files(
@@ -2051,6 +2084,7 @@ def launch_background(
     print_loaded_instructions: bool = False,
     environment: str | None = None,
     cwd: Path | None = None,
+    reparent: bool = False,
 ) -> BackgroundLaunch:
     """Fork a detached child process running the workflow with a web dashboard.
 
@@ -2079,6 +2113,11 @@ def launch_background(
         cwd: Working directory for the detached child (issue #477); becomes
             the run's recorded ``system.cwd``. ``None`` (every CLI path)
             preserves the child's inherited cwd.
+        reparent: Run the spawn and readiness gate in a short-lived helper
+            process so the workflow leaves this process's ancestry (issue
+            #668). Only long-lived launchers (``conductor mcp serve``) need
+            this; ``start_new_session`` alone already survives a launcher
+            that simply exits. See :mod:`conductor.cli.bg_launcher`.
 
     Returns:
         A ``BackgroundLaunch`` describing the launch (dashboard URL,
@@ -2087,6 +2126,8 @@ def launch_background(
     Raises:
         RuntimeError: If the child process fails to start or the server
             doesn't become reachable within the timeout.
+        BackgroundLaunchUnconfirmedError: With ``reparent=True``, if the
+            launch helper's result could not be confirmed.
     """
     # Resolve port early so we know what URL to return
     if web_port == 0:
@@ -2143,7 +2184,9 @@ def launch_background(
     if print_loaded_instructions:
         cmd.append("--print-loaded-instructions")
 
-    return _spawn_bg_child(cmd=cmd, web_port=web_port, pid_workflow_ref=workflow_path, cwd=cwd)
+    return _spawn_bg_child(
+        cmd=cmd, web_port=web_port, pid_workflow_ref=workflow_path, cwd=cwd, reparent=reparent
+    )
 
 
 def _peek_resume_run_id(workflow_path: Path | None, checkpoint_path: Path | None) -> str | None:
@@ -2227,6 +2270,7 @@ def launch_background_resume(
     guidance: list[str] | None = None,
     environment: str | None = None,
     cwd: Path | None = None,
+    reparent: bool = False,
 ) -> BackgroundLaunch:
     """Fork a detached child process resuming the workflow with a web dashboard.
 
@@ -2257,6 +2301,11 @@ def launch_background_resume(
         cwd: Working directory for the detached child (issue #477); becomes
             the run's recorded ``system.cwd``. ``None`` (every CLI path)
             preserves the child's inherited cwd.
+        reparent: Run the spawn and readiness gate in a short-lived helper
+            process so the workflow leaves this process's ancestry (issue
+            #668). Only long-lived launchers (``conductor mcp serve``) need
+            this; ``start_new_session`` alone already survives a launcher
+            that simply exits. See :mod:`conductor.cli.bg_launcher`.
 
     Returns:
         A ``BackgroundLaunch`` describing the launch (dashboard URL,
@@ -2267,6 +2316,8 @@ def launch_background_resume(
             provided.
         RuntimeError: If the child process fails to start or the server
             doesn't become reachable within the timeout.
+        BackgroundLaunchUnconfirmedError: With ``reparent=True``, if the
+            launch helper's result could not be confirmed.
     """
     if workflow_path is None and checkpoint_path is None:
         raise ValueError(
@@ -2345,6 +2396,7 @@ def launch_background_resume(
         pid_workflow_ref=pid_workflow_ref,
         forced_run_id=forced_run_id,
         cwd=cwd,
+        reparent=reparent,
     )
 
 

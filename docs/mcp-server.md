@@ -256,6 +256,16 @@ returning (G3, G4):
   completed runs alike; `status="at-gate"` is the query that surfaces every
   parked run.
 
+Once a tool call has returned a handle, the run no longer belongs to the
+server's process tree: shutting the server down, or the host terminating
+the server and its descendants, leaves the workflow running. Stop it
+explicitly with `conductor_cancel_run` or `conductor stop`. Host-wide
+containment, such as a cgroup or Windows job that kills every process the
+host ever started, can still reach it. If the server cannot confirm a
+launch (for example, the launch step was interrupted), the error names the
+`run_id` and port, says the workflow may still be running, and points at
+`conductor status` / `conductor stop`; the server does not retry.
+
 A `run_id` is answerable through this lifecycle **before, during, at a
 gate, and after** the run — including once the launching process has long
 since exited, via the terminal run record every run writes on completion

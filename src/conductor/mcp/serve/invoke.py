@@ -30,7 +30,9 @@ Flow, in order (data flows A/B in the design doc):
 5. Launch, unconditionally detached, with ``skip_gates=False`` (DD11), an
    MCP-launched metadata stamp (E9-T3), and ``cwd=options.launch_dir`` --
    the operator-configured execution directory frozen at server startup
-   (issue #544), never a per-invocation value.
+   (issue #544), never a per-invocation value -- through the
+   ``reparent=True`` helper handoff (issue #668), so the run is never a
+   descendant of this server once the call returns.
 6. Resolve ``_wait_seconds`` (FR5, E9-T4) and either return the run handle
    immediately, or poll -- emitting ``notifications/progress`` when a
    token was supplied (E9-T5) -- until a terminal status, ``at-gate``, or
@@ -62,7 +64,7 @@ from pydantic import AnyUrl
 from conductor.cli.bg_runner import BackgroundLaunch, launch_background
 from conductor.cli.pid import is_process_alive
 from conductor.config.loader import load_config
-from conductor.exceptions import ConductorError
+from conductor.exceptions import BackgroundLaunchUnconfirmedError, ConductorError
 from conductor.fleet.launch import build_typed_launch_inputs
 from conductor.fleet.records import TerminalRunRecord, read_run_record, read_terminal_record
 from conductor.fleet.summary import RunSummary, derive_run_summary
@@ -758,6 +760,9 @@ async def invoke_workflow_tool(
             already reached (R3).
         LaunchError: If a required input is missing, or the underlying
             ``launch_background()`` call itself fails.
+        BackgroundLaunchUnconfirmedError: If the launch handoff could not
+            be confirmed; the run may still be live under the reported ID,
+            which is registered with ``tracker`` first.
     """
     identity = catalogue.reverse.get(tool_name)
     if identity is None:
@@ -803,15 +808,22 @@ async def invoke_workflow_tool(
     assert _NEVER_SKIP_GATES is False, (
         "DD11: the MCP server must never pass skip_gates=True to launch_background()"
     )
-    launch = launch_background(
-        workflow_path=workflow_path,
-        inputs=inputs,
-        provider_override=None,
-        skip_gates=_NEVER_SKIP_GATES,
-        web_port=0,
-        metadata=_mcp_launch_metadata(tool_name),
-        cwd=options.launch_dir,
-    )
+    # Keep the run out of this server's process tree, which a host may tear down on exit (#668).
+    try:
+        launch = launch_background(
+            workflow_path=workflow_path,
+            inputs=inputs,
+            provider_override=None,
+            skip_gates=_NEVER_SKIP_GATES,
+            web_port=0,
+            metadata=_mcp_launch_metadata(tool_name),
+            cwd=options.launch_dir,
+            reparent=True,
+        )
+    except BackgroundLaunchUnconfirmedError as exc:
+        # The run may be alive under this ID; keep it under the R3 cap.
+        tracker.register(exc.run_id)
+        raise
     tracker.register(launch.run_id)
 
     record = read_run_record(launch.run_id)
