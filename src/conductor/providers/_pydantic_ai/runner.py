@@ -55,6 +55,9 @@ def _build_partial_content(
     """Build a content dict from a partial/interrupted output."""
     from conductor.executor.output import parse_json_output
 
+    if partial_output is None:
+        return {}
+
     if isinstance(partial_output, BaseModel):
         return partial_output.model_dump()
 
@@ -127,17 +130,18 @@ async def run_agent_pipeline(
         Normalized ``AgentOutput``.
 
     Raises:
-        asyncio.CancelledError: When the run is hard-aborted via interrupt.
+        asyncio.CancelledError: When the execution task is cancelled externally.
         ProviderError: When the agent produces no result or an unrecoverable
             provider failure occurs.
         ValidationError: When the output fails schema validation.
     """
     from pydantic_ai import UsageLimits
 
-    from conductor.providers._pydantic_ai.interrupt import run_with_interrupt
+    from conductor.providers._pydantic_ai.interrupt import RunOutcome, run_with_interrupt
     from conductor.providers._pydantic_ai.mcp_toolset import MCPManagerToolset
     from conductor.providers._pydantic_ai.retry import (
         _resolve_retry_config,
+        _RetryWaitInterrupted,
         execute_with_retry,
     )
     from conductor.providers._pydantic_ai.structured_output import extract_content
@@ -178,37 +182,40 @@ async def run_agent_pipeline(
         compaction=compaction,
     )
 
-    outcome = await execute_with_retry(
-        coro_factory=lambda: run_with_interrupt(
-            agent=pydantic_agent,
-            user_prompt=rendered_prompt,
-            interrupt_signal=interrupt_signal,
+    try:
+        outcome = await execute_with_retry(
+            coro_factory=lambda: run_with_interrupt(
+                agent=pydantic_agent,
+                user_prompt=rendered_prompt,
+                interrupt_signal=interrupt_signal,
+                event_callback=intercepting_callback,
+                has_output_schema=bool(agent.output),
+                usage_limits=UsageLimits(request_limit=max_agent_iterations),
+                max_session_seconds=max_session_seconds,
+                max_parse_recovery_attempts=retry_cfg.max_parse_recovery_attempts,
+                message_history=message_history,
+                **({"managed_run": managed_run} if managed_run is not None else {}),
+            ),
+            retry_config=retry_cfg,
             event_callback=intercepting_callback,
-            has_output_schema=bool(agent.output),
-            usage_limits=UsageLimits(request_limit=max_agent_iterations),
-            max_session_seconds=max_session_seconds,
-            max_parse_recovery_attempts=retry_cfg.max_parse_recovery_attempts,
-            message_history=message_history,
-            **({"managed_run": managed_run} if managed_run is not None else {}),
-        ),
-        retry_config=retry_cfg,
-        event_callback=intercepting_callback,
-        agent_name=agent.name,
-    )
+            agent_name=agent.name,
+            interrupt_signal=interrupt_signal,
+        )
+    except _RetryWaitInterrupted:
+        outcome = RunOutcome(is_partial=True)
 
-    if outcome.is_cancelled:
-        raise asyncio.CancelledError()
     if managed_run is not None:
-        managed_run.check_dispatch()
+        if outcome.is_cancelled:
+            managed_run.check_publish()
+        else:
+            managed_run.check_dispatch()
 
     model_name = _model_name_from_pydantic_agent(pydantic_agent, default_model)
 
-    if outcome.is_partial:
-        content = _build_partial_content(
-            outcome.partial_output,
-            agent.output,
-            agent.name,
-        )
+    # Cancelling an in-flight model request on a soft signal is also an
+    # interruption of the agent, not cancellation of the workflow task.
+    if outcome.is_partial or outcome.is_cancelled:
+        content = _build_partial_content(outcome.partial_output, agent.output, agent.name)
         total_usage = outcome.total_usage or {}
         return AgentOutput(
             content=content,

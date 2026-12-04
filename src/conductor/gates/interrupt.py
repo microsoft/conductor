@@ -56,6 +56,9 @@ class InterruptResult:
     skip_target: str | None = None
     """Target agent name (for SKIP action)."""
 
+    explicit_resume: bool = False
+    """Whether the user explicitly chose to resume without guidance."""
+
 
 class InterruptHandler:
     """Handles user interrupt interactions during workflow execution.
@@ -216,7 +219,7 @@ class InterruptHandler:
                 return InterruptResult(action=InterruptAction.STOP)
             elif choice == 4:
                 self.console.print(Text.from_markup("\n[green]Resuming workflow[/green]"))
-                return InterruptResult(action=InterruptAction.CANCEL)
+                return InterruptResult(action=InterruptAction.CANCEL, explicit_resume=True)
 
     async def _collect_guidance(self) -> InterruptResult:
         """Collect guidance text from the user.

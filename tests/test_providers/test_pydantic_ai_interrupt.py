@@ -29,7 +29,11 @@ from pydantic_ai.tools import Tool
 from conductor.config.schema import OutputField
 from conductor.exceptions import ProviderError
 from conductor.providers._pydantic_ai.converters import output_schema_to_pydantic_model
-from conductor.providers._pydantic_ai.interrupt import _make_interrupt_message, run_with_interrupt
+from conductor.providers._pydantic_ai.interrupt import (
+    RunOutcome,
+    _make_interrupt_message,
+    run_with_interrupt,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -561,6 +565,59 @@ class TestNormalCompletion:
 
 class TestHardAbort:
     """Requirement: a signal during an in-flight model call cancels the run."""
+
+    @pytest.mark.parametrize("expire_deadline", [False, True], ids=["cancel", "timeout"])
+    async def test_external_cancellation_wins_during_soft_interrupt_cleanup(
+        self, expire_deadline: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A soft interrupt must not swallow a later cancellation of the owner.
+        from conductor.providers._pydantic_ai import interrupt as interrupt_module
+
+        started = asyncio.Event()
+        cleaning = asyncio.Event()
+        block = asyncio.Event()
+        signal = asyncio.Event()
+        deadline = asyncio.timeout(None)
+
+        execute_node = interrupt_module._execute_node
+
+        async def execute_with_cleanup(agent: Any, run: Any, node: Any, *args: Any) -> Any:
+            if not Agent.is_model_request_node(node):
+                return await execute_node(agent, run, node, *args)
+            started.set()
+            try:
+                await block.wait()
+            finally:
+                cleaning.set()
+                await block.wait()
+
+        monkeypatch.setattr(interrupt_module, "_execute_node", execute_with_cleanup)
+
+        async def run() -> RunOutcome:
+            async with deadline:
+                return await run_with_interrupt(
+                    _make_text_agent(),
+                    "say hello",
+                    interrupt_signal=signal,
+                    event_callback=None,
+                    has_output_schema=False,
+                )
+
+        async with asyncio.timeout(3):
+            owner = asyncio.create_task(run())
+            try:
+                await started.wait()
+                signal.set()
+                await cleaning.wait()
+                if expire_deadline:
+                    deadline.reschedule(asyncio.get_running_loop().time())
+                else:
+                    owner.cancel()
+                with pytest.raises(TimeoutError if expire_deadline else asyncio.CancelledError):
+                    await owner
+            finally:
+                block.set()
+                await asyncio.gather(owner, return_exceptions=True)
 
     @pytest.mark.asyncio
     async def test_interrupt_during_api_call_is_cancelled(self) -> None:

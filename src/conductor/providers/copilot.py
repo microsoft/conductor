@@ -1647,8 +1647,9 @@ class CopilotProvider(AgentProvider):
         raise ProviderError(
             f"SDK call failed after {config.max_attempts} attempts: {last_error}",
             suggestion=f"Check provider configuration and connectivity. Last error: {last_error}",
+            status_code=last_error.status_code if isinstance(last_error, ProviderError) else None,
             is_retryable=False,
-        )
+        ) from last_error
 
     async def _execute_sdk_call(
         self,
@@ -2219,6 +2220,27 @@ class CopilotProvider(AgentProvider):
                 is_retryable=True,
             ) from e
 
+    @staticmethod
+    def _session_error(data: Any, *, label: str, retryable: bool) -> ProviderError:
+        """Preserve the SDK error identifiers without guessing a server delay."""
+        message = getattr(data, "message", str(data))
+        raw_status = getattr(data, "status_code", None)
+        status = raw_status if type(raw_status) is int else None
+        details = [] if status is None else [f"HTTP {status}"]
+        for field in ("error_code", "provider_error_code"):
+            code = getattr(data, field, None)
+            if isinstance(code, str) and code:
+                details.append(f"{field}={code}")
+        suffix = f" ({', '.join(details)})" if details else ""
+        return ProviderError(
+            f"{label}{suffix}: {message}",
+            status_code=status,
+            suggestion="Check the provider's rate limit before trying again."
+            if status == 429
+            else None,
+            is_retryable=retryable,
+        )
+
     async def _send_and_wait(
         self,
         session: Any,
@@ -2267,7 +2289,7 @@ class CopilotProvider(AgentProvider):
         """
         response_content = ""
         done = asyncio.Event()
-        error_message: str | None = None
+        session_error: ProviderError | None = None
         routing_error: str | None = None
         routing_confirmation: bool | None = None
 
@@ -2314,7 +2336,7 @@ class CopilotProvider(AgentProvider):
         invocation = self._managed_invocation()
 
         def on_event(event: Any) -> None:
-            nonlocal response_content, error_message, routing_error, routing_confirmation
+            nonlocal response_content, session_error, routing_error, routing_confirmation
             if (
                 invocation is not None
                 and not invocation.workspace.process_scopes.owners.mutations_allowed(
@@ -2415,7 +2437,9 @@ class CopilotProvider(AgentProvider):
             elif event_type == "session.idle":
                 done.set()
             elif event_type == "error" or event_type == "session.error":
-                error_message = getattr(event.data, "message", str(event.data))
+                session_error = self._session_error(
+                    event.data, label="Copilot SDK error", retryable=True
+                )
                 done.set()
             elif event_type == "tool.execution_start":
                 # Track which tool is executing for better recovery context
@@ -2503,7 +2527,7 @@ class CopilotProvider(AgentProvider):
             usage_ref[:] = list(aggregate)
 
         if was_interrupted:
-            # Return partial content (don't check error_message for partial)
+            # Return partial content even if the SDK also reported an error.
             return SDKResponse(
                 content=response_content,
                 input_tokens=usage_ref[0],
@@ -2517,11 +2541,8 @@ class CopilotProvider(AgentProvider):
                 fusion=bool(fusion_ref[0]),
             )
 
-        if error_message:
-            raise ProviderError(
-                f"Copilot SDK error: {error_message}",
-                is_retryable=True,
-            )
+        if session_error is not None:
+            raise session_error
 
         return SDKResponse(
             content=response_content,
@@ -4028,6 +4049,8 @@ class CopilotProvider(AgentProvider):
         if isinstance(error, ProviderError):
             if error.status_code == 408:
                 return "timeout"
+            if error.status_code == 429:
+                return "provider_error"
             if "timeout" in str(error).lower():
                 return "timeout"
         return "provider_error"
@@ -4232,13 +4255,13 @@ class CopilotProvider(AgentProvider):
 
             response_content = ""
             done = asyncio.Event()
-            error_message: str | None = None
+            session_error: ProviderError | None = None
             routing_error: str | None = None
             fusion_ref: list[Any] = [False, None]
             invocation = self._managed_invocation()
 
             def on_event(event: Any) -> None:
-                nonlocal response_content, error_message, routing_error
+                nonlocal response_content, session_error, routing_error
                 if (
                     invocation is not None
                     and not invocation.workspace.process_scopes.owners.mutations_allowed(
@@ -4257,7 +4280,9 @@ class CopilotProvider(AgentProvider):
                 elif event_type == "session.idle":
                     done.set()
                 elif event_type in ("error", "session.error"):
-                    error_message = getattr(event.data, "message", str(event.data))
+                    session_error = self._session_error(
+                        event.data, label="Dialog turn error", retryable=False
+                    )
                     done.set()
 
             session.on(on_event)
@@ -4274,11 +4299,8 @@ class CopilotProvider(AgentProvider):
             if routing_error is not None:
                 raise ProviderError(routing_error, is_retryable=False)
 
-            if error_message:
-                raise ProviderError(
-                    f"Dialog turn error: {error_message}",
-                    is_retryable=False,
-                )
+            if session_error is not None:
+                raise session_error
 
             return response_content
 

@@ -143,6 +143,10 @@ class ValidationOutcome:
             self.issues = []
 
 
+class ValidatorInterrupted(Exception):
+    """A soft interrupt stopped grading or correction before it returned output."""
+
+
 class OutputValidator:
     """Runs a second LLM call to grade an agent's output against a rubric."""
 
@@ -276,6 +280,9 @@ class OutputValidator:
             )
             logger.debug("Validator call traceback for agent '%s'", agent.name, exc_info=True)
             return ValidationOutcome(passed=True, errored=True)
+
+        if output.partial and not output.content:
+            raise ValidatorInterrupted
 
         passed, issues, parse_ok = self._parse(output.content)
         return ValidationOutcome(

@@ -489,7 +489,7 @@ class TestInterruptHandlerActions:
 
     @pytest.mark.asyncio
     async def test_cancel_action(self) -> None:
-        """Verify cancel action returns CANCEL result."""
+        # Choosing Resume is explicit, unlike leaving the menu without a decision.
         console = MagicMock()
         handler = InterruptHandler(console=console)
 
@@ -503,6 +503,7 @@ class TestInterruptHandlerActions:
             )
 
         assert result.action == InterruptAction.CANCEL
+        assert result.explicit_resume
         assert result.guidance is None
         assert result.skip_target is None
 
@@ -698,7 +699,7 @@ class TestInterruptHandlerActions:
 
     @pytest.mark.asyncio
     async def test_keyboard_interrupt_during_action_cancels(self) -> None:
-        """Verify KeyboardInterrupt during action selection returns cancel."""
+        # Dismissing the menu must not authorize dispatching an interrupted step again.
         console = MagicMock()
         handler = InterruptHandler(console=console)
 
@@ -712,6 +713,7 @@ class TestInterruptHandlerActions:
             )
 
         assert result.action == InterruptAction.CANCEL
+        assert not result.explicit_resume
 
     @pytest.mark.asyncio
     async def test_keyboard_interrupt_during_guidance_cancels(self) -> None:

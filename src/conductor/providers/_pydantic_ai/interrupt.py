@@ -666,11 +666,21 @@ async def run_with_interrupt(
                             managed_run.cancel(node_task)
                         else:
                             node_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError):
-                            if managed_run is None:
+                        if managed_run is None:
+                            owner = asyncio.current_task()
+                            assert owner is not None
+                            cancelling = owner.cancelling()
+                            try:
                                 await node_task
-                            else:
-                                await managed_run.join(node_task)
+                            except asyncio.CancelledError:
+                                if owner.cancelling() > cancelling:
+                                    raise
+                            # The leaf can absorb a second cancellation in its
+                            # cleanup; the workflow still owns that cancellation.
+                            if owner.cancelling() > cancelling:
+                                raise asyncio.CancelledError
+                        else:
+                            await managed_run.join(node_task)
                         interrupt_signal.clear()
                         logger.info("Pydantic AI agent interrupted during model API call")
                         return RunOutcome(is_cancelled=True)

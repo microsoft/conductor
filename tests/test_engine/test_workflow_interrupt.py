@@ -13,6 +13,7 @@ Tests cover:
 """
 
 import asyncio
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -814,6 +815,92 @@ class TestHandleInterruptResult:
 
 class TestPartialOutputHandling:
     """Tests for mid-agent interrupt partial output handling in the engine."""
+
+    async def test_soft_stop_during_provider_retry_reaches_pause_and_checkpoint(
+        self, tmp_path: Path
+    ) -> None:
+        # A soft stop during backoff enters the normal pause path and saves the stopped step.
+        from pydantic_ai import Agent
+        from pydantic_ai.exceptions import ModelHTTPError
+        from pydantic_ai.models.test import TestModel
+
+        from conductor.engine.checkpoint import CheckpointManager
+        from conductor.providers.claude import ClaudeProvider
+
+        config = WorkflowConfig.model_validate(
+            {
+                "workflow": {
+                    "name": "retry-stop",
+                    "entry_point": "answer",
+                    "runtime": {"provider": "claude"},
+                },
+                "agents": [
+                    {
+                        "name": "answer",
+                        "prompt": "Answer",
+                        "output": {"answer": {"type": "string"}},
+                        "retry": {"max_attempts": 2},
+                        "validator": {"criteria": "Check the answer"},
+                        "routes": [{"to": "$end"}],
+                    }
+                ],
+            }
+        )
+        workflow_path = tmp_path / "workflow.yaml"
+        workflow_path.write_text(
+            "workflow: {name: retry-stop, entry_point: answer}\n", encoding="utf-8"
+        )
+        interrupt = asyncio.Event()
+        emitter = WorkflowEventEmitter()
+        events: list[WorkflowEvent] = []
+
+        def listen(event: WorkflowEvent) -> None:
+            events.append(event)
+            if event.type == "agent_retry":
+                asyncio.get_running_loop().call_soon(interrupt.set)
+
+        emitter.subscribe(listen)
+        provider = ClaudeProvider(api_key="test-key", resolve_environment=False)
+        engine = WorkflowEngine(
+            config,
+            provider,
+            interrupt_event=interrupt,
+            event_emitter=emitter,
+            workflow_path=workflow_path,
+        )
+        with (
+            patch.object(provider, "get_max_prompt_tokens", return_value=None),
+            patch.object(provider, "get_max_output_tokens", return_value=None),
+            patch(
+                "conductor.providers._pydantic_ai.agent_builder.build_agent",
+                return_value=Agent(TestModel()),
+            ),
+            patch(
+                "conductor.providers._pydantic_ai.interrupt.run_with_interrupt",
+                side_effect=ModelHTTPError(429, "test-model", {"retry_after": 3600}),
+            ) as attempt,
+            patch.object(
+                engine._interrupt_handler,
+                "handle_interrupt",
+                return_value=InterruptResult(action=InterruptAction.STOP),
+            ) as pause,
+            patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path),
+            pytest.raises(InterruptError),
+        ):
+            async with asyncio.timeout(3):
+                await engine.run({})
+
+        attempt.assert_awaited_once()
+        pause.assert_awaited_once()
+        assert not interrupt.is_set()
+        assert any(e.type == "workflow_failed" and e.data.get("stopped_by_user") for e in events)
+        assert engine._last_checkpoint_path is not None
+        checkpoint = CheckpointManager.load_checkpoint(engine._last_checkpoint_path)
+        assert checkpoint.current_agent == "answer"
+        assert checkpoint.failure is not None
+        assert checkpoint.failure["error_type"] == "InterruptError"
+        assert "answer" not in checkpoint.context["agent_outputs"]
+        assert not {"agent_validator_start", "route_taken"}.intersection(e.type for e in events)
 
     @pytest.mark.asyncio
     async def test_partial_output_triggers_interrupt_handler(

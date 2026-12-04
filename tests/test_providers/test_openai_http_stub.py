@@ -9,9 +9,11 @@ workflow would exercise.
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -22,6 +24,7 @@ from conductor.exceptions import ProviderError
 from conductor.providers._pydantic_ai.agent_builder import build_agent
 from conductor.providers._pydantic_ai.retry import RetryConfig
 from conductor.providers._pydantic_ai.runner import run_agent_pipeline
+from conductor.providers.base import EventCallback
 
 
 def _make_openai_success_sse(content: str) -> str:
@@ -66,13 +69,13 @@ def _make_openai_429_response() -> dict[str, Any]:
 
 
 def _build_mock_transport(
-    responses: list[tuple[int, dict[str, Any] | str]],
+    responses: Sequence[tuple[int, dict[str, Any] | str] | httpx.Response],
     captured: dict[str, Any],
 ) -> httpx.MockTransport:
     """Build an ``httpx.MockTransport`` that serves a sequence of stub responses.
 
     Args:
-        responses: Ordered list of ``(status_code, body)`` tuples. ``body`` may
+        responses: Ordered list of HTTP responses or ``(status_code, body)`` tuples. ``body`` may
             be a ``dict`` for a JSON error response or a ``str`` for an SSE body.
         captured: Dictionary that receives request diagnostics for assertions.
     """
@@ -83,9 +86,13 @@ def _build_mock_transport(
         captured.setdefault("urls", []).append(str(request.url))
         captured.setdefault("bodies", []).append(request.content)
 
-        status, body = responses[call_index[0] - 1]
+        response = responses[call_index[0] - 1]
+        if isinstance(response, httpx.Response):
+            return response
+        status, body = response
         if isinstance(body, str):
-            return httpx.Response(status, text=body, headers={"content-type": "text/event-stream"})
+            content_type = "application/json" if status >= 400 else "text/event-stream"
+            return httpx.Response(status, text=body, headers={"content-type": content_type})
         return httpx.Response(status, json=body)
 
     return httpx.MockTransport(handler)
@@ -93,8 +100,11 @@ def _build_mock_transport(
 
 def _build_pipeline_runner(
     agent: AgentDef,
-    responses: list[tuple[int, dict[str, Any] | str]],
+    responses: Sequence[tuple[int, dict[str, Any] | str] | httpx.Response],
     retry_config: RetryConfig | None = None,
+    *,
+    interrupt_signal: asyncio.Event | None = None,
+    event_callback: EventCallback | None = None,
 ) -> tuple[Callable[[], Any], dict[str, Any]]:
     """Assemble a callable that executes ``run_agent_pipeline`` against stub responses.
 
@@ -141,8 +151,8 @@ def _build_pipeline_runner(
             tools=[],
             tool_output_config=ToolOutputConfig(),
             retry_config=default_retry,
-            interrupt_signal=None,
-            event_callback=None,
+            interrupt_signal=interrupt_signal,
+            event_callback=event_callback,
             max_agent_iterations=10,
             max_session_seconds=None,
             default_model="gpt-5-mini",
@@ -241,3 +251,157 @@ async def test_openai_pipeline_429_retries_then_succeeds_with_two_requests() -> 
     assert output.content == {"result": "hello"}
     assert output.model == "gpt-5-mini"
     assert len(captured["urls"]) == 2
+
+
+@pytest.mark.parametrize(
+    ("headers", "body_delay", "expected_delay"),
+    [({}, 58, 58.0), ({"Retry-After": "60"}, 1, 60.0)],
+    ids=["top-level-body", "header-precedence"],
+)
+async def test_openai_pipeline_429_recovers_retry_after_after_sdk_translation(
+    headers: dict[str, str], body_delay: int, expected_delay: float
+) -> None:
+    # The original header wins over the body after the SDK translates the error.
+    agent = AgentDef(
+        name="greeter",
+        model="gpt-5-mini",
+        prompt="say hi",
+        timeout_seconds=None,
+        max_session_seconds=None,
+        max_agent_iterations=None,
+    )
+    run, captured = _build_pipeline_runner(
+        agent,
+        responses=[
+            httpx.Response(
+                429,
+                headers=headers,
+                json={**_make_openai_429_response(), "retry_after": body_delay},
+            ),
+            (200, _make_openai_success_sse("hello")),
+        ],
+    )
+
+    with patch("conductor.providers._pydantic_ai.retry.asyncio.sleep") as sleep:
+        output = await run()
+
+    assert output.content == {"result": "hello"}
+    assert len(captured["urls"]) == 2
+    assert [call.args[0] for call in sleep.await_args_list if call.args[0] > 0] == [expected_delay]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {**_make_openai_429_response(), "retry_after": "1e1000"},
+        {**_make_openai_429_response(), "retry_after": "1e9999999999999999999"},
+        {"error": {"retry_after": 10**309}},
+        '{"error":{"message":"rate limited"},"retry_after":' + "9" * 4301 + "}",
+    ],
+)
+async def test_openai_pipeline_429_rejects_unrepresentable_wait(body: dict[str, Any] | str) -> None:
+    # A finite server value that cannot be represented by the timer must not trigger a retry.
+    agent = AgentDef(
+        name="greeter",
+        model="gpt-5-mini",
+        prompt="say hi",
+        timeout_seconds=None,
+        max_session_seconds=None,
+        max_agent_iterations=None,
+    )
+    run, captured = _build_pipeline_runner(
+        agent,
+        responses=[
+            (429, body),
+            (200, _make_openai_success_sse("hello")),
+        ],
+    )
+
+    with pytest.raises(ProviderError) as exc_info:
+        await run()
+
+    assert exc_info.value.status_code == 429
+    assert not exc_info.value.is_retryable
+    assert len(captured["urls"]) == 1
+
+
+async def test_openai_pipeline_outer_deadline_stops_retry_after() -> None:
+    # An external timeout still cancels a cooldown without a second model request.
+    loop = asyncio.get_running_loop()
+    signal = asyncio.Event()
+    delays: list[float] = []
+    deadline = asyncio.timeout(None)
+
+    def on_event(name: str, data: dict[str, Any]) -> None:
+        if name == "agent_retry":
+            delays.append(data["delay"])
+            deadline.reschedule(loop.time())
+
+    agent = AgentDef(
+        name="greeter",
+        model="gpt-5-mini",
+        prompt="say hi",
+        timeout_seconds=None,
+        max_session_seconds=None,
+        max_agent_iterations=None,
+    )
+    run, captured = _build_pipeline_runner(
+        agent,
+        responses=[
+            (429, {**_make_openai_429_response(), "retry_after": 3600}),
+            (200, _make_openai_success_sse("unexpected second request")),
+        ],
+        interrupt_signal=signal,
+        event_callback=on_event,
+    )
+
+    async with asyncio.timeout(2):
+        with pytest.raises(TimeoutError):
+            async with deadline:
+                await run()
+
+    assert delays == [3600.0]
+    assert len(captured["urls"]) == 1
+
+
+async def test_openai_pipeline_shared_interrupt_stops_all_retry_waiters() -> None:
+    # Clearing a shared signal in one waiter must not let another retry early.
+    interrupt = asyncio.Event()
+    retry_waits: list[float] = []
+
+    def signal_and_acknowledge() -> None:
+        interrupt.set()
+        interrupt.clear()
+
+    def on_event(name: str, data: dict[str, Any]) -> None:
+        if name == "agent_retry":
+            retry_waits.append(data["delay"])
+            if len(retry_waits) == 2:
+                # Both pipelines enter Event.wait() before the callback runs.
+                asyncio.get_running_loop().call_soon(signal_and_acknowledge)
+
+    agent = AgentDef(
+        name="greeter",
+        model="gpt-5-mini",
+        prompt="say hi",
+        timeout_seconds=None,
+        max_session_seconds=None,
+        max_agent_iterations=None,
+    )
+    responses = [
+        (429, {**_make_openai_429_response(), "retry_after": 3600}),
+        (200, _make_openai_success_sse("unexpected second request")),
+    ]
+    first, first_capture = _build_pipeline_runner(
+        agent, responses, interrupt_signal=interrupt, event_callback=on_event
+    )
+    second, second_capture = _build_pipeline_runner(
+        agent, responses, interrupt_signal=interrupt, event_callback=on_event
+    )
+
+    async with asyncio.timeout(3):
+        outputs = await asyncio.gather(first(), second())
+
+    assert retry_waits == [3600.0, 3600.0]
+    assert [len(capture["urls"]) for capture in (first_capture, second_capture)] == [1, 1]
+    assert all(output.partial and output.content == {} for output in outputs)
