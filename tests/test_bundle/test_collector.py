@@ -21,8 +21,15 @@ from conductor.bundle.errors import (
     BundleRootEscapeError,
     BundleSymlinkEscapeError,
 )
+from conductor.bundle.importer import import_bundle, prepare_bundle_push
 from conductor.bundle.model import compute_bundle_digest
-from conductor.bundle.oci import OciFormatError, encode_oci_config, prepare_oci_config
+from conductor.bundle.oci import (
+    OciFormatError,
+    encode_oci_config,
+    parse_oci_config,
+    prepare_oci_config,
+)
+from conductor.bundle.oci_source import OciWorkflowFiles, OciWorkflowIdentity, OciWorkflowSource
 from conductor.bundle.store import publish_bundle
 from conductor.config.schema import PluginDef
 from conductor.config.validator import _MAX_SUBWORKFLOW_VALIDATION_DEPTH
@@ -54,6 +61,81 @@ def _collect(path: Path, *, oci: bool = False) -> CollectedBundle:
     return collect_bundle(
         path, environment=None, allow_network=False, on_warning=lambda _m: None, oci=oci
     )
+
+
+@pytest.fixture
+def imported_workflow_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> OciWorkflowFiles:
+    producer = tmp_path / "producer"
+    producer.mkdir()
+    root = producer / "start.yaml"
+    root.write_text(
+        """\
+workflow:
+  name: root
+  entry_point: explicit
+  bundle:
+    assets: [explicit.yaml, 'glob-*.yaml']
+agents:
+  - name: explicit
+    type: workflow
+    workflow: ./explicit.yaml
+    routes: [{to: globbed}]
+  - name: globbed
+    type: workflow
+    workflow: ./glob-child.yaml
+    routes: [{to: review}]
+  - name: review
+    prompt: Sample
+    skills: [./local-skills, ./local-skills/review, ./local-skills/./review, ./local-skills]
+    routes: [{to: '$end'}]
+""",
+        encoding="utf-8",
+    )
+    for child in ("explicit.yaml", "glob-child.yaml"):
+        (producer / child).write_text(_workflow("Sample"), encoding="utf-8")
+    for name in ("review", "summary"):
+        skill = producer / "local-skills" / name
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: Test.\n---\n", encoding="utf-8"
+        )
+
+    monkeypatch.setenv("CONDUCTOR_HOME", str(tmp_path / "publisher-store"))
+    with prepare_bundle_push(_collect(root, oci=True)) as (_, raw, layer):
+        producer.rename(tmp_path / "unavailable-producer")
+        monkeypatch.setenv("CONDUCTOR_HOME", str(tmp_path / "reader-store"))
+        config = parse_oci_config(raw)
+        path = import_bundle(layer, config)
+    ref = f"oci://registry.example/team/run@sha256:{'a' * 64}"
+    return OciWorkflowFiles(
+        OciWorkflowSource(
+            OciWorkflowIdentity(ref, ref, config.bundle_digest, config.entrypoint),
+            path,
+            config.bindings,
+        )
+    )
+
+
+@pytest.mark.parametrize("filename", ["explicit.yaml", "glob-child.yaml"])
+def test_oci_child_also_declared_as_asset_opens(
+    imported_workflow_files: OciWorkflowFiles, filename: str
+) -> None:
+    # Requirement: a reachable child remains openable when an asset stages it first.
+    files = imported_workflow_files
+    assert files.child(files.entrypoint, f"./{filename}") == files.entrypoint.parent / filename
+
+
+def test_oci_overlapping_skill_selections_keep_exact_targets(
+    imported_workflow_files: OciWorkflowFiles,
+) -> None:
+    # Requirement: each authored selector opens its exact targets; overlap enables each skill once.
+    files = imported_workflow_files
+    owner = files.owner(files.entrypoint)
+    selectors = ["./local-skills", "./local-skills/review", "./local-skills/./review"]
+    expected_targets = [["review", "summary"], ["review"], ["review"]]
+    for selector, expected in zip(selectors, expected_targets, strict=True):
+        assert [skill.name for skill in files.skills(owner, [selector])] == expected
+    assert [skill.name for skill in files.skills(owner, selectors)] == ["review", "summary"]
 
 
 def _write_plugin(root: Path, *, skill: str = "plugin-skill") -> None:

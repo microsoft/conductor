@@ -399,6 +399,20 @@ pin in the local store. It does not resolve a moved tag or fetch a missing
 bundle. If the receipt is missing, pull the exact manifest reference from the
 diagnostic, then retry the same checkpoint.
 
+For an OCI resume, Conductor restores the original `--provider` override.
+You can omit `--provider`; if you supply it, the value must match the
+recorded override. If the original run had no override, don't pass
+`--provider`, even to repeat the provider selected in the YAML. To change
+the provider, start a fresh run with `conductor run`.
+
+OCI resume also checks the environment name and digest, even without
+retained workspace persistence. Without `--environment`, Conductor opens
+the recorded environment document, or uses the built-in environment if none
+was recorded. You can point `--environment` to an equivalent document
+elsewhere, provided its resolved name and digest match the checkpoint. For a
+path, the environment name is the filename without its extension. To change
+the environment configuration, start a fresh run with `conductor run`.
+
 ### Options
 
 | Option | Short | Description |
@@ -417,7 +431,10 @@ diagnostic, then retry the same checkpoint.
 
 ### Execution Environment on Resume
 
-When resuming with `--environment`, resume resolves execution profiles against the specified environment document or file path. Always supply the matching `--environment` when resuming workflows that use non-default environments or containerized backends.
+When resuming with `--environment`, Conductor resolves execution profiles
+against the specified environment document or file path. For non-OCI runs,
+always supply the matching `--environment` when resuming workflows that use
+non-default environments or containerized backends.
 
 Resuming also validates capability cross-checks. For `durable` or `on-failure`,
 participating backends must support retained workspaces. The local and Docker
@@ -1475,6 +1492,22 @@ as `./lint.yaml`, or qualify the registry reference with `@`. Nested `oci://`
 workflow references and environment-variable selection of a child via
 `workflow:` are not supported. For Jinja file includes, use static relative
 targets that preserve their lookup paths when packaged.
+
+A qualified reference selects an external child, but doesn't map its files
+into the OCI workspace. Conductor rejects an external child with Docker file
+consumers or retained-local file consumers. When those placements are
+required, package the child as a verified file dependency and reference it by
+a relative path, or run the external workflow separately.
+
+Native skill directories on Docker, including skills supplied by plugins,
+require the agent to be the first Docker consumer of a fresh volume. The volume
+cannot be reattached, and no earlier Docker step may have been dispatched.
+The packaged workflow closure must not configure concurrent work: a parallel
+group with more than one agent or a `for_each` group with `max_concurrent`
+above 1 prevents native directory delivery, even if that group is not reached.
+If these conditions don't hold, use a verified local projection instead. This
+restriction applies to native skill directories, not the separate eager
+injection of model-neutral skill content into prompts.
 
 Older OCI v1 bundles still pull without migration. Running one requires
 enough information to verify its dependency targets; Conductor does not guess

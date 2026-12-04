@@ -2600,19 +2600,19 @@ def _validate_subworkflow_refs(
 
     base_dir = workflow_path.resolve().parent if workflow_path is not None else Path.cwd()
 
-    # Collect all (agent_name, workflow_ref, context_label) tuples to validate.
-    candidates: list[tuple[str, str, str]] = []
+    # Collect the reference, diagnostic label, and inline invocation flag.
+    candidates: list[tuple[str, str, bool]] = []
     for agent in config.agents:
         if isinstance(agent, WorkflowStepDef) and agent.workflow:
-            candidates.append((agent.name, agent.workflow, f"agent '{agent.name}'"))
+            candidates.append((agent.workflow, f"agent '{agent.name}'", False))
     for fe in config.for_each:
         agent = fe.agent
         if isinstance(agent, WorkflowStepDef) and agent.workflow:
             candidates.append(
-                (agent.name, agent.workflow, f"for_each group '{fe.name}' agent '{agent.name}'")
+                (agent.workflow, f"for_each group '{fe.name}' agent '{agent.name}'", True)
             )
 
-    for _agent_name, workflow_ref, label in candidates:
+    for workflow_ref, label, inline in candidates:
         child_files = oci_files
         file_ref = False
         if oci_files is not None and workflow_path is not None:
@@ -2692,8 +2692,7 @@ def _validate_subworkflow_refs(
                 oci_files=child_files,
                 _oci_provider=_oci_provider if child_files is not None else None,
                 _inherited_oci_marketplaces=_oci_marketplaces
-                if label.startswith("agent ")
-                or (child_files is None and (oci_files is not None or file_ref))
+                if not inline or oci_files is not None or file_ref
                 else frozenset(),
             )
             warnings.extend(f"{label} → sub-workflow '{sub_path.name}': {w}" for w in sub_warnings)

@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from conductor.bundle.errors import BundleError
+from conductor.bundle.importer import oci_store_path
 from conductor.bundle.oci import (
     OciFormatError,
     _root_entrypoint,
@@ -19,7 +20,6 @@ from conductor.bundle.oci_receipts import (
     record_receipt,
     resolve_receipt,
 )
-from conductor.bundle.store import bundle_store_path
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -56,7 +56,7 @@ class OciWorkflowFiles:
     def __init__(self, source: OciWorkflowSource) -> None:
         from conductor.bundle.importer import OciDeclaredFiles, verify_bundle
 
-        if source.store_path != bundle_store_path(source.identity.bundle_digest):
+        if source.store_path != oci_store_path(source.identity.bundle_digest):
             raise OciFormatError("OCI source path does not match the recorded bundle digest")
         self.source = source
         manifest = verify_bundle(source.identity.bundle_digest, bindings=source.bindings)
@@ -231,7 +231,7 @@ def resolve_oci_source(
             if offline:
                 raise
         else:
-            return _source(authored_ref, receipt, bundle_store_path(receipt.bundle_digest))
+            return _source(authored_ref, receipt, oci_store_path(receipt.bundle_digest))
     receipt, path = pull_oci_bundle(reference, auth=auth)
     return _source(authored_ref, receipt, path)
 
@@ -253,4 +253,4 @@ def restore_oci_source(identity: OciWorkflowIdentity) -> OciWorkflowSource:
         identity.entrypoint,
     ):
         raise OciReceiptError("Recorded OCI identity does not match the verified local receipt")
-    return OciWorkflowSource(identity, bundle_store_path(receipt.bundle_digest), receipt.bindings)
+    return OciWorkflowSource(identity, oci_store_path(receipt.bundle_digest), receipt.bindings)

@@ -169,7 +169,7 @@ class OciDeclaredFiles:
         return physical, entry
 
     def plain_template(self, logical_path: str) -> Path | None:
-        """A missing template is ordinary only in the main, unaliased projection."""
+        """Check the prompt's projected address; other roots are not Jinja search paths."""
         path = self.store_path / logical_path
         with _diagnose():
             if path.resolve() != path:
@@ -179,7 +179,6 @@ class OciDeclaredFiles:
             if (
                 logical_path.startswith("tree/main/")
                 and logical_path not in self._tree.directories
-                and not (self._tree.directories & {"tree/roots"})
                 and stat_or_none(path) is None
             ):
                 return None
@@ -544,11 +543,18 @@ def prepare_bundle_push(
         yield config, raw, layer
 
 
+def oci_store_path(digest: str) -> Path:
+    """Locate an existing OCI entry without following redirected store descendants."""
+    with _diagnose():
+        root = store._checked_store_path(digest)
+        _plain(root, directory=True)
+        return root
+
+
 def verify_bundle(digest: str, *, bindings: OciBindings = ()) -> BundleManifest:
     """Verify the local CAS read-only, without a registry or the original OCI layer."""
     with _diagnose():
-        root = store._checked_store_base() / store.bundle_store_key(digest)
-        _plain(root, directory=True)
+        root = oci_store_path(digest)
         sentinel = root / store._SENTINEL_NAME
         _plain(sentinel)
         with sentinel.open("rb") as data:

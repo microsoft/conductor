@@ -1951,22 +1951,13 @@ def _remove_stopped_record(record: RunRecord) -> None:
 def _run_has_checkpoints(record: RunRecord) -> bool:
     """Return True if a periodic checkpoint exists for this run (E3-T5).
 
-    Used by the D1 confirmation prompt to tell the user whether stopping a
-    foreground run is fully lossy or not: looks for
-    ``{workflow_name}-*.json`` files under the record's ``checkpoint_dir``
-    (the same, global, ``$TMPDIR``-rooted directory for every run -- see
-    ``RunRecord.checkpoint_dir``'s docstring) and checks whether *any* of
-    them actually belongs to this run (``run_id`` match) and was written
-    by the periodic-checkpoint path (``trigger == "periodic"``) rather
-    than an unrelated failure checkpoint from a previous crash of the same
-    ``run_id``. Merely checking the directory's existence would say
-    nothing about this specific run, since the directory is shared by
-    every run on the machine.
+    The foreground stop warning scans the record's shared checkpoint
+    directory without filtering by workflow name: OCI filenames use a
+    hash of the pinned reference. Only a loaded checkpoint whose
+    ``run_id`` matches exactly and whose trigger is ``"periodic"`` counts.
 
-    Best-effort: any error while listing/loading checkpoint files is
-    treated as "no checkpoints found" rather than raised -- this is
-    advisory text on a confirmation prompt, not a correctness-critical
-    check.
+    Best-effort: an unreadable directory yields no match, and unreadable
+    or invalid checkpoint files are skipped.
 
     Args:
         record: The run record to check.
@@ -1974,21 +1965,21 @@ def _run_has_checkpoints(record: RunRecord) -> bool:
     Returns:
         True if at least one periodic checkpoint file matches this run.
     """
-    if not record.checkpoint_dir or not record.workflow_name or not record.run_id:
+    if not record.checkpoint_dir or not record.run_id:
         return False
 
     from conductor.engine.checkpoint import CheckpointManager
     from conductor.exceptions import CheckpointError
 
     try:
-        candidates = list(Path(record.checkpoint_dir).glob(f"{record.workflow_name}-*.json"))
+        candidates = list(Path(record.checkpoint_dir).glob("*.json"))
     except OSError:
         return False
 
     for f in candidates:
         try:
             checkpoint = CheckpointManager.load_checkpoint(f)
-        except CheckpointError:
+        except (CheckpointError, OSError, UnicodeDecodeError):
             continue
         if checkpoint.run_id == record.run_id and checkpoint.trigger == "periodic":
             return True

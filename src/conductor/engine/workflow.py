@@ -1125,7 +1125,12 @@ class WorkflowEngine:
         if logical.anchor or ".." in logical.parts:
             raise ConfigurationError("OCI execution directory escapes its tree.")
         if docker:
-            checked_live_directory(tree, PurePosixPath(logical.as_posix()))
+            # Generated directories exist only in the live container workspace, so the
+            # immutable CAS is not an existence oracle here. Agent realms validate the
+            # mapped candidate against the live runner workspace (docker.py's working_dir
+            # probe); script and direct-MCP steps follow the generic Docker contract,
+            # which never probes the host. Lexical containment above is the host-side
+            # guarantee for the returned translation provenance.
             return str(tree / logical)
         if live is None:
             raise ConfigurationError("OCI execution has no writable local projection.")
@@ -3809,9 +3814,9 @@ class WorkflowEngine:
             "_continuation_local_only": self._continuation_local_only,
             "oci_files": child_files,
         }
-        # Carry refusals, not a marketplace table, into the external subtree
-        # and along its inline file edges.
-        if child_files is None and (oci_owner is not None or file_ref):
+        # Carry refusals, not a marketplace table, through packed children,
+        # into the external subtree, and along its inline file edges.
+        if oci_owner is not None or file_ref:
             child_engine_kwargs["_inherited_oci_marketplaces"] = self._oci_marketplace_names
         # Thread the dashboard context path into the child engine when the
         # field exists on this engine (added by the breadcrumb-navigation PR).
@@ -4700,6 +4705,13 @@ class WorkflowEngine:
             MaxIterationsError: If max iterations limit is exceeded.
             TimeoutError: If timeout limit is exceeded.
         """
+        source = self.oci_identity
+        checkpoint_source = checkpoint.workflow_source if checkpoint is not None else None
+        if source != checkpoint_source or (
+            source is not None and (checkpoint is None or checkpoint.resume_contract is None)
+        ):
+            raise CheckpointError("OCI resume requires a checkpoint for the verified source.")
+
         if self._subworkflow_depth == 0:
             self._execution_session.begin_generation()
             self._execution_session.root_task = asyncio.current_task()
@@ -4752,15 +4764,6 @@ class WorkflowEngine:
                 raise CheckpointError(
                     "Retained workspace resume requires checkpoint data; start a fresh run."
                 )
-            if (
-                checkpoint is not None
-                and checkpoint.workflow_source is not None
-                and (
-                    checkpoint.workflow_source != self.oci_identity
-                    or checkpoint.resume_contract is None
-                )
-            ):
-                raise CheckpointError("OCI resume requires a checkpoint for the verified source.")
             resume_identities: dict[str, WorkspaceIdentity] | None = None
             expect_staged: dict[str, bool] | None = None
             if checkpoint is not None:

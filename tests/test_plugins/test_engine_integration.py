@@ -617,15 +617,17 @@ class TestSourcedPluginsInSingleProviderMode:
 @pytest.mark.parametrize("surface", ["runtime", "validator"])
 @pytest.mark.parametrize("own_source", [False, True])
 @pytest.mark.parametrize("inline_file_child", [False, True])
+@pytest.mark.parametrize("packed_intermediary", [False, True])
 async def test_oci_inline_external_marketplace_boundary(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     surface: str,
     own_source: bool,
     inline_file_child: bool,
+    packed_intermediary: bool,
 ) -> None:
-    # A cold explicit registry child and its inline file child must refuse ambient
-    # substitutions while allowing an explicit source in the consuming workflow.
+    # Marketplace refusals survive packed and external inline edges; only the
+    # consuming workflow's own declaration authorizes another source.
     from hashlib import sha256
     from shutil import copytree
 
@@ -660,23 +662,34 @@ for_each:
     agent: {name: call, type: workflow, workflow: 'child@owner/repo#main'}
     routes: [{to: '$end'}]
 """
-    entry = BundleEntry(
-        logical_path="tree/main/root.yaml",
-        kind="file",
-        size=len(payload),
-        digest=f"sha256:{sha256(payload).hexdigest()}",
-        executable=False,
-        link_target=None,
-        origin_kind="workflow",
-        origin_detail="workflow:root",
+    snapshots = {"tree/main/root.yaml": payload}
+    if packed_intermediary:
+        snapshots["tree/main/root.yaml"] = payload.replace(
+            b"child@owner/repo#main", b"./intermediary.yaml"
+        )
+        snapshots["tree/main/intermediary.yaml"] = payload.replace(
+            b"  runtime:\n    plugin_sources: {acme: ./not-present}\n", b""
+        ).replace(b"name: root", b"name: intermediary")
+    entries = tuple(
+        BundleEntry(
+            logical_path=path,
+            kind="file",
+            size=len(content),
+            digest=f"sha256:{sha256(content).hexdigest()}",
+            executable=False,
+            link_target=None,
+            origin_kind="workflow" if path.endswith("/root.yaml") else "subworkflow",
+            origin_detail=f"workflow:{Path(path).stem}",
+        )
+        for path, content in sorted(snapshots.items())
     )
-    digest = compute_bundle_digest((entry,), {}, {})
+    digest = compute_bundle_digest(entries, {}, {})
     manifest = BundleManifest(
-        version=1, bundle_digest=digest, entries=(entry,), skills_topology={}, plugins_topology={}
+        version=1, bundle_digest=digest, entries=entries, skills_topology={}, plugins_topology={}
     )
     config, _ = prepare_oci_config(manifest)
     monkeypatch.setenv("CONDUCTOR_HOME", str(tmp_path / "producer"))
-    layer = publish_bundle(manifest, {entry.logical_path: payload}, {}) / "bundle.tar.gz"
+    layer = publish_bundle(manifest, snapshots, {}) / "bundle.tar.gz"
     monkeypatch.setenv("CONDUCTOR_HOME", str(tmp_path / "consumer"))
     import_bundle(layer, config)
     manifest_digest = "sha256:" + "f" * 64

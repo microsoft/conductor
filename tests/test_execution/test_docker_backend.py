@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import stat
+import subprocess
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import replace
@@ -67,6 +68,51 @@ class _Record(TypedDict):
     stdin: str
     env_file_content: str
     env_file_mode: int
+
+
+def test_fake_docker_concurrent_removals_preserve_both_updates(tmp_path: Path) -> None:
+    # Requirement: overlapping fake daemon removals must not resurrect either container.
+    helper = Path(__file__).with_name("docker_fake.py")
+    state = tmp_path / "state.json"
+    state.write_text(
+        json.dumps({"containers": {name: {"Id": name} for name in ("first", "second", "keep")}}),
+        encoding="utf-8",
+    )
+    env = {
+        **{key: value for key, value in os.environ.items() if key.upper() == "SYSTEMROOT"},
+        "FAKE_DOCKER_LOG": str(tmp_path / "docker.jsonl"),
+        "FAKE_DOCKER_STATE": str(state),
+        "FAKE_DOCKER_DELAY_COMMAND": "rm -f first",
+    }
+    # Run the second CLI to completion during the first CLI's existing delay, without sleeping.
+    overlapping_remove = """\
+import runpy
+import subprocess
+import sys
+from time import sleep
+from unittest.mock import patch
+
+helper = sys.argv[1]
+sys.argv = [helper, "rm", "-f", "first"]
+
+def remove_second(_delay):
+    with patch("time.sleep", sleep):
+        subprocess.run(
+            [sys.executable, helper, "rm", "-f", "second"],
+            input=b"", check=True, timeout=5,
+        )
+
+with patch("time.sleep", remove_second):
+    runpy.run_path(helper, run_name="__main__")
+"""
+    subprocess.run(
+        [sys.executable, "-c", overlapping_remove, str(helper)],
+        input=b"",
+        env=env,
+        check=True,
+        timeout=15,
+    )
+    assert json.loads(state.read_text(encoding="utf-8"))["containers"] == {"keep": {"Id": "keep"}}
 
 
 def _records(log: Path) -> list[_Record]:

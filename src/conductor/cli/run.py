@@ -3386,9 +3386,21 @@ def _print_resume_instructions(engine: WorkflowEngine) -> None:
         styled("[bold yellow]Workflow state saved to:[/bold yellow] {}", checkpoint_path)
     )
     identity = engine.oci_identity
-    quoted_path = shlex.quote(str(checkpoint_path)) if identity is not None else checkpoint_path
+    windows_oci = identity is not None and sys.platform == "win32"
+    if windows_oci:
+        # Escape interpolation and both straight and typographic double quotes.
+        literal_path = re.sub(r'[`$"“”„‟]', r"`\g<0>", str(checkpoint_path))
+        quoted_path = f'"{literal_path}"'
+    elif identity is not None:
+        quoted_path = shlex.quote(str(checkpoint_path))
+    else:
+        quoted_path = str(checkpoint_path)
     _verbose_console.print(
-        styled("[bold yellow]Resume with:[/bold yellow] conductor resume --from {}", quoted_path),
+        styled(
+            "[bold yellow]Resume with{}:[/bold yellow] conductor resume --from {}",
+            " (PowerShell)" if windows_oci else "",
+            quoted_path,
+        ),
         soft_wrap=identity is not None,
     )
     if engine.workflow_path is not None and identity is None:

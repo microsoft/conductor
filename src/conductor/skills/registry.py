@@ -399,6 +399,8 @@ def resolve_skills(
     skills: Sequence[str],
     base_dir: Path | None = None,
     on_warning: WarningSink | None = None,
+    *,
+    on_selection: Callable[[ResolvedSkill], None] | None = None,
 ) -> list[ResolvedSkill]:
     """Resolve ``skills:`` entries to named, on-disk skill directories.
 
@@ -420,6 +422,8 @@ def resolve_skills(
         on_warning: Optional sink for non-fatal diagnostics. ``conductor
             validate`` routes these into its warning list; the executor
             routes them to verbose logging.
+        on_selection: Optional sink for every authored entry's validated
+            selections, including directories already selected by another entry.
 
     Returns:
         One :class:`ResolvedSkill` per skill directory, in entry order,
@@ -450,6 +454,8 @@ def resolve_skills(
                 if seen.directory == directory:
                     # The same directory reached twice — a name and its
                     # equivalent path, or two overlapping roots. First wins.
+                    if on_selection is not None:
+                        on_selection(ResolvedSkill(name=name, directory=directory, source=entry))
                     continue
                 # Two different directories, one name. Every downstream
                 # consumer is name-keyed — the eager preamble emits
@@ -465,6 +471,8 @@ def resolve_skills(
                 )
             read_skill_frontmatter(directory)
             resolved = ResolvedSkill(name=name, directory=directory, source=entry)
+            if on_selection is not None:
+                on_selection(resolved)
             by_name[name] = resolved
             out.append(resolved)
     return out

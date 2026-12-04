@@ -78,7 +78,12 @@ from conductor.registry.resolver import ResolvedRef, resolve_ref
 from conductor.skills import ResolvedSkill, SkillError, resolve_effective_skills
 from conductor.skills.discovery import DiscoverySource
 from conductor.skills.frontmatter import read_skill_frontmatter
-from conductor.skills.registry import SkillPlugin, is_path_entry, resolve_skill_plugin
+from conductor.skills.registry import (
+    SkillPlugin,
+    is_path_entry,
+    resolve_skill_plugin,
+    resolve_skills,
+)
 
 WarningSink = Callable[[str], None]
 
@@ -195,6 +200,7 @@ class _Collector:
             tuple[Path | None, DiscoverySource], tuple[ResolvedSkill, ...]
         ] = {}
         self.agent_skills: dict[int, tuple[ResolvedSkill, ...]] = {}
+        self.oci_skill_selections: dict[int, tuple[ResolvedSkill, ...]] = {}
         self.skill_owners: dict[Path, SkillPlugin | None] = {}
         self.agent_dependencies: list[CollectedAgentDependencies] = []
         self.collected_dependencies: set[tuple[Path, str]] = set()
@@ -203,6 +209,7 @@ class _Collector:
             tuple[str, str, str, Literal["copilot", "claude"] | None], OciBinding
         ] = {}
         self.workflow_edges: list[tuple[_WorkflowNode, str, Path]] = []
+        self.oci_workflow_paths: set[Path] = set()
         self.marketplace_sources: dict[int, dict[str, ResolvedSource]] = {}
         self.oci_mcp_manifests: set[Path] = set()
         self.oci_mcp_files: set[Path] = set()
@@ -228,6 +235,8 @@ class _Collector:
             chain=((root_stat.st_dev, root_stat.st_ino),),
             names=(self.root_workflow.name,),
         )
+        if self.oci:
+            self.oci_workflow_paths.update(node.graph[0].path for node in self.nodes[1:])
         self._prepare_additional_roots()
         self._prepare_skills()
 
@@ -743,15 +752,15 @@ class _Collector:
             if node.portable:
                 owner = self._local_logical_path(node.graph[0].path)[0]
                 by_ref: dict[str, list[str]] = {}
-                for skill in self.agent_skills[id(step)]:
-                    if not skill.discovered:
-                        path = self.agent_paths[skill.directory]
-                        by_ref.setdefault(skill.source, []).append(f"{path}/SKILL.md")
-                for reference, targets in by_ref.items():
+                for skill in self.oci_skill_selections[id(step)]:
+                    path = self.agent_paths[skill.directory]
+                    by_ref.setdefault(skill.source, []).append(f"{path}/SKILL.md")
+                for reference, paths in by_ref.items():
+                    targets = tuple(dict.fromkeys(paths))
                     if (
                         is_path_entry(reference)
                         and (projected := projected_relative_path(owner, reference)) is not None
-                        and targets == [f"{projected}/SKILL.md"]
+                        and targets == (f"{projected}/SKILL.md",)
                     ):
                         continue
                     self._bind(
@@ -759,7 +768,7 @@ class _Collector:
                             kind="skill",
                             owner=owner,
                             ref_digest=self._ref_digest(reference),
-                            targets=tuple(targets),
+                            targets=targets,
                         )
                     )
             effective_skills = {
@@ -812,7 +821,16 @@ class _Collector:
                 discovery = (
                     runtime.skill_discovery if step.skills is None else SkillDiscoveryConfig()
                 )
-                skills = self._resolve_skills(entries, discovery, node.path.parent)
+                selections: list[ResolvedSkill] = []
+                declared = resolve_skills(
+                    entries,
+                    base_dir=node.path.parent,
+                    on_warning=self.warn,
+                    on_selection=selections.append if node.portable else None,
+                )
+                if node.portable:
+                    self.oci_skill_selections[id(step)] = tuple(selections)
+                skills = self._resolve_skills(declared, discovery, node.path.parent)
                 if self._flavor(node, step) == "claude":
                     usable: list[ResolvedSkill] = []
                     for skill in skills:
@@ -845,12 +863,9 @@ class _Collector:
         return plugin_flavor_for(step.provider or default.config.workflow.runtime.provider.name)
 
     def _resolve_skills(
-        self, entries: list[str], discovery: SkillDiscoveryConfig, base_dir: Path
+        self, skills: list[ResolvedSkill], discovery: SkillDiscoveryConfig, base_dir: Path
     ) -> list[ResolvedSkill]:
         """Freeze discovery per source, keeping declaration and exclusion precedence."""
-        skills = resolve_effective_skills(
-            entries, sources=(), exclude=(), base_dir=base_dir, on_warning=self.warn
-        )
         claimed = {skill.name: skill for skill in skills}
         sources: tuple[DiscoverySource, ...] = ("project", "personal")
         for source in sources:
@@ -1313,6 +1328,20 @@ class _Collector:
 
     def _stage_local(self, path: Path, kind: _OriginKind, detail: str) -> None:
         logical, root_detail = self._local_logical_path(path)
+        # A reachable workflow may have been collected first as an asset or include.
+        # Keep that provenance detail without losing the role required by OCI readers.
+        if self.oci_workflow_paths and kind not in {
+            "workflow",
+            "subworkflow",
+            "subworkflow_registry",
+        }:
+            normalized = Path(os.path.abspath(os.path.normpath(path)))
+            if normalized in self.oci_workflow_paths:
+                kind = (
+                    "subworkflow_registry"
+                    if find_registry_cache_location(normalized) is not None
+                    else "subworkflow"
+                )
         if root_detail is not None:
             detail = f"{detail};additional_root={root_detail}"
         self._stage(path, logical, kind, detail)

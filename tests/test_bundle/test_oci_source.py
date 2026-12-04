@@ -1,6 +1,7 @@
 """Exercise source selection against real imported archives and persisted receipts."""
 
 import os
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -33,6 +34,9 @@ from conductor.bundle.oci import (
 from conductor.bundle.oci_source import OciWorkflowFiles, resolve_oci_source, restore_oci_source
 from conductor.bundle.store import bundle_store_base, publish_bundle
 from conductor.config.loader import ConfigLoader
+from conductor.config.schema import AgentDef
+from conductor.exceptions import ConfigurationError
+from conductor.executor.template import TemplateRenderer
 
 TAG: Final = "oci://registry.example/team/run:Live"
 ENTRY: Final = "tree/nonstandard/start.yaml"
@@ -169,6 +173,86 @@ def registry(
 
 
 type RegistryFixture = tuple[oci_remote.PulledBundle, oci_remote.PulledBundle, list[str]]
+
+
+@pytest.mark.parametrize("symlinked", [False, True], ids=["relative", "symlinked"])
+def test_oci_source_uses_canonical_home_throughout(
+    registry: RegistryFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    symlinked: bool,
+) -> None:
+    # Requirement: acquire, open and restore the same CAS entry through either home spelling.
+    bundle, _, calls = registry
+    home = tmp_path / "consumer"
+    monkeypatch.chdir(tmp_path)
+    if symlinked:
+        alias = tmp_path / "home-alias"
+        home.mkdir()
+        try:
+            alias.symlink_to(home, target_is_directory=True)
+        except OSError as exc:
+            if sys.platform == "win32" and exc.winerror == 1314:
+                pytest.skip("Windows symlink creation privilege is unavailable")
+            raise
+        monkeypatch.setenv("CONDUCTOR_HOME", str(alias))
+    else:
+        monkeypatch.setenv("CONDUCTOR_HOME", "./consumer")
+
+    acquired = resolve_oci_source(TAG)
+    reopened = resolve_oci_source(acquired.identity.pinned_ref, offline=True)
+    restored = restore_oci_source(acquired.identity)
+
+    key = f"sha256-{bundle.config.bundle_digest.removeprefix('sha256:')}"
+    expected = home.resolve() / "cache" / "bundles" / key
+    for source in (acquired, reopened, restored):
+        assert source.store_path == expected
+        assert OciWorkflowFiles(source).entrypoint.read_bytes() == b"name: sample\n"
+    assert calls == [TAG]
+
+
+@pytest.mark.parametrize(
+    ("route", "expected"),
+    [
+        ("'optional.md' ignore missing", "before--after"),
+        ("['optional.md', 'fallback.md']", "before-selected-after"),
+        ("'optional.md'", None),
+    ],
+    ids=["ignore-missing", "fallback", "required"],
+)
+def test_oci_jinja_lookup_is_scoped_to_the_prompt_projection(
+    route: str, expected: str | None
+) -> None:
+    # Requirement: another projection cannot supply or obstruct a missing Jinja candidate.
+    owner = "tree/main/start.yaml"
+    files = {
+        owner: (
+            b"workflow: {name: sample, entry_point: step}\n"
+            b"agents:\n"
+            b"  - name: step\n"
+            b"    prompt: !file prompts/root.md\n"
+            b"    routes: [{to: '$end'}]\n"
+        ),
+        "tree/main/prompts/root.md": f"before-{{% include {route} %}}-after".encode(),
+        "tree/main/prompts/fallback.md": b"selected",
+        "tree/roots/00/prompts/optional.md": b"unrelated",
+        "tree/plugins/example/optional.md": b"also unrelated",
+    }
+    pulled = artifact(owner, files, (), {})
+    oci_receipts.record_receipt(parse_oci_reference(TAG), pulled.manifest_digest, pulled.config)
+    oci_files = OciWorkflowFiles(resolve_oci_source(TAG, offline=True))
+    loader = ConfigLoader(oci_files=oci_files)
+
+    if expected is None:
+        with pytest.raises(ConfigurationError, match="has no declared target"):
+            loader.load(oci_files.entrypoint)
+        return
+    config = loader.load(oci_files.entrypoint)
+    step = config.agents[0]
+    assert isinstance(step, AgentDef)
+    prompt = step.prompt
+    assert isinstance(prompt, str)
+    assert TemplateRenderer(oci_files=oci_files).render(prompt, {}) == expected
 
 
 def test_online_tag_keeps_its_pin_after_pointer_moves(

@@ -1189,6 +1189,7 @@ class AgentExecutor:
             resolved = resolve_plugins(
                 entries,
                 manifest_reader=self._oci_files.plugin_reader(self._oci_owner, flavor),
+                on_warning=lambda message: _verbose_log(f"  Plugins: {message}", style="yellow"),
             )
             self._report_dropped(resolved)
             return resolved
@@ -1267,8 +1268,14 @@ class AgentExecutor:
             # tree, not bytes in an attached or concurrently mutable volume.
             if not self._oci_fresh_docker_skills:
                 raise ConfigurationError(
-                    "Cannot verify OCI native skills in this Docker workspace.",
-                    suggestion="Use a fresh sequential Docker workspace or a local projection.",
+                    "Cannot verify OCI native skills in this Docker workspace: the "
+                    "staged tree is proven only for the first Docker consumer of a "
+                    "fresh volume — not an attached one, not one with configured "
+                    "concurrency, and not one an earlier Docker step already used.",
+                    suggestion=(
+                        "Make the native-skills agent the first Docker step of a fresh "
+                        "sequential run, or use a verified local projection."
+                    ),
                 )
             return str(skill.directory)
         from conductor.skills.registry import resolve_skill_plugin
