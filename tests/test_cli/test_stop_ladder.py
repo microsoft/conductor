@@ -965,3 +965,128 @@ class TestWritePidFileRecordsIdentity:
         assert "run_id=run_id" in spawn_src, (
             "_spawn_bg_child must pass run_id to _finalize_background_launch"
         )
+
+
+class TestStrictIdentityForAutomaticStops:
+    """``conductor service`` stops only what its dashboard confirms (issue #678)."""
+
+    def _confirm(self, payload: dict) -> Identity:
+        with patch("httpx.get") as get:
+            get.return_value.json.return_value = payload
+            get.return_value.raise_for_status.return_value = None
+            return _confirm_identity(_entry(), _quiet(), strict=True)
+
+    def test_requires_both_pid_and_run_id(self) -> None:
+        assert self._confirm({"pid": 4242, "run_id": _RUN_ID}) is Identity.CONFIRMED
+
+    def test_matching_pid_with_a_different_run_id_is_a_mismatch(self) -> None:
+        assert self._confirm({"pid": 4242, "run_id": "different"}) is Identity.MISMATCHED
+        # The default (interactive) rule is unchanged: pid alone decides.
+        with patch("httpx.get") as get:
+            get.return_value.json.return_value = {"pid": 4242, "run_id": "different"}
+            get.return_value.raise_for_status.return_value = None
+            assert _confirm_identity(_entry(), _quiet()) is Identity.CONFIRMED
+
+    @pytest.mark.parametrize("payload", [{}, {"run_id": _RUN_ID}, {"pid": 4242}])
+    def test_missing_signals_are_unconfirmed(self, payload: dict) -> None:
+        assert self._confirm(payload) is Identity.UNCONFIRMED
+
+    def test_mismatched_pid_is_a_mismatch(self) -> None:
+        assert self._confirm({"pid": 1, "run_id": _RUN_ID}) is Identity.MISMATCHED
+
+    @pytest.mark.parametrize("identity", [Identity.UNCONFIRMED, Identity.MISMATCHED])
+    def test_unknown_identity_signals_nothing(self, identity: Identity) -> None:
+        with (
+            patch("conductor.cli.pid.process_liveness", return_value=Liveness.ALIVE),
+            patch("conductor.cli.app._confirm_identity", return_value=identity),
+            patch("conductor.cli.app._request_graceful_kill") as graceful,
+            patch("conductor.cli.app._signal_process") as sig,
+            patch("conductor.cli.pid.terminate_process") as term,
+        ):
+            result = _stop_process(_entry(), _quiet(), force=True, strict_identity=True)
+        assert result["rung"] == "refused"
+        assert result["outcome"] in ("unconfirmed", "mismatched")
+        graceful.assert_not_called()
+        sig.assert_not_called()
+        term.assert_not_called()
+
+    def test_identity_is_rechecked_before_the_signal(self) -> None:
+        with (
+            patch("conductor.cli.pid.process_liveness", return_value=Liveness.ALIVE),
+            patch("conductor.cli.pid.wait_for_exit", return_value=Liveness.ALIVE),
+            patch(
+                "conductor.cli.app._confirm_identity",
+                side_effect=[Identity.CONFIRMED, Identity.UNCONFIRMED],
+            ),
+            patch("conductor.cli.app._request_graceful_kill", return_value=True),
+            patch("conductor.cli.app._signal_process") as sig,
+            patch("conductor.cli.pid.terminate_process") as term,
+        ):
+            result = _stop_process(_entry(), _quiet(), strict_identity=True)
+        assert result["outcome"] == "unconfirmed"
+        sig.assert_not_called()
+        term.assert_not_called()
+
+    def test_identity_is_rechecked_before_forceful_termination(self) -> None:
+        import io
+
+        output = io.StringIO()
+        con = Console(file=output, width=200)
+        with (
+            patch("conductor.cli.pid.process_liveness", return_value=Liveness.ALIVE),
+            patch("conductor.cli.pid.wait_for_exit", return_value=Liveness.ALIVE),
+            patch(
+                "conductor.cli.app._confirm_identity",
+                side_effect=[Identity.CONFIRMED, Identity.CONFIRMED, Identity.UNCONFIRMED],
+            ),
+            patch("conductor.cli.app._request_graceful_kill", return_value=True),
+            patch("conductor.cli.app._signal_process") as sig,
+            patch("conductor.cli.pid.terminate_process") as term,
+        ):
+            result = _stop_process(_entry(), con, force=True, strict_identity=True)
+        assert result["outcome"] == "unconfirmed"
+        sig.assert_called_once()
+        term.assert_not_called()
+        assert "no further signals will be sent" in output.getvalue()
+        assert "nothing was signalled" not in output.getvalue()
+
+    def test_confirmed_strict_stop_completes(self) -> None:
+        with (
+            patch("conductor.cli.pid.process_liveness", return_value=Liveness.ALIVE),
+            patch("conductor.cli.pid.wait_for_exit", side_effect=[Liveness.ALIVE, Liveness.DEAD]),
+            patch("conductor.cli.app._confirm_identity", return_value=Identity.CONFIRMED),
+            patch("conductor.cli.app._request_graceful_kill", return_value=True),
+            patch("conductor.cli.app._signal_process") as sig,
+        ):
+            result = _stop_process(_entry(), _quiet(), strict_identity=True)
+        assert (result["outcome"], result["rung"]) == ("stopped", "signal")
+        sig.assert_called_once_with(4242)
+
+    def test_stop_records_threads_strict_mode_and_keeps_refused_records(self) -> None:
+        from conductor.cli.app import stop_records
+
+        entry = _entry()
+        with (
+            patch(
+                "conductor.cli.app._stop_process",
+                return_value={"outcome": "unconfirmed", "rung": "refused"},
+            ) as stop,
+            patch("conductor.cli.app._remove_stopped_record") as remove,
+        ):
+            outcome = stop_records([entry], _quiet(), strict_identity=True)
+        assert stop.call_args.kwargs == {"strict_identity": True}
+        assert outcome.failed == [(entry, "unconfirmed")]
+        remove.assert_not_called()
+
+    def test_default_stop_records_call_is_unchanged(self) -> None:
+        from conductor.cli.app import stop_records
+
+        with (
+            patch(
+                "conductor.cli.app._stop_process",
+                return_value={"outcome": "stopped", "rung": "signal"},
+            ) as stop,
+            patch("conductor.cli.app._remove_stopped_record"),
+        ):
+            stop_records([_entry()], _quiet())
+        assert stop.call_args.kwargs == {}

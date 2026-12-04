@@ -12,6 +12,7 @@ Complete command-line reference for Conductor.
 - [`conductor fleet`](#conductor-fleet)
 - [`conductor fleet list`](#conductor-fleet-list)
 - [`conductor fleet prune`](#conductor-fleet-prune)
+- [`conductor service`](#conductor-service)
 - [`conductor gate respond`](#conductor-gate-respond)
 - [`conductor guide`](#conductor-guide)
 - [`conductor checkpoint list`](#conductor-checkpoint-list)
@@ -1046,6 +1047,66 @@ conductor fleet prune --dry-run
 
 # Override keep_last for this invocation only
 conductor fleet prune --keep-last 50
+```
+
+## `conductor service`
+
+Keep monitor workflows running in the background under a per-user
+supervisor (launchd on macOS, a systemd user unit on Linux, a Task Scheduler
+logon task on Windows). Monitors are declared in
+`$CONDUCTOR_HOME/service.yaml`; each enabled monitor gets exactly one
+`--web-bg` run, which is restarted with capped exponential backoff when it
+ends. The configuration reference, restart and backoff semantics, path rules
+and platform notes are in [`docs/service.md`](service.md).
+
+```bash
+conductor service COMMAND [OPTIONS]
+```
+
+| Command | Description |
+|---------|-------------|
+| `install [--force]` | Create `service.yaml` if it is missing (never overwritten), validate it, register the supervisor and start it. `--force` replaces a registration that supervises a different Conductor home. |
+| `status [--json]` | Read-only view of the service manager, the supervisor heartbeat, configuration errors, and each monitor's run, uptime, dashboard, failures, backoff and pending launches. Never prunes records. |
+| `validate [PATH]` | Check a service configuration offline; nothing is launched or fetched. |
+| `stop` | Stop and persistently disable the supervisor. Monitor runs keep running. |
+| `start` | Re-enable and start the supervisor. |
+| `uninstall [--stop-runs] [--force]` | Remove the registration. `--stop-runs` waits for the supervisor to exit, then stops every run the service launched. Configuration, state and logs are kept. |
+| `run [--once]` | Run the supervisor in the foreground; `--once` reconciles once and exits. |
+
+Runs launched by the service are ordinary background runs: they appear in
+`conductor status` and the Fleet TUI and carry the metadata
+`conductor_service=true`, `conductor_service_monitor` and
+`conductor_service_spec`. Stopping one with `conductor stop` normally causes
+a restart; disable its monitor or stop the service to keep it stopped.
+
+`status` is a reporting command, not a health probe: it exits `0` when it
+produces a report, even if the service is unhealthy. Automation should inspect
+`--json` fields such as `manager`, `supervisor`, `config_error`,
+`discovery_error`, `problems`, `unknown_runs` and per-monitor status/errors.
+
+`run` exits `0` on success, `1` when a `--once` pass could not read its
+evidence, `2` for an invalid configuration and `3` when another supervisor
+holds the lock for the same Conductor home. A successful `--once` means the
+reconciliation pass completed, not that every monitor is running or ready.
+The other commands exit `1` on command errors.
+
+Edits reload between passes; a slow launch or stop can delay reloads and
+heartbeats. A stale heartbeat can mean a stopped, stalled or busy supervisor.
+
+Stop the service before upgrading Conductor, wait for the installer to finish
+(including the asynchronous installer launched by `conductor update --apply`
+on Windows), then run `conductor service install` to refresh the registration.
+Stopping the service leaves runs alive, but the installer may terminate them.
+Only surviving runs are adopted; terminated runs restart according to policy.
+
+### Examples
+
+```bash
+conductor service install
+conductor service status
+conductor service validate ~/.conductor/service.yaml
+conductor service stop
+conductor service uninstall --stop-runs
 ```
 
 ## `conductor gate respond`

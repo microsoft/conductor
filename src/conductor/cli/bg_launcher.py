@@ -66,7 +66,7 @@ import math
 import os
 import subprocess
 import sys
-import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -75,8 +75,11 @@ from conductor.cli import bg_runner
 from conductor.cli.bg_runner import BackgroundLaunch
 from conductor.exceptions import BackgroundLaunchUnconfirmedError
 
-PROTOCOL_VERSION = 1
-"""Version stamped on every request and response; a mismatch is unconfirmed."""
+PROTOCOL_VERSION = 2
+"""Version stamped on every request and response; a mismatch is unconfirmed.
+
+Version 2 added the workflow-only ``env`` overrides and ``windowless`` flag
+to the request, and the structured ``unconfirmed`` failure response."""
 
 _EXIT_OK = 0
 _EXIT_LAUNCH_FAILED = 1
@@ -84,6 +87,9 @@ _EXIT_LAUNCH_FAILED = 1
 
 Python also exits 1 on an uncaught exception, but that path writes no
 response, so the launcher distinguishes the two by the payload."""
+_EXIT_UNCONFIRMED = 3
+"""Helper exit code accompanying an ``ok: false`` response with an
+``unconfirmed`` object: the launch failed but a child may have survived."""
 
 _STARTUP_ALLOWANCE_SECONDS = 30.0
 """Interpreter start and imports for the helper and its child (cold Windows CI)."""
@@ -128,6 +134,8 @@ def encode_request(
     pid_workflow_ref: Path,
     run_id: str,
     cwd: Path | None,
+    env_overrides: Mapping[str, str] | None = None,
+    windowless: bool = False,
 ) -> bytes:
     """Encode a launch request for the helper.
 
@@ -137,6 +145,10 @@ def encode_request(
         pid_workflow_ref: The workflow or checkpoint path naming the logs.
         run_id: The preallocated run ID, forced on the helper's launch.
         cwd: The workflow's working directory, or ``None`` to inherit.
+        env_overrides: Environment variables for the workflow child only.
+            Carried here rather than in the helper's own environment, so
+            the helper never runs with them.
+        windowless: Windows only: start the workflow without a console window.
 
     Returns:
         The request bytes to write to the helper's stdin.
@@ -149,6 +161,8 @@ def encode_request(
             "pid_workflow_ref": str(pid_workflow_ref),
             "run_id": run_id,
             "cwd": None if cwd is None else str(cwd),
+            "env": dict(env_overrides or {}),
+            "windowless": windowless,
         }
     )
 
@@ -173,6 +187,33 @@ def _encode_success(launch: BackgroundLaunch) -> bytes:
 
 def _encode_failure(message: str) -> bytes:
     return _dump({"version": PROTOCOL_VERSION, "ok": False, "error": message})
+
+
+def _encode_unconfirmed(exc: BackgroundLaunchUnconfirmedError) -> bytes:
+    return _dump(
+        {
+            "version": PROTOCOL_VERSION,
+            "ok": False,
+            "unconfirmed": {
+                "run_id": exc.run_id,
+                "web_port": exc.web_port,
+                "reason": exc.reason,
+                "surviving_pids": list(exc.surviving_pids),
+                "child_pid": exc.child_pid,
+            },
+        }
+    )
+
+
+def _valid_env(value: Any) -> bool:
+    if not isinstance(value, dict):
+        return False
+    for key, item in value.items():
+        if not isinstance(key, str) or not isinstance(item, str):
+            return False
+        if not key or "=" in key or "\0" in key or "\0" in item:
+            return False
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -200,6 +241,10 @@ def _decode_request(raw: bytes) -> dict[str, Any]:
     cwd = request.get("cwd")
     if cwd is not None and not isinstance(cwd, str):
         raise ValueError("cwd must be a string or null")
+    if not _valid_env(request.get("env")):
+        raise ValueError("env must be an object of non-empty string names to string values")
+    if type(request.get("windowless")) is not bool:
+        raise ValueError("windowless must be a boolean")
     return request
 
 
@@ -207,9 +252,13 @@ def handle_request(raw: bytes) -> tuple[int, bytes]:
     """Run one launch request and return ``(exit_code, response_bytes)``.
 
     A launch failure the existing gate reports (``RuntimeError``) becomes an
-    ``ok: false`` response carrying its diagnostic. Any other exception
-    propagates, so the helper exits with a traceback and no response, which
-    the launcher treats as unconfirmed.
+    ``ok: false`` response carrying its diagnostic. A failure whose child may
+    have survived (:class:`BackgroundLaunchUnconfirmedError`, itself a
+    ``RuntimeError``) is caught first and reported as a structured
+    ``unconfirmed`` response, so the launcher never flattens it into a
+    confirmed failure. Any other exception propagates, so the helper exits
+    with a traceback and no response, which the launcher treats as
+    unconfirmed.
     """
     try:
         request = _decode_request(raw)
@@ -217,6 +266,11 @@ def handle_request(raw: bytes) -> tuple[int, bytes]:
         return _EXIT_LAUNCH_FAILED, _encode_failure(f"Invalid background launch request: {exc}")
 
     cwd = request["cwd"]
+    extra: dict[str, Any] = {}
+    if request["env"]:
+        extra["env_overrides"] = request["env"]
+    if request["windowless"]:
+        extra["windowless"] = True
     try:
         launch = bg_runner._spawn_bg_child(
             cmd=request["cmd"],
@@ -225,7 +279,10 @@ def handle_request(raw: bytes) -> tuple[int, bytes]:
             forced_run_id=request["run_id"],
             cwd=None if cwd is None else Path(cwd),
             reparent=False,
+            **extra,
         )
+    except BackgroundLaunchUnconfirmedError as exc:
+        return _EXIT_UNCONFIRMED, _encode_unconfirmed(exc)
     except RuntimeError as exc:
         return _EXIT_LAUNCH_FAILED, _encode_failure(str(exc))
     return _EXIT_OK, _encode_success(launch)
@@ -234,6 +291,9 @@ def handle_request(raw: bytes) -> tuple[int, bytes]:
 def main() -> int:
     """Helper entry point: read one request from stdin, answer on stdout."""
     response_stream = sys.stdout.buffer
+    if sys.stderr is None:
+        # A windowless interpreter may start without a usable stderr.
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
     # Keep stray prints off the private response channel.
     sys.stdout = sys.stderr
     logging.basicConfig(
@@ -255,9 +315,15 @@ def main() -> int:
 # ---------------------------------------------------------------------------
 
 
-def helper_argv() -> list[str]:
-    """Return the helper command; ``-P`` keeps a stray cwd package off ``sys.path``."""
-    return [sys.executable, "-P", "-m", "conductor.cli.bg_launcher"]
+def helper_argv(interpreter: str | None = None) -> list[str]:
+    """Return the helper command; ``-P`` keeps a stray cwd package off ``sys.path``.
+
+    Args:
+        interpreter: A console-capable Python to use instead of
+            ``sys.executable`` (which is ``pythonw.exe`` under a windowless
+            Windows supervisor).
+    """
+    return [interpreter or sys.executable, "-P", "-m", "conductor.cli.bg_launcher"]
 
 
 def helper_env() -> dict[str, str]:
@@ -287,12 +353,53 @@ def handoff_timeout() -> float | None:
 
 
 def _log_pattern(run_id: str) -> str:
-    return str(Path(tempfile.gettempdir()) / "conductor" / f"conductor-*-{run_id}.bg.*.log")
+    return bg_runner._capture_log_pattern(run_id)
 
 
-def _unconfirmed(run_id: str, web_port: int, reason: str) -> BackgroundLaunchUnconfirmedError:
+def _unconfirmed(
+    run_id: str,
+    web_port: int,
+    reason: str,
+    *,
+    helper_pid: int | None = None,
+    helper_reaped: bool = False,
+) -> BackgroundLaunchUnconfirmedError:
     return BackgroundLaunchUnconfirmedError(
-        run_id=run_id, web_port=web_port, reason=reason, log_pattern=_log_pattern(run_id)
+        run_id=run_id,
+        web_port=web_port,
+        reason=reason,
+        log_pattern=_log_pattern(run_id),
+        helper_pid=helper_pid,
+        helper_reaped=helper_reaped,
+    )
+
+
+def _unconfirmed_from_payload(
+    payload: Any, *, run_id: str, web_port: int, helper_pid: int | None
+) -> BackgroundLaunchUnconfirmedError | None:
+    """Rebuild the helper's structured unconfirmed failure, or ``None`` if malformed."""
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("run_id") != run_id or payload.get("web_port") != web_port:
+        return None
+    reason = payload.get("reason")
+    pids = payload.get("surviving_pids")
+    child_pid = payload.get("child_pid")
+    if not isinstance(reason, str) or not isinstance(pids, list):
+        return None
+    if not all(type(pid) is int and pid > 0 for pid in pids):
+        return None
+    if child_pid is not None and (type(child_pid) is not int or child_pid <= 0):
+        return None
+    return BackgroundLaunchUnconfirmedError(
+        run_id=run_id,
+        web_port=web_port,
+        reason=reason,
+        log_pattern=_log_pattern(run_id),
+        surviving_pids=tuple(pids),
+        child_pid=child_pid,
+        helper_pid=helper_pid,
+        helper_reaped=True,
     )
 
 
@@ -414,41 +521,66 @@ def _launch_from_payload(payload: Any, *, run_id: str, web_port: int) -> Backgro
 
 
 def interpret_response(
-    stdout: bytes, returncode: int, *, run_id: str, web_port: int
+    stdout: bytes,
+    returncode: int,
+    *,
+    run_id: str,
+    web_port: int,
+    helper_pid: int | None = None,
 ) -> BackgroundLaunch:
     """Turn a reaped helper's output into a launch, a launch error, or an unconfirmed error.
 
+    Args:
+        stdout: The helper's complete response bytes.
+        returncode: The reaped helper's exit status.
+        run_id: The run ID the launch requested.
+        web_port: The dashboard port the launch requested.
+        helper_pid: The helper's process ID, recorded on unconfirmed errors.
+
     Raises:
         RuntimeError: The helper reported the existing launch-gate failure.
-        BackgroundLaunchUnconfirmedError: Anything else that is not a
+        BackgroundLaunchUnconfirmedError: The helper reported a failure whose
+            child may have survived, or anything else that is not a
             well-formed success for *run_id* with a zero exit status.
     """
+
+    def unconfirmed(reason: str) -> BackgroundLaunchUnconfirmedError:
+        return _unconfirmed(run_id, web_port, reason, helper_pid=helper_pid, helper_reaped=True)
+
     try:
         response = json.loads(stdout.decode("ascii"))
     except (UnicodeDecodeError, ValueError):
         detail = "no launch result" if not stdout.strip() else "a malformed launch result"
-        raise _unconfirmed(
-            run_id, web_port, f"the launch helper exited with code {returncode} and {detail}"
-        ) from None
+        raise unconfirmed(f"the launch helper exited with code {returncode} and {detail}") from None
 
     if not isinstance(response, dict) or response.get("version") != PROTOCOL_VERSION:
-        raise _unconfirmed(run_id, web_port, "the launch helper returned an unrecognized result")
+        raise unconfirmed("the launch helper returned an unrecognized result")
 
     ok = response.get("ok")
     if ok is False and returncode == _EXIT_LAUNCH_FAILED and isinstance(response.get("error"), str):
         raise RuntimeError(response["error"])
+    if ok is False and returncode == _EXIT_UNCONFIRMED and "unconfirmed" in response:
+        error = _unconfirmed_from_payload(
+            response["unconfirmed"], run_id=run_id, web_port=web_port, helper_pid=helper_pid
+        )
+        if error is not None:
+            raise error
+        raise unconfirmed("the launch helper's unconfirmed result did not match the requested run")
     if ok is True and returncode == _EXIT_OK:
         launch = _launch_from_payload(response.get("launch"), run_id=run_id, web_port=web_port)
         if launch is not None:
             return launch
-        raise _unconfirmed(
-            run_id, web_port, "the launch helper's result did not match the requested run"
-        )
-    raise _unconfirmed(
-        run_id,
-        web_port,
-        f"the launch helper exited with code {returncode} and an inconsistent result",
-    )
+        raise unconfirmed("the launch helper's result did not match the requested run")
+    raise unconfirmed(f"the launch helper exited with code {returncode} and an inconsistent result")
+
+
+def _forward_helper_stderr(data: bytes | None) -> None:
+    """Log a captured helper stderr, so warnings survive a windowless launcher."""
+    if not data:
+        return
+    text = data[-8192:].decode("utf-8", errors="replace").strip()
+    if text:
+        logging.getLogger(__name__).warning("Launch helper stderr: %s", text)
 
 
 def launch_via_helper(
@@ -458,6 +590,9 @@ def launch_via_helper(
     pid_workflow_ref: Path,
     run_id: str,
     cwd: Path | None,
+    env_overrides: Mapping[str, str] | None = None,
+    interpreter: str | None = None,
+    windowless: bool = False,
 ) -> BackgroundLaunch:
     """Run the background spawn and readiness gate in a short-lived helper process.
 
@@ -471,6 +606,15 @@ def launch_via_helper(
         pid_workflow_ref: The workflow or checkpoint path naming the logs.
         run_id: The preallocated run ID.
         cwd: The workflow's working directory (already validated), or ``None``.
+        env_overrides: Environment variables for the workflow child only,
+            sent over the request pipe. Neither this process's nor the
+            helper's environment is modified.
+        interpreter: Console-capable Python for the helper, or ``None`` for
+            ``sys.executable``.
+        windowless: Windows only: start the helper (and, through the request,
+            the workflow) with ``CREATE_NO_WINDOW``. The helper's stderr is
+            then captured and logged rather than inherited, because a
+            windowless launcher has no console to inherit.
 
     Returns:
         The helper's :class:`BackgroundLaunch`.
@@ -484,23 +628,32 @@ def launch_via_helper(
             which on Windows attempts to kill the helper's remaining tree.
     """
     request = encode_request(
-        cmd=cmd, web_port=web_port, pid_workflow_ref=pid_workflow_ref, run_id=run_id, cwd=cwd
+        cmd=cmd,
+        web_port=web_port,
+        pid_workflow_ref=pid_workflow_ref,
+        run_id=run_id,
+        cwd=cwd,
+        env_overrides=env_overrides,
+        windowless=windowless,
     )
+    capture_stderr = windowless or sys.stderr is None
+    creationflags = bg_runner._CREATE_NO_WINDOW if windowless and sys.platform == "win32" else 0
     try:
         helper = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
-            helper_argv(),
+            helper_argv(interpreter) if interpreter is not None else helper_argv(),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=None,
+            stderr=subprocess.PIPE if capture_stderr else None,
             close_fds=True,
             env=helper_env(),
+            creationflags=creationflags,
         )
     except OSError as exc:
         raise RuntimeError(f"Failed to start background launch helper: {exc}") from exc
 
     timeout = handoff_timeout()
     try:
-        stdout, _ = helper.communicate(request, timeout=timeout)
+        stdout, stderr = helper.communicate(request, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         cleanup = _kill_and_reap(helper, run_id=run_id)
         error = _unconfirmed(
@@ -508,6 +661,8 @@ def launch_via_helper(
             web_port,
             f"the launch helper did not finish within {exc.timeout:.0f} seconds. "
             f"{cleanup.diagnostic}",
+            helper_pid=helper.pid,
+            helper_reaped=cleanup.confirmed,
         )
         if cleanup.interruption is not None:
             logging.getLogger(__name__).error("%s", error)
@@ -520,6 +675,8 @@ def launch_via_helper(
             web_port,
             f"communication with the launch helper failed: {type(exc).__name__}: {exc}. "
             f"{cleanup.diagnostic}",
+            helper_pid=helper.pid,
+            helper_reaped=cleanup.confirmed,
         )
         if cleanup.interruption is not None:
             logging.getLogger(__name__).error("%s", error)
@@ -538,7 +695,11 @@ def launch_via_helper(
         )
         raise
 
-    return interpret_response(stdout, helper.returncode, run_id=run_id, web_port=web_port)
+    if capture_stderr:
+        _forward_helper_stderr(stderr)
+    return interpret_response(
+        stdout, helper.returncode, run_id=run_id, web_port=web_port, helper_pid=helper.pid
+    )
 
 
 if __name__ == "__main__":

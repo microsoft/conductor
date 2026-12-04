@@ -1576,6 +1576,24 @@ setting — pass `--keep-last` to override the configured value for a single
 invocation, or `--dry-run` to preview what would be deleted without
 actually deleting anything.
 
+## Service Configuration (`$CONDUCTOR_HOME/service.yaml`)
+
+`conductor service` (background monitors) reads its own YAML file,
+`$CONDUCTOR_HOME/service.yaml` (`~/.conductor/service.yaml` by default). It
+is not part of `config.toml` and does not extend the `[fleet.retention]`
+schema: it declares which workflows to keep running, with what inputs,
+working directory and restart policy. `conductor service install` creates an
+empty one if none exists. The supervisor keeps its state, lock and logs
+under `$CONDUCTOR_HOME/service/`.
+
+Because a service manager starts the supervisor with a minimal environment,
+the Conductor home is recorded in the registration as an absolute path and
+the supervisor sets `CONDUCTOR_HOME` from it; runs it launches inherit it,
+so their records land where the supervisor looks. A monitor cannot override
+`CONDUCTOR_HOME` in its `env:` block.
+
+See [Conductor Service](service.md) for the full reference.
+
 ## Bundle Cache Directory (`~/.conductor/cache/bundles/`)
 
 When building content-addressed run bundles (`conductor bundle build`), Conductor stores the resulting package in a local cache directory:
@@ -1607,6 +1625,7 @@ In v1, bundle cache storage grows without automated garbage collection. Stored b
 ## See Also
 
 - [Fleet Manager](fleet.md)
+- [Conductor Service](service.md)
 - [MCP Tools](mcp-tools.md)
 - [Claude Provider Documentation](providers/claude-provider.md)
 - [Provider Comparison](providers/comparison.md)

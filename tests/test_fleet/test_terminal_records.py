@@ -427,3 +427,43 @@ class TestTerminalRecordBilling:
         payload["billing"] = "subscription"
         bad_path.write_text(json.dumps(payload), encoding="utf-8")
         assert [r.run_id for r in read_terminal_records()] == ["good"]
+
+
+class TestStrictTerminalLookup:
+    """``read_terminal_record(strict=True)`` tells absence from bad evidence (#678)."""
+
+    def test_absent_is_none(self, fleet_env: Path) -> None:
+        assert read_terminal_record("abc123", strict=True) is None
+
+    def test_present_is_returned(self, fleet_env: Path) -> None:
+        write_terminal_record(_make_terminal_record())
+        record = read_terminal_record("abc123", strict=True)
+        assert record is not None and record.status == "success"
+
+    @pytest.mark.parametrize(
+        "content", ["{corrupt", "[]", json.dumps({"run_id": "other", "status": "success"})]
+    )
+    def test_corrupt_or_misfiled_is_an_error(self, fleet_env: Path, content: str) -> None:
+        from conductor.fleet.records import RunRecordScanError
+
+        (terminal_records_dir() / "abc123.json").write_text(content, encoding="utf-8")
+        with pytest.raises(RunRecordScanError):
+            read_terminal_record("abc123", strict=True)
+        assert read_terminal_record("abc123") is None
+
+    def test_unreadable_is_an_error(self, fleet_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from conductor.fleet.records import RunRecordScanError
+
+        write_terminal_record(_make_terminal_record())
+
+        def _denied(self: Path) -> bytes:
+            raise PermissionError("denied")
+
+        monkeypatch.setattr(Path, "read_bytes", _denied)
+        with pytest.raises(RunRecordScanError, match="unreadable"):
+            read_terminal_record("abc123", strict=True)
+
+    def test_unsafe_run_id_is_rejected(self, fleet_env: Path) -> None:
+        with pytest.raises(ValueError):
+            read_terminal_record("../x", strict=True)
+        assert read_terminal_record("../x") is None

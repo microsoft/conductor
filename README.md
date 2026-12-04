@@ -32,6 +32,7 @@ Conductor makes multi-agent workflows — code review pipelines, research-then-s
 - **Safety limits** - Max iterations and timeout enforcement
 - **[Web dashboard](#web-dashboard)** - Real-time workflow visualization with interactive DAG graph, breadcrumb navigation into sub-workflows, live streaming, and in-browser human gates
 - **[Fleet Manager](#fleet-manager-tui)** - An interactive TUI over every running `conductor` process (foreground, `--web`, or `--web-bg`): live status, tokens and cost, gate alerts you can answer, step-level drill-down, and launching new runs — plus non-interactive `conductor stop` / `conductor fleet list`
+- **[Background monitors](#background-monitors)** - `conductor service` keeps monitor workflows running under a per-user supervisor (launchd, systemd user unit, or Task Scheduler), restarting them with backoff and adopting them across restarts
 - **Validation** - Catches stale template references, missing inputs, and undeclared dependencies before runtime
 - **OpenTelemetry tracing**: Export detailed workflow execution traces to OTLP collectors, such as Jaeger or Tempo, with native Pydantic AI and Copilot CLI span correlation.
 
@@ -91,6 +92,8 @@ $env:CONDUCTOR_INSTALL_EXTRAS = 'tui'; irm https://aka.ms/conductor/install.ps1 
 ```
 
 The install script handles file-lock safety (process detection, stale-file cleanup, and on Windows a rename-fallback when the venv directory can't be removed), retries with backoff, and verifies the installed version after install. If your shell ever gets into a bad state from a failed update, re-running the install script is always the right next step.
+
+If you use [`conductor service`](#background-monitors), run `conductor service stop` before upgrading. Wait for the installer to finish (including the asynchronous installer launched by `conductor update --apply` on Windows), then run `conductor service install` to refresh the registration. Stopping the service leaves monitor runs alive, but the installer may terminate them: only surviving runs are adopted; terminated runs restart according to policy.
 
 Conductor periodically checks GitHub for newer releases (cached for 24 hours under `~/.conductor/update-check.json`) and prints a one-line hint when one is available. To silence the hint permanently — for example when you manage upgrades through a package manager or company-mirrored install — set `CONDUCTOR_NO_UPDATE_CHECK=1` in your shell environment. The check is also skipped automatically for non-TTY invocations, `--silent` mode, the `update` subcommand, and `--help` / `--version`.
 
@@ -372,6 +375,27 @@ conductor fleet prune          # bound the event logs in $TMPDIR/conductor
 
 See [docs/fleet.md](docs/fleet.md) for every screen, key binding, the status vocabulary, and retention settings.
 
+## Background Monitors
+
+Keep long-running monitor workflows alive with `conductor service`. Declare them in `~/.conductor/service.yaml`:
+
+```yaml
+monitors:
+  pr-monitor:
+    workflow: ./workflows/pr-monitor.yaml
+    cwd: ~/src/my-repo
+    inputs:
+      repo: owner/name
+```
+
+```bash
+conductor service install    # register and start the per-user supervisor
+conductor service status     # supervisor heartbeat and every monitor's run
+conductor service stop       # stop supervising; runs keep going
+```
+
+Each monitor gets exactly one `--web-bg` run, restarted with capped backoff when it ends and adopted (not duplicated) when the supervisor restarts. See [docs/service.md](docs/service.md) for the configuration reference, restart policies, and platform notes.
+
 ## Providers
 
 Conductor supports multiple AI providers. Choose based on your needs:
@@ -590,6 +614,7 @@ See the [`examples/`](./examples/) directory for complete workflows:
 | [Workflow Syntax](./docs/workflow-syntax.md) | Complete YAML schema reference |
 | [CLI Reference](./docs/cli-reference.md) | Full command-line documentation |
 | [Fleet Manager](./docs/fleet.md) | `conductor fleet` TUI: screens, key bindings, gate resolvability, retention |
+| [Conductor Service](./docs/service.md) | `conductor service`: keep monitor workflows running in the background |
 | [Parallel Execution](./docs/parallel-execution.md) | Static parallel groups |
 | [Dynamic Parallel](./docs/dynamic-parallel.md) | For-each groups and array processing |
 | [OpenAI Provider](./docs/providers/openai.md) | OpenAI setup and configuration |

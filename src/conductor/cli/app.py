@@ -62,6 +62,7 @@ from conductor.cli.gate import gate_app  # noqa: E402
 from conductor.cli.mcp import mcp_app  # noqa: E402
 from conductor.cli.plugin import plugin_app  # noqa: E402
 from conductor.cli.registry import registry_app  # noqa: E402
+from conductor.cli.service import service_app  # noqa: E402
 
 app.add_typer(registry_app, rich_help_panel="Environment")
 app.add_typer(plugin_app, rich_help_panel="Environment")
@@ -69,6 +70,7 @@ app.add_typer(mcp_app, rich_help_panel="Environment")
 app.add_typer(gate_app, rich_help_panel="Interact")
 app.add_typer(checkpoint_app, rich_help_panel="State")
 app.add_typer(fleet_app, rich_help_panel="Run & Recover")
+app.add_typer(service_app, rich_help_panel="Run & Recover")
 app.add_typer(bundle_app, rich_help_panel="Author & Inspect")
 
 # Rich console for formatted output
@@ -2177,6 +2179,7 @@ def stop_records(
     con: Console,
     *,
     confirm: Callable[[list[RunRecord]], bool] | None = None,
+    strict_identity: bool = False,
 ) -> StopOutcome:
     """Stop every record in ``targets`` -- the one kill implementation shared
     by ``conductor stop`` and the Fleet Manager TUI's kill/kill-all actions
@@ -2210,6 +2213,12 @@ def stop_records(
             console), since this function never assumes stdout ownership.
         confirm: Optional gate called once with ``targets`` before
             stopping anything.
+        strict_identity: For automatic callers (``conductor service``):
+            act on a run only while its dashboard confirms BOTH the
+            record's run id and pid, re-checking before every signal and
+            before forceful termination, and refuse (``"unconfirmed"``)
+            whenever identity is unknown. Interactive callers keep the
+            default ladder.
 
     Returns:
         A :class:`StopOutcome` describing whether the caller declined,
@@ -2225,7 +2234,11 @@ def stop_records(
         # two outcomes that mean "this process is definitively gone" may
         # remove the record. ``survived``/``unconfirmed`` must not, or a
         # still-running run becomes untracked.
-        result = _stop_process(record, con)
+        result = (
+            _stop_process(record, con, strict_identity=True)
+            if strict_identity
+            else _stop_process(record, con)
+        )
         if result["outcome"] in ("stopped", "already-exited"):
             _remove_stopped_record(record)
             stopped.append(record)
@@ -2642,7 +2655,7 @@ class Identity(str, Enum):
     MISMATCHED = "mismatched"
 
 
-def _confirm_identity(entry: RunRecord, con: Console) -> Identity:
+def _confirm_identity(entry: RunRecord, con: Console, *, strict: bool = False) -> Identity:
     """Check that the process on ``entry['port']`` is the one ``entry`` describes.
 
     Between a PID file being written and ``conductor stop`` reading it, the
@@ -2659,9 +2672,16 @@ def _confirm_identity(entry: RunRecord, con: Console) -> Identity:
     kept as a secondary signal so a dashboard from an older conductor, which
     does not report ``pid``, can still be identified.
 
+    With ``strict=True`` (automatic stops by ``conductor service``) the
+    answer is :attr:`Identity.CONFIRMED` only when the dashboard reports both
+    the record's ``pid`` and its ``run_id``. A matching pid with a different
+    run id is :attr:`Identity.MISMATCHED`; a missing signal on either side is
+    :attr:`Identity.UNCONFIRMED`.
+
     Args:
         entry: A PID-file dict.
         con: Rich Console for output.
+        strict: Require both pid and run id to match.
 
     Returns:
         :class:`Identity`.
@@ -2689,6 +2709,8 @@ def _confirm_identity(entry: RunRecord, con: Console) -> Identity:
         return Identity.UNCONFIRMED
 
     reported_pid = info.get("pid")
+    if strict:
+        return _strict_identity(entry, info, con)
     if isinstance(reported_pid, int):
         if reported_pid == entry.pid:
             return Identity.CONFIRMED
@@ -2709,6 +2731,40 @@ def _confirm_identity(entry: RunRecord, con: Console) -> Identity:
     if not expected or not actual:
         return Identity.UNCONFIRMED
     return Identity.CONFIRMED if actual == expected else Identity.MISMATCHED
+
+
+def _strict_identity(entry: RunRecord, info: dict[str, Any], con: Console) -> Identity:
+    """Classify ``/api/info`` for :func:`_confirm_identity`'s strict mode."""
+    reported_pid = info.get("pid")
+    reported_run_id = info.get("run_id")
+    if isinstance(reported_pid, int) and not isinstance(reported_pid, bool):
+        if reported_pid != entry.pid:
+            con.print(
+                styled(
+                    "[bold yellow]Warning:[/bold yellow] the dashboard on port {} is PID "
+                    "{}, but the run record records {}. Refusing to act on it.",
+                    entry.port,
+                    reported_pid,
+                    entry.pid,
+                )
+            )
+            return Identity.MISMATCHED
+    else:
+        return Identity.UNCONFIRMED
+    if not entry.run_id or not isinstance(reported_run_id, str) or not reported_run_id:
+        return Identity.UNCONFIRMED
+    if reported_run_id != entry.run_id:
+        con.print(
+            styled(
+                "[bold yellow]Warning:[/bold yellow] the dashboard on port {} reports run {}, "
+                "but the run record is run {}. Refusing to act on it.",
+                entry.port,
+                reported_run_id,
+                entry.run_id,
+            )
+        )
+        return Identity.MISMATCHED
+    return Identity.CONFIRMED
 
 
 def _request_graceful_kill(port: int) -> bool:
@@ -2766,7 +2822,9 @@ def _signal_process(pid: int) -> None:
         logger.debug("Polite signal to PID %s failed: %s", pid, exc)
 
 
-def _stop_process(entry: RunRecord, con: Console, force: bool = False) -> dict:
+def _stop_process(
+    entry: RunRecord, con: Console, force: bool = False, *, strict_identity: bool = False
+) -> dict:
     """Stop one background workflow, escalating until it is confirmed dead.
 
     The ladder is graceful → polite signal → forceful, with a bounded wait
@@ -2779,7 +2837,12 @@ def _stop_process(entry: RunRecord, con: Console, force: bool = False) -> dict:
             ideally ``run_id`` keys.
         con: Rich Console for output.
         force: Permit forceful termination even when identity could not be
-            confirmed. Dangerous — the PID may have been recycled.
+            confirmed. Dangerous — the PID may have been recycled. Ignored
+            with ``strict_identity``.
+        strict_identity: Require the dashboard to confirm both run id and
+            pid (see :func:`_confirm_identity`) before the first action and
+            again before the polite signal and forceful rungs; refuse with
+            ``unconfirmed`` or ``mismatched`` otherwise, signalling nothing.
 
     Returns:
         A result dict with ``pid``, ``port``, ``workflow``, ``run_id``,
@@ -2813,7 +2876,13 @@ def _stop_process(entry: RunRecord, con: Console, force: bool = False) -> dict:
         )
         return _result("already-exited", "none")
 
-    identity = _confirm_identity(entry, con)
+    identity = (
+        _confirm_identity(entry, con, strict=True)
+        if strict_identity
+        else _confirm_identity(entry, con)
+    )
+    if strict_identity and identity is not Identity.CONFIRMED:
+        return _refuse_strict(entry, con, identity, _result, workflow)
 
     # Rung 1 — ask the workflow to cancel itself. This is the only rung that
     # lets the run write a resume checkpoint, so it is always tried first, and
@@ -2857,6 +2926,23 @@ def _stop_process(entry: RunRecord, con: Console, force: bool = False) -> dict:
         con.print(Text.from_markup("[dim]The PID file has been left in place.[/dim]"))
         return _result("mismatched", "refused")
 
+    if strict_identity:
+        # Seconds may have passed in the graceful rung; never signal a pid
+        # that may have been recycled since the first check.
+        if process_liveness(pid) is Liveness.DEAD:
+            con.print(
+                styled(
+                    "[green]Stopped[/green] workflow [cyan]'{}'[/cyan] (PID {}, port {})",
+                    workflow,
+                    pid,
+                    port,
+                )
+            )
+            return _result("stopped", "api-kill")
+        identity = _confirm_identity(entry, con, strict=True)
+        if identity is not Identity.CONFIRMED:
+            return _refuse_strict(entry, con, identity, _result, workflow)
+
     _signal_process(pid)
     if wait_for_exit(pid, _SIGNAL_TIMEOUT) is Liveness.DEAD:
         con.print(
@@ -2875,7 +2961,13 @@ def _stop_process(entry: RunRecord, con: Console, force: bool = False) -> dict:
     # PID could now belong to an unrelated process. That window is precisely
     # what ``--force`` must not paper over, because this is the rung that cannot
     # be taken back.
-    identity = _confirm_identity(entry, con)
+    identity = (
+        _confirm_identity(entry, con, strict=True)
+        if strict_identity
+        else _confirm_identity(entry, con)
+    )
+    if strict_identity and identity is Identity.UNCONFIRMED:
+        return _refuse_strict(entry, con, identity, _result, workflow)
     if identity is Identity.MISMATCHED:
         con.print(
             styled(
@@ -2955,6 +3047,29 @@ def _stop_process(entry: RunRecord, con: Console, force: bool = False) -> dict:
         )
     )
     return _result("unconfirmed", "terminate")
+
+
+def _refuse_strict(
+    entry: RunRecord,
+    con: Console,
+    identity: Identity,
+    result: Callable[[str, str], dict],
+    workflow: str,
+) -> dict:
+    """Report an identity reconfirmation failure; send no further signals."""
+    outcome = "mismatched" if identity is Identity.MISMATCHED else "unconfirmed"
+    con.print(
+        styled(
+            "[bold red]Could not stop[/bold red] workflow [cyan]'{}'[/cyan] "
+            "(PID {}, port {}, run {}): its identity could not be reconfirmed as the "
+            "recorded run, so no further signals will be sent.",
+            workflow,
+            entry.pid,
+            entry.port,
+            entry.run_id,
+        )
+    )
+    return result(outcome, "refused")
 
 
 def _format_started_at(value: object) -> str:
