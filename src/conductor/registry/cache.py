@@ -26,6 +26,7 @@ just as they do at the source.
     <base>/<registry>/_meta/<sha[:12]>/tools.complete   # parse-cache sentinel
     <base>/<registry>/_meta/_refs/<ref-slug>.json       # last SHA a floating ref had
     <base>/<registry>/_meta/<sha[:12]>/.lock            # cross-process fetch lock
+    <base>/<registry>/_meta/<sha[:12]>/.tmp-<workflow>-*/  # fetch staging (lock held)
 
 For ad-hoc references (``workflow@owner/repo#ref``) the registry namespace
 is ``_adhoc/<owner>/<repo>`` so adhoc caches are isolated from named
@@ -77,6 +78,26 @@ Because a root-level workflow's "containing directory" is the repository
 root, recursion for such a workflow acquires the entire repository tree.
 Dedicated workflow directories keep acquisition scoped and fast.
 
+Retention and lock lifetime
+===========================
+
+Snapshots are retained: Conductor never deletes a ``<sha[:12]>`` mirror,
+and its ``_meta/<sha[:12]>`` metadata is only ever rewritten in place by a
+fetch that found it stale. A running workflow reads its
+scripts, prompts and relative sub-workflows from its snapshot path for as
+long as it runs (and again on resume), so ``conductor registry update``
+only refreshes indexes. Online fetches re-resolve floating refs, so newer
+runs pick up newer commits in new SHA directories while older runs keep
+theirs. Retained ``source.json`` and ``index.yaml`` also let
+:func:`auto_fetch_relative_workflow` fetch a not-yet-cached sibling at the
+original SHA, and ref pointers keep offline resolution working.
+
+:func:`prune_temp_dirs` removes only orphaned staging directories (see its
+docstring). A SHA's ``.lock`` file lives as long as its metadata
+directory: stale-metadata invalidation clears everything else but keeps
+the lock, because unlinking a held lock would let another process lock a
+new inode at the same path and break mutual exclusion.
+
 Offline resolution and the parse cache
 =======================================
 
@@ -118,6 +139,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 from conductor.config.schema import InputDef, McpConfig
+from conductor.filesystem import is_dir_strict
 from conductor.registry.config import RegistryEntry, RegistryType
 from conductor.registry.errors import RegistryError
 from conductor.registry.github import fetch_file, list_files_recursive, parse_github_source
@@ -221,7 +243,7 @@ def _cache_lock_path(registry_name: str, sha: str) -> Path:
 
 
 @contextlib.contextmanager
-def _cache_write_lock(registry_name: str, sha: str) -> Iterator[None]:
+def _cache_write_lock(registry_name: str, sha: str, *, blocking: bool = True) -> Iterator[bool]:
     """Cross-process advisory lock guarding cache mutations for one registry+SHA.
 
     Held from stale-metadata invalidation through readiness-marker
@@ -238,6 +260,21 @@ def _cache_write_lock(registry_name: str, sha: str) -> Iterator[None]:
     lock-directory/PID-file scheme, so the lock is automatically released
     by the OS if the holding process dies or is killed — a crash can never
     leave a stale lock blocking every future fetch for that registry+SHA.
+
+    The lock file is never deleted while the cache entry exists: a process
+    that unlinked a held lock would let another process lock a replacement
+    inode at the same path, so the two would no longer exclude each other.
+
+    Args:
+        registry_name: Registry namespace the SHA belongs to.
+        sha: Commit SHA (only the first 12 characters are used).
+        blocking: When ``False``, make one attempt and yield ``False``
+            without holding the lock if another holder has it, instead of
+            waiting. Fetches block; cleanup skips busy entries.
+
+    Yields:
+        ``True`` while the lock is held, or ``False`` when a nonblocking
+        attempt found it busy.
     """
     lock_path = _cache_lock_path(registry_name, sha)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -245,21 +282,34 @@ def _cache_write_lock(registry_name: str, sha: str) -> Iterator[None]:
     try:
         if msvcrt is not None:
             # msvcrt.locking() locks byte ranges of the CRT-level file, which
-            # requires at least one byte to exist; LK_LOCK blocks internally
-            # (raising and retrying) until the lock is acquired.
+            # requires at least one byte to exist. LK_LOCK retries internally
+            # before raising, so a blocking caller keeps retrying until the
+            # lock is acquired; LK_NBLCK makes a single attempt.
             with contextlib.suppress(OSError):
                 os.write(fd, b"\0")
+            mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
             while True:
                 try:
                     os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                    msvcrt.locking(fd, mode, 1)
+                    acquired = True
                     break
                 except OSError:
+                    if not blocking:
+                        acquired = False
+                        break
                     time.sleep(0.05)
         else:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+            except BlockingIOError:
+                acquired = False
+        if not acquired:
+            yield False
+            return
         try:
-            yield
+            yield True
         finally:
             if msvcrt is not None:
                 os.lseek(fd, 0, os.SEEK_SET)
@@ -957,11 +1007,11 @@ def fetch_workflow(
         metadata = _read_source_metadata(meta)
         matches = _metadata_matches(metadata, registry_entry, sha)
         if not matches and metadata is not None:
-            # Stale or missing metadata — clear the meta dir to avoid serving
-            # an inconsistent index/source on a subsequent miss. Don't touch
-            # the SHA mirror itself; new fetches will overwrite
-            # content-addressed files.
-            shutil.rmtree(meta, ignore_errors=True)
+            # Stale metadata — clear it to avoid serving an inconsistent
+            # index/source on a subsequent miss. The lock file we hold must
+            # survive (see _cache_write_lock). Don't touch the SHA mirror
+            # itself; new fetches will overwrite content-addressed files.
+            _clear_stale_metadata(meta)
 
         # Fetch the index from the upstream registry (pinned to SHA) and persist it.
         index = load_index(registry_entry, ref=sha)
@@ -1011,6 +1061,36 @@ def fetch_workflow(
         _write_readiness_marker(sentinel)
 
         return workflow_path
+
+
+def _clear_stale_metadata(meta: Path) -> None:
+    """Remove every entry of a SHA's meta dir except its ``.lock`` file.
+
+    The caller must hold :func:`_cache_write_lock` for the same SHA. The
+    directory and lock file are kept so concurrent fetchers keep contending
+    for the same lock inode. ``source.json`` is removed first so lock-free
+    readers observe a miss as early as possible. Failures are logged and
+    tolerated: the fetch that follows rewrites every file it relies on.
+    """
+    try:
+        children = sorted(meta.iterdir(), key=lambda child: child.name != "source.json")
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        logger.warning("Could not list stale cache metadata %s: %s", meta, exc)
+        return
+    for child in children:
+        if child.name == ".lock":
+            continue
+        try:
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            logger.warning("Could not remove stale cache metadata %s: %s", child, exc)
 
 
 def fetch_workflow_adhoc(
@@ -1432,58 +1512,122 @@ def _workflow_info_to_dict(info: WorkflowInfo) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def clear_cache(registry_name: str | None = None) -> None:
-    """Clear cached workflows.
+def _is_real_dir(path: Path) -> bool:
+    """Return ``True`` for a directory that is not a symlink or junction.
 
-    If *registry_name* is provided only that registry's cache is removed.
-    Otherwise **all** cached registries are deleted.
-
-    Args:
-        registry_name: Optional registry name to scope the clear.
+    Raises:
+        OSError: If *path* cannot be inspected for a reason other than
+            absence (see :func:`conductor.filesystem.is_dir_strict`).
     """
-    base = get_cache_base()
+    return is_dir_strict(path) and not path.is_symlink() and not path.is_junction()
 
+
+def _cleanup_children(path: Path) -> list[Path]:
+    """List *path* for cleanup, sorted; absence is empty and other errors warn."""
+    try:
+        return sorted(path.iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except OSError as exc:
+        logger.warning("Could not list cache directory %s during cleanup: %s", path, exc)
+        return []
+
+
+def _cleanup_is_real_dir(path: Path) -> bool:
+    """:func:`_is_real_dir` for cleanup: inspection errors warn and read as ``False``."""
+    try:
+        return _is_real_dir(path)
+    except OSError as exc:
+        logger.warning("Could not inspect cache path %s during cleanup: %s", path, exc)
+        return False
+
+
+def _cleanup_real_dirs(path: Path) -> list[Path]:
+    """Return the real (non-link) subdirectories of *path*, warning on probe errors."""
+    return [child for child in _cleanup_children(path) if _cleanup_is_real_dir(child)]
+
+
+def _staging_dirs(meta_sha_dir: Path) -> list[Path]:
+    """Return the ``.tmp-*`` staging directories directly inside a SHA meta dir.
+
+    Regular ``.tmp-*`` files are excluded: they belong to atomic metadata
+    writes (:func:`_atomic_write_text`) that run without the fetch lock.
+    """
+    return [p for p in _cleanup_real_dirs(meta_sha_dir) if p.name.startswith(".tmp-")]
+
+
+def _registry_cache_roots(base: Path, registry_name: str | None) -> list[tuple[str, Path]]:
+    """Return ``(registry_name, root)`` pairs for the cache namespaces to clean.
+
+    A named scope yields that registry alone. Otherwise every named registry
+    and every ``_adhoc/<owner>/<repo>`` namespace is returned.
+    """
     if registry_name is not None:
-        target = base / registry_name
-        if target.exists():
-            shutil.rmtree(target)
-    else:
-        if base.exists():
-            shutil.rmtree(base)
+        return [(registry_name, base / registry_name)]
+    roots: list[tuple[str, Path]] = []
+    for child in _cleanup_real_dirs(base):
+        if child.name != _ADHOC_NAMESPACE:
+            roots.append((child.name, child))
+            continue
+        for owner in _cleanup_real_dirs(child):
+            for repo in _cleanup_real_dirs(owner):
+                roots.append((f"{_ADHOC_NAMESPACE}/{owner.name}/{repo.name}", repo))
+    return roots
 
 
 def prune_temp_dirs(registry_name: str | None = None) -> int:
-    """Remove orphaned ``.tmp-*`` directories under the cache.
+    """Remove orphaned fetch staging directories from the cache.
 
-    The atomic write pattern in :func:`fetch_workflow` creates ``.tmp-XXXX``
-    directories under each registry's ``_meta/<sha>/`` directory. If a
-    process is killed mid-write, these orphans never get cleaned up. This
-    helper walks the cache and removes any directory whose name starts with
-    ``.tmp-``.
+    :func:`fetch_workflow` stages downloads in ``.tmp-*`` directories
+    directly inside ``<registry>/_meta/<sha[:12]>/`` (or the
+    ``_adhoc/<owner>/<repo>/_meta/<sha[:12]>/`` equivalent) while holding
+    that SHA's :func:`_cache_write_lock`, and removes them before releasing
+    it. A staging directory therefore outlives its lock only when the
+    fetching process was killed.
+
+    Only those direct staging children are considered: snapshot payloads
+    are never searched (a workflow may legitimately ship a ``.tmp-*``
+    directory), and symlinks and regular ``.tmp-*`` files are skipped. Each
+    SHA's lock is acquired without blocking and held while its staging
+    directories are listed and removed, so an in-progress fetch is skipped
+    rather than disturbed. Cached snapshots and their metadata are never
+    removed.
 
     Args:
-        registry_name: If provided, only that registry's cache is scanned.
-            Otherwise all registries under the cache base are scanned.
+        registry_name: If provided, only that named registry's cache is
+            scanned. Otherwise every named and ad-hoc namespace is scanned.
 
     Returns:
-        Count of directories successfully removed.
+        Count of staging directories actually removed.
     """
     base = get_cache_base()
-    if not base.is_dir():
+    if not _cleanup_is_real_dir(base):
         return 0
 
-    if registry_name is not None:
-        registry_roots = [base / registry_name]
-    else:
-        registry_roots = [p for p in base.iterdir() if p.is_dir()]
-
     removed = 0
-    for reg_root in registry_roots:
-        if not reg_root.is_dir():
+    for namespace, root in _registry_cache_roots(base, registry_name):
+        meta_root = root / _META_NAMESPACE
+        if not (_cleanup_is_real_dir(root) and _cleanup_is_real_dir(meta_root)):
             continue
-        for tmp in reg_root.rglob(".tmp-*"):
-            if tmp.is_dir():
-                shutil.rmtree(tmp, ignore_errors=True)
-                if not tmp.exists():
-                    removed += 1
+        for sha_dir in _cleanup_real_dirs(meta_root):
+            if not _SHA_DIR_RE.match(sha_dir.name) or not _staging_dirs(sha_dir):
+                continue
+            try:
+                with _cache_write_lock(namespace, sha_dir.name, blocking=False) as acquired:
+                    if not acquired:
+                        logger.debug("Skipping cleanup of %s: a fetch holds its lock", sha_dir)
+                        continue
+                    for staging in _staging_dirs(sha_dir):
+                        try:
+                            shutil.rmtree(staging)
+                        except FileNotFoundError:
+                            continue
+                        except OSError as exc:
+                            logger.warning(
+                                "Could not remove staging directory %s: %s", staging, exc
+                            )
+                            continue
+                        removed += 1
+            except OSError as exc:
+                logger.warning("Could not lock %s for cleanup: %s", sha_dir, exc)
     return removed

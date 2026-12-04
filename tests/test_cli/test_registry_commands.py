@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib
 import io
+import json
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -288,49 +290,147 @@ class TestShow:
 # update
 # ---------------------------------------------------------------------------
 
+_SHA_A = "a" * 40
+_SHA_B = "b" * 40
+
+
+def _cache_base(home: Path) -> Path:
+    return home / "cache" / "registries"
+
+
+def _populate_snapshot(namespace_root: Path, sha: str, *, staging: bool = False) -> None:
+    """Write a realistic cached snapshot (payload + metadata) for one SHA."""
+    workflow = namespace_root / sha[:12] / "workflows" / "poller" / "workflow.yaml"
+    workflow.parent.mkdir(parents=True, exist_ok=True)
+    workflow.write_text(f"name: poller-{sha[:4]}\n", encoding="utf-8")
+    script = workflow.parent / "scripts" / "poll.py"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text("print('poll')\n", encoding="utf-8")
+    meta = namespace_root / "_meta" / sha[:12]
+    (meta / "workflows").mkdir(parents=True, exist_ok=True)
+    (meta / "source.json").write_text(json.dumps({"full_sha": sha}), encoding="utf-8")
+    (meta / "index.yaml").write_text("workflows: {}\n", encoding="utf-8")
+    (meta / "workflows" / "poller.complete").write_text("{}", encoding="utf-8")
+    (meta / "tools.json").write_text("{}", encoding="utf-8")
+    (meta / ".lock").write_bytes(b"")
+    refs = namespace_root / "_meta" / "_refs"
+    refs.mkdir(parents=True, exist_ok=True)
+    (refs / "_default.json").write_text(json.dumps({"ref": None, "sha": sha}), encoding="utf-8")
+    if staging:
+        (meta / ".tmp-poller-orphan").mkdir()
+
+
+def _tree(root: Path) -> dict[str, bytes]:
+    """Return every regular file below *root* keyed by its relative POSIX path."""
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+def _populate_cache(home: Path) -> Path:
+    """Populate named, ad-hoc and unconfigured snapshots across two SHAs."""
+    base = _cache_base(home)
+    for sha in (_SHA_A, _SHA_B):
+        _populate_snapshot(base / "team", sha)
+        _populate_snapshot(base / "other", sha)
+        _populate_snapshot(base / "_adhoc" / "acme" / "workflows", sha)
+        _populate_snapshot(base / "unconfigured", sha)
+    return base
+
 
 class TestUpdate:
-    """Updating registry indexes."""
+    """Updating registry indexes refreshes them without evicting snapshots."""
 
-    def test_update_single(self) -> None:
+    def test_update_single_refreshes_index_and_keeps_snapshots(self, tmp_path: Path) -> None:
         runner.invoke(app, ["registry", "add", "team", "acme/workflows"])
+        base = _populate_cache(tmp_path)
+        before = _tree(base)
 
-        mock_index = RegistryIndex(workflows={})
-
-        with (
-            patch("conductor.cli.registry.clear_cache") as mock_clear,
-            patch("conductor.cli.registry.load_index", return_value=mock_index),
-        ):
+        with patch(
+            "conductor.cli.registry.load_index", return_value=RegistryIndex(workflows={})
+        ) as mock_load:
             result = runner.invoke(app, ["registry", "update", "team"])
 
-        assert result.exit_code == 0
-        assert "updated" in result.output
-        mock_clear.assert_called_once_with("team")
+        assert result.exit_code == 0, result.output
+        assert "Registry 'team' updated." in result.output
+        assert "Pruned" not in result.output
+        mock_load.assert_called_once_with(
+            RegistryEntry(type=RegistryType.github, source="acme/workflows")
+        )
+        assert _tree(base) == before
 
-    def test_update_all(self) -> None:
-        runner.invoke(app, ["registry", "add", "a", "acme/a"])
-        runner.invoke(app, ["registry", "add", "b", "acme/b"])
+    def test_update_all_keeps_named_adhoc_and_unconfigured_snapshots(self, tmp_path: Path) -> None:
+        runner.invoke(app, ["registry", "add", "team", "acme/workflows"])
+        runner.invoke(app, ["registry", "add", "other", "acme/other"])
+        base = _populate_cache(tmp_path)
+        before = _tree(base)
 
-        mock_index = RegistryIndex(workflows={})
-
-        with (
-            patch("conductor.cli.registry.clear_cache") as mock_clear,
-            patch("conductor.cli.registry.load_index", return_value=mock_index),
-        ):
+        with patch(
+            "conductor.cli.registry.load_index", return_value=RegistryIndex(workflows={})
+        ) as mock_load:
             result = runner.invoke(app, ["registry", "update"])
 
-        assert result.exit_code == 0
-        mock_clear.assert_called_once_with()  # no args = clear all
+        assert result.exit_code == 0, result.output
+        assert "Registry 'team' updated." in result.output
+        assert "Registry 'other' updated." in result.output
+        assert [call.args[0].source for call in mock_load.call_args_list] == [
+            "acme/workflows",
+            "acme/other",
+        ]
+        assert _tree(base) == before
 
-    def test_update_nonexistent(self) -> None:
-        result = runner.invoke(app, ["registry", "update", "nope"])
+    def test_update_keeps_snapshots_when_index_refresh_fails(self, tmp_path: Path) -> None:
+        from conductor.registry.errors import RegistryError
+
+        runner.invoke(app, ["registry", "add", "team", "acme/workflows"])
+        base = _populate_cache(tmp_path)
+        before = _tree(base)
+
+        for argv in (["registry", "update", "team"], ["registry", "update"]):
+            with patch(
+                "conductor.cli.registry.load_index",
+                side_effect=RegistryError("GitHub unavailable"),
+            ):
+                result = runner.invoke(app, argv)
+
+            assert result.exit_code == 1
+            assert "GitHub unavailable" in result.output
+            assert _tree(base) == before
+
+    def test_update_nonexistent(self, tmp_path: Path) -> None:
+        base = _populate_cache(tmp_path)
+        before = _tree(base)
+
+        with patch("conductor.cli.registry.load_index") as mock_load:
+            result = runner.invoke(app, ["registry", "update", "nope"])
+
         assert result.exit_code == 1
         assert "not found" in result.output
+        mock_load.assert_not_called()
+        assert _tree(base) == before
 
-    def test_update_no_registries(self) -> None:
+    def test_update_no_registries(self, tmp_path: Path) -> None:
+        base = _populate_cache(tmp_path)
+        (base / "unconfigured" / "_meta" / _SHA_A[:12] / ".tmp-orphan").mkdir()
+        before = _tree(base)
+
         result = runner.invoke(app, ["registry", "update"])
+
         assert result.exit_code == 0
         assert "No registries configured" in result.output
+        assert _tree(base) == before
+        assert (base / "unconfigured" / "_meta" / _SHA_A[:12] / ".tmp-orphan").is_dir()
+
+    def test_update_help_describes_retained_snapshots(self) -> None:
+        result = runner.invoke(app, ["registry", "update", "--help"])
+
+        assert result.exit_code == 0
+        output = " ".join(result.output.split())
+        assert "without removing cached workflows" in output
+        assert "Cached workflow snapshots are kept" in output
+        assert "clear" not in output.lower()
 
 
 # ---------------------------------------------------------------------------
@@ -339,37 +439,64 @@ class TestUpdate:
 
 
 class TestUpdatePrunesTempDirs:
-    def test_update_prunes_temp_dirs(
-        self, tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from pathlib import Path
-
+    def test_update_prunes_staging_dirs(self, tmp_path: Path) -> None:
         runner.invoke(app, ["registry", "add", "team", "acme/workflows"])
 
-        # Drop a .tmp-* dir under the cache layout for this registry.
-        cache_base = Path(str(tmp_path)) / "cache" / "registries"
-        orphan = cache_base / "team" / "wf" / ".tmp-orphan"
-        orphan.mkdir(parents=True)
+        cache_base = _cache_base(tmp_path)
+        staging = cache_base / "team" / "_meta" / _SHA_A[:12] / ".tmp-wf-123"
+        staging.mkdir(parents=True)
+        (staging / "partial.yaml").write_text("x", encoding="utf-8")
+        # A `.tmp-*` directory in the mirrored snapshot path is workflow payload.
+        payload = cache_base / "team" / "wf" / ".tmp-orphan"
+        payload.mkdir(parents=True)
+        snapshot_payload = cache_base / "team" / _SHA_A[:12] / "workflows" / ".tmp-data"
+        snapshot_payload.mkdir(parents=True)
 
-        from conductor.registry.index import RegistryIndex
-
-        # Mock clear_cache as a no-op so the orphan survives until prune_temp_dirs runs.
-        with (
-            patch("conductor.cli.registry.clear_cache"),
-            patch("conductor.cli.registry.load_index", return_value=RegistryIndex(workflows={})),
-        ):
+        with patch("conductor.cli.registry.load_index", return_value=RegistryIndex(workflows={})):
             result = runner.invoke(app, ["registry", "update", "team"])
 
-        assert result.exit_code == 0
-        assert not orphan.exists()
+        assert result.exit_code == 0, result.output
+        assert not staging.exists()
+        assert payload.is_dir()
+        assert snapshot_payload.is_dir()
         assert "Pruned 1 stale .tmp-* directories." in result.output
 
-    def test_update_no_prune_message_when_zero(
-        self, tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_update_all_prunes_named_and_adhoc_staging(self, tmp_path: Path) -> None:
         runner.invoke(app, ["registry", "add", "team", "acme/workflows"])
+        base = _cache_base(tmp_path)
+        _populate_snapshot(base / "team", _SHA_A, staging=True)
+        _populate_snapshot(base / "_adhoc" / "acme" / "workflows", _SHA_B, staging=True)
+        expected = {
+            path: content
+            for path, content in _tree(base).items()
+            if ".tmp-poller-orphan" not in path
+        }
 
-        from conductor.registry.index import RegistryIndex
+        with patch("conductor.cli.registry.load_index", return_value=RegistryIndex(workflows={})):
+            result = runner.invoke(app, ["registry", "update"])
+
+        assert result.exit_code == 0, result.output
+        assert "Pruned 2 stale .tmp-* directories." in result.output
+        assert not list(base.rglob(".tmp-poller-orphan"))
+        assert _tree(base) == expected
+
+    def test_update_scoped_prune_leaves_other_namespaces(self, tmp_path: Path) -> None:
+        runner.invoke(app, ["registry", "add", "team", "acme/workflows"])
+        base = _cache_base(tmp_path)
+        _populate_snapshot(base / "team", _SHA_A, staging=True)
+        _populate_snapshot(base / "_adhoc" / "acme" / "workflows", _SHA_B, staging=True)
+
+        with patch("conductor.cli.registry.load_index", return_value=RegistryIndex(workflows={})):
+            result = runner.invoke(app, ["registry", "update", "team"])
+
+        assert result.exit_code == 0, result.output
+        assert "Pruned 1 stale .tmp-* directories." in result.output
+        assert not (base / "team" / "_meta" / _SHA_A[:12] / ".tmp-poller-orphan").exists()
+        adhoc_meta = base / "_adhoc" / "acme" / "workflows" / "_meta" / _SHA_B[:12]
+        assert (adhoc_meta / ".tmp-poller-orphan").is_dir()
+
+    def test_update_no_prune_message_when_zero(self) -> None:
+        runner.invoke(app, ["registry", "add", "team", "acme/workflows"])
 
         with patch("conductor.cli.registry.load_index", return_value=RegistryIndex(workflows={})):
             result = runner.invoke(app, ["registry", "update", "team"])
