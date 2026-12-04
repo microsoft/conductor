@@ -124,15 +124,15 @@ def _resolve_workflow(workflow: str) -> tuple[Path, ResolvedRef]:
 
 
 def _collect(
-    workflow_path: Path, environment_name: str | None, warnings: list[str]
+    workflow_path: Path, environment_name: str | None, warnings: list[str], *, oci: bool = False
 ) -> tuple[CollectedBundle, WorkflowConfig, ResolvedEnvironment]:
     """Acquire dependencies and collect a fresh closure, without publishing it."""
     from conductor.bundle import collect_bundle
     from conductor.config.environment import builtin_local_environment, resolve_environment
-    from conductor.config.loader import load_config
+    from conductor.config.loader import ConfigLoader
     from conductor.plugins.resolution import resolve_plugin_sources
 
-    config = load_config(workflow_path)
+    config = ConfigLoader(portable_workflow_refs=oci).load(workflow_path)
     resolved_env = (
         resolve_environment(environment_name, workflow_dir=workflow_path.parent)
         if environment_name is not None
@@ -150,6 +150,7 @@ def _collect(
         environment=resolved_env,
         allow_network=True,
         on_warning=warnings.append,
+        oci=oci,
     )
     return collected, config, resolved_env
 
@@ -229,6 +230,7 @@ def push_bundle(
     auth: BundleAuth = "token",
 ) -> None:
     """Build, verify and publish a workflow's run bundle to an OCI tag."""
+    from conductor.bundle.errors import BundleError
     from conductor.bundle.importer import prepare_bundle_push
     from conductor.bundle.oci import OciFormatError, parse_oci_reference
     from conductor.bundle.oci_receipts import record_receipt
@@ -242,11 +244,11 @@ def push_bundle(
         if reference.is_digest:
             raise OciFormatError("OCI push requires a tag")
         workflow_path, _ = _resolve_workflow(workflow)
-        collected, _, _ = _collect(workflow_path, environment, warnings)
-        with prepare_bundle_push(collected) as (config, raw, layer):
+        collected, _, _ = _collect(workflow_path, environment, warnings, oci=True)
+        with prepare_bundle_push(collected, reference=reference) as (config, raw, layer):
             digest = OciRemote(reference, auth).push(raw, layer)
         receipt = record_receipt(reference, digest, config, auth=auth)
-    except (OciFormatError, ConfigurationError, PluginError, OSError) as exc:
+    except (BundleError, OciFormatError, ConfigurationError, PluginError, OSError) as exc:
         _fail(exc, copyable=True)
     for warning in warnings:
         console.print(styled("[yellow]Warning:[/yellow] {}", warning))
@@ -265,6 +267,7 @@ def pull_bundle(
     from conductor.bundle.errors import BundleError
     from conductor.bundle.oci import OciFormatError, parse_oci_reference
     from conductor.bundle.oci_receipts import resolve_receipt
+    from conductor.bundle.oci_source import pull_oci_bundle
 
     store_path: Path | None = None
     try:
@@ -272,13 +275,7 @@ def pull_bundle(
         if offline:
             receipt = resolve_receipt(reference)
         else:
-            from conductor.bundle.importer import import_bundle
-            from conductor.bundle.oci_receipts import record_receipt
-            from conductor.bundle.oci_remote import OciRemote
-
-            with OciRemote(reference, auth).pull() as pulled:
-                store_path = import_bundle(pulled.layer_path, pulled.config)
-            receipt = record_receipt(reference, pulled.manifest_digest, pulled.config, auth=auth)
+            receipt, store_path = pull_oci_bundle(reference, auth=auth)
     except (BundleError, OciFormatError, OSError) as exc:
         _fail(exc, copyable=True)
     _print_oci_result(receipt)

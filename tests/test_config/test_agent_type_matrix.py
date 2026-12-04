@@ -12,6 +12,7 @@ from pydantic import ValidationError as PydanticValidationError
 
 from conductor.config.schema import (
     AgentDef,
+    DecisionStepDef,
     GateOption,
     HumanGateStepDef,
     QuestionsStepDef,
@@ -62,6 +63,7 @@ class TestStaticStepUnion:
         assert agents_schema["discriminator"]["propertyName"] == "type"
         assert set(agents_schema["discriminator"]["mapping"]) == {
             "agent",
+            "decision",
             "human_gate",
             "mcp",
             "questions",
@@ -71,7 +73,7 @@ class TestStaticStepUnion:
             "wait",
             "workflow",
         }
-        assert len(agents_schema["oneOf"]) == 9
+        assert len(agents_schema["oneOf"]) == 10
 
     def test_variant_rejects_fields_owned_by_another_step(self) -> None:
         # Requirement: each concrete model forbids fields owned by sibling variants
@@ -121,8 +123,25 @@ class TestSessionKeyTypeMatrix:
                 },
             ),
             (WorkflowStepDef, {"name": "wf", "workflow": "./sub.yaml"}),
+            (
+                DecisionStepDef,
+                {
+                    "name": "d",
+                    "context": "text",
+                    "questions": {"q": {"kind": "boolean", "instructions": "Yes?"}},
+                },
+            ),
         ],
-        ids=["script", "questions", "wait", "set", "terminate", "human_gate", "workflow"],
+        ids=[
+            "script",
+            "questions",
+            "wait",
+            "set",
+            "terminate",
+            "human_gate",
+            "workflow",
+            "decision",
+        ],
     )
     def test_session_key_rejected(self, step_class: type[StepBase], valid_kwargs: dict) -> None:
         # Requirement: session_key is an LLM-agent-only field; every sibling variant

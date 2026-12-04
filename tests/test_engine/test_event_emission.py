@@ -7,6 +7,7 @@ covered (20 from design doc + script_failed).
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from unittest.mock import AsyncMock, MagicMock
 
@@ -32,7 +33,7 @@ from conductor.config.schema import (
 )
 from conductor.engine.workflow import AgentRealm, WorkflowEngine
 from conductor.events import WorkflowEvent, WorkflowEventEmitter
-from conductor.exceptions import ConductorError, MaxIterationsError
+from conductor.exceptions import ConductorError, MaxIterationsError, TemplateError
 from conductor.providers.base import AgentOutput
 from conductor.providers.copilot import CopilotProvider
 
@@ -538,7 +539,7 @@ class TestAgentEvents:
 
     @pytest.mark.asyncio
     async def test_agent_failed_on_error(self) -> None:
-        """agent_failed is covered via workflow_failed when agent raises."""
+        """A provider failure emits exactly one agent_failed before workflow_failed."""
         emitter, collector = _make_emitter_and_collector()
         config = WorkflowConfig(
             workflow=WorkflowDef(
@@ -566,14 +567,333 @@ class TestAgentEvents:
         provider = CopilotProvider(mock_handler=failing_handler)
         engine = WorkflowEngine(config, provider, event_emitter=emitter)
 
-        with pytest.raises(ConductorError):
+        with pytest.raises(ConductorError) as exc_info:
             await engine.run({})
 
-        # Should have workflow_failed event
+        _assert_agent_then_workflow_failed(collector, "bad", exc_info.value)
+        assert not collector.of_type("agent_completed")
+
+
+def _assert_agent_then_workflow_failed(
+    collector: EventCollector, agent_name: str, exc: BaseException
+) -> None:
+    """Assert one agent_failed for ``agent_name`` precedes one workflow_failed."""
+    agent_failed = collector.of_type("agent_failed")
+    workflow_failed = collector.of_type("workflow_failed")
+    assert len(agent_failed) == 1
+    assert len(workflow_failed) == 1
+    types = collector.types()
+    assert types.index("agent_failed") < types.index("workflow_failed")
+    assert types[-1] != "agent_failed"
+
+    agent_data = agent_failed[0].data
+    assert agent_data["agent_name"] == agent_name
+    assert agent_data["error_type"] == type(exc).__name__
+    assert agent_data["message"] == str(exc)
+    assert agent_data["elapsed"] >= 0
+
+    workflow_data = workflow_failed[0].data
+    assert workflow_data["agent_name"] == agent_name
+    assert workflow_data["error_type"] == type(exc).__name__
+    assert workflow_data["message"] == str(exc)
+
+
+_MISSING_SUMMARY = "{{ workflow.input.payload.summary }}"
+
+
+def _template_failure_config(field: str) -> WorkflowConfig:
+    """Single-agent config whose ``field`` references a missing dictionary key."""
+    agent_fields: dict[str, str] = {"model": "gpt-4", "prompt": "summarize"}
+    agent_fields[field] = _MISSING_SUMMARY
+    return WorkflowConfig(
+        workflow=WorkflowDef(
+            name="template-fail",
+            entry_point="summarizer",
+            runtime=RuntimeConfig(provider="copilot"),
+            context=ContextConfig(mode="accumulate"),
+            limits=LimitsConfig(max_iterations=10),
+        ),
+        agents=[
+            AgentDef(
+                name="summarizer",
+                output={"x": OutputField(type="string")},
+                routes=[RouteDef(to="$end")],
+                **agent_fields,
+            ),
+        ],
+        output={"x": "{{ summarizer.output.x }}"},
+    )
+
+
+class TestAgentFailureLifecycle:
+    """agent_failed closes the lifecycle opened by agent_started (issue #680)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("field", ["prompt", "system_prompt", "model"])
+    async def test_template_error_emits_agent_failed(self, field: str) -> None:
+        # Given an agent whose template references a missing key,
+        # when rendering fails before the provider call,
+        # then agent_failed precedes workflow_failed and the error is preserved.
+        emitter, collector = _make_emitter_and_collector()
+        provider_calls: list[str] = []
+
+        def handler(agent, prompt, context):
+            provider_calls.append(agent.name)
+            return {"x": "unreachable"}
+
+        provider = CopilotProvider(mock_handler=handler)
+        engine = WorkflowEngine(_template_failure_config(field), provider, event_emitter=emitter)
+
+        with pytest.raises(TemplateError) as exc_info:
+            await engine.run({"payload": {}})
+
+        exc = exc_info.value
+        assert type(exc) is TemplateError
+        assert exc.template_string == _MISSING_SUMMARY
+        assert exc.suggestion
+        assert exc.__cause__ is not None
+        assert "summary" in str(exc)
+        assert provider_calls == []
+
+        _assert_agent_then_workflow_failed(collector, "summarizer", exc)
+        assert [e.data["agent_name"] for e in collector.of_type("agent_started")] == ["summarizer"]
+        assert not collector.of_type("agent_completed")
+
+    @pytest.mark.asyncio
+    async def test_template_error_without_emitter_propagates(self) -> None:
+        # Given no emitter, when rendering fails, then TemplateError propagates.
+        provider = CopilotProvider(mock_handler=lambda a, p, c: {"x": "unreachable"})
+        engine = WorkflowEngine(_template_failure_config("prompt"), provider)
+
+        with pytest.raises(TemplateError) as exc_info:
+            await engine.run({"payload": {}})
+
+        assert exc_info.value.template_string == _MISSING_SUMMARY
+
+    @pytest.mark.asyncio
+    async def test_script_then_agent_template_error(self) -> None:
+        # Given a successful script routing to an agent with a broken template,
+        # when the agent renders, then only that agent receives agent_failed.
+        emitter, collector = _make_emitter_and_collector()
+        config = WorkflowConfig(
+            workflow=WorkflowDef(
+                name="script-then-agent",
+                entry_point="fetch",
+                runtime=RuntimeConfig(provider="copilot"),
+                context=ContextConfig(mode="accumulate"),
+                limits=LimitsConfig(max_iterations=10),
+            ),
+            agents=[
+                ScriptStepDef(
+                    name="fetch",
+                    command=sys.executable,
+                    args=["-c", "import json; print(json.dumps({'payload': {}}))"],
+                    routes=[RouteDef(to="summarizer")],
+                ),
+                AgentDef(
+                    name="summarizer",
+                    model="gpt-4",
+                    prompt="Summarize: {{ fetch.output.payload.summary }}",
+                    output={"x": OutputField(type="string")},
+                    routes=[RouteDef(to="$end")],
+                ),
+            ],
+            output={"x": "{{ summarizer.output.x }}"},
+        )
+        provider_calls: list[str] = []
+
+        def handler(agent, prompt, context):
+            provider_calls.append(agent.name)
+            return {"x": "unreachable"}
+
+        engine = WorkflowEngine(
+            config, CopilotProvider(mock_handler=handler), event_emitter=emitter
+        )
+
+        with pytest.raises(TemplateError) as exc_info:
+            await engine.run({})
+
+        assert provider_calls == []
+        assert collector.first("script_completed").data["agent_name"] == "fetch"
+        assert not collector.of_type("script_failed")
+        route = collector.first("route_taken")
+        assert route.data["from_agent"] == "fetch"
+        assert route.data["to_agent"] == "summarizer"
+        _assert_agent_then_workflow_failed(collector, "summarizer", exc_info.value)
+        types = collector.types()
+        assert types.index("script_completed") < types.index("agent_failed")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("routes", "output_template", "message_match"),
+        [
+            pytest.param(
+                [
+                    RouteDef(to="$end", when="{{ workflow.input.payload.summary == 'x' }}"),
+                    RouteDef(to="$end"),
+                ],
+                "{{ a.output.x }}",
+                "condition",
+                id="route-condition",
+            ),
+            pytest.param(
+                [RouteDef(to="$end")],
+                _MISSING_SUMMARY,
+                "summary",
+                id="final-output",
+            ),
+        ],
+    )
+    async def test_template_error_after_completion_not_agent_failed(
+        self, routes: list[RouteDef], output_template: str, message_match: str
+    ) -> None:
+        emitter, collector = _make_emitter_and_collector()
+        config = WorkflowConfig(
+            workflow=WorkflowDef(
+                name="post-completion-fail",
+                entry_point="a",
+                runtime=RuntimeConfig(provider="copilot"),
+                context=ContextConfig(mode="accumulate"),
+                limits=LimitsConfig(max_iterations=10),
+            ),
+            agents=[
+                AgentDef(
+                    name="a",
+                    model="gpt-4",
+                    prompt="go",
+                    output={"x": OutputField(type="string")},
+                    routes=routes,
+                ),
+            ],
+            output={"x": output_template},
+        )
+        provider = CopilotProvider(mock_handler=lambda a, p, c: {"x": "done"})
+        engine = WorkflowEngine(config, provider, event_emitter=emitter)
+
+        with pytest.raises(TemplateError, match=message_match):
+            await engine.run({"payload": {}})
+
+        assert [e.data["agent_name"] for e in collector.of_type("agent_completed")] == ["a"]
+        assert not collector.of_type("agent_failed")
         failed = collector.of_type("workflow_failed")
         assert len(failed) == 1
-        assert "agent_name" in failed[0].data
-        assert failed[0].data["message"]
+        assert failed[0].data["error_type"] == "TemplateError"
+
+    @pytest.mark.asyncio
+    async def test_iteration_limit_before_next_start_not_agent_failed(self) -> None:
+        # Given an exhausted iteration budget, when the next agent would
+        # start, then no agent_failed is fabricated for it.
+        emitter, collector = _make_emitter_and_collector()
+        config = WorkflowConfig(
+            workflow=WorkflowDef(
+                name="limit-fail",
+                entry_point="a",
+                runtime=RuntimeConfig(provider="copilot"),
+                context=ContextConfig(mode="accumulate"),
+                limits=LimitsConfig(max_iterations=1),
+            ),
+            agents=[
+                AgentDef(
+                    name="a",
+                    model="gpt-4",
+                    prompt="go",
+                    output={"x": OutputField(type="string")},
+                    routes=[RouteDef(to="b")],
+                ),
+                AgentDef(
+                    name="b",
+                    model="gpt-4",
+                    prompt="go",
+                    output={"x": OutputField(type="string")},
+                    routes=[RouteDef(to="$end")],
+                ),
+            ],
+            output={"x": "{{ b.output.x }}"},
+        )
+        provider = CopilotProvider(mock_handler=lambda a, p, c: {"x": "done"})
+        engine = WorkflowEngine(config, provider, event_emitter=emitter, skip_gates=True)
+
+        with pytest.raises(MaxIterationsError):
+            await engine.run({})
+
+        assert [e.data["agent_name"] for e in collector.of_type("agent_started")] == ["a"]
+        assert [e.data["agent_name"] for e in collector.of_type("agent_completed")] == ["a"]
+        assert not collector.of_type("agent_failed")
+        assert collector.first("workflow_failed").data["error_type"] == "MaxIterationsError"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "dispatch_method", ["_execute_primary_agent", "_get_executor_for_agent"]
+    )
+    async def test_unexpected_dispatch_exception_propagates_unchanged(
+        self, monkeypatch: pytest.MonkeyPatch, dispatch_method: str
+    ) -> None:
+        # Given a non-Conductor exception during primary dispatch, when it
+        # escapes, then agent_failed is emitted and the same object propagates.
+        emitter, collector = _make_emitter_and_collector()
+        provider_call = MagicMock(return_value={"x": "unreachable"})
+        engine = WorkflowEngine(
+            _template_failure_config("prompt"),
+            CopilotProvider(mock_handler=provider_call),
+            event_emitter=emitter,
+        )
+        boom = RuntimeError("dispatch exploded")
+        monkeypatch.setattr(engine, dispatch_method, AsyncMock(side_effect=boom))
+
+        with pytest.raises(RuntimeError) as exc_info:
+            await engine.run({"payload": {}})
+
+        assert exc_info.value is boom
+        _assert_agent_then_workflow_failed(collector, "summarizer", boom)
+        lifecycle_types = {"agent_started", "agent_failed", "workflow_failed", "agent_completed"}
+        assert [event.type for event in collector.events if event.type in lifecycle_types] == [
+            "agent_started",
+            "agent_failed",
+            "workflow_failed",
+        ]
+        provider_call.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_unexpected_dispatch_exception_without_emitter(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Given no emitter, when dispatch raises, then the same object propagates.
+        engine = WorkflowEngine(
+            _template_failure_config("prompt"),
+            CopilotProvider(mock_handler=lambda a, p, c: {"x": "unreachable"}),
+        )
+        boom = RuntimeError("dispatch exploded")
+        monkeypatch.setattr(engine, "_execute_primary_agent", AsyncMock(side_effect=boom))
+
+        with pytest.raises(RuntimeError) as exc_info:
+            await engine.run({"payload": {}})
+
+        assert exc_info.value is boom
+
+    @pytest.mark.asyncio
+    async def test_cancellation_bypasses_agent_failed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Given cancellation during primary dispatch, when it propagates,
+        # then it is not reported as an agent failure.
+        emitter, collector = _make_emitter_and_collector()
+        engine = WorkflowEngine(
+            _template_failure_config("prompt"),
+            CopilotProvider(mock_handler=lambda a, p, c: {"x": "unreachable"}),
+            event_emitter=emitter,
+        )
+        monkeypatch.setattr(
+            engine,
+            "_execute_primary_agent",
+            AsyncMock(side_effect=asyncio.CancelledError()),
+        )
+
+        with pytest.raises(asyncio.CancelledError):
+            await engine.run({"payload": {}})
+
+        assert collector.first("agent_started").data["agent_name"] == "summarizer"
+        assert not collector.of_type("agent_failed")
+        assert not collector.of_type("workflow_failed")
 
 
 class TestRouteEvents:

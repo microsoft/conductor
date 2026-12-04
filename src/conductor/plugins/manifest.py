@@ -355,6 +355,8 @@ def _load_mcp_servers(
     parsed: dict[str, Any],
     manifest: Path,
     source_mapper: Callable[[Path, Path], Path] | None = None,
+    *,
+    declared_source: Callable[[str], Path] | None = None,
 ) -> tuple[dict[str, Any], Path | None]:
     """Resolve a plugin's MCP server declarations.
 
@@ -387,7 +389,9 @@ def _load_mcp_servers(
                 f"Plugin manifest at {manifest} declares an empty 'mcpServers' path."
             )
         source = root / declared
-        if source_mapper is not None:
+        if declared_source is not None:
+            source = declared_source(declared)
+        elif source_mapper is not None:
             source = source_mapper(root, source)
         try:
             payload = json.loads(source.read_text(encoding="utf-8"))
@@ -415,7 +419,9 @@ def _load_mcp_servers(
         # resolving an unreadable declaration as "no servers" (issue #540).
         if not is_file_strict(fallback):
             return {}, None
-        if source_mapper is not None:
+        if declared_source is not None:
+            fallback = declared_source(DEFAULT_MCP_FILE)
+        elif source_mapper is not None:
             fallback = source_mapper(root, fallback)
         payload = json.loads(fallback.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -452,6 +458,9 @@ def read_plugin_manifest(
     *,
     prefer: PluginFlavor | None = None,
     mcp_source_mapper: Callable[[Path, Path], Path] | None = None,
+    exact_manifest: Path | None = None,
+    declared_mcp_source: Callable[[str], Path] | None = None,
+    load_mcp: bool = True,
 ) -> PluginManifest:
     """Read the manifest of the plugin rooted at ``root``.
 
@@ -475,12 +484,18 @@ def read_plugin_manifest(
             the manifest is unreadable, nameless, or declares MCP servers
             that cannot be loaded.
     """
-    manifest = find_manifest(root, prefer=prefer)
+    manifest = exact_manifest if exact_manifest is not None else find_manifest(root, prefer=prefer)
     if manifest is None:
         conventions = ", ".join(str(candidate) for candidate in PLUGIN_MANIFESTS)
         raise PluginManifestError(f"{root} is not a plugin: it contains none of {conventions}.")
     parsed = _parse_manifest_json(manifest)
-    mcp_servers, mcp_source = _load_mcp_servers(root, parsed, manifest, mcp_source_mapper)
+    mcp_servers, mcp_source = (
+        _load_mcp_servers(
+            root, parsed, manifest, mcp_source_mapper, declared_source=declared_mcp_source
+        )
+        if load_mcp
+        else ({}, None)
+    )
     return PluginManifest(
         name=_read_manifest_name(manifest, parsed),
         root=root,

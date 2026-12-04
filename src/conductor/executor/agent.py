@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
     from conductor.bundle.collector import CollectedAgentDependencies
+    from conductor.bundle.oci_source import OciWorkflowFiles
     from conductor.config.schema import (
         AgentDef,
         PluginDef,
@@ -236,6 +237,12 @@ class AgentExecutor:
         remote_mcp_servers: dict[str, Any] | None = None,
         managed_binding: LocalWorkspaceBinding | None = None,
         managed_dependencies: CollectedAgentDependencies | None = None,
+        oci_renderer: TemplateRenderer | None = None,
+        oci_files: OciWorkflowFiles | None = None,
+        oci_owner: str | None = None,
+        unavailable_oci_marketplaces: frozenset[str] = frozenset(),
+        oci_work_root: Path | None = None,
+        oci_fresh_docker_skills: bool = False,
     ) -> None:
         """Initialize the AgentExecutor.
 
@@ -280,6 +287,11 @@ class AgentExecutor:
         if provider is None and (remote_provider_type is None or remote_runtime is None):
             raise ValueError("Remote executor requires provider identity and runtime configuration")
         self.provider = provider
+        self._oci_files = oci_files
+        self._oci_owner = oci_owner
+        self._unavailable_oci_marketplaces = unavailable_oci_marketplaces
+        self._oci_work_root = oci_work_root
+        self._oci_fresh_docker_skills = oci_fresh_docker_skills
         self._managed_binding = managed_binding
         self._managed_dependencies = managed_dependencies
         if (managed_binding is None) != (managed_dependencies is None):
@@ -341,7 +353,7 @@ class AgentExecutor:
             tuple[tuple[tuple[str, bool, bool, bool], ...], tuple[tuple[str, str], ...]],
             list[ResolvedPlugin],
         ] = {}
-        self.renderer = TemplateRenderer()
+        self.renderer = oci_renderer if oci_renderer is not None else TemplateRenderer()
 
     @property
     def _capabilities(self) -> ProviderCapabilities | None:
@@ -674,7 +686,9 @@ class AgentExecutor:
         if self._native_skills:
             effective_skills = self._merge_skills_and_plugin_skills(agent, plugin_skills)
             if effective_skills:
-                skill_dirs = [str(item.directory) for item in effective_skills]
+                skill_dirs = [
+                    self._oci_skill_directory(item, agent, plugins) for item in effective_skills
+                ]
                 _verbose_log(f"  Skills: {[item.name for item in effective_skills]}")
 
         if plugins:
@@ -1061,6 +1075,12 @@ class AgentExecutor:
         if not entries and discovery is None and self._managed_dependencies is None:
             return []
         self._reject_unsupported_skills(agent, entries, discovery is not None)
+        if self._oci_files is not None and self._oci_owner is not None:
+            if discovery is not None:
+                raise ConfigurationError(
+                    "OCI workflows cannot use project or personal skill discovery."
+                )
+            return self._oci_files.skills(self._oci_owner, entries)
         if discovery is not None:
             self._reject_discovery_without_native_skills(agent, discovery)
         if self._managed_dependencies is not None:
@@ -1123,7 +1143,7 @@ class AgentExecutor:
         so the two sets are combined here — see :func:`_merge_skills` for
         how a name claimed by both is resolved.
         """
-        if self._managed_dependencies is not None:
+        if self._managed_dependencies is not None and self._oci_files is None:
             # The collector already froze declared > plugin > discovered precedence.
             return self._resolve_skills_for_agent(agent)
         return _merge_skills(
@@ -1161,6 +1181,18 @@ class AgentExecutor:
             return []
         self._reject_unsupported_plugins(agent, entries)
         self._reject_unfilterable_agents(agent, entries)
+        if self._oci_files is not None and self._oci_owner is not None:
+            from conductor.plugins.registry import resolve_plugins
+
+            capabilities = self._capabilities
+            flavor = capabilities.plugin_flavor if capabilities is not None else None
+            resolved = resolve_plugins(
+                entries,
+                manifest_reader=self._oci_files.plugin_reader(self._oci_owner, flavor),
+                on_warning=lambda message: _verbose_log(f"  Plugins: {message}", style="yellow"),
+            )
+            self._report_dropped(resolved)
+            return resolved
         if self._managed_dependencies is not None:
             from conductor.plugins.registry import resolve_plugins
 
@@ -1224,6 +1256,44 @@ class AgentExecutor:
         # agent naming the same plugin is told about its dropped components too.
         self._report_dropped(resolved)
         return resolved
+
+    def _oci_skill_directory(
+        self, skill: ResolvedSkill, agent: AgentDef, plugins: list[ResolvedPlugin]
+    ) -> str:
+        """Never pass a mutable unverified skill projection to a local provider."""
+        if self._oci_files is None:
+            return str(skill.directory)
+        if self._remote_provider_type is not None:
+            # The existing Docker stage proves the first independent consumer's
+            # tree, not bytes in an attached or concurrently mutable volume.
+            if not self._oci_fresh_docker_skills:
+                raise ConfigurationError(
+                    "Cannot verify OCI native skills in this Docker workspace: the "
+                    "staged tree is proven only for the first Docker consumer of a "
+                    "fresh volume — not an attached one, not one with configured "
+                    "concurrency, and not one an earlier Docker step already used.",
+                    suggestion=(
+                        "Make the native-skills agent the first Docker step of a fresh "
+                        "sequential run, or use a verified local projection."
+                    ),
+                )
+            return str(skill.directory)
+        from conductor.skills.registry import resolve_skill_plugin
+
+        work = self._oci_work_root
+        if work is None:
+            raise ConfigurationError("OCI native skill has no writable work projection.")
+        files = self._oci_files
+        if self._plugin_root:
+            owning = resolve_skill_plugin(skill.directory)
+            if owning is None:
+                raise ConfigurationError("OCI native skill has no verified owning plugin.")
+            aliases = {plugin.source for plugin in plugins if plugin.root == owning.plugin_root}
+            entries = self._workflow_plugins if agent.plugins is None else agent.plugins
+            if any(entry.name in aliases and not entry.mcp for entry in entries):
+                raise ConfigurationError("OCI native plugin root cannot honor disabled MCP.")
+            files.declared.verify_projection(work, files.owner(owning.plugin_root))
+        return str(files.declared.verify_projection(work, files.owner(skill.directory)))
 
     def _managed_directory(self, namespace: str) -> Path:
         """Check selected directories and every live descendant before readers run."""
@@ -1380,6 +1450,7 @@ class AgentExecutor:
             declared_sources=self._declared_plugin_sources,
             on_warning=lambda message: _verbose_log(f"  Plugins: {message}", style="yellow"),
             flavor=flavor,
+            unavailable_inherited=self._unavailable_oci_marketplaces,
         )
         self._plugin_cache[key] = list(resolved)
         return resolved

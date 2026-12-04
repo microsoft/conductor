@@ -124,9 +124,11 @@ def main() -> int:
         return peer(Path(argv[1]), system_root_carrier="--system-root-carrier" in argv[2:])
     helper = Path(__file__).resolve().parents[2] / "test_execution" / "docker_fake.py"
     state_path = Path(os.environ["FAKE_DOCKER_STATE"])
+    # Concurrent fake commands rewrite the state file; read it under their lock.
+    load_state = runpy.run_path(str(helper))["load_state"]
     # Direct MCP starts by full ID; scripts start by name.
     containers = (
-        json.loads(state_path.read_text())["containers"]
+        load_state(state_path)["containers"]
         if argv[:3] == ["start", "--attach", "--interactive"]
         else {}
     )
@@ -182,7 +184,7 @@ def main() -> int:
         payload = dict(line.split("=", 1) for line in env_file.read_text().splitlines())
         mode = env_file.stat().st_mode & 0o777
     if payload.get("PEER_INITIALIZE_FILE"):
-        state = json.loads(state_path.read_text())
+        state = load_state(state_path)
         payload["PEER_WORKSPACE"] = str(
             Path(os.environ["FAKE_DOCKER_WORKSPACE_ROOT"]) / state["containers"][name]["Volume"]
         )

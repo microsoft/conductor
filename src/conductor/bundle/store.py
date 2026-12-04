@@ -201,14 +201,18 @@ def _checked_store_base(*, create: bool = False) -> Path:
     return base
 
 
+def _checked_store_path(digest: str, *, create: bool = False) -> Path:
+    """Locate an OCI entry under the canonical home and checked store parents."""
+    key = bundle_store_key(digest)
+    return _checked_store_base(create=create) / key
+
+
 def _publish_import(
     manifest: BundleManifest, stage: Callable[[Path], None], verify: Callable[[Path], None]
 ) -> Path:
     """Reuse only a verified CAS entry, without the build path's repair policy."""
-    key = bundle_store_key(manifest.bundle_digest)
-    base = _checked_store_base(create=True)
-    final = base / key
-    with _digest_lock(base / f".{key}.lock", checked=True):
+    final = _checked_store_path(manifest.bundle_digest, create=True)
+    with _digest_lock(final.with_name(f".{final.name}.lock"), checked=True):
         try:
             _plain_stat(final)
         except FileNotFoundError:

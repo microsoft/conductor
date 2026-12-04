@@ -43,10 +43,12 @@ from conductor.bundle.model import (
     RegistryProvenance,
     compute_bundle_digest,
 )
+from conductor.bundle.oci import OciBinding, OciBindings, OciFormatError, projected_relative_path
 from conductor.config.environment import ResolvedEnvironment
 from conductor.config.loader import IncludedFilesGraph, load_config_with_graph, resolve_env_vars
 from conductor.config.schema import (
     AgentDef,
+    DecisionStepDef,
     HumanGateStepDef,
     QuestionsStepDef,
     SkillDiscoveryConfig,
@@ -77,7 +79,12 @@ from conductor.registry.resolver import ResolvedRef, resolve_ref
 from conductor.skills import ResolvedSkill, SkillError, resolve_effective_skills
 from conductor.skills.discovery import DiscoverySource
 from conductor.skills.frontmatter import read_skill_frontmatter
-from conductor.skills.registry import SkillPlugin, resolve_skill_plugin
+from conductor.skills.registry import (
+    SkillPlugin,
+    is_path_entry,
+    resolve_skill_plugin,
+    resolve_skills,
+)
 
 WarningSink = Callable[[str], None]
 
@@ -136,6 +143,7 @@ class CollectedBundle:
     source_roots: tuple[tuple[str, str], ...]
     agent_paths: tuple[tuple[str, str], ...]
     agent_dependencies: tuple[CollectedAgentDependencies, ...] = ()
+    oci_bindings: OciBindings = ()
 
 
 @dataclass(frozen=True)
@@ -151,6 +159,8 @@ class _WorkflowNode:
     config: WorkflowConfig
     graph: IncludedFilesGraph
     registry_ref: str | None
+    portable: bool = False
+    parent: _WorkflowNode | None = None
 
 
 class _Collector:
@@ -160,12 +170,15 @@ class _Collector:
         environment: ResolvedEnvironment | None,
         allow_network: bool,
         on_warning: WarningSink,
+        *,
+        oci: bool = False,
     ) -> None:
         self.root_workflow = Path(os.path.abspath(os.path.normpath(workflow_path.expanduser())))
         self.root_dir = self.root_workflow.parent
         self.environment = environment
         self.allow_network = allow_network
         self.on_warning = on_warning
+        self.oci = oci
         self.entries: dict[str, BundleEntry] = {}
         self.files: dict[str, bytes] = {}
         self.links: dict[str, str] = {}
@@ -188,10 +201,19 @@ class _Collector:
             tuple[Path | None, DiscoverySource], tuple[ResolvedSkill, ...]
         ] = {}
         self.agent_skills: dict[int, tuple[ResolvedSkill, ...]] = {}
+        self.oci_skill_selections: dict[int, tuple[ResolvedSkill, ...]] = {}
         self.skill_owners: dict[Path, SkillPlugin | None] = {}
         self.agent_dependencies: list[CollectedAgentDependencies] = []
         self.collected_dependencies: set[tuple[Path, str]] = set()
         self.plugin_selections: dict[Path, list[ResolvedPlugin]] = {}
+        self.oci_bindings: dict[
+            tuple[str, str, str, Literal["copilot", "claude"] | None], OciBinding
+        ] = {}
+        self.workflow_edges: list[tuple[_WorkflowNode, str, Path]] = []
+        self.oci_workflow_paths: set[Path] = set()
+        self.marketplace_sources: dict[int, dict[str, ResolvedSource]] = {}
+        self.oci_mcp_manifests: set[Path] = set()
+        self.oci_mcp_files: set[Path] = set()
         self._total_bytes = 0
 
     def warn(self, message: str) -> None:
@@ -199,17 +221,23 @@ class _Collector:
         self.on_warning(message)
 
     def collect(self) -> CollectedBundle:
-        root_config, root_graph = load_config_with_graph(self.root_workflow)
+        root_config, root_graph = load_config_with_graph(
+            self.root_workflow, portable_workflow_refs=self.oci
+        )
         root_stat = stat_or_none(self.root_workflow)
         if root_stat is None:
             raise BundleError(f"Root workflow file does not exist: {self.root_workflow}")
-        self.nodes.append(_WorkflowNode(self.root_workflow, root_config, root_graph, None))
+        self.nodes.append(
+            _WorkflowNode(self.root_workflow, root_config, root_graph, None, self.oci)
+        )
         self._walk_subworkflows(
             self.nodes[0],
             depth=0,
             chain=((root_stat.st_dev, root_stat.st_ino),),
             names=(self.root_workflow.name,),
         )
+        if self.oci:
+            self.oci_workflow_paths.update(node.graph[0].path for node in self.nodes[1:])
         self._prepare_additional_roots()
         self._prepare_skills()
 
@@ -220,6 +248,10 @@ class _Collector:
             self._collect_agent_dependencies(node)
 
         self._collect_plugin_files()
+        for owner, reference, target in self.workflow_edges:
+            owner_path, _ = self._local_logical_path(owner.graph[0].path)
+            target_path, _ = self._local_logical_path(target)
+            self._bind_relative("workflow", owner_path, reference, target_path)
 
         discovered = sorted(
             detail.removeprefix("skill-discovery:")
@@ -291,6 +323,33 @@ class _Collector:
                 for host, logical in sorted(self.agent_paths.items(), key=lambda item: str(item[0]))
             ),
             agent_dependencies=tuple(self.agent_dependencies),
+            oci_bindings=tuple(self.oci_bindings.values()),
+        )
+
+    def _bind(self, binding: OciBinding) -> None:
+        previous = self.oci_bindings.setdefault(binding.key, binding)
+        if previous != binding:
+            raise OciFormatError(f"Inconsistent OCI {binding.kind} selection in {binding.owner}")
+
+    @staticmethod
+    def _ref_digest(reference: str) -> str:
+        return f"sha256:{hashlib.sha256(reference.encode('utf-8')).hexdigest()}"
+
+    def _bind_relative(
+        self,
+        kind: Literal["file", "yamlfile", "workflow", "plugin_mcp"],
+        owner: str,
+        reference: str,
+        target: str,
+        *,
+        anchor: str | None = None,
+    ) -> None:
+        if projected_relative_path(owner, reference, anchor=anchor) == target:
+            return
+        self._bind(
+            OciBinding(
+                kind=kind, owner=owner, ref_digest=self._ref_digest(reference), targets=(target,)
+            )
         )
 
     def _walk_subworkflows(
@@ -307,7 +366,9 @@ class _Collector:
                     f"Sub-workflow depth cap ({MAX_SUBWORKFLOW_DEPTH}) exceeded at "
                     f"{step.workflow!r}. Reduce workflow nesting."
                 )
-            sub_path, resolved = self._resolve_subworkflow(step.workflow, node.path.parent)
+            sub_path, resolved = self._resolve_subworkflow(
+                step.workflow, node.path.parent, portable=node.portable
+            )
             info = stat_or_none(sub_path)
             if info is None:
                 raise BundleError(f"Sub-workflow file does not exist: {sub_path}")
@@ -315,9 +376,12 @@ class _Collector:
             if identity in chain:
                 cycle = " -> ".join((*names, sub_path.name))
                 raise BundleCycleError(f"Circular sub-workflow reference detected: {cycle}")
-            config, graph = load_config_with_graph(sub_path)
             registry_ref = step.workflow if resolved.kind in {"registry", "adhoc"} else None
-            child = _WorkflowNode(sub_path, config, graph, registry_ref)
+            portable = node.portable and registry_ref is None
+            config, graph = load_config_with_graph(sub_path, portable_workflow_refs=portable)
+            child = _WorkflowNode(sub_path, config, graph, registry_ref, portable, node)
+            if portable:
+                self.workflow_edges.append((node, step.workflow, graph[0].path))
             self.nodes.append(child)
             if registry_ref is not None:
                 self._record_registry_provenance(registry_ref, sub_path)
@@ -337,8 +401,24 @@ class _Collector:
             if isinstance(group.agent, WorkflowStepDef):
                 yield group.agent
 
-    def _resolve_subworkflow(self, reference: str, base_dir: Path) -> tuple[Path, ResolvedRef]:
+    def _resolve_subworkflow(
+        self, reference: str, base_dir: Path, *, portable: bool = False
+    ) -> tuple[Path, ResolvedRef]:
+        if portable and reference.startswith("oci://"):
+            raise OciFormatError("OCI bundles cannot contain nested OCI workflow references")
+        if portable and "@" in reference and not reference.startswith(("./", "../", "/")):
+            try:
+                resolved = resolve_ref(reference)
+                return resolve_and_fetch(resolved, allow_network=self.allow_network), resolved
+            except RegistryError as exc:
+                raise BundleUnfetchedError(
+                    f"Sub-workflow {reference!r} is not available for bundling: {exc}"
+                ) from exc
         candidate = Path(os.path.abspath(os.path.normpath(base_dir / reference)))
+        if portable:
+            runtime_candidate = (base_dir / reference).resolve()
+            if runtime_candidate != candidate.resolve():
+                raise OciFormatError(f"Cannot preserve OCI workflow route for {reference!r}")
         if is_file_strict(candidate):
             return candidate, ResolvedRef(kind="file", path=candidate)
 
@@ -365,6 +445,11 @@ class _Collector:
                 if fetched is not None and is_file_strict(fetched):
                     return fetched, ResolvedRef(kind="file", path=fetched)
 
+        if portable:
+            raise OciFormatError(
+                f"Cannot prove an OCI file workflow target for {reference!r}; "
+                "use an explicit file path or a qualified registry reference (name@)."
+            )
         try:
             resolved = resolve_ref(reference)
             if resolved.kind == "file":
@@ -432,6 +517,10 @@ class _Collector:
                     self._stage_local(record.path, kind, detail)
             else:
                 self._stage_local(record.path, kind, detail)
+            if node.portable and record.tag in ("file", "yamlfile") and record.parent is not None:
+                owner, _ = self._local_logical_path(record.parent)
+                target, _ = self._local_logical_path(record.path)
+                self._bind_relative(record.tag, owner, record.logical_ref, target)
 
     def _collect_jinja(self, node: _WorkflowNode) -> None:
         visited: set[tuple[Path, Path]] = set()
@@ -443,14 +532,28 @@ class _Collector:
             ]
             if not records:
                 root = Path(os.path.abspath(os.path.normpath(value.source_path.parent)))
-                self._scan_template(value.source_path, root, visited)
+                self._scan_template(value.source_path, root, visited, portable=node.portable)
                 continue
             for record in records:
                 anchored_path = record.anchored_path or record.path
-                self._scan_template(record.path, anchored_path.parent, visited)
+                if node.portable and anchored_path.parent != record.path.parent:
+                    raise OciFormatError(f"Cannot preserve Jinja search root for {record.path}")
+                self._scan_template(
+                    record.path, anchored_path.parent, visited, portable=node.portable
+                )
 
     @staticmethod
     def _file_strings(config: WorkflowConfig) -> Iterable[FileString]:
+        def context_file_strings(value: object) -> Iterable[FileString]:
+            if isinstance(value, FileString):
+                yield value
+            elif isinstance(value, dict):
+                for item in value.values():
+                    yield from context_file_strings(item)
+            elif isinstance(value, list):
+                for item in value:
+                    yield from context_file_strings(item)
+
         steps = [*config.agents, *(group.agent for group in config.for_each)]
         for step in steps:
             if isinstance(step, AgentDef):
@@ -461,9 +564,16 @@ class _Collector:
                 step.prompt, FileString
             ):
                 yield step.prompt
+            elif isinstance(step, DecisionStepDef):
+                yield from context_file_strings(step.context)
 
     def _scan_template(
-        self, path: Path, search_root: Path, visited: set[tuple[Path, Path]]
+        self,
+        path: Path,
+        search_root: Path,
+        visited: set[tuple[Path, Path]],
+        *,
+        portable: bool = False,
     ) -> None:
         normalized = Path(os.path.abspath(os.path.normpath(path)))
         identity = (
@@ -474,17 +584,49 @@ class _Collector:
             return
         visited.add(identity)
         try:
-            source = resolve_env_vars(normalized.read_bytes().decode("utf-8"))
+            raw = normalized.read_bytes().decode("utf-8")
+            source = resolve_env_vars(raw)
         except OSError as exc:
             raise BundleError(f"Jinja prompt file could not be read: {normalized}: {exc}") from exc
         tree = Environment().parse(source)
-        for node in tree.find_all((nodes.Extends, nodes.Import, nodes.FromImport, nodes.Include)):
+        file_nodes = (nodes.Extends, nodes.Import, nodes.FromImport, nodes.Include)
+        if portable:
+
+            def declarations(ast: nodes.Template) -> list[tuple[str, list[str], bool]]:
+                return [
+                    (
+                        construct := type(item).__name__,
+                        self._template_targets(item, normalized, construct),
+                        isinstance(item, nodes.Include) and item.ignore_missing,
+                    )
+                    for item in ast.find_all(file_nodes)
+                ]
+
+            if declarations(Environment().parse(raw)) != declarations(tree):
+                raise OciFormatError(
+                    f"Environment substitution changes Jinja routes in {normalized}"
+                )
+            if search_root.resolve() != search_root:
+                raise OciFormatError(f"Cannot preserve Jinja search root for {normalized}")
+        for node in tree.find_all(file_nodes):
             construct = type(node).__name__.lower()
             targets = self._template_targets(node, normalized, construct)
             existing: list[Path] = []
             for target in targets:
+                if portable and (
+                    PurePosixPath(target).is_absolute()
+                    or ".." in PurePosixPath(target).parts
+                    or "\\" in target
+                ):
+                    raise OciFormatError(f"Cannot preserve Jinja route in {normalized}")
                 candidate = Path(os.path.abspath(os.path.normpath(search_root / target)))
                 if is_file_strict(candidate):
+                    if portable:
+                        logical_root = self._local_logical_path(search_root)[0]
+                        logical_target = self._local_logical_path(candidate.resolve())[0]
+                        expected = posixpath.normpath(posixpath.join(logical_root, target))
+                        if logical_target != expected:
+                            raise OciFormatError(f"Cannot preserve Jinja route in {normalized}")
                     existing.append(candidate)
             ignore_missing = isinstance(node, nodes.Include) and node.ignore_missing
             if not existing and not ignore_missing:
@@ -499,7 +641,7 @@ class _Collector:
                     "jinja_include",
                     f"jinja_include:{candidate.relative_to(search_root).as_posix()}",
                 )
-                self._scan_template(candidate, search_root, visited)
+                self._scan_template(candidate, search_root, visited, portable=portable)
 
     @staticmethod
     def _template_targets(
@@ -546,7 +688,11 @@ class _Collector:
 
     def _collect_agent_dependencies(self, node: _WorkflowNode) -> None:
         runtime = node.config.workflow.runtime
-        source_results: dict[str, ResolvedSource] = {}
+        source_results = (
+            self.marketplace_sources[id(node.parent)].copy()
+            if node.portable and node.parent is not None
+            else {}
+        )
         unavailable: set[str] = set()
         for name, source in runtime.plugin_sources.items():
             try:
@@ -566,6 +712,8 @@ class _Collector:
                 self.warn(f"Plugin source {name!r} is not cached: {exc}")
 
         marketplaces = marketplaces_from(source_results)
+        if node.portable:
+            self.marketplace_sources[id(node)] = source_results
         steps: list[tuple[str | None, AgentDef]] = [
             (None, step) for step in node.config.agents if isinstance(step, AgentDef)
         ]
@@ -575,7 +723,7 @@ class _Collector:
             if isinstance(group.agent, AgentDef)
         )
         for group_name, step in steps:
-            flavor = plugin_flavor_for(step.provider or runtime.provider.name)
+            flavor = self._flavor(node, step)
             for skill in self.agent_skills[id(step)]:
                 self._collect_skill(skill)
 
@@ -589,6 +737,7 @@ class _Collector:
                     if not self._uses_unavailable_source(entry.name, unavailable)
                 ]
             plugins: list[ResolvedPlugin] = []
+            selections: list[ResolvedPlugin] = []
             if plugin_entries:
                 try:
                     plugins = resolve_plugins(
@@ -598,11 +747,43 @@ class _Collector:
                         declared_sources=unavailable,
                         flavor=flavor,
                         on_warning=self.warn,
+                        on_selection=selections.append if node.portable else None,
                     )
                 except PluginSourceUnavailableError:
                     continue
+            aliases: dict[Path, list[str]] = {}
+            for selection in selections:
+                aliases.setdefault(selection.root, []).append(selection.source)
             for plugin in plugins:
-                self._collect_plugin(plugin, flavor, source_results)
+                self._collect_plugin(
+                    plugin,
+                    flavor,
+                    source_results,
+                    owner=node if node.portable else None,
+                    aliases=tuple(aliases.get(plugin.root, ())),
+                )
+            if node.portable:
+                owner = self._local_logical_path(node.graph[0].path)[0]
+                by_ref: dict[str, list[str]] = {}
+                for skill in self.oci_skill_selections[id(step)]:
+                    path = self.agent_paths[skill.directory]
+                    by_ref.setdefault(skill.source, []).append(f"{path}/SKILL.md")
+                for reference, paths in by_ref.items():
+                    targets = tuple(dict.fromkeys(paths))
+                    if (
+                        is_path_entry(reference)
+                        and (projected := projected_relative_path(owner, reference)) is not None
+                        and targets == (f"{projected}/SKILL.md",)
+                    ):
+                        continue
+                    self._bind(
+                        OciBinding(
+                            kind="skill",
+                            owner=owner,
+                            ref_digest=self._ref_digest(reference),
+                            targets=targets,
+                        )
+                    )
             effective_skills = {
                 skill.name: CollectedSkill(
                     skill.name,
@@ -653,8 +834,17 @@ class _Collector:
                 discovery = (
                     runtime.skill_discovery if step.skills is None else SkillDiscoveryConfig()
                 )
-                skills = self._resolve_skills(entries, discovery, node.path.parent)
-                if plugin_flavor_for(step.provider or runtime.provider.name) == "claude":
+                selections: list[ResolvedSkill] = []
+                declared = resolve_skills(
+                    entries,
+                    base_dir=node.path.parent,
+                    on_warning=self.warn,
+                    on_selection=selections.append if node.portable else None,
+                )
+                if node.portable:
+                    self.oci_skill_selections[id(step)] = tuple(selections)
+                skills = self._resolve_skills(declared, discovery, node.path.parent)
+                if self._flavor(node, step) == "claude":
                     usable: list[ResolvedSkill] = []
                     for skill in skills:
                         try:
@@ -681,13 +871,14 @@ class _Collector:
                     namespace = f"tree/{self._skill_owner_root(skill)}/{relative.as_posix()}"
                 self.agent_paths[skill.directory] = namespace
 
+    def _flavor(self, node: _WorkflowNode, step: AgentDef) -> Literal["copilot", "claude"] | None:
+        default = self.nodes[0] if node.portable else node
+        return plugin_flavor_for(step.provider or default.config.workflow.runtime.provider.name)
+
     def _resolve_skills(
-        self, entries: list[str], discovery: SkillDiscoveryConfig, base_dir: Path
+        self, skills: list[ResolvedSkill], discovery: SkillDiscoveryConfig, base_dir: Path
     ) -> list[ResolvedSkill]:
         """Freeze discovery per source, keeping declaration and exclusion precedence."""
-        skills = resolve_effective_skills(
-            entries, sources=(), exclude=(), base_dir=base_dir, on_warning=self.warn
-        )
         claimed = {skill.name: skill for skill in skills}
         sources: tuple[DiscoverySource, ...] = ("project", "personal")
         for source in sources:
@@ -795,6 +986,9 @@ class _Collector:
         plugin: ResolvedPlugin,
         requested_flavor: Literal["copilot", "claude"] | None,
         sources: Mapping[str, ResolvedSource],
+        *,
+        owner: _WorkflowNode | None = None,
+        aliases: tuple[str, ...] = (),
     ) -> None:
         manifest = find_manifest(plugin.root, prefer=requested_flavor)
         if manifest is None:
@@ -824,6 +1018,37 @@ class _Collector:
             skill_namespace = f"{namespace}/{skill.directory.relative_to(plugin.root).as_posix()}"
             _ = self.agent_paths.setdefault(Path(os.path.abspath(skill.directory)), skill_namespace)
         manifest_logical = f"{namespace}/{manifest.relative_to(plugin.root).as_posix()}"
+        if owner is not None:
+            owner_path = self._local_logical_path(owner.graph[0].path)[0]
+            for alias in aliases:
+                if is_path_entry(alias) and projected_relative_path(owner_path, alias) == namespace:
+                    continue
+                self._bind(
+                    OciBinding(
+                        kind="plugin",
+                        owner=owner_path,
+                        ref_digest=self._ref_digest(alias),
+                        targets=(manifest_logical,),
+                        flavor=requested_flavor,
+                    )
+                )
+            if plugin.mcp_source is not None:
+                declaration = (
+                    TypeAdapter(dict[str, JsonValue])
+                    .validate_json(manifest.read_bytes())
+                    .get("mcpServers")
+                )
+                if isinstance(declaration, str):
+                    normalized = Path(os.path.normpath(plugin.mcp_source))
+                    if normalized.resolve() != plugin.mcp_source.resolve():
+                        raise OciFormatError(f"Cannot preserve OCI MCP path in {manifest}")
+                    self.oci_mcp_manifests.add(manifest)
+                    self.oci_mcp_files.add(plugin.mcp_source)
+                    relative = os.path.relpath(plugin.mcp_source, plugin.root).replace("\\", "/")
+                    logical_mcp = posixpath.normpath(f"{namespace}/{relative}")
+                    self._bind_relative(
+                        "plugin_mcp", manifest_logical, declaration, logical_mcp, anchor=namespace
+                    )
         self.plugins_topology[plugin.name] = manifest_logical
         for skill in plugin.skills:
             self._set_plugin_skill_topology(
@@ -854,7 +1079,9 @@ class _Collector:
             }
             selected = set(manifests)
             for plugin in selections:
-                if plugin.mcp_servers and plugin.mcp_source is not None:
+                if plugin.mcp_source is not None and (
+                    plugin.mcp_servers or plugin.mcp_source in self.oci_mcp_files
+                ):
                     selected.add(plugin.mcp_source)
                     if not plugin.mcp_source.is_relative_to(root):
                         self.dependency_roots.add(plugin.mcp_source)
@@ -880,7 +1107,9 @@ class _Collector:
                         "lspServers",
                         "outputStyles",
                     }
-                    if not any(plugin.mcp_servers for plugin in selections):
+                    if path not in self.oci_mcp_manifests and not any(
+                        plugin.mcp_servers for plugin in selections
+                    ):
                         removed.add("mcpServers")
                     if removed.intersection(parsed):
                         for field in removed:
@@ -1112,6 +1341,20 @@ class _Collector:
 
     def _stage_local(self, path: Path, kind: _OriginKind, detail: str) -> None:
         logical, root_detail = self._local_logical_path(path)
+        # A reachable workflow may have been collected first as an asset or include.
+        # Keep that provenance detail without losing the role required by OCI readers.
+        if self.oci_workflow_paths and kind not in {
+            "workflow",
+            "subworkflow",
+            "subworkflow_registry",
+        }:
+            normalized = Path(os.path.abspath(os.path.normpath(path)))
+            if normalized in self.oci_workflow_paths:
+                kind = (
+                    "subworkflow_registry"
+                    if find_registry_cache_location(normalized) is not None
+                    else "subworkflow"
+                )
         if root_detail is not None:
             detail = f"{detail};additional_root={root_detail}"
         self._stage(path, logical, kind, detail)
@@ -1346,6 +1589,7 @@ def collect_bundle(
     environment: ResolvedEnvironment | None,
     allow_network: bool,
     on_warning: WarningSink,
+    oci: bool = False,
 ) -> CollectedBundle:
     """Collect a workflow's complete statically knowable file closure.
 
@@ -1354,6 +1598,7 @@ def collect_bundle(
         environment: Resolved execution environment link, if one was selected.
         allow_network: Whether registry and plugin-source cache misses may fetch.
         on_warning: Sink receiving every non-fatal diagnostic.
+        oci: Capture otherwise lost dependency selections for OCI publishing.
 
     Returns:
         Immutable entries/models plus regular-file and symlink payload maps.
@@ -1362,4 +1607,4 @@ def collect_bundle(
         BundleError: If the closure is incomplete for any reason other than
             an offline plugin-source cache miss.
     """
-    return _Collector(workflow_path, environment, allow_network, on_warning).collect()
+    return _Collector(workflow_path, environment, allow_network, on_warning, oci=oci).collect()

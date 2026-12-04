@@ -1834,6 +1834,268 @@ class WorkflowStepDef(ExecutableStepBase):
         return self
 
 
+DECISION_TIMEOUT_MS_MIN = 250
+"""Smallest ``timeout_ms`` the Copilot ``decisions.ask`` RPC accepts."""
+
+DECISION_TIMEOUT_MS_MAX = 30_000
+"""Largest ``timeout_ms`` the Copilot ``decisions.ask`` RPC accepts."""
+
+DECISION_TIMEOUT_MS_DEFAULT = 5_000
+"""The runtime's own ``decisions.ask`` deadline when none is sent."""
+
+DECISION_RESERVED_OUTPUT_KEYS = frozenset(
+    {"ok", "error_kind", "error", "model", "usage", "outputs", "errors"}
+)
+"""Top-level keys a decision step's output owns, so no question may use them.
+
+``outputs`` and ``errors`` are reserved because ``WorkflowContext`` recognizes
+group outputs by exactly those keys; an ordinary step output carrying them
+would be mistaken for a parallel or for-each group.
+"""
+
+_DECISION_NAME_PATTERN = regex.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+_DECISION_OPTION_VALUE_PATTERN = regex.compile(r"[A-Za-z0-9._:/@-]{1,64}")
+
+
+def _require_text(value: Any, label: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} must be a non-empty string")
+
+
+def _optional_text(value: Any, label: str) -> None:
+    if value is not None:
+        _require_text(value, label)
+
+
+class _DecisionQuestionBase(BaseModel):
+    """Fields shared by every decision question kind."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    instructions: str
+    """The question asked about the context, rendered as a Jinja2 template."""
+
+    def check_question(self, label: str) -> None:
+        """Re-assert this question's invariants; shared with step revalidation.
+
+        Args:
+            label: Location used in error messages.
+
+        Raises:
+            ValueError: If an invariant does not hold.
+        """
+        _require_text(self.instructions, f"{label} instructions")
+
+
+class DecisionBooleanQuestion(_DecisionQuestionBase):
+    """A yes/no question answered with the probability of yes."""
+
+    kind: Literal["boolean"]
+    when_true: str | None = None
+    """Optional description of when the answer is yes (Jinja2 template)."""
+
+    when_false: str | None = None
+    """Optional description of when the answer is no (Jinja2 template)."""
+
+    def check_question(self, label: str) -> None:
+        super().check_question(label)
+        if self.kind != "boolean":
+            raise ValueError(f"{label} kind must be 'boolean'")
+        _optional_text(self.when_true, f"{label} when_true")
+        _optional_text(self.when_false, f"{label} when_false")
+
+    @model_validator(mode="after")
+    def validate_boolean(self) -> DecisionBooleanQuestion:
+        self.check_question("boolean question")
+        return self
+
+
+class DecisionChoiceQuestion(_DecisionQuestionBase):
+    """A pick-one question over ordered, named options."""
+
+    kind: Literal["choice"]
+    options: dict[str, str]
+    """Ordered mapping of option value to its description (Jinja2 template).
+
+    Values are identifiers the model reads and returns: letters, digits and
+    ``._:/@-``, 1-64 characters. They are never rendered.
+    """
+
+    def check_question(self, label: str) -> None:
+        super().check_question(label)
+        if self.kind != "choice":
+            raise ValueError(f"{label} kind must be 'choice'")
+        if not isinstance(self.options, dict) or len(self.options) < 2:
+            raise ValueError(f"{label} options must declare at least two options")
+        for value, description in self.options.items():
+            if not isinstance(value, str) or not _DECISION_OPTION_VALUE_PATTERN.fullmatch(value):
+                raise ValueError(
+                    f"{label} option value {value!r} must be 1-64 letters, digits or '._:/@-'"
+                )
+            _require_text(description, f"{label} option {value!r} description")
+
+    @model_validator(mode="after")
+    def validate_choice(self) -> DecisionChoiceQuestion:
+        self.check_question("choice question")
+        return self
+
+
+class DecisionScoreLevel(BaseModel):
+    """One level of a score question's scale."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    label: str
+    """Short, unique name of the level. Never rendered."""
+
+    description: str
+    """When this level applies (Jinja2 template)."""
+
+
+class DecisionScoreQuestion(_DecisionQuestionBase):
+    """A rating question over ordered levels, lowest first."""
+
+    kind: Literal["score"]
+    levels: list[DecisionScoreLevel]
+    """Scale levels from lowest to highest; a level's position is its value."""
+
+    def check_question(self, label: str) -> None:
+        super().check_question(label)
+        if self.kind != "score":
+            raise ValueError(f"{label} kind must be 'score'")
+        if not isinstance(self.levels, list) or len(self.levels) < 2:
+            raise ValueError(f"{label} levels must declare at least two levels")
+        seen: set[str] = set()
+        for index, level in enumerate(self.levels):
+            _require_text(level.label, f"{label} levels[{index}] label")
+            if is_jinja_template(level.label):
+                raise ValueError(
+                    f"{label} levels[{index}] label {level.label!r} looks like a Jinja2 "
+                    "template, but level labels are never rendered. Use a static label."
+                )
+            if level.label in seen:
+                raise ValueError(f"{label} level label {level.label!r} is duplicated")
+            seen.add(level.label)
+            _require_text(level.description, f"{label} levels[{index}] description")
+
+    @model_validator(mode="after")
+    def validate_score(self) -> DecisionScoreQuestion:
+        self.check_question("score question")
+        return self
+
+
+DecisionQuestionDef = Annotated[
+    DecisionBooleanQuestion | DecisionChoiceQuestion | DecisionScoreQuestion,
+    Field(discriminator="kind"),
+]
+"""One named question in a ``type: decision`` step, discriminated by ``kind``."""
+
+
+def _check_decision_context(value: Any) -> None:
+    """Enforce the context shapes ``decisions.ask`` accepts.
+
+    A string is plain text (rendered at run time). A literal object, or a
+    non-empty array of objects, is sent as JSON context.
+    """
+    if isinstance(value, str):
+        _require_text(value, "decision context")
+        return
+    if isinstance(value, dict):
+        return
+    if isinstance(value, list):
+        if not value:
+            raise ValueError("decision context array must not be empty")
+        if not all(isinstance(item, dict) for item in value):
+            raise ValueError(
+                "decision context array must contain only objects; the decisions API "
+                "accepts a JSON object or an array of JSON objects"
+            )
+        return
+    raise ValueError(
+        "decision context must be text, a JSON object, or an array of JSON objects "
+        f"(got {type(value).__name__})"
+    )
+
+
+def _check_decision_timeout(value: Any) -> None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"timeout_ms must be an integer (got {value!r})")
+    if not DECISION_TIMEOUT_MS_MIN <= value <= DECISION_TIMEOUT_MS_MAX:
+        raise ValueError(
+            f"timeout_ms must be between {DECISION_TIMEOUT_MS_MIN} and "
+            f"{DECISION_TIMEOUT_MS_MAX} (got {value})"
+        )
+
+
+class DecisionStepDef(RoutableStepBase):
+    """Sessionless Copilot decision-model step.
+
+    Asks a Copilot decision model boolean, choice, or score questions about
+    one shared context and stores the normalized answers. Requires the
+    workflow's root provider to be Copilot.
+    """
+
+    model_config = ConfigDict(extra="forbid", json_schema_extra=_require_step_type_in_schema)
+
+    type: Literal["decision"] = "decision"
+    context: str | dict[str, Any] | list[dict[str, Any]]
+    """Shared context: text (Jinja2 template), or a JSON object / array of objects."""
+
+    questions: dict[str, DecisionQuestionDef]
+    """Ordered questions keyed by the name their answer is stored under."""
+
+    model: str | None = None
+    """Decision model id; omitted means the runtime's default decision model."""
+
+    timeout_ms: Annotated[
+        int,
+        Field(strict=True, ge=DECISION_TIMEOUT_MS_MIN, le=DECISION_TIMEOUT_MS_MAX),
+    ] = DECISION_TIMEOUT_MS_DEFAULT
+    """Runtime-side decisions.ask deadline in milliseconds (250-30000).
+
+    Excludes preparation, acquisition, startup and discovery; local RPC wait adds 2s grace.
+    """
+
+    @field_validator("context", mode="wrap")
+    @classmethod
+    def preserve_context_file_string(cls, value: Any, handler: ValidatorFunctionWrapHandler) -> Any:
+        return _preserve_file_string(value, handler)
+
+    @model_validator(mode="after")
+    def validate_decision(self) -> DecisionStepDef:
+        """Assert every decision invariant, including on instance revalidation.
+
+        Pydantic skips field validators (and nested model validators) for an
+        already-built instance, so a mutated ``model_copy`` would otherwise
+        carry an out-of-range timeout or a reserved question name past
+        ``WorkflowConfig.model_validate``.
+        """
+        _check_decision_context(self.context)
+        _check_decision_timeout(self.timeout_ms)
+        if self.model is not None:
+            _require_text(self.model, "decision model")
+        if not isinstance(self.questions, dict) or not self.questions:
+            raise ValueError("decision steps require at least one question in 'questions'")
+        for name, question in self.questions.items():
+            if not isinstance(name, str) or not _DECISION_NAME_PATTERN.fullmatch(name):
+                raise ValueError(
+                    f"decision question name {name!r} must be an identifier of at most "
+                    "64 letters, digits or underscores, not starting with a digit"
+                )
+            if name in DECISION_RESERVED_OUTPUT_KEYS:
+                raise ValueError(
+                    f"decision question name {name!r} is reserved; reserved names: "
+                    f"{', '.join(sorted(DECISION_RESERVED_OUTPUT_KEYS))}"
+                )
+            if not isinstance(
+                question,
+                DecisionBooleanQuestion | DecisionChoiceQuestion | DecisionScoreQuestion,
+            ):
+                raise ValueError(f"decision question {name!r} has an unknown kind")
+            question.check_question(f"decision question {name!r}")
+        return self
+
+
 StepDef = Annotated[
     AgentDef
     | HumanGateStepDef
@@ -1843,7 +2105,8 @@ StepDef = Annotated[
     | WaitStepDef
     | SetStepDef
     | TerminateStepDef
-    | WorkflowStepDef,
+    | WorkflowStepDef
+    | DecisionStepDef,
     Field(discriminator="type"),
     BeforeValidator(_normalize_step_type),
 ]

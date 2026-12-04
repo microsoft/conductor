@@ -654,6 +654,75 @@ class TestCeilingAndSafeguards:
 
 
 class TestBoundaryCheckpoints:
+    async def test_oci_resume_from_continuation_uses_recorded_pin(self, tmp_path: Path) -> None:
+        # Requirement: a continuation checkpoint restores the original OCI snapshot and generation.
+        from conductor.bundle.collector import collect_bundle
+        from conductor.bundle.importer import prepare_bundle_push
+        from conductor.bundle.oci import parse_oci_reference
+        from conductor.bundle.oci_receipts import record_receipt
+        from conductor.bundle.oci_source import (
+            OciWorkflowFiles,
+            resolve_oci_source,
+            restore_oci_source,
+        )
+        from conductor.config.loader import ConfigLoader
+
+        tag = "oci://registry.example/repo:live"
+        ref = parse_oci_reference(tag)
+        path = tmp_path / "poll.yaml"
+
+        def publish(yaml: str, digest: str) -> OciWorkflowFiles:
+            path.write_text(textwrap.dedent(yaml), encoding="utf-8")
+            collected = collect_bundle(
+                path, environment=None, allow_network=False, on_warning=lambda _: None, oci=True
+            )
+            with prepare_bundle_push(collected, reference=ref) as (config, _, _):
+                record_receipt(ref, f"sha256:{digest * 64}", config)
+            return OciWorkflowFiles(resolve_oci_source(tag, offline=True))
+
+        authored = POLL.replace('cursor: "00{{', 'cursor: "cursor-{{')
+        files = publish(authored, "a")
+
+        def create(files: OciWorkflowFiles) -> WorkflowEngine:
+            return WorkflowEngine(
+                ConfigLoader(oci_files=files).load(files.entrypoint),
+                workflow_path=files.entrypoint,
+                oci_files=files,
+                run_context=RunContext(run_id="contoci1"),
+            )
+
+        with (
+            patch.object(
+                CheckpointManager, "retain_latest_continuation", side_effect=KeyboardInterrupt
+            ),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            await create(files).run({})
+        saved = CheckpointManager.list_checkpoints(oci_ref=tag)
+        [checkpoint] = [cp for cp in saved if cp.trigger == "continuation"]
+        assert checkpoint.generation == 2
+        assert checkpoint.workflow_source is not None
+        assert checkpoint.accounting is not None
+        moved = publish(authored.replace("name: poll", "name: moved", 1), "b")
+        assert moved.source.identity != checkpoint.workflow_source
+
+        resumed = create(OciWorkflowFiles(restore_oci_source(checkpoint.workflow_source)))
+        resumed.set_context(WorkflowContext.from_dict(checkpoint.context))
+        resumed.set_limits(
+            LimitEnforcer.from_dict(
+                checkpoint.limits, timeout_seconds=None, budget_usd=None, budget_mode="audit"
+            )
+        )
+        resumed.restore_accounting(checkpoint.accounting)
+        assert await resumed.resume(checkpoint.current_agent, checkpoint=checkpoint) == {
+            "seen": "cursor-2",
+            "gen": 3,
+        }
+        assert resumed.limits.total_iterations == 3
+        assert CheckpointManager.list_checkpoints(oci_ref=tag) == [
+            cp for cp in saved if cp.trigger == "failure"
+        ]
+
     @pytest.mark.asyncio
     async def test_boundary_checkpoint_saved_retained_once_and_cleaned(
         self, tmp_path: Path

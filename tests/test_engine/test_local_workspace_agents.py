@@ -15,7 +15,7 @@ import pytest
 
 from conductor.bundle.collector import collect_bundle
 from conductor.bundle.store import publish_bundle
-from conductor.config.loader import load_config
+from conductor.config.loader import ConfigLoader, load_config
 from conductor.config.schema import AgentDef, DialogConfig, ValidatorConfig
 from conductor.engine.workflow import WorkflowEngine, _realm_kwargs
 from conductor.exceptions import ConfigurationError, ProviderError
@@ -128,6 +128,209 @@ for_each:
 output:
   result: '{{ worker.output.result }}'
 """
+
+
+@pytest.mark.parametrize(
+    "escape",
+    [
+        None,
+        "cwd",
+        "settings",
+        "skill",
+        "stale",
+        "no-checkpoint",
+        "missing-source",
+        "other-pin",
+        "local",
+    ],
+)
+async def test_oci_retained_attach_reads_verified_definitions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, escape: str | None
+) -> None:
+    # Retained edits survive resume but cannot override definitions or verified source identity.
+    from dataclasses import asdict, replace
+
+    from conductor.bundle.collector import _Collector
+    from conductor.bundle.importer import import_bundle, prepare_bundle_push, verify_bundle
+    from conductor.bundle.oci_source import OciWorkflowFiles, OciWorkflowIdentity, OciWorkflowSource
+    from conductor.engine.checkpoint import CheckpointManager
+    from conductor.engine.workflow import RunContext
+    from conductor.exceptions import CheckpointError
+    from conductor.execution.errors import WorkspaceAttachError
+    from conductor.execution.types import WorkspaceLease
+
+    producer = tmp_path / "producer"
+    producer.mkdir()
+    root = producer / "flow.yaml"
+    root.write_text(
+        """\
+workflow:
+  name: retained-oci
+  entry_point: step
+  workspace: {mode: shared, persistence: durable}
+  bundle: {assets: ['cwd/data', 'settings/data']}
+  runtime:
+    provider: copilot
+    plugins: [./plugin]
+    working_dir: cwd
+agents:
+  - name: step
+    provider: copilot
+    prompt: from snapshot
+    settings_dir: settings
+    routes: [{to: '$end'}]
+""",
+        encoding="utf-8",
+    )
+    for dirname in ("cwd", "settings"):
+        (producer / dirname).mkdir()
+        (producer / dirname / "data").write_text("staged", encoding="utf-8")
+    plugin = producer / "plugin"
+    (plugin / ".github/plugin").mkdir(parents=True)
+    (plugin / ".github/plugin/plugin.json").write_text('{"name":"plugin"}', encoding="utf-8")
+    (plugin / "agents").mkdir()
+    (plugin / "agents/packed.agent.md").write_text(
+        "---\nname: packed\ndescription: Packed agent.\n---\npacked\n", encoding="utf-8"
+    )
+    write_skill(plugin / "skills/review", "PACKED")
+    collected = collect_bundle(
+        root, environment=None, allow_network=False, on_warning=lambda _: None, oci=True
+    )
+    with prepare_bundle_push(collected) as (config, _, layer):
+        producer.rename(tmp_path / "unavailable")
+        monkeypatch.setenv("CONDUCTOR_HOME", str(tmp_path / "consumer"))
+        store = import_bundle(layer, config)
+    pin = "oci://registry.example/repo@sha256:" + "f" * 64
+    files = OciWorkflowFiles(
+        OciWorkflowSource(
+            OciWorkflowIdentity(pin, pin, config.bundle_digest, config.entrypoint),
+            store,
+            config.bindings,
+        )
+    )
+
+    specs: list[RunSpec] = []
+    leases: list[WorkspaceLease] = []
+
+    prepare = LocalRunnerBackend.prepare_run
+
+    async def observe_prepare(backend: LocalRunnerBackend, run: RunSpec) -> WorkspaceLease:
+        lease = await prepare(backend, run)
+        if lease.location is not None:
+            specs.append(run)
+            leases.append(lease)
+        return lease
+
+    monkeypatch.setattr(LocalRunnerBackend, "prepare_run", observe_prepare)
+    monkeypatch.setattr(_Collector, "collect", lambda _: pytest.fail("OCI recollected a bundle"))
+    caps = RecordingProvider.CAPABILITIES
+    assert caps is not None
+    monkeypatch.setattr(
+        RecordingProvider, "CAPABILITIES", caps.model_copy(update={"plugin_flavor": "copilot"})
+    )
+    loaded = ConfigLoader(oci_files=files).load(files.entrypoint)
+
+    def engine(provider: RecordingProvider, *, oci: bool = True) -> WorkflowEngine:
+        return WorkflowEngine(
+            loaded,
+            provider,
+            workflow_path=files.entrypoint if oci else None,
+            oci_files=files if oci else None,
+            run_context=RunContext(run_id="owned-oci-test"),
+        )
+
+    initial = engine(RecordingProvider(native=True))
+    await initial.run({})
+    assert len(specs) == 1 and specs[0].bundle is not None
+    assert specs[0].bundle.store_path == str(store)
+    identity = initial._execution_session.workspace_identities()["local"]
+    assert leases[0].location is not None
+    work = Path(leases[0].location) / "work"
+    assert (work / "main/cwd/data").read_text(encoding="utf-8") == "staged"
+    (work / "main/cwd/data").write_text("retained edit", encoding="utf-8")
+    (work / "plugins/plugin/agents/extra.agent.md").write_text(
+        "---\nname: extra\ndescription: Not packed.\n---\nuntrusted\n", encoding="utf-8"
+    )
+    if escape in ("cwd", "settings", "skill"):
+        path = (
+            work
+            / {
+                "cwd": "main/cwd",
+                "settings": "main/settings",
+                "skill": "plugins/plugin/skills/review",
+            }[escape]
+        )
+        path.rename(path.with_name(path.name + "-original"))
+        try:
+            path.symlink_to(tmp_path, target_is_directory=True)
+        except OSError:
+            pytest.skip("Symlink creation unavailable")
+    recorded = asdict(identity)
+    if escape == "stale":
+        recorded["incarnation"] = "stale"
+    checkpoint_path = CheckpointManager.save_checkpoint(
+        workflow_path=files.entrypoint,
+        context=initial.context,
+        limits=initial.limits,
+        current_agent="step",
+        error=None,
+        inputs={},
+        run_id="owned-oci-test",
+        trigger="periodic",
+        workflow_source=files.source.identity,
+        resume_contract=initial._resume_contract(specs[0].bundle),
+        workspace={
+            "policy": "durable",
+            "identities": {"local": recorded},
+            "executed_backends": ["local"],
+        },
+    )
+    assert checkpoint_path is not None
+    checkpoint = CheckpointManager.load_checkpoint(checkpoint_path)
+    assert checkpoint.workflow_source == files.source.identity
+    provider = RecordingProvider(native=True)
+    resumed = engine(provider, oci=escape != "local")
+    if escape is None:
+        await resumed.resume("step", checkpoint=checkpoint)
+        assert [item["name"] for item in provider.calls[0]["custom_agents"]] == ["plugin:packed"]
+        assert provider.calls[0]["skill_directories"] == [
+            str(work / "plugins/plugin/skills/review")
+        ]
+        assert (work / "main/cwd/data").read_text(encoding="utf-8") == "retained edit"
+    elif escape == "stale":
+        with pytest.raises(WorkspaceAttachError):
+            await resumed.resume("step", checkpoint=checkpoint)
+        assert provider.calls == []
+    elif escape in ("no-checkpoint", "missing-source", "other-pin", "local"):
+        if escape == "missing-source":
+            checkpoint = replace(checkpoint, workflow_source=None)
+        if escape == "other-pin":
+            different_pin = "oci://registry.example/repo@sha256:" + "e" * 64
+            checkpoint = replace(
+                checkpoint,
+                workflow_source=replace(files.source.identity, pinned_ref=different_pin),
+            )
+        monkeypatch.setattr(
+            resumed._execution_session,
+            "begin_generation",
+            lambda: pytest.fail("Unexpected resume lifecycle before provenance check"),
+        )
+        monkeypatch.setattr(
+            LocalRunnerBackend,
+            "attach_run",
+            lambda *args, **kwargs: pytest.fail("Unexpected attachment before provenance check"),
+        )
+        with pytest.raises(CheckpointError, match="checkpoint for the verified source"):
+            await resumed.resume(
+                "step", checkpoint=None if escape == "no-checkpoint" else checkpoint
+            )
+        assert provider.calls == []
+    else:
+        with pytest.raises(ConfigurationError, match="symlink_escape|selected mapping"):
+            await resumed.resume("step", checkpoint=checkpoint)
+        assert provider.calls == []
+    assert len(specs) == 1
+    assert verify_bundle(config.bundle_digest).bundle_digest == config.bundle_digest
 
 
 @asynccontextmanager
@@ -986,3 +1189,359 @@ async def test_registry_failure_preserves_original_error(tmp_path, monkeypatch, 
             await engine._get_executor_for_agent(agent, realm)
         assert caught.value is error and provider.calls == []
         assert not engine._execution_session.executed_backends()
+
+
+async def test_oci_docker_working_dir_maps_generated_directory(tmp_path, monkeypatch):
+    # Requirement: a directory generated by an earlier Docker step exists only in the live
+    # container workspace, so OCI Docker working_dir mapping must not consult the immutable
+    # CAS; invalid input is still refused lexically before any execution.
+    from conductor.bundle.importer import import_bundle, prepare_bundle_push
+    from conductor.bundle.oci_source import OciWorkflowFiles, OciWorkflowIdentity, OciWorkflowSource
+    from conductor.engine.workflow import RunContext
+
+    producer = tmp_path / "producer"
+    producer.mkdir()
+    root = producer / "flow.yaml"
+    root.write_text(
+        """\
+workflow:
+  name: oci-cwd
+  entry_point: step
+  runtime: {provider: openai}
+agents:
+  - name: step
+    prompt: fixture
+    routes: [{to: '$end'}]
+""",
+        encoding="utf-8",
+    )
+    collected = collect_bundle(
+        root, environment=None, allow_network=False, on_warning=lambda _: None, oci=True
+    )
+    with prepare_bundle_push(collected) as (config, _, layer):
+        producer.rename(tmp_path / "unavailable")
+        monkeypatch.setenv("CONDUCTOR_HOME", str(tmp_path / "consumer"))
+        store = import_bundle(layer, config)
+    pin = "oci://registry.example/repo@sha256:" + "e" * 64
+    files = OciWorkflowFiles(
+        OciWorkflowSource(
+            OciWorkflowIdentity(pin, pin, config.bundle_digest, config.entrypoint),
+            store,
+            config.bindings,
+        )
+    )
+    engine = WorkflowEngine(
+        ConfigLoader(oci_files=files).load(files.entrypoint),
+        workflow_path=files.entrypoint,
+        oci_files=files,
+        run_context=RunContext(run_id="oci-docker-cwd"),
+    )
+
+    snapshot = sorted(path.relative_to(store).as_posix() for path in store.rglob("*"))
+    # Inert stand-in for a directory a setup step created in the live volume only: the CAS
+    # tree never gains it, yet the mapping must still succeed for the Docker realm.
+    generated = tmp_path / "live-volume" / "main" / "generated"
+    generated.mkdir(parents=True)
+
+    assert engine._oci_container_directory("generated") == "/workspace/main/generated"
+    assert engine._oci_container_directory("/workspace/main/generated") == (
+        "/workspace/main/generated"
+    )
+    assert sorted(path.relative_to(store).as_posix() for path in store.rglob("*")) == snapshot
+
+    for invalid in ("../../escape", "/etc"):
+        with pytest.raises(ConfigurationError):
+            engine._oci_container_directory(invalid)
+
+
+OCI_PLUGIN_FLOW = """\
+workflow:
+  name: oci-root-plugin
+  entry_point: step
+  workspace: {mode: shared, persistence: durable}
+  bundle: {assets: ['cwd/data']}
+  runtime:
+    provider: copilot
+    plugins: [./plugin]
+    working_dir: cwd
+agents:
+  - name: step
+    prompt: from snapshot
+    routes: [{to: '$end'}]
+"""
+
+
+def claude_plugin_source(producer: Path) -> None:
+    """A Claude-flavor plugin with one skill and one subagent, plus a cwd asset."""
+    (producer / "cwd").mkdir()
+    (producer / "cwd/data").write_text("staged", encoding="utf-8")
+    plugin = producer / "plugin"
+    (plugin / ".claude-plugin").mkdir(parents=True)
+    (plugin / ".claude-plugin/plugin.json").write_text('{"name":"toolkit"}', encoding="utf-8")
+    (plugin / "agents").mkdir()
+    (plugin / "agents/helper.md").write_text(
+        "---\nname: helper\ndescription: Packed helper.\n---\npacked\n", encoding="utf-8"
+    )
+    write_skill(plugin / "skills/review", "PACKED")
+
+
+def publish_oci_plugin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flow: str, setup):
+    """Collect, publish and import an OCI bundle, then return its verified files."""
+    from conductor.bundle.importer import import_bundle, prepare_bundle_push
+    from conductor.bundle.oci_source import (
+        OciWorkflowFiles,
+        OciWorkflowIdentity,
+        OciWorkflowSource,
+    )
+
+    producer = tmp_path / "producer"
+    producer.mkdir()
+    root = producer / "flow.yaml"
+    root.write_text(flow, encoding="utf-8")
+    setup(producer)
+    collected = collect_bundle(
+        root, environment=None, allow_network=False, on_warning=lambda _: None, oci=True
+    )
+    with prepare_bundle_push(collected) as (config, _, layer):
+        producer.rename(tmp_path / "unavailable")
+        monkeypatch.setenv("CONDUCTOR_HOME", str(tmp_path / "consumer"))
+        store = import_bundle(layer, config)
+    pin = "oci://registry.example/repo@sha256:" + "d" * 64
+    return OciWorkflowFiles(
+        OciWorkflowSource(
+            OciWorkflowIdentity(pin, pin, config.bundle_digest, config.entrypoint),
+            store,
+            config.bindings,
+        )
+    )
+
+
+def copilot_flavored_capabilities() -> ProviderCapabilities:
+    """The flow declares ``provider: copilot``, so bindings are keyed to its flavor."""
+    caps = RecordingProvider.CAPABILITIES
+    assert caps is not None
+    return caps.model_copy(update={"plugin_flavor": "copilot"})
+
+
+def publish_foreign_oci_plugin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A bundle from another producer: its plugin carries a file Conductor's own
+    collector would have dropped at publish time, so the runtime skip path in
+    ``read_plugin_agents`` is exercised for real."""
+    from hashlib import sha256
+
+    from conductor.bundle.model import BundleEntry, BundleManifest, compute_bundle_digest
+    from conductor.bundle.oci import OciBinding, prepare_oci_config
+    from conductor.bundle.oci_source import (
+        OciWorkflowFiles,
+        OciWorkflowIdentity,
+        OciWorkflowSource,
+    )
+
+    monkeypatch.setenv("CONDUCTOR_HOME", str(tmp_path / "consumer"))
+    entry = "tree/main/flow.yaml"
+    manifest_path = "tree/plugins/toolkit/.claude-plugin/plugin.json"
+    files = {
+        entry: (
+            b"workflow:\n"
+            b"  name: warn\n"
+            b"  entry_point: step\n"
+            b"  runtime:\n"
+            b"    provider: copilot\n"
+            b"    plugins: [./plugin]\n"
+            b"agents:\n"
+            b"  - {name: step, prompt: from snapshot, routes: [{to: '$end'}]}\n"
+        ),
+        manifest_path: b'{"name":"toolkit"}',
+        "tree/plugins/toolkit/agents/helper.md": (
+            b"---\nname: helper\ndescription: Packed helper.\n---\npacked\n"
+        ),
+        "tree/plugins/toolkit/agents/notes.md": b"Just notes.\n",
+    }
+    entries = tuple(
+        BundleEntry(
+            logical_path=path,
+            kind="file",
+            size=len(data),
+            digest=f"sha256:{sha256(data).hexdigest()}",
+            executable=False,
+            link_target=None,
+            origin_kind="workflow" if path == entry else "plugin",
+            origin_detail="workflow:root" if path == entry else "plugin-path:toolkit",
+        )
+        for path, data in files.items()
+    )
+    manifest = BundleManifest(
+        version=1,
+        bundle_digest=compute_bundle_digest(entries, {}, {}),
+        entries=entries,
+        skills_topology={},
+        plugins_topology={},
+    )
+    binding = OciBinding(
+        kind="plugin",
+        owner=entry,
+        ref_digest=f"sha256:{sha256(b'./plugin').hexdigest()}",
+        targets=(manifest_path,),
+        flavor="copilot",
+    )
+    config, _ = prepare_oci_config(manifest, (binding,))
+    store = publish_bundle(manifest, files, {})
+    pin = "oci://registry.example/repo@sha256:" + "d" * 64
+    return OciWorkflowFiles(
+        OciWorkflowSource(
+            OciWorkflowIdentity(pin, pin, config.bundle_digest, entry), store, config.bindings
+        )
+    )
+
+
+async def test_oci_skipped_plugin_agent_reaches_warning_sink(tmp_path, monkeypatch):
+    # Requirement: a Claude-flavor agent file skipped for missing frontmatter during OCI
+    # plugin resolution is reported with its filename and reason, not silently omitted.
+    from unittest.mock import patch
+
+    from conductor.engine.workflow import RunContext
+
+    files = publish_foreign_oci_plugin(tmp_path, monkeypatch)
+    provider = RecordingProvider(native=True)
+    monkeypatch.setattr(
+        RecordingProvider,
+        "CAPABILITIES",
+        copilot_flavored_capabilities(),
+    )
+    engine = WorkflowEngine(
+        ConfigLoader(oci_files=files).load(files.entrypoint),
+        provider,
+        workflow_path=files.entrypoint,
+        oci_files=files,
+        run_context=RunContext(run_id="oci-plugin-warning"),
+    )
+    seen: list[str] = []
+    with patch(
+        "conductor.executor.agent._verbose_log",
+        side_effect=lambda message, **_: seen.append(message),
+    ):
+        await engine.run({})
+    assert any("notes.md" in message and "documentation" in message for message in seen), seen
+    # The skip is non-fatal: the valid subagent still reaches the provider.
+    assert [agent["name"] for agent in provider.calls[0]["custom_agents"]] == ["toolkit:helper"]
+
+
+@pytest.mark.parametrize("damage", [None, "altered", "added"])
+async def test_oci_root_required_plugin_projection_is_proven_before_dispatch(
+    tmp_path, monkeypatch, damage
+):
+    # Requirement: a root-required native provider receives an unchanged plugin projection;
+    # an altered or additional plugin component refuses resume before any dispatch.
+    from dataclasses import asdict
+
+    from conductor.bundle.collector import _Collector
+    from conductor.engine.checkpoint import CheckpointData
+    from conductor.engine.workflow import RunContext
+
+    files = publish_oci_plugin(tmp_path, monkeypatch, OCI_PLUGIN_FLOW, claude_plugin_source)
+
+    specs = []
+    leases = []
+    prepare = LocalRunnerBackend.prepare_run
+
+    async def observe_prepare(backend, run):
+        lease = await prepare(backend, run)
+        if lease.location is not None:
+            specs.append(run)
+            leases.append(lease)
+        return lease
+
+    monkeypatch.setattr(LocalRunnerBackend, "prepare_run", observe_prepare)
+    monkeypatch.setattr(_Collector, "collect", lambda _: pytest.fail("OCI recollected a bundle"))
+    loaded = ConfigLoader(oci_files=files).load(files.entrypoint)
+
+    def engine(provider: RecordingProvider) -> WorkflowEngine:
+        return WorkflowEngine(
+            loaded,
+            provider,
+            workflow_path=files.entrypoint,
+            oci_files=files,
+            run_context=RunContext(run_id="owned-oci-root-plugin"),
+        )
+
+    initial_provider = RecordingProvider(native=True)
+    initial_provider.root_required = True
+    monkeypatch.setattr(
+        RecordingProvider,
+        "CAPABILITIES",
+        copilot_flavored_capabilities(),
+    )
+    initial = engine(initial_provider)
+    await initial.run({})
+    assert len(specs) == 1 and specs[0].bundle is not None
+    work = Path(leases[0].location) / "work"
+    dispatched = Path(initial_provider.calls[0]["skill_directories"][0])
+    assert dispatched.is_relative_to(work)
+    plugin_root = dispatched.parents[1]
+    assert initial_provider.calls[0]["custom_agents"][0]["name"] == "toolkit:helper"
+    if damage is None:
+        return
+    if damage == "altered":
+        (dispatched / "SKILL.md").write_text(
+            "---\nname: review\ndescription: Altered after import.\n---\nTAMPERED\n",
+            encoding="utf-8",
+        )
+        match = "entry mismatch"
+    else:
+        (plugin_root / "smuggled.md").write_text("not in the bundle\n", encoding="utf-8")
+        match = "undeclared nodes"
+    identity = initial._execution_session.workspace_identities()["local"]
+    checkpoint = CheckpointData(
+        version=1,
+        workflow_path=str(files.entrypoint),
+        workflow_hash="fixture",
+        created_at="2026-01-01T00:00:00Z",
+        failure={},
+        inputs={},
+        current_agent="step",
+        context={},
+        limits={},
+        run_id="owned-oci-root-plugin",
+        resume_contract=initial._resume_contract(specs[0].bundle),
+        workflow_source=files.source.identity,
+        workspace={
+            "policy": "durable",
+            "identities": {"local": asdict(identity)},
+            "executed_backends": ["local"],
+        },
+    )
+    resumed_provider = RecordingProvider(native=True)
+    resumed_provider.root_required = True
+    resumed = engine(resumed_provider)
+    with pytest.raises(ConfigurationError, match=match):
+        await resumed.resume("step", checkpoint=checkpoint)
+    assert resumed_provider.calls == []
+
+
+async def test_oci_root_required_plugin_with_disabled_mcp_is_refused(tmp_path, monkeypatch):
+    # Requirement: skills: true with mcp: false cannot be honored when the provider reaches
+    # skills through the whole plugin root, so the OCI dispatch is refused explicitly.
+    from conductor.engine.workflow import RunContext
+
+    flow = OCI_PLUGIN_FLOW.replace(
+        "    prompt: from snapshot\n",
+        "    prompt: from snapshot\n    plugins: [{name: ./plugin, mcp: false}]\n",
+    )
+    files = publish_oci_plugin(tmp_path, monkeypatch, flow, claude_plugin_source)
+    provider = RecordingProvider(native=True)
+    provider.root_required = True
+    monkeypatch.setattr(
+        RecordingProvider,
+        "CAPABILITIES",
+        copilot_flavored_capabilities(),
+    )
+    engine = WorkflowEngine(
+        ConfigLoader(oci_files=files).load(files.entrypoint),
+        provider,
+        workflow_path=files.entrypoint,
+        oci_files=files,
+        run_context=RunContext(run_id="oci-plugin-no-mcp"),
+    )
+    with pytest.raises(ConfigurationError, match="disabled MCP"):
+        await engine.run({})
+    assert provider.calls == []

@@ -21,8 +21,8 @@ exceptions, lazy imports) that keep imports acyclic and CLI startup cheap.
 2. `src/conductor/engine/workflow.py::WorkflowEngine` is built from the config and a provider
    (or provider registry).
 3. The engine loop picks the current step, executes it, evaluates its routes, and moves on. Step
-   kinds: agent, human gate, questions, script, mcp, wait, set, terminate, sub-workflow, plus
-   parallel groups and for-each groups (`StepDef` and `ForEachDef` in
+   kinds: agent, human gate, questions, script, mcp, wait, set, terminate, sub-workflow, decision,
+   plus parallel groups and for-each groups (`StepDef` and `ForEachDef` in
    `src/conductor/config/schema.py`).
 4. Parallel groups run their members concurrently against a deep-copied snapshot of the context.
 5. For-each groups resolve `source` at run time and inject the loop variable named by `as:`,

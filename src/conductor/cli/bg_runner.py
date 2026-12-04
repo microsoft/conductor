@@ -128,7 +128,7 @@ import sys
 import tempfile
 import time
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from enum import Enum
 from io import IOBase
@@ -141,6 +141,7 @@ if TYPE_CHECKING:
     # Typing-only: both ``_finalize_background_launch`` and its helpers
     # import ``conductor.fleet.records`` lazily at runtime (matching the
     # existing lazy imports elsewhere in this module).
+    from conductor.bundle.oci_source import OciWorkflowIdentity
     from conductor.fleet.records import RunRecord
 
 logger = logging.getLogger(__name__)
@@ -2103,6 +2104,7 @@ def launch_background(
     environment: str | None = None,
     cwd: Path | None = None,
     reparent: bool = False,
+    oci_identity: OciWorkflowIdentity | None = None,
 ) -> BackgroundLaunch:
     """Fork a detached child process running the workflow with a web dashboard.
 
@@ -2162,12 +2164,14 @@ def launch_background(
         "-m",
         "conductor",
         "run",
-        str(workflow_path),
+        oci_identity.pinned_ref if oci_identity is not None else str(workflow_path),
         "--web",
         "--web-port",
         str(web_port),
         "--no-interactive",
     ]
+    if oci_identity is not None:
+        cmd.extend(["--oci-handoff", json.dumps(asdict(oci_identity), separators=(",", ":"))])
 
     # Forward inputs -- via the hidden, strictly-typed --input-json flag
     # (not --input's public, ambiguous heuristic), since these values are
@@ -2286,6 +2290,7 @@ def launch_background_resume(
     environment: str | None = None,
     cwd: Path | None = None,
     reparent: bool = False,
+    oci_identity: OciWorkflowIdentity | None = None,
 ) -> BackgroundLaunch:
     """Fork a detached child process resuming the workflow with a web dashboard.
 
@@ -2339,6 +2344,16 @@ def launch_background_resume(
             "launch_background_resume requires either workflow_path or checkpoint_path"
         )
 
+    if checkpoint_path is not None and oci_identity is None:
+        from conductor.engine.checkpoint import CheckpointManager
+        from conductor.exceptions import CheckpointError
+
+        try:
+            oci_identity = CheckpointManager.load_checkpoint(checkpoint_path).workflow_source
+        except (CheckpointError, OSError, UnicodeError, RecursionError):
+            # The worker reports the authoritative checkpoint error.
+            logger.debug("Could not inspect checkpoint before launch", exc_info=True)
+
     # Resolve port early so we know what URL to return
     if web_port == 0:
         web_port = _find_free_port()
@@ -2356,7 +2371,19 @@ def launch_background_resume(
         "resume",
     ]
 
-    if workflow_path is not None:
+    if oci_identity is not None:
+        if workflow_path is not None or checkpoint_path is None:
+            from conductor.exceptions import CheckpointError
+
+            raise CheckpointError("OCI background resume requires an exact checkpoint.")
+        cmd.extend(
+            [
+                oci_identity.pinned_ref,
+                "--oci-handoff",
+                json.dumps(asdict(oci_identity), separators=(",", ":")),
+            ]
+        )
+    elif workflow_path is not None:
         cmd.append(str(workflow_path))
 
     if checkpoint_path is not None:
@@ -2396,7 +2423,8 @@ def launch_background_resume(
     # for the bg log filename stem. The early guard at the top of this
     # function already rejected the case where both are None; the ``or``
     # here picks the first non-None.
-    pid_workflow_ref: Path = workflow_path or checkpoint_path  # type: ignore[assignment]
+    pid_workflow_ref = workflow_path or checkpoint_path
+    assert pid_workflow_ref is not None
 
     # Peek the checkpoint the child is about to resume so the parent polls
     # for the *same* run_id the child will actually write its run record

@@ -749,6 +749,37 @@ class TestHistoryResume:
         assert kwargs["workflow_path"] is None
         assert kwargs["checkpoint_path"] == cp_path
 
+    async def test_oci_row_resumes_the_recorded_checkpoint_after_tag_moves(
+        self, event_log_dir: Path
+    ) -> None:
+        # Requirement: History launches --from the selected OCI checkpoint, not a mutable tag.
+        from tests.oci_handoff_fixture import publish_artifact, save_checkpoint
+
+        a = publish_artifact("history-a").select()
+        log_path = _write_log(
+            event_log_dir, lines=[_event("workflow_started", {"name": "history-a"})]
+        )
+        checkpoint = save_checkpoint(a, log_path, "deadbeef")
+        publish_artifact("newer-b").select()
+        a.store_path.rename(a.store_path.with_name("relocated"))
+        launch = BackgroundLaunch(
+            url="http://127.0.0.1:8080",
+            stderr_log=event_log_dir / "deadbeef.stderr.log",
+            stdout_log=event_log_dir / "deadbeef.stdout.log",
+            run_id="deadbeef",
+        )
+        with patch("conductor.cli.bg_runner.launch_background_resume", return_value=launch) as fork:
+            async with FleetApp().run_test() as pilot:
+                await _goto_history(pilot)
+                pilot.app.screen.query_one(DataTable).move_cursor(row=0)
+                await pilot.press("r")
+                await settle(pilot)
+                assert isinstance(pilot.app.screen, RunsScreen)
+
+        assert fork.call_args.kwargs["checkpoint_path"] == checkpoint
+        assert fork.call_args.kwargs["workflow_path"] is None
+        assert fork.call_args.kwargs["oci_identity"] == a.identity
+
     async def test_pressing_r_forwards_app_launch_dir_as_cwd(
         self, fleet_env: Path, event_log_dir: Path, resume_workflow_file: Path
     ) -> None:

@@ -370,6 +370,20 @@ class TestBuildLaunchInputs:
 
 
 class TestLaunchWorkflow:
+    def test_oci_launch_does_not_resolve_the_form_selector_again(self) -> None:
+        # Requirement: the form's verified A supplies the background launch identity after B.
+        from tests.oci_handoff_fixture import TAG, publish_artifact
+
+        a = publish_artifact("form-a").select()
+        with patch("conductor.bundle.oci_source.resolve_oci_source", return_value=a) as resolve:
+            form = resolve_workflow(TAG)
+            publish_artifact("moved-b", questions=False).select()
+            with patch("conductor.cli.bg_runner.launch_background") as fork:
+                launch_workflow(form.path, {}, form.inputs, oci_source=form.oci_source)
+        assert form.name == "form-a"
+        resolve.assert_called_once_with(TAG)
+        assert fork.call_args.kwargs["oci_identity"] == a.identity
+
     def test_calls_launch_background_with_coerced_inputs(self, workflow_file: Path) -> None:
         input_defs = {
             "question": InputDef(type="string", required=True),

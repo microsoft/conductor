@@ -499,7 +499,12 @@ class HistoryScreen(Screen):
 
         try:
             launch = await asyncio.to_thread(
-                partial(launch_resume, target.checkpoint_path, cwd=cwd)
+                partial(
+                    launch_resume,
+                    target.checkpoint_path,
+                    cwd=cwd,
+                    oci_identity=target.oci_identity,
+                )
             )
         except LaunchError as e:
             logger.warning("Failed to resume checkpoint %s", target.checkpoint_path, exc_info=True)

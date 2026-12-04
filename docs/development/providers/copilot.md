@@ -10,6 +10,7 @@ runtime, dead-runtime recovery, usage and pricing, and per-agent tool allowlists
 - Editing `ProviderSettings` routing or runtime fields in `src/conductor/config/schema.py`.
 - Changing how `tools:` resolves for Copilot agents, or how MCP tool names are formed.
 - Touching Copilot usage, pricing, or telemetry wiring.
+- Editing `src/conductor/providers/copilot_decisions.py` or the decision-model RPC path.
 
 ## Required invariants
 
@@ -204,6 +205,43 @@ runtime, dead-runtime recovery, usage and pricing, and per-agent tool allowlists
   `assistant.usage`; they cover the same calls, so adding them would double-count. Never convert
   `total_nano_aiu` into a cost. A `degraded_reason` or `session.fusion_route_failed` logs a warning.
 
+### Decision models
+
+- `CopilotProvider.ask_decisions` (contract `DecisionProvider` in
+  `src/conductor/providers/copilot_decisions.py`) answers `type: decision` steps through the
+  public typed SDK surface: `client.rpc.models.list(ModelsListRequest(...)).decision_models` for
+  the separate decision-model catalog and limits, and `client.rpc.decisions.ask(DecisionsAskRequest(...))`.
+  `client.list_models()` is the chat catalog and is never used for decisions. No session is
+  created and nothing is retried.
+- It reuses `_ensure_client_started` and the owned/attached client (so dead-runtime recovery
+  applies) and resets `_consecutive_runtime_restarts` after a successful decision RPC.
+  `timeout_ms` is sent as the runtime-side `timeoutMs` deadline for `decisions.ask`;
+  preparation, provider acquisition, startup and discovery are excluded. Acquisition and startup
+  have separate 120-second bounds, discovery has a 30-second bound, and the local invocation
+  wait allows `timeout_ms / 1000 + 2` seconds for transport grace. Workflow limits and
+  cancellation abort the run rather than becoming fallback outcomes.
+- `decision_refusal()` refuses custom BYOK routing (`has_custom_routing()`) without I/O, and
+  `ask_decisions` checks it before sending anything: the sessionless RPC cannot use the
+  per-session BYOK endpoint. `runtime_url` connections are supported.
+- Authentication mirrors sessions: `_decision_github_token` forwards the in-memory
+  `github_token` as `gitHubToken` to both `models.list` and `decisions.ask`, except for an
+  external runtime.
+- Discovery: a non-empty catalog is cached per client under `_decision_discovery_lock` and
+  invalidated (`_invalidate_decision_catalog`) on runtime replacement, `close()` and
+  `reset_for_generation()`. An absent catalog, an empty one or a discovery failure is never
+  cached. An absent catalog is not proof the `DECISIONS_API` flag is off; the runtime's
+  `decisions.ask` answer stays authoritative. With a catalog, structural limits (question,
+  option and level counts, JSON depth, serialized bytes excluding the credential) are checked
+  before sending; tokenizer-dependent budgets are left to the runtime.
+- Results are validated (completeness, order, names, kinds, probability shapes) without repair;
+  `JsonRpcError.data` is parsed as `DecisionErrorData`, an unknown method maps to `unsupported`,
+  and malformed answers to `upstreamProtocol`.
+- Usage: `DecisionUsage` is preserved verbatim in the step output and mapped to `AgentOutput`
+  accounting (cached tokens are a subset of input, reasoning tokens are already in output).
+  Decision models carry no catalog prices; the engine records them without the pricing hook.
+- Tests: `tests/test_providers/test_copilot_decisions.py` (real SDK dataclasses over a fake
+  JSON-RPC transport).
+
 ### Other Copilot-specific rules
 
 - Structured output: explicit in-session recovery loop with `max_parse_recovery_attempts` (default
@@ -225,7 +263,8 @@ runtime, dead-runtime recovery, usage and pricing, and per-agent tool allowlists
       fallback, dialog and managed continuation, and pinned to `ProviderModelConfig`.
 - [ ] Session kwargs change applied to create, resume, and dialog paths, and mapped to its SDK
       option group in `_sdk_session_options`.
-- [ ] Anything touching `_client`/`_started` keeps the invalidate-before-rebuild order.
+- [ ] Anything touching `_client`/`_started` keeps the invalidate-before-rebuild order and
+      invalidates the decision-model catalog.
 - [ ] Allowlist change covered in `tests/test_providers/test_copilot_tools_allowlist.py` for both
       create and resume paths.
 - [ ] Usage change keeps dedup and the single-call `last_call_input_tokens` rule.

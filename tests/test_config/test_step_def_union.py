@@ -15,6 +15,7 @@ from pydantic import ValidationError as PydanticValidationError
 from conductor.config.loader import load_config_string
 from conductor.config.schema import (
     AgentDef,
+    DecisionStepDef,
     ForEachDef,
     HumanGateStepDef,
     MCPStepDef,
@@ -38,6 +39,7 @@ _STEP_CLASSES = (
     SetStepDef,
     TerminateStepDef,
     WorkflowStepDef,
+    DecisionStepDef,
 )
 
 _STEP_TAGS = {
@@ -50,6 +52,21 @@ _STEP_TAGS = {
     "set",
     "terminate",
     "workflow",
+    "decision",
+}
+
+_DECISION_PAYLOAD = {
+    "name": "d",
+    "type": "decision",
+    "context": "Ticket: {{ workflow.input.ticket }}",
+    "questions": {
+        "urgent": {"kind": "boolean", "instructions": "Is it urgent?"},
+        "area": {
+            "kind": "choice",
+            "instructions": "Which area?",
+            "options": {"billing": "Payments", "auth": "Login"},
+        },
+    },
 }
 
 
@@ -67,7 +84,7 @@ class TestJsonSchemaShape:
         # Requirement: schema consumers select a variant via discriminator metadata.
         items = WorkflowConfig.model_json_schema()["properties"]["agents"]["items"]
 
-        assert len(items["oneOf"]) == 9
+        assert len(items["oneOf"]) == len(_STEP_CLASSES) == 10
         discriminator = items["discriminator"]
         assert discriminator["propertyName"] == "type"
         assert set(discriminator["mapping"]) == _STEP_TAGS
@@ -102,7 +119,7 @@ class TestJsonSchemaShape:
         schema = WorkflowConfig.model_json_schema()
         for_each_agent = schema["$defs"]["ForEachDef"]["properties"]["agent"]
 
-        assert len(for_each_agent["oneOf"]) == 9
+        assert len(for_each_agent["oneOf"]) == 10
         assert for_each_agent["discriminator"]["propertyName"] == "type"
 
 
@@ -119,8 +136,17 @@ class TestForEachAgentParsing:
                 {"name": "w", "type": "mcp", "server": "docs", "tool": "search"},
                 MCPStepDef,
             ),
+            (
+                {
+                    "name": "w",
+                    "type": "decision",
+                    "context": "{{ item }}",
+                    "questions": {"keep": {"kind": "boolean", "instructions": "Keep?"}},
+                },
+                DecisionStepDef,
+            ),
         ],
-        ids=["agent", "workflow", "set", "mcp"],
+        ids=["agent", "workflow", "set", "mcp", "decision"],
     )
     def test_inline_variants_parse(self, agent_payload: dict, expected_class: type) -> None:
         # Requirement: for-each inline agents keep working for every supported kind.
@@ -228,6 +254,7 @@ class TestSerializationRoundTrip:
             SetStepDef(name="bind", value="1"),
             TerminateStepDef(name="stop", status="success", reason="done"),
             WorkflowStepDef(name="child", workflow="./sub.yaml"),
+            DecisionStepDef.model_validate(_DECISION_PAYLOAD),
         ],
         ids=lambda step: step.type,
     )
@@ -306,8 +333,25 @@ class TestPublishedSchemaAcceptsLoaderForms:
             {"name": "s", "type": "script", "command": "echo hi"},
             {"name": "w", "type": "wait", "duration": "5s"},
             {"name": "b", "type": "set", "value": "1"},
+            _DECISION_PAYLOAD,
+            {
+                "name": "j",
+                "type": "decision",
+                "context": [{"id": 1}, {"id": 2}],
+                "questions": {
+                    "risk": {
+                        "kind": "score",
+                        "instructions": "Risk?",
+                        "levels": [
+                            {"label": "Low", "description": "Minor"},
+                            {"label": "High", "description": "Severe"},
+                        ],
+                    }
+                },
+                "timeout_ms": 1000,
+            },
         ],
-        ids=["script", "wait", "set"],
+        ids=["script", "wait", "set", "decision-text", "decision-json"],
     )
     def test_tagged_non_llm_variants_validate(self, agent_payload: dict) -> None:
         # Requirement: requiring the discriminator does not break tagged workflows.
@@ -384,6 +428,21 @@ class TestInstanceRevalidation:
             ),
             (MCPStepDef(name="m", server="srv", tool="search"), {"server": ""}, "server"),
             (MCPStepDef(name="m", server="srv", tool="search"), {"tool": ""}, "tool"),
+            (
+                DecisionStepDef.model_validate(_DECISION_PAYLOAD),
+                {"timeout_ms": 50},
+                "timeout_ms",
+            ),
+            (
+                DecisionStepDef.model_validate(_DECISION_PAYLOAD),
+                {"questions": {}},
+                "question",
+            ),
+            (
+                DecisionStepDef.model_validate(_DECISION_PAYLOAD),
+                {"context": [1, 2]},
+                "context",
+            ),
         ],
         ids=[
             "script-empty-command",
@@ -395,6 +454,9 @@ class TestInstanceRevalidation:
             "workflow-empty-path",
             "mcp-empty-server",
             "mcp-empty-tool",
+            "decision-timeout-below-range",
+            "decision-no-questions",
+            "decision-array-of-scalars",
         ],
     )
     def test_invalid_copy_rejected_by_workflow_config(
@@ -450,3 +512,50 @@ class TestInstanceRevalidation:
         )
 
         assert type(config.agents[0]) is ScriptStepDef
+
+
+class TestDecisionStepUnion:
+    """``type: decision`` joins the union without accepting agent-only fields."""
+
+    def test_decision_def_requires_type_and_forbids_agent_fields(self) -> None:
+        # Requirement: the published schema requires the discriminator and
+        # forbids agent-only / execution fields on decision steps.
+        schema = WorkflowConfig.model_json_schema()
+        decision = schema["$defs"]["DecisionStepDef"]
+
+        assert "type" in decision["required"]
+        assert decision["additionalProperties"] is False
+        for field in ("prompt", "system_prompt", "tools", "provider", "execution", "skills"):
+            assert field not in decision["properties"]
+
+    @pytest.mark.parametrize("field", ["prompt", "tools", "provider", "execution", "skills"])
+    def test_agent_only_fields_rejected(self, field: str) -> None:
+        # Requirement: agent-only fields are rejected structurally (extra_forbidden).
+        with pytest.raises(PydanticValidationError) as exc_info:
+            DecisionStepDef.model_validate({**_DECISION_PAYLOAD, field: "x"})
+        assert any(
+            e["loc"] == (field,) and e["type"] == "extra_forbidden" for e in exc_info.value.errors()
+        )
+
+    def test_yaml_decision_loads_with_ordered_questions(self) -> None:
+        # Requirement: YAML question order is preserved through loading.
+        config = load_config_string(
+            """
+workflow:
+  name: d
+  entry_point: triage
+agents:
+  - name: triage
+    type: decision
+    context: "{{ workflow.input.text }}"
+    questions:
+      zeta: {kind: boolean, instructions: "Z?"}
+      alpha: {kind: boolean, instructions: "A?"}
+"""
+        )
+
+        step = config.agents[0]
+        assert type(step) is DecisionStepDef
+        assert list(step.questions) == ["zeta", "alpha"]
+        assert step.timeout_ms == 5000
+        assert step.model is None

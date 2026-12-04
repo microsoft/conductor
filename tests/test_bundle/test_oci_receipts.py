@@ -8,7 +8,14 @@ import pytest
 
 from conductor.bundle import oci_receipts
 from conductor.bundle.model import BundleEntry, BundleManifest, compute_bundle_digest
-from conductor.bundle.oci import OciConfig, encode_oci_config, parse_oci_config, parse_oci_reference
+from conductor.bundle.oci import (
+    OciBinding,
+    OciConfig,
+    encode_oci_config,
+    parse_oci_config,
+    parse_oci_reference,
+    prepare_oci_config,
+)
 from conductor.bundle.oci_receipts import OciReceiptError, record_receipt, resolve_receipt
 from conductor.bundle.store import bundle_store_base, publish_bundle
 
@@ -81,6 +88,32 @@ def verified_config() -> OciConfig:
     )
     publish_bundle(manifest, {entrypoint: payload}, {})
     return parse_oci_config(encode_oci_config(manifest))
+
+
+def test_immutable_receipts_keep_different_bindings_for_one_cas(
+    verified_config: OciConfig,
+) -> None:
+    # Requirement: replacing a tag leaves the old M binding and legacy v1 receipt readable.
+    tag = parse_oci_reference(_TAG)
+    legacy = record_receipt(tag, "sha256:" + "0" * 64, verified_config)
+    expected: dict[str, OciBinding] = {}
+    for manifest_digest, reference in ((_OLD_DIGEST, "./old"), (_DIGEST, "./new")):
+        binding = OciBinding(
+            kind="workflow",
+            owner=verified_config.entrypoint,
+            ref_digest=f"sha256:{sha256(reference.encode()).hexdigest()}",
+            targets=(verified_config.entrypoint,),
+        )
+        config, _ = prepare_oci_config(verified_config.manifest, (binding,))
+        receipt = record_receipt(tag, manifest_digest, config)
+        expected[receipt.ref] = binding
+
+    for pin, binding in expected.items():
+        resolved = resolve_receipt(parse_oci_reference(pin))
+        assert resolved.bindings == (binding,)
+        assert resolved.bundle_digest == verified_config.bundle_digest
+    assert resolve_receipt(tag).ref == _REF
+    assert resolve_receipt(parse_oci_reference(legacy.ref)).bindings == ()
 
 
 @pytest.mark.parametrize("stage", ["mkdir", "not-directory", "immutable", "pointer"])

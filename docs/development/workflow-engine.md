@@ -14,6 +14,7 @@ human-in-the-loop surfaces (gates and the Esc/Ctrl+G interrupt listener).
   `src/conductor/engine/checkpoint.py`, `src/conductor/engine/validator.py` or
   `src/conductor/engine/guidance.py`.
 - Editing `src/conductor/executor/output.py`, `src/conductor/executor/set_step.py`,
+  `src/conductor/executor/decision.py`,
   `src/conductor/executor/wait.py`, `src/conductor/executor/template.py` or
   `src/conductor/executor/template_values.py`.
 - Adding a field to `LimitEnforcer` or to the checkpoint payload.
@@ -107,6 +108,42 @@ human-in-the-loop surfaces (gates and the Esc/Ctrl+G interrupt listener).
     `terminated_by`; the parent treats it as an ordinary sub-workflow failure and its own
     `workflow_failed` does NOT inherit `is_explicit`.
 
+### Decision steps
+
+- `type: decision` (`src/conductor/config/schema.py::DecisionStepDef`, renderer
+  `src/conductor/executor/decision.py::DecisionExecutor`, engine helper
+  `WorkflowEngine._run_decision_step`) asks a Copilot decision model typed questions through the
+  root provider's sessionless RPC ([Copilot](providers/copilot.md#decision-models)). It is
+  dispatched from three sites: `_execute_loop`, `_execute_parallel_group` and
+  `_execute_for_each_group` (whose upfront inline-type guard admits it). Keep them in sync.
+- Eligibility: the effective root provider (registry `default_provider_type`, which reflects
+  `--provider` and is shared by sub-workflows; in single-provider mode the instance must satisfy
+  `DecisionProvider`) must be Copilot without custom routing.
+  `_enforce_decision_eligibility` runs in both `run()` and `resume()` and again per invocation;
+  `src/conductor/config/validator.py::_validate_decision_steps` is the static half, checked
+  against `_root_runtime`. `_continuation_scope_errors` and `_continuation_placement_errors`
+  include decision-only workflows (the root provider must support generation reset).
+- Failure boundary: template, rendered-shape and eligibility errors raise (`agent_failed` /
+  member / item failure). Provider acquisition (bounded locally) and every operational failure
+  become a routable output with `ok: false` and a stable `error_kind`; an `ok: false` result
+  completes the step normally and is never a parallel/for-each error. Workflow timeout and task
+  cancellation propagate unchanged.
+- Refusal invariant: any refused question makes the whole step `ok: false`, `error_kind: refused`,
+  keeping every returned answer and the reported usage. Never manufacture answers or
+  probabilities.
+- Output keys `ok`, `error_kind`, `error`, `model`, `usage`, `outputs`, `errors` are reserved
+  (`DECISION_RESERVED_OUTPUT_KEYS`); `outputs`/`errors` would make `WorkflowContext` mistake the
+  output for a group output.
+- Accounting: reported usage is recorded exactly once through `UsageTracker.record` under the
+  step name (for-each: `<group>[<key>]`) with an empty `PricingSource`, so only `cost.pricing` or
+  the static table can price it; no usage reported means no row and a null cost. No chat-model
+  context-window lookup is made.
+- Events, checkpoints and continuation use the existing conventions: agent/member/item lifecycle
+  events tagged `agent_type: decision` (plus `ok`, `error_kind`), outputs stored in context and
+  checkpointed like any step, routing through `_follow_route`. No new event family.
+- `decision` is in `_LOCAL_RENDER_AGENT_TYPES`: explicit mode exposes `workflow.input`, while prior
+  outputs still require `input:` declarations.
+
 ### Output parsing and validation
 
 - `src/conductor/executor/output.py::validate_output` is strict and MUST NOT coerce. It also
@@ -116,6 +153,24 @@ human-in-the-loop surfaces (gates and the Esc/Ctrl+G interrupt listener).
   their recovery loop; see [providers](providers.md).
 - `parse_json_output` wraps JSON syntax errors in `ValidationError`, so callers cannot tell
   syntax from schema failures by exception type alone; split them by which call failed.
+
+### Agent lifecycle events
+
+- An `Exception` escaping sequential LLM primary dispatch emits one `agent_failed` before
+  propagation. `WorkflowEngine._execute_loop` wraps primary dispatch (executor acquisition,
+  guidance/callback preparation and `_execute_primary_agent`) in a narrow `except Exception` that
+  emits `agent_failed` (`agent_name`, `elapsed`, `error_type`, `message`) through `_emit`, then
+  re-raises with a bare `raise`. The original exception (type, traceback, `TemplateError`
+  metadata, suggestion and cause) reaches the outer handlers unchanged, and they still own
+  `workflow_failed` and the failure checkpoint.
+- This boundary excludes cancellation and subsequent processing, including dialog and local
+  validation; it does not guarantee a terminal event for every `agent_started`.
+- Failures after `agent_completed` (routing conditions, `$end` output rendering, limits, budget)
+  MUST NOT be attributed to the completed agent, and failures before `agent_started` (such as an
+  exhausted iteration budget) MUST NOT fabricate an `agent_failed`. Keep those phases outside the
+  dispatch boundary. `asyncio.CancelledError` and other `BaseException`s bypass it.
+- Executor-level code (`AgentExecutor.execute`) does not emit lifecycle events: parallel,
+  for-each, script, terminate and retry callers own their own `*_failed` events.
 
 ### Checkpoints
 
@@ -359,6 +414,9 @@ A root route to `$continue` starts a new generation of the same run
 - [ ] Guidance change routes through `add_user_guidance`; bounds stay in
       `validate_guidance_text`.
 - [ ] Wait output contract unchanged (`{"waited_seconds": float}`).
+- [ ] Decision-step change keeps the three dispatch sites, run/resume eligibility, the routable
+      failure boundary and the refusal invariant in sync
+      (`tests/test_engine/test_decision_workflow.py`).
 - [ ] Run `uv run pytest tests/test_engine tests/test_executor tests/test_config tests/test_gates`.
 
 ## Rationale and evidence
@@ -389,6 +447,13 @@ Tests: `tests/test_engine/test_periodic_checkpoint.py`, `tests/test_engine/test_
 Stop/Kill lost all progress. The dedicated idempotence flag exists because
 `_last_checkpoint_path` is also set by periodic saves.
 
+**Agent failure lifecycle (#680).** A prompt, system-prompt or model `TemplateError` raised
+inside `AgentExecutor.execute` used to reach only the outer handler, so the dashboard and JSONL
+log showed the agent as started and never finished. The boundary sits in the engine, not the
+executor, because parallel, for-each and retry callers own their lifecycle events. Tests:
+`tests/test_engine/test_event_emission.py::TestAgentFailureLifecycle`,
+`tests/test_engine/test_resume.py::TestFullRoundTrip`.
+
 **Terminate.** A failed terminate is an intended outcome, so a failure checkpoint would invite
 resuming something the author ended on purpose. Converting it at the sub-workflow boundary keeps
 the parent's failure handling uniform while preserving the child's rendered output.
@@ -409,6 +474,15 @@ workspaces, remote placements and externally owned sessions cannot be proven res
 `tests/test_engine/test_continue_as_new.py` (`TestBoundaryCheckpoints`, `TestScope`,
 `TestCeilingAndSafeguards`, `TestInterruptOrdering`), `tests/test_config/test_continue_as_new.py`,
 `tests/test_executor/test_template_values.py`.
+
+**Decision steps (#682).** Decision models answer with calibrated probabilities in one cheap,
+sessionless call, so routing does not depend on parsing generated text. The API is experimental
+and per-account, so every operational outcome is routable to a fallback rather than fatal; the
+whole-step refusal rule keeps a partially answered step from passing a threshold route. Running on
+the root provider only (and refusing BYOK) keeps context from reaching an endpoint the author did
+not configure. Tests: `tests/test_engine/test_decision_workflow.py`,
+`tests/test_config/test_decision_step_schema.py`,
+`tests/test_config/test_decision_step_validation.py`, `tests/test_executor/test_decision.py`.
 
 **Validator (#220).** One retry is the cap by design: beyond that the problem is prompt design.
 Fail-open keeps a flaky grader from blocking a valid run. The grader runs with
@@ -432,6 +506,7 @@ stripped-text guards close that and the Ctrl-D-as-submission trap
   [routes](../workflow-syntax.md#routes), [wait steps](../workflow-syntax.md#wait-steps),
   [set steps](../workflow-syntax.md#set-steps),
   [terminate steps](../workflow-syntax.md#terminate-steps),
+  [decision steps](../workflow-syntax.md#decision-steps),
   [validator](../workflow-syntax.md#validator),
   [periodic checkpoints](../workflow-syntax.md#periodic-checkpoints),
   [continue-as-new](../workflow-syntax.md#continue-as-new)

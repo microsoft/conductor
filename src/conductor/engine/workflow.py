@@ -18,7 +18,8 @@ import time as _time
 import traceback
 import uuid
 from dataclasses import asdict, dataclass, field, replace
-from pathlib import Path
+from functools import partial
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 from conductor import redaction
@@ -28,6 +29,7 @@ from conductor.config.schema import (
     CONTINUE_TARGET,
     RESERVED_ROUTE_TARGETS,
     AgentDef,
+    DecisionStepDef,
     HumanGateStepDef,
     MCPStepDef,
     QuestionsStepDef,
@@ -39,7 +41,11 @@ from conductor.config.schema import (
     WorkflowStepDef,
 )
 from conductor.duration import parse_duration
-from conductor.engine.bundle_prep import prepare_run_bundle
+from conductor.engine.bundle_prep import (
+    oci_local_dependencies,
+    packed_workflows,
+    prepare_run_bundle,
+)
 from conductor.engine.checkpoint import (
     ACCOUNTING_VERSION,
     CheckpointData,
@@ -50,12 +56,13 @@ from conductor.engine.context import WorkflowContext
 from conductor.engine.execution_resolution import ExecutionResolver, ExecutionResolverSession
 from conductor.engine.guidance import GuidanceChannel
 from conductor.engine.limits import LimitEnforcer
-from conductor.engine.local_workspace import LocalWorkspacePathMapper
+from conductor.engine.local_workspace import LocalWorkspacePathMapper, checked_live_directory
 from conductor.engine.mcp_entry import McpStepEntry
 from conductor.engine.pricing import ModelPricing, provider_pricing_host
 from conductor.engine.realm_credentials import resolve_realm_credentials
 from conductor.engine.router import Router, RouteResult
 from conductor.engine.run_manifest import (
+    compile_run_manifest,
     executable_step_identity,
     manifest_semantic_digest,
     remote_dialog_error,
@@ -99,6 +106,7 @@ from conductor.execution.local import LocalRunnerBackend
 from conductor.execution.types import LocalWorkspaceBinding, ManagedWorkspaceContext, McpServerSpec
 from conductor.executor import questions as questions_mod
 from conductor.executor.agent import AgentExecutor
+from conductor.executor.decision import DecisionExecutor
 from conductor.executor.linkify import linkify_markdown
 from conductor.executor.mcp_step import (
     McpStepExecutor,
@@ -129,6 +137,14 @@ from conductor.gates.interrupt import InterruptAction, InterruptHandler, Interru
 from conductor.mcp_auth import resolve_mcp_server_config
 from conductor.providers.base import AgentOutput, EventCallback
 from conductor.providers.capabilities import get_capabilities, native_otel_spans_active
+from conductor.providers.copilot_decisions import (
+    ERROR_UNAVAILABLE as DECISION_ERROR_UNAVAILABLE,
+)
+from conductor.providers.copilot_decisions import (
+    DecisionOutcome,
+    DecisionProvider,
+    decision_failure,
+)
 from conductor.redaction import RunRedactor
 from conductor.run_id import new_run_id
 from conductor.telemetry import guards
@@ -136,6 +152,7 @@ from conductor.templating import is_jinja_template
 
 if TYPE_CHECKING:
     from conductor.bundle.collector import CollectedAgentDependencies
+    from conductor.bundle.oci_source import OciWorkflowFiles, OciWorkflowIdentity
 
 logger = logging.getLogger(__name__)
 
@@ -611,6 +628,36 @@ def _billing_mode_field(mode: BillingMode | None) -> dict[str, BillingMode]:
     return {"billing_mode": mode} if mode is not None else {}
 
 
+_DECISION_PROVIDER_ACQUIRE_TIMEOUT_SECONDS = 120.0
+"""Local bound on constructing the root provider for a decision step."""
+
+
+@dataclass
+class _DecisionRun:
+    """One executed decision step: its context output and accounting."""
+
+    output: dict[str, Any]
+    outcome: DecisionOutcome
+    elapsed: float
+    cost_usd: float | None
+    billing_mode: BillingMode | None = None
+
+    def event_fields(self) -> dict[str, Any]:
+        """Lifecycle-event fields shared by every dispatch site."""
+        output = self.outcome.to_agent_output()
+        return {
+            "agent_type": "decision",
+            "model": self.outcome.model,
+            "tokens": output.tokens_used,
+            "input_tokens": output.input_tokens,
+            "output_tokens": output.output_tokens,
+            "cost_usd": self.cost_usd,
+            "ok": self.outcome.ok,
+            "error_kind": self.outcome.error_kind,
+            **_billing_mode_field(self.billing_mode),
+        }
+
+
 class WorkflowEngine:
     """Orchestrates multi-agent workflow execution.
 
@@ -662,6 +709,9 @@ class WorkflowEngine:
         *,
         _inherited_bg_log_paths: tuple[str | None, str | None] = (None, None),
         _continuation_local_only: bool = False,
+        oci_files: OciWorkflowFiles | None = None,
+        oci_provider_override: str | None = None,
+        _inherited_oci_marketplaces: frozenset[str] = frozenset(),
     ) -> None:
         """Initialize the WorkflowEngine.
 
@@ -737,6 +787,7 @@ class WorkflowEngine:
             _continuation_local_only: Set on child engines of a root that routes
                 to ``$continue``: the child must run on ordinary local execution
                 with resettable providers. Callers should not set this directly.
+            oci_files: Verified source shared by the root and packed file children.
 
         Note:
             If both provider and registry are provided, registry takes precedence.
@@ -750,6 +801,10 @@ class WorkflowEngine:
             )
         self.skip_gates = skip_gates
         self.workflow_path = workflow_path
+        self._oci_files = oci_files
+        self._oci_provider_override = oci_provider_override
+        if oci_files is not None and workflow_path is None:
+            raise ConfigurationError("OCI execution requires a declared workflow path.")
         self._run_context = run_context or RunContext()
         self._run_id = self._run_context.run_id
         self._log_file = self._run_context.log_file
@@ -758,7 +813,7 @@ class WorkflowEngine:
             workflow_file=str(Path(workflow_path).resolve()) if workflow_path else "",
             workflow_name=config.workflow.name,
         )
-        self.renderer = TemplateRenderer()
+        self.renderer = TemplateRenderer(oci_files=oci_files)
         self.router = Router()
         self.limits = LimitEnforcer(
             max_iterations=config.workflow.limits.max_iterations,
@@ -794,12 +849,15 @@ class WorkflowEngine:
         manifest_workflow_path = Path(workflow_path) if workflow_path is not None else None
         if manifest_workflow_path is not None and not manifest_workflow_path.is_file():
             manifest_workflow_path = None
+        if _subworkflow_depth == 0:
+            self._execution_session.oci_root = oci_files
         self._execution_resolver = ExecutionResolver(
             config,
             self._execution_session,
             workflow_path=manifest_workflow_path,
             publish_manifest=_subworkflow_depth == 0,
             root_provider_settings=getattr(registry, "runtime", config.workflow.runtime).provider,
+            oci_files=self._oci_files,
         )
         root_settings = self._execution_session.root_provider_settings
         own_settings = config.workflow.runtime.provider
@@ -823,6 +881,7 @@ class WorkflowEngine:
             else self._execution_session.lease_for_backend("local")
         )
         self.set_executor = SetExecutor()
+        self.decision_executor = DecisionExecutor()
         self.mcp_step_executor = McpStepExecutor()
         self.wait_executor = WaitExecutor()
         # Engine-owned MCP manager pool for `type: mcp` steps (lazy connect,
@@ -912,6 +971,11 @@ class WorkflowEngine:
         # ``set_plugin_marketplaces``.
         self._plugin_marketplaces: dict[str, Marketplace] = dict(plugin_marketplaces or {})
         self._declared_plugin_sources = frozenset(config.workflow.runtime.plugin_sources)
+        self._oci_marketplace_names = (
+            _inherited_oci_marketplaces | self._declared_plugin_sources
+            if oci_files is not None
+            else _inherited_oci_marketplaces - self._declared_plugin_sources
+        )
 
         # For backward compatibility, create a default executor with single provider
         # This is used when registry is None
@@ -927,6 +991,14 @@ class WorkflowEngine:
                 workflow_plugins=self._workflow_plugins,
                 plugin_marketplaces=self._plugin_marketplaces,
                 declared_plugin_sources=self._declared_plugin_sources,
+                oci_renderer=self.renderer if self._oci_files is not None else None,
+                oci_files=self._oci_files,
+                oci_owner=oci_files.owner(workflow_path)
+                if oci_files is not None and workflow_path is not None
+                else None,
+                unavailable_oci_marketplaces=self._oci_marketplace_names
+                if oci_files is None
+                else frozenset(),
             )
             self.provider = provider  # Keep for backward compatibility
         else:
@@ -990,7 +1062,7 @@ class WorkflowEngine:
         # for this engine's lifetime; see `_resolve_subworkflow_path` and
         # `_resolve_subworkflow_path_uncached` for the full rationale and
         # resume semantics.
-        self._subworkflow_path_cache: dict[tuple[str, str], Path] = {}
+        self._subworkflow_path_cache: dict[tuple[str, ...], tuple[Path, bool]] = {}
 
         # System metadata fields (set by CLI, used in workflow_started event)
         self._dashboard_port = self._run_context.dashboard_port
@@ -1059,6 +1131,85 @@ class WorkflowEngine:
         directory = mapper(os.path.abspath(self.workflow_path.parent))
         namespace = Path(directory).relative_to(binding.work_root).as_posix()
         return LocalWorkspacePathMapper(binding, namespace)
+
+    def _oci_live_root(self) -> Path | None:
+        binding = self._local_workspace_binding()
+        if binding is not None:
+            return Path(binding.work_root)
+        copy = self._execution_session.oci_work_copy
+        return Path(copy.name) / "work" if copy is not None else None
+
+    def _oci_directory(self, rendered: str | None, *, docker: bool = False) -> str:
+        """Translate only typed directory fields using the current workflow's projection."""
+        assert self._oci_files is not None and self.workflow_path is not None
+        tree = self._oci_files.source.store_path / "tree"
+        live = self._oci_live_root()
+        base = self.workflow_path.parent.relative_to(tree)
+        logical = base
+        if rendered is not None:
+            if not rendered.strip() or "\0" in rendered or rendered.startswith("~"):
+                raise ConfigurationError("OCI execution requires a portable working directory.")
+            if docker and (rendered == "/workspace" or rendered.startswith("/workspace/")):
+                logical = Path(rendered.removeprefix("/workspace").lstrip("/"))
+            else:
+                path = Path(rendered)
+                if path.is_absolute():
+                    candidate = Path(os.path.normpath(path))
+                    for root in (live, tree):
+                        if root is not None and candidate.is_relative_to(root):
+                            logical = candidate.relative_to(root)
+                            break
+                    else:
+                        raise ConfigurationError("OCI execution directory is outside its tree.")
+                else:
+                    logical = base / path
+        logical = Path(os.path.normpath(logical))
+        if logical.anchor or ".." in logical.parts:
+            raise ConfigurationError("OCI execution directory escapes its tree.")
+        if docker:
+            # Generated directories exist only in the live container workspace, so the
+            # immutable CAS is not an existence oracle here. Agent realms validate the
+            # mapped candidate against the live runner workspace (docker.py's working_dir
+            # probe); script and direct-MCP steps follow the generic Docker contract,
+            # which never probes the host. Lexical containment above is the host-side
+            # guarantee for the returned translation provenance.
+            return str(tree / logical)
+        if live is None:
+            raise ConfigurationError("OCI execution has no writable local projection.")
+        return checked_live_directory(live, PurePosixPath(logical.as_posix()))
+
+    def _oci_container_directory(self, rendered: str | None) -> str:
+        assert self._oci_files is not None
+        path = Path(self._oci_directory(rendered, docker=True))
+        logical = path.relative_to(self._oci_files.source.store_path / "tree")
+        return (PurePosixPath("/workspace") / logical.as_posix()).as_posix()
+
+    def _oci_container_context(self, context: dict[str, Any]) -> dict[str, Any]:
+        if self._oci_files is None or self.workflow_path is None:
+            return context
+        logical = self._oci_files.owner(self.workflow_path).removeprefix("tree/")
+        path = PurePosixPath("/workspace") / logical
+        return {
+            **context,
+            "workflow": {**context["workflow"], "file": str(path), "dir": str(path.parent)},
+        }
+
+    def _set_oci_workflow_context(self) -> None:
+        if self._oci_files is None or self.workflow_path is None:
+            return
+        logical = self._oci_files.owner(self.workflow_path).removeprefix("tree/")
+        live = self._oci_live_root()
+        if live is None:
+            file = PurePosixPath("/workspace") / logical
+        else:
+            candidate = live / logical
+            checked_live_directory(live, PurePosixPath(logical).parent)
+            resolved = candidate.resolve()
+            if not resolved.is_relative_to(live.resolve(strict=True)):
+                raise ConfigurationError("OCI workflow file escapes its working projection.")
+            file = candidate
+        self.context.workflow_dir = str(file.parent)
+        self.context.workflow_file = str(file)
 
     def _mark_local_workspace_dispatch(self, step: str | None = None) -> None:
         """Persist active and execution history before a direct MCP launch/call."""
@@ -1449,7 +1600,7 @@ class WorkflowEngine:
         *,
         field: Literal["working_dir", "settings_dir"],
         raw: str,
-        mapper: LocalWorkspacePathMapper | None = None,
+        mapper: Callable[[str | None], str] | None = None,
         check_host_directory: bool = True,
     ) -> str:
         """Render and absolutize one authored directory value.
@@ -1541,11 +1692,14 @@ class WorkflowEngine:
         narrower target repository's skills.
         """
         update: dict[str, Any] = {}
-        mapper = (
+        mapper: Callable[[str | None], str] | None = (
             self._local_workspace_mapper(realm.binding)
             if realm is not None and realm.binding is not None
             else None
         )
+        if self._oci_files is not None:
+            docker = realm is not None and realm.name == "docker"
+            mapper = partial(self._oci_directory, docker=docker)
 
         raw = agent.working_dir
         if raw is None:
@@ -1563,6 +1717,8 @@ class WorkflowEngine:
             update["working_dir"] = mapper(None)
 
         if agent.settings_dir is not None:
+            if self._oci_files is not None and realm is not None and realm.name == "docker":
+                raise ConfigurationError("OCI Docker agents cannot map settings_dir.")
             update["settings_dir"] = self._resolve_agent_directory(
                 agent, agent_context, field="settings_dir", raw=agent.settings_dir, mapper=mapper
             )
@@ -1795,6 +1951,8 @@ class WorkflowEngine:
         base_dir: Path,
         depth: int,
         visited: frozenset[Path],
+        *,
+        oci_owner: Path | None = None,
     ) -> dict[str, Any] | None:
         """Best-effort eager resolution of a sub-workflow's topology.
 
@@ -1830,18 +1988,25 @@ class WorkflowEngine:
             ``workflow_started`` payload, or ``None`` if it could not be
             resolved statically.
         """
-        from conductor.config.loader import load_config
+        from conductor.config.loader import ConfigLoader, load_config
 
         if depth >= MAX_SUBWORKFLOW_DEPTH:
             return None
         try:
-            sub_path = await self._resolve_subworkflow_path(agent_workflow, agent_name, base_dir)
+            sub_path, _ = await self._resolve_subworkflow_path(
+                agent_workflow, agent_name, base_dir, oci_owner=oci_owner
+            )
             if not sub_path.is_file():
                 return None
             resolved = sub_path.resolve()
             if resolved in visited:
                 return None
-            sub_config = load_config(sub_path)
+            child_files = self._packed_child_files(oci_owner, agent_workflow)
+            sub_config = (
+                ConfigLoader(oci_files=child_files).load(sub_path)
+                if child_files is not None
+                else load_config(sub_path)
+            )
 
             next_visited = visited | {resolved}
             next_base_dir = resolved.parent
@@ -1851,7 +2016,12 @@ class WorkflowEngine:
                 entry: dict[str, Any] = {"name": a.name, "type": a.type or "agent"}
                 if isinstance(a, WorkflowStepDef):
                     entry["subworkflow"] = await self._build_static_subworkflow_topology(
-                        a.workflow, a.name, next_base_dir, depth + 1, next_visited
+                        a.workflow,
+                        a.name,
+                        next_base_dir,
+                        depth + 1,
+                        next_visited,
+                        oci_owner=resolved if child_files is not None else None,
                     )
                 agents_out.append(entry)
 
@@ -2051,6 +2221,7 @@ class WorkflowEngine:
                     subworkflow_base_dir,
                     self._subworkflow_depth,
                     subworkflow_visited,
+                    oci_owner=self.workflow_path if self._oci_files is not None else None,
                 )
             agents_list.append(entry)
 
@@ -2264,10 +2435,15 @@ class WorkflowEngine:
         Raises:
             ExecutionError: If no provider or registry is configured.
         """
-        if realm is None and self._registry is None and self.executor is not None:
+        if (
+            realm is None
+            and self._registry is None
+            and self.executor is not None
+            and self._oci_files is None
+        ):
             # Single provider mode (backward compatibility)
             return self.executor
-        if realm is None and self._registry is None:
+        if realm is None and self._registry is None and self._single_provider is None:
             raise ExecutionError(
                 "No provider configured for workflow execution",
                 suggestion="Provide either a provider or registry to WorkflowEngine",
@@ -2314,6 +2490,23 @@ class WorkflowEngine:
             declared_plugin_sources=self._declared_plugin_sources,
             managed_binding=realm.binding if realm is not None else None,
             managed_dependencies=realm.dependencies if realm is not None else None,
+            oci_renderer=self.renderer if self._oci_files is not None else None,
+            oci_files=self._oci_files,
+            oci_owner=self._oci_files.owner(self.workflow_path)
+            if self._oci_files is not None and self.workflow_path is not None
+            else None,
+            unavailable_oci_marketplaces=self._oci_marketplace_names
+            if self._oci_files is None
+            else frozenset(),
+            oci_work_root=self._oci_live_root() if self._oci_files is not None else None,
+            oci_fresh_docker_skills=(
+                self._oci_files is not None
+                and realm is not None
+                and realm.name == "docker"
+                and not self._execution_session.oci_concurrent_work
+                and "docker" not in (self._execution_session._resume_identities or {})
+                and "docker" not in self._execution_session.executed_backends()
+            ),
             **remote_kwargs,
         )
 
@@ -2338,9 +2531,12 @@ class WorkflowEngine:
                 raise ConfigurationError(
                     "Managed agents require a run-local frozen dependency view."
                 )
-            mapper = self._local_workspace_mapper(binding)
-            namespace = Path(mapper(None)).relative_to(binding.work_root).as_posix()
-            workflow = f"{namespace}/{self.workflow_path.name}"
+            if self._oci_files is not None:
+                workflow = self._oci_files.owner(self.workflow_path).removeprefix("tree/")
+            else:
+                mapper = self._local_workspace_mapper(binding)
+                namespace = Path(mapper(None)).relative_to(binding.work_root).as_posix()
+                workflow = f"{namespace}/{self.workflow_path.name}"
             selected = [
                 item
                 for item in self._execution_session.agent_dependencies
@@ -2444,8 +2640,16 @@ class WorkflowEngine:
             if isinstance(backend, LocalRunnerBackend) and lease is not None
             else None
         )
-        mapper = self._local_workspace_mapper(binding) if binding is not None else None
-        if binding is not None:
+        mapper: Callable[[str | None], str] | None = (
+            self._local_workspace_mapper(binding) if binding is not None else None
+        )
+        if self._oci_files is not None:
+            mapper = (
+                self._oci_container_directory if backend_name == "docker" else self._oci_directory
+            )
+            if backend_name == "docker":
+                context = self._oci_container_context(context)
+        if binding is not None or self._oci_files is not None:
             agent = agent.model_copy(
                 update={
                     "working_dir": agent.working_dir
@@ -2608,6 +2812,154 @@ class WorkflowEngine:
         )
         return set_output
 
+    def _decision_steps(self) -> list[DecisionStepDef]:
+        """Every decision step in this workflow, including for-each inline steps."""
+        steps = [step for step in self.config.agents if isinstance(step, DecisionStepDef)]
+        steps.extend(
+            group.agent
+            for group in self.config.for_each
+            if isinstance(group.agent, DecisionStepDef)
+        )
+        return steps
+
+    def _decision_root_provider_name(self) -> ProviderName:
+        """The effective root provider type, inherited by sub-workflows via the registry."""
+        if self._registry is not None:
+            return self._registry.default_provider_type
+        return self.config.workflow.runtime.provider.name
+
+    def _decision_eligibility_error(self) -> str | None:
+        """Explain why this engine cannot run decision steps, without I/O.
+
+        Decision steps always run on the effective root provider (CLI
+        overrides and the root runtime inherited by sub-workflows included),
+        which must be Copilot without custom BYOK routing.
+        """
+        steps = self._decision_steps()
+        if not steps:
+            return None
+        names = ", ".join(sorted({step.name for step in steps}))
+        if self._registry is None:
+            provider = self._single_provider
+            if not isinstance(provider, DecisionProvider):
+                return (
+                    f"Decision step(s) {names} require the workflow's root provider to be "
+                    f"Copilot, but the configured provider "
+                    f"({type(provider).__name__ if provider is not None else 'none'}) "
+                    "cannot run decision models"
+                )
+            return provider.decision_refusal()
+        root = self._decision_root_provider_name()
+        if root != "copilot":
+            return (
+                f"Decision step(s) {names} require the workflow's root provider to be "
+                f"Copilot, but it is '{root}'. Set runtime.provider: copilot on the root "
+                "workflow (agents can still override 'provider:')"
+            )
+        settings = self._registry.provider_settings_for(root)
+        if settings is not None and settings.has_custom_routing():
+            return (
+                f"Decision step(s) {names} cannot run with custom BYOK routing on the root "
+                "Copilot provider: the sessionless decisions API cannot use the configured "
+                "endpoint"
+            )
+        return None
+
+    def _enforce_decision_eligibility(self) -> None:
+        """Refuse decision steps the effective root provider cannot run.
+
+        ``conductor run`` and ``resume`` never call the static validator, so
+        the rule is enforced here before dispatch as well.
+
+        Raises:
+            ConfigurationError: If a decision step cannot run in this workflow.
+        """
+        error = self._decision_eligibility_error()
+        if error is not None:
+            raise ConfigurationError(
+                error,
+                suggestion="Use a Copilot root provider without custom routing, or replace "
+                "the decision step with an agent step",
+            )
+
+    async def _acquire_decision_provider(self) -> DecisionProvider:
+        """Resolve the root provider instance that answers decision steps."""
+        if self._registry is not None:
+            provider: Any = await self._registry.get_root_provider()
+        else:
+            provider = self._single_provider
+        if not isinstance(provider, DecisionProvider):
+            raise ConfigurationError(
+                "Decision steps require the workflow's root provider to be Copilot"
+            )
+        return provider
+
+    async def _run_decision_step(
+        self, step: DecisionStepDef, agent_context: dict[str, Any], *, usage_label: str
+    ) -> _DecisionRun:
+        """Render, ask and account for one decision step.
+
+        Shared by the main loop, parallel groups and for-each items. Template
+        and eligibility errors raise; provider acquisition and every
+        operational failure become a routable ``ok: false`` output. Reported
+        usage (including a refused response) is recorded exactly once under
+        ``usage_label`` with no provider pricing hook, so only workflow
+        ``cost.pricing`` (or the static table) prices decision models. No
+        usage is recorded when the backend reports none.
+
+        Raises:
+            TemplateError: A decision template failed to render.
+            ExecutionError: A rendered value has an invalid shape.
+            ConfigurationError: The root provider cannot run decisions.
+        """
+        start = _time.time()
+        prepared = self.decision_executor.prepare(step, agent_context)
+        self._enforce_decision_eligibility()
+        try:
+            async with asyncio.timeout(_DECISION_PROVIDER_ACQUIRE_TIMEOUT_SECONDS) as bound:
+                provider = await self._acquire_decision_provider()
+        except ConfigurationError:
+            raise
+        except TimeoutError as exc:
+            # Workflow deadlines and cancellation reach this frame as
+            # CancelledError; a TimeoutError is this bound or provider startup.
+            detail = (
+                "The Copilot provider could not be created within "
+                f"{_DECISION_PROVIDER_ACQUIRE_TIMEOUT_SECONDS:g}s."
+                if bound.expired()
+                else f"The Copilot provider could not be created: {exc or 'timed out'}"
+            )
+            outcome = decision_failure(prepared, DECISION_ERROR_UNAVAILABLE, detail)
+        except Exception as exc:  # noqa: BLE001 - acquisition failure is routable
+            outcome = decision_failure(
+                prepared,
+                DECISION_ERROR_UNAVAILABLE,
+                f"The Copilot provider could not be created: {exc}",
+            )
+        else:
+            outcome = await provider.ask_decisions(prepared)
+        elapsed = _time.time() - start
+        cost_usd: float | None = None
+        billing_mode: BillingMode | None = None
+        if outcome.usage is not None:
+            usage = self.usage_tracker.record(
+                usage_label, outcome.to_agent_output(), elapsed, PricingSource()
+            )
+            cost_usd = usage.cost_usd
+            billing_mode = usage.billing_mode
+        if not outcome.ok:
+            diagnostic = outcome.error
+            if (redactor := redaction.current()) is not None:
+                diagnostic = redactor.scrub(diagnostic)
+            logger.info("%s", diagnostic)
+        return _DecisionRun(
+            output=outcome.to_output(),
+            outcome=outcome,
+            elapsed=elapsed,
+            cost_usd=cost_usd,
+            billing_mode=billing_mode,
+        )
+
     async def _run_mcp_step(
         self,
         agent: MCPStepDef,
@@ -2678,6 +3030,8 @@ class WorkflowEngine:
         if backend_name not in {"docker", "local"}:
             raise ExecutionError("Resolved backend does not support direct stdio MCP")
         docker = backend_name == "docker"
+        if docker:
+            agent_context = self._oci_container_context(agent_context)
 
         iteration = self.limits.get_agent_execution_count(agent.name) + 1
         start = _time.time()
@@ -2731,7 +3085,16 @@ class WorkflowEngine:
             # only the runtime-level value renders.
             raw_cwd = self.config.workflow.runtime.working_dir
             binding = None if docker else self._local_workspace_binding()
-            if docker:
+            if self._oci_files is not None:
+                rendered_cwd = (
+                    self.renderer.render(raw_cwd, agent_context) if raw_cwd is not None else None
+                )
+                resolved_cwd = (
+                    self._oci_container_directory(rendered_cwd)
+                    if docker
+                    else self._oci_directory(rendered_cwd)
+                )
+            elif docker:
                 resolved_cwd = (
                     self.renderer.render(raw_cwd, agent_context) if raw_cwd is not None else None
                 )
@@ -3204,8 +3567,10 @@ class WorkflowEngine:
         agent_workflow: str,
         agent_name: str,
         base_dir: Path,
-    ) -> Path:
-        """Resolve a sub-workflow reference to a local filesystem path.
+        *,
+        oci_owner: Path | None = None,
+    ) -> tuple[Path, bool]:
+        """Resolve a sub-workflow path and whether it was selected via a file reference.
 
         Thin memoizing wrapper around :meth:`_resolve_subworkflow_path_uncached`
         (keyed by ``(base_dir, agent_workflow)`` for this engine instance's
@@ -3216,22 +3581,47 @@ class WorkflowEngine:
         twice per run. See :meth:`_resolve_subworkflow_path_uncached` for
         the full resolution algorithm and error semantics.
         """
-        cache_key = (str(base_dir), agent_workflow)
+        files = self._oci_files if oci_owner is not None else None
+        if files is not None and oci_owner is not None:
+            cache_key = (
+                files.source.identity.pinned_ref,
+                files.owner(oci_owner),
+                agent_workflow,
+            )
+        else:
+            cache_key = (str(base_dir), agent_workflow)
         cached = self._subworkflow_path_cache.get(cache_key)
         if cached is not None:
             return cached
-        resolved = await self._resolve_subworkflow_path_uncached(
-            agent_workflow, agent_name, base_dir
-        )
+        if files is not None and oci_owner is not None:
+            packed_path = files.child(oci_owner, agent_workflow)
+            if packed_path is None:
+                resolved = await self._resolve_subworkflow_path_uncached(
+                    agent_workflow, agent_name, base_dir, registry_only=True
+                )
+            else:
+                resolved = (packed_path, True)
+        else:
+            resolved = await self._resolve_subworkflow_path_uncached(
+                agent_workflow, agent_name, base_dir
+            )
         self._subworkflow_path_cache[cache_key] = resolved
         return resolved
+
+    def _packed_child_files(
+        self, oci_owner: Path | None, reference: str
+    ) -> OciWorkflowFiles | None:
+        files = self._oci_files if oci_owner is not None else None
+        return files if files is not None and not files.external_child(reference) else None
 
     async def _resolve_subworkflow_path_uncached(
         self,
         agent_workflow: str,
         agent_name: str,
         base_dir: Path,
-    ) -> Path:
+        *,
+        registry_only: bool = False,
+    ) -> tuple[Path, bool]:
         """Resolve a sub-workflow reference to a local filesystem path.
 
         Handles both local file paths and registry references
@@ -3274,7 +3664,7 @@ class WorkflowEngine:
                 path resolution.
 
         Returns:
-            Absolute path to the workflow YAML (local or cached registry copy).
+            Absolute path to the workflow YAML and whether a file reference selected it.
 
         Raises:
             ExecutionError: If the registry reference is malformed, names an
@@ -3290,9 +3680,11 @@ class WorkflowEngine:
         # Step 1: check for an existing file relative to base_dir first.
         # This ensures "analysis" beside the parent workflow is treated as a
         # local file, not a registry lookup, even though it has no extension.
-        candidate = (base_dir / agent_workflow).resolve()
-        if candidate.is_file():
-            return candidate
+        candidate = base_dir / agent_workflow
+        if not registry_only:
+            candidate = candidate.resolve()
+            if candidate.is_file():
+                return candidate, True
 
         # Step 1b: when the parent workflow lives inside a registry SHA cache,
         # try to auto-fetch a sibling workflow from the same registry. This
@@ -3306,7 +3698,7 @@ class WorkflowEngine:
             or "\\" in agent_workflow
             or candidate.suffix.lower() in {".yaml", ".yml"}
         )
-        if looks_like_file:
+        if looks_like_file and not registry_only:
             try:
                 auto_fetched = await asyncio.to_thread(auto_fetch_relative_workflow, candidate)
             except RegistryError as exc:
@@ -3320,7 +3712,7 @@ class WorkflowEngine:
                     ),
                 ) from exc
             if auto_fetched is not None and auto_fetched.is_file():
-                return auto_fetched
+                return auto_fetched, True
 
         # Step 2: parse as file-path / named-registry / ad-hoc reference.
         try:
@@ -3337,13 +3729,15 @@ class WorkflowEngine:
             ) from exc
 
         if resolved.kind == "file":
+            if registry_only:
+                raise ExecutionError(f"Expected a registry sub-workflow, got {agent_workflow!r}")
             # Step 3: file-path syntax but file does not exist — return the
             # candidate path so the caller emits a clear "file not found" error.
-            return candidate
+            return candidate, True
 
         # Step 4: dispatch to the unified fetcher (handles registry + adhoc).
         try:
-            return await asyncio.to_thread(resolve_and_fetch, resolved)
+            return await asyncio.to_thread(resolve_and_fetch, resolved), False
         except RegistryError as exc:
             raise ExecutionError(
                 f"Failed to fetch sub-workflow '{agent_workflow}' "
@@ -3382,7 +3776,7 @@ class WorkflowEngine:
             ExecutionError: If the sub-workflow file cannot be loaded,
                 depth limit is exceeded, or execution fails.
         """
-        from conductor.config.loader import load_config
+        from conductor.config.loader import ConfigLoader, load_config
 
         if self._subworkflow_depth >= MAX_SUBWORKFLOW_DEPTH:
             raise ExecutionError(
@@ -3407,7 +3801,11 @@ class WorkflowEngine:
         else:
             base_dir = Path.cwd()
 
-        sub_path = await self._resolve_subworkflow_path(agent.workflow, agent.name, base_dir)
+        oci_owner = self.workflow_path if self._oci_files is not None else None
+        sub_path, _ = await self._resolve_subworkflow_path(
+            agent.workflow, agent.name, base_dir, oci_owner=oci_owner
+        )
+        child_files = self._packed_child_files(oci_owner, agent.workflow)
 
         if not sub_path.is_file():
             raise ExecutionError(
@@ -3416,7 +3814,11 @@ class WorkflowEngine:
             )
 
         try:
-            sub_config = load_config(sub_path)
+            sub_config = (
+                ConfigLoader(oci_files=child_files).load(sub_path)
+                if child_files is not None
+                else load_config(sub_path)
+            )
         except Exception as exc:
             raise ExecutionError(
                 f"Failed to load sub-workflow '{sub_path}' "
@@ -3480,6 +3882,8 @@ class WorkflowEngine:
             _inherited_bg_log_paths=(self._bg_stderr_log, self._bg_stdout_log),
             _execution_session=self._execution_session,
             _continuation_local_only=self._continuation_local_only,
+            oci_files=child_files,
+            _inherited_oci_marketplaces=self._oci_marketplace_names,
         )
 
         output = await self._run_child_engine(child_engine, sub_inputs, agent)
@@ -3533,7 +3937,7 @@ class WorkflowEngine:
         Returns:
             Tuple of (output dict, child workflow usage summary).
         """
-        from conductor.config.loader import load_config
+        from conductor.config.loader import ConfigLoader, load_config
 
         if self._subworkflow_depth >= MAX_SUBWORKFLOW_DEPTH:
             raise ExecutionError(
@@ -3557,7 +3961,11 @@ class WorkflowEngine:
         else:
             base_dir = Path.cwd()
 
-        sub_path = await self._resolve_subworkflow_path(agent.workflow, agent.name, base_dir)
+        oci_owner = self.workflow_path if self._oci_files is not None else None
+        sub_path, file_ref = await self._resolve_subworkflow_path(
+            agent.workflow, agent.name, base_dir, oci_owner=oci_owner
+        )
+        child_files = self._packed_child_files(oci_owner, agent.workflow)
 
         if not sub_path.is_file():
             raise ExecutionError(
@@ -3566,7 +3974,11 @@ class WorkflowEngine:
             )
 
         try:
-            sub_config = load_config(sub_path)
+            sub_config = (
+                ConfigLoader(oci_files=child_files).load(sub_path)
+                if child_files is not None
+                else load_config(sub_path)
+            )
         except Exception as exc:
             raise ExecutionError(
                 f"Failed to load sub-workflow '{sub_path}' "
@@ -3590,7 +4002,12 @@ class WorkflowEngine:
             "_inherited_bg_log_paths": (self._bg_stderr_log, self._bg_stdout_log),
             "_execution_session": self._execution_session,
             "_continuation_local_only": self._continuation_local_only,
+            "oci_files": child_files,
         }
+        # Carry refusals, not a marketplace table, through packed children,
+        # into the external subtree, and along its inline file edges.
+        if oci_owner is not None or file_ref:
+            child_engine_kwargs["_inherited_oci_marketplaces"] = self._oci_marketplace_names
         # Thread the dashboard context path into the child engine when the
         # field exists on this engine (added by the breadcrumb-navigation PR).
         # Conditional so this code is forward-compatible with the
@@ -3650,7 +4067,7 @@ class WorkflowEngine:
         Raises:
             ExecutionError: If a declared source cannot be resolved.
         """
-        if self._execution_session.agent_dependencies is not None:
+        if self._oci_files is not None or self._execution_session.agent_dependencies is not None:
             return
         declared = self.config.workflow.runtime.plugin_sources
         # Tested by coverage rather than emptiness: a sub-workflow inherits
@@ -3714,6 +4131,8 @@ class WorkflowEngine:
                 naming the sub-workflow, rather than as an agent error
                 from whichever step happened to reference the plugin.
         """
+        if self._oci_files is not None:
+            return {}
         declared = sub_config.workflow.runtime.plugin_sources
         if not declared:
             return dict(self._plugin_marketplaces)
@@ -3825,6 +4244,9 @@ class WorkflowEngine:
         """Resolve provider identity through the same registry used for execution."""
         if self._registry is not None:
             return self._registry.provider_type_for(agent)
+        root_provider = self._execution_session.root_provider_settings
+        if self._oci_files is not None and root_provider is not None:
+            return agent.provider or root_provider.name
         return agent.provider or self.config.workflow.runtime.provider.name
 
     def _native_otel_spans_active_for(self, provider_name: ProviderName) -> bool:
@@ -4129,6 +4551,111 @@ class WorkflowEngine:
             return policy.persistence
         return None
 
+    def _prepare_oci_participants(self, original: ProviderName) -> set[str]:
+        """Check the verified file closure before any workspace is prepared or attached."""
+        from conductor.providers.capabilities import plugin_flavor_for
+
+        assert self._oci_files is not None and self.workflow_path is not None
+        files = self._oci_files
+        session = self._execution_session
+        default = (
+            self._registry.default_provider_type
+            if self._registry is not None
+            else self.config.workflow.runtime.provider.name
+        )
+        names: set[str] = set()
+        concurrent = False
+        dependencies: list[CollectedAgentDependencies] = []
+        retained = self._workspace_persistence() is not None
+        for config, path in packed_workflows(self.config, self.workflow_path, files):
+            runtime = config.workflow.runtime
+            concurrent |= any(len(group.agents) > 1 for group in config.parallel) or any(
+                group.max_concurrent > 1 for group in config.for_each
+            )
+            if path != self.workflow_path and config.workflow.workspace is not None:
+                raise ConfigurationError("Sub-workflow cannot override root workspace policy.")
+            for step in (*config.agents, *(group.agent for group in config.for_each)):
+                if not isinstance(step, AgentDef):
+                    continue
+                if step.skills is None and runtime.skill_discovery.is_enabled:
+                    raise ConfigurationError(
+                        "OCI workflows cannot use project or personal skill discovery."
+                    )
+                if (
+                    (runtime.plugins if step.plugins is None else step.plugins)
+                    or (runtime.skills if step.skills is None else step.skills)
+                ) and plugin_flavor_for(step.provider or original) != plugin_flavor_for(
+                    step.provider or default
+                ):
+                    raise ConfigurationError(
+                        f"OCI provider override changes the dependency flavor for {step.name!r}."
+                    )
+            manifest = compile_run_manifest(
+                config,
+                workflow_path=path,
+                environment=session.environment,
+                oci_files=files,
+                root_provider_settings=session.root_provider_settings,
+            )
+            names.update(profile.backend for profile in manifest.profiles.values())
+            session.note_participants(config, manifest)
+            if retained:
+                dependencies.extend(oci_local_dependencies(files, config, path, default))
+        if retained:
+            session.set_agent_dependencies(tuple(dependencies))
+        session.oci_concurrent_work = concurrent
+        return names
+
+    def _refresh_root_inventories(self) -> set[str]:
+        """Check raw OCI selectors before manifest or dependency resolution in a new run."""
+        if self._oci_files is None:
+            self._execution_resolver.refresh_manifest()
+            return set()
+        from conductor.config.loader import ConfigLoader
+
+        files = self._oci_files
+        authored = ConfigLoader(oci_files=files).load(files.entrypoint)
+        self._execution_resolver.refresh_manifest()
+        return self._prepare_oci_participants(authored.workflow.runtime.provider.name)
+
+    def _prepare_oci_work_copy(self, bundle: BundleRef | None) -> None:
+        """Give ordinary local consumers their own copy, without fabricating a lease."""
+        if self._oci_files is None or bundle is None or self._workspace_persistence() is not None:
+            return
+        from conductor.execution.local_workspace import _copy_tree
+
+        session = self._execution_session
+        if "docker" in session.backends and not session._local_consumer:
+            return
+        copy = tempfile.TemporaryDirectory(prefix="conductor-oci-")
+        session.oci_work_copy = copy
+        tree = Path(bundle.store_path) / "tree"
+        _copy_tree(tree, Path(copy.name) / "work", tree)
+
+    def _reject_unmapped_oci_external(self) -> None:
+        """External children never inherit a mapping into the OCI root's managed tree."""
+        session = self._execution_session
+        if session.oci_root is None or self._oci_files is not None:
+            return
+        root_spec = session._root_run_spec
+        if root_spec is None:
+            return
+        retained = root_spec.workspace_persistence is not None
+        steps = [(step.name, step) for step in self.config.agents]
+        steps.extend(
+            (executable_step_identity(group.agent.name, for_each_group=group.name), group.agent)
+            for group in self.config.for_each
+        )
+        for key, step in steps:
+            if not isinstance(step, (AgentDef, ScriptStepDef, MCPStepDef)):
+                continue
+            backend = self._execution_resolver.manifest.profiles[key].backend
+            if backend == "docker" or (backend == "local" and retained):
+                raise ConfigurationError(
+                    f"External workflow {self.config.workflow.name!r} ({self.workflow_path}) "
+                    "has file consumers that cannot map into the OCI workspace."
+                )
+
     def _mint_attempt(self, step_key: str) -> str:
         attempt_id = uuid.uuid4().hex
         self._in_flight_attempts[step_key] = attempt_id
@@ -4160,18 +4687,35 @@ class WorkflowEngine:
             and not self._explicit_terminal_failure
         )
 
+    @property
+    def oci_identity(self) -> OciWorkflowIdentity | None:
+        """Return the portable source identity for a root OCI run."""
+        if self._oci_files is not None and self._subworkflow_depth == 0:
+            return self._oci_files.source.identity
+        return None
+
     def _resume_contract(self, bundle: BundleRef | None = None) -> dict[str, Any]:
         manifest = self._execution_resolver.manifest
         environment = self._execution_session.environment
         if bundle is None:
             bundle = self._execution_session.run_bundle
-        return {
+        contract = {
             "workflow_digest": manifest.workflow.digest,
             "environment_name": environment.name,
             "environment_digest": environment.digest,
             "manifest_digest": manifest_semantic_digest(manifest),
             "bundle_digest": bundle.digest if bundle is not None else None,
         }
+        if (identity := self.oci_identity) is not None:
+            contract.update(
+                bundle_digest=identity.bundle_digest,
+                provider_override=self._oci_provider_override,
+                environment_source=environment.source,
+                environment_path=(
+                    str(environment.path.absolute()) if environment.path is not None else None
+                ),
+            )
+        return contract
 
     async def run(self, inputs: dict[str, Any]) -> dict[str, Any]:
         """Execute the workflow from entry_point to $end.
@@ -4222,9 +4766,11 @@ class WorkflowEngine:
         redaction_token = None
         claim = None
         try:
+            oci_backends: set[str] = set()
             if self._subworkflow_depth == 0:
-                self._execution_resolver.refresh_manifest()
+                oci_backends = self._refresh_root_inventories()
             self._enforce_continuation_scope()
+            self._enforce_decision_eligibility()
             persistence = self._workspace_persistence()
             if self._subworkflow_depth == 0 and persistence is not None:
                 if not self._run_id:
@@ -4233,6 +4779,8 @@ class WorkflowEngine:
             backend_names = {
                 profile.backend for profile in self._execution_resolver.manifest.profiles.values()
             }
+            backend_names |= oci_backends
+            self._reject_unmapped_oci_external()
             # Child configs inherit retention from the root; legacy runs need no inventory.
             root_spec = self._execution_session._root_run_spec
             if persistence is not None or (
@@ -4241,7 +4789,7 @@ class WorkflowEngine:
                 self._execution_session.note_participants(
                     self.config, self._execution_resolver.manifest
                 )
-            if self._subworkflow_depth == 0 and persistence is not None:
+            if self._subworkflow_depth == 0 and persistence is not None and self._oci_files is None:
                 self._execution_session.note_known_children(self.config, self.workflow_path)
                 backend_names |= self._execution_session.retained_participants
             await self._execution_session.ensure_backends(backend_names)
@@ -4255,8 +4803,10 @@ class WorkflowEngine:
                     self.workflow_path,
                     self._execution_session.environment,
                     on_topology=self._execution_session.set_agent_dependencies,
+                    oci_files=self._oci_files,
                 )
                 self._run_bundle = bundle
+                self._prepare_oci_work_copy(bundle)
                 backends = script_step_backends(self._execution_resolver.manifest)
                 if persistence is None and len(backends) > 1:
                     message = "Workflow uses mixed script execution backends: " + ", ".join(
@@ -4282,6 +4832,7 @@ class WorkflowEngine:
                     set_redactor(self._execution_session.redactor)
                 if redaction.current() is not self._execution_session.redactor:
                     redaction_token = redaction.set_current(self._execution_session.redactor)
+            self._set_oci_workflow_context()
             result = await self._execute_loop(current_agent_name)
         except asyncio.CancelledError:
             outcome = "cancelled"
@@ -4345,6 +4896,13 @@ class WorkflowEngine:
             MaxIterationsError: If max iterations limit is exceeded.
             TimeoutError: If timeout limit is exceeded.
         """
+        source = self.oci_identity
+        checkpoint_source = checkpoint.workflow_source if checkpoint is not None else None
+        if source != checkpoint_source or (
+            source is not None and (checkpoint is None or checkpoint.resume_contract is None)
+        ):
+            raise CheckpointError("OCI resume requires a checkpoint for the verified source.")
+
         if self._subworkflow_depth == 0:
             self._execution_session.begin_generation()
             self._execution_session.root_task = asyncio.current_task()
@@ -4379,9 +4937,11 @@ class WorkflowEngine:
         redaction_token = None
         claim = None
         try:
+            oci_backends: set[str] = set()
             if self._subworkflow_depth == 0:
-                self._execution_resolver.refresh_manifest()
+                oci_backends = self._refresh_root_inventories()
             self._enforce_continuation_scope()
+            self._enforce_decision_eligibility()
             persistence = self._workspace_persistence()
             root_spec = self._execution_session._root_run_spec
             if persistence is not None or (
@@ -4390,7 +4950,7 @@ class WorkflowEngine:
                 self._execution_session.note_participants(
                     self.config, self._execution_resolver.manifest
                 )
-            if self._subworkflow_depth == 0 and persistence is not None:
+            if self._subworkflow_depth == 0 and persistence is not None and self._oci_files is None:
                 self._execution_session.note_known_children(self.config, self.workflow_path)
             if checkpoint is None and persistence is not None:
                 raise CheckpointError(
@@ -4406,12 +4966,15 @@ class WorkflowEngine:
                     )
                 if contract is not None:
                     current = self._resume_contract()
-                    for field_name in (
+                    fields = (
                         "workflow_digest",
                         "environment_name",
                         "environment_digest",
                         "manifest_digest",
-                    ):
+                    )
+                    if checkpoint.workflow_source is not None:
+                        fields += ("bundle_digest", "provider_override", "environment_source")
+                    for field_name in fields:
                         if contract.get(field_name) != current[field_name]:
                             raise CheckpointError(
                                 f"Checkpoint {field_name} mismatch: recorded "
@@ -4496,6 +5059,7 @@ class WorkflowEngine:
                 profile.backend for profile in self._execution_resolver.manifest.profiles.values()
             }
             backend_names |= self._execution_session.retained_participants
+            backend_names |= oci_backends
             if self._subworkflow_depth == 0:
                 self._execution_session._registry = self._registry
                 if self._execution_session.owns_secrets:
@@ -4506,6 +5070,7 @@ class WorkflowEngine:
                     self.workflow_path,
                     self._execution_session.environment,
                     on_topology=self._execution_session.set_agent_dependencies,
+                    oci_files=self._oci_files,
                 )
                 self._run_bundle = bundle
                 if checkpoint is not None and checkpoint.resume_contract is not None:
@@ -4517,6 +5082,7 @@ class WorkflowEngine:
                             f"current {current_bundle!r}; start a fresh run."
                         )
                 await self._execution_session.ensure_backends(backend_names)
+                self._prepare_oci_work_copy(bundle)
                 backends = script_step_backends(self._execution_resolver.manifest)
                 if persistence is None and len(backends) > 1:
                     message = "Workflow uses mixed script execution backends: " + ", ".join(
@@ -4546,6 +5112,7 @@ class WorkflowEngine:
                     redaction_token = redaction.set_current(self._execution_session.redactor)
             else:
                 await self._execution_session.ensure_backends(backend_names)
+            self._set_oci_workflow_context()
             result = await self._execute_loop(current_agent_name)
         except asyncio.CancelledError:
             outcome = "cancelled"
@@ -4591,6 +5158,14 @@ class WorkflowEngine:
         except asyncio.CancelledError:
             if primary is None:
                 raise
+        finally:
+            if session.oci_work_copy is not None:
+                copy = session.oci_work_copy
+                session.oci_work_copy = None
+                try:
+                    copy.cleanup()
+                except OSError:
+                    logger.warning("Failed to remove the OCI working copy.", exc_info=True)
         if not session.coordinated:
             return
         cleanup_error = (
@@ -4692,6 +5267,9 @@ class WorkflowEngine:
             Path to the saved checkpoint, or ``None`` when no ``workflow_path``
             is set or saving failed.
         """
+        if self._oci_files is not None and self._subworkflow_depth:
+            # Only the root can resume the step that enters a packed child.
+            return None
         if (
             self._execution_session.coordinated
             and trigger == "failure"
@@ -4813,13 +5391,16 @@ class WorkflowEngine:
                 else None
             ),
             resume_contract=(
-                self._resume_contract(self._run_bundle) if persistence is not None else None
+                self._resume_contract(self._run_bundle)
+                if persistence is not None or self.oci_identity is not None
+                else None
             ),
             interrupted_step=interrupted,
             generation=context.generation if self._continuation_enabled else None,
             accounting=(
                 snapshot.accounting if snapshot is not None else self._accounting_payload()
             ),
+            workflow_source=self.oci_identity,
         )
 
     def _save_checkpoint_on_failure(self, error: BaseException) -> Path | None:
@@ -4943,10 +5524,12 @@ class WorkflowEngine:
                 },
             )
             if self.workflow_path is not None:
+                identity = self.oci_identity
                 CheckpointManager.rotate_periodic_checkpoints(
                     self.workflow_path,
                     self._run_context.run_id,
                     self.config.workflow.runtime.checkpoint.keep_last,
+                    **({"oci_pin": identity.pinned_ref} if identity is not None else {}),
                 )
         except Exception as exc:
             self._record_periodic_checkpoint_failure(exc)
@@ -4993,18 +5576,26 @@ class WorkflowEngine:
         """
         if self._subworkflow_depth != 0 or self.workflow_path is None:
             return
+        identity = self.oci_identity
+        oci_scope = {"oci_pin": identity.pinned_ref} if identity is not None else {}
         if self._continuation_enabled:
             # Continuation checkpoints exist whether or not periodic
             # checkpointing is configured; clear both kinds for this run.
-            CheckpointManager.cleanup_recovery_for_run(self.workflow_path, self._run_id)
+            CheckpointManager.cleanup_recovery_for_run(
+                self.workflow_path, self._run_id, **oci_scope
+            )
             if self._run_context.run_id and self._run_context.run_id != self._run_id:
                 CheckpointManager.cleanup_periodic_for_run(
-                    self.workflow_path, self._run_context.run_id
+                    self.workflow_path, self._run_context.run_id, **oci_scope
                 )
             return
         if not self._periodic_checkpoints_active:
             return
-        CheckpointManager.cleanup_periodic_for_run(self.workflow_path, self._run_context.run_id)
+        CheckpointManager.cleanup_periodic_for_run(
+            self.workflow_path,
+            self._run_context.run_id,
+            **oci_scope,
+        )
 
     # ------------------------------------------------------------------
     # Continue-as-new (issue #669)
@@ -5096,6 +5687,17 @@ class WorkflowEngine:
             if not supported:
                 errors.append(
                     f"agent '{agent.name}' uses provider '{provider_type}', which cannot "
+                    "reset its sessions for a new generation"
+                )
+        decision_steps = self._decision_steps()
+        if decision_steps and self._registry is not None:
+            # Decision steps run on the root provider even in a workflow with
+            # no agents, so its reset support is checked here too.
+            root = self._decision_root_provider_name()
+            if not self._registry.supports_generation_reset(root):
+                names = ", ".join(sorted({step.name for step in decision_steps}))
+                errors.append(
+                    f"decision step(s) {names} use the root provider '{root}', which cannot "
                     "reset its sessions for a new generation"
                 )
         errors.extend(self._active_provider_reset_refusals())
@@ -5368,8 +5970,12 @@ class WorkflowEngine:
             },
         )
         if checkpoint_path is not None and self.workflow_path is not None:
+            identity = self.oci_identity
             CheckpointManager.retain_latest_continuation(
-                self.workflow_path, self._run_id, checkpoint_path
+                self.workflow_path,
+                self._run_id,
+                checkpoint_path,
+                **({"oci_pin": identity.pinned_ref} if identity is not None else {}),
             )
         await asyncio.sleep(0)
         return entry_point
@@ -7375,12 +7981,16 @@ class WorkflowEngine:
                             self._agent_realm(agent.name) if isinstance(agent, AgentDef) else None
                         )
                         if isinstance(agent, AgentDef):
+                            if agent_realm is not None and agent_realm.name == "docker":
+                                agent_context = self._oci_container_context(agent_context)
                             resolved_agent = self._resolve_agent_working_dir(
                                 agent, agent_context, agent_realm
                             )
                         event_provider = (
                             self._provider_name_for(resolved_agent)
                             if resolved_agent is not None
+                            else self._decision_root_provider_name()
+                            if isinstance(agent, DecisionStepDef)
                             else self.config.workflow.runtime.provider.name
                         )
 
@@ -8076,6 +8686,118 @@ class WorkflowEngine:
                                 )
                             continue
 
+                        # Handle decision steps. Sessionless Copilot decision
+                        # models: an operational failure or refusal is an
+                        # ordinary ``ok: false`` output that routes normally;
+                        # only template/eligibility errors fail the step.
+                        if isinstance(agent, DecisionStepDef):
+                            _decision_start = _time.time()
+                            decision_run = None
+                            try:
+                                decision_call = self._run_decision_step(
+                                    agent, agent_context, usage_label=agent.name
+                                )
+                                if self._interrupt_event is None:
+                                    decision_run = await decision_call
+                                else:
+                                    decision_task = asyncio.create_task(decision_call)
+                                    decision_stop_task = asyncio.create_task(
+                                        self._interrupt_event.wait()
+                                    )
+                                    try:
+                                        await asyncio.wait(
+                                            {decision_task, decision_stop_task},
+                                            return_when=asyncio.FIRST_COMPLETED,
+                                        )
+                                        # Interrupts take precedence over routing a result.
+                                        if self._interrupt_event.is_set():
+                                            await _cancel_and_drain_group_tasks([decision_task])
+                                        else:
+                                            decision_run = decision_task.result()
+                                    except BaseException:
+                                        await _cancel_and_drain_group_tasks(
+                                            [decision_task, decision_stop_task]
+                                        )
+                                        raise
+                                    finally:
+                                        decision_stop_task.cancel()
+                                        with contextlib.suppress(asyncio.CancelledError):
+                                            await decision_stop_task
+                            except Exception as exc:
+                                self._emit(
+                                    "agent_failed",
+                                    {
+                                        "agent_name": agent.name,
+                                        "elapsed": _time.time() - _decision_start,
+                                        "agent_type": "decision",
+                                        "error_type": type(exc).__name__,
+                                        "message": str(exc),
+                                    },
+                                )
+                                raise
+                            if decision_run is None:
+                                pause_outcome = await self._handle_web_pause(agent.name, None)
+                                if pause_outcome.handled or self._web_dashboard is not None:
+                                    if pause_outcome.reason == "disconnect":
+                                        self._emit(
+                                            "agent_resumed",
+                                            {"agent_name": agent.name, "with_guidance": False},
+                                        )
+                                    if self._interrupt_event is not None:
+                                        self._interrupt_event.clear()
+                                else:
+                                    interrupt_result = await self._check_interrupt(agent.name)
+                                    if interrupt_result is not None:
+                                        current_agent_name = await self._handle_interrupt_result(
+                                            interrupt_result, agent.name
+                                        )
+                                continue
+                            self._emit(
+                                "agent_completed",
+                                {
+                                    "agent_name": agent.name,
+                                    "elapsed": decision_run.elapsed,
+                                    **decision_run.event_fields(),
+                                    "output": decision_run.output,
+                                    "output_keys": list(decision_run.output.keys()),
+                                },
+                            )
+                            self.context.store(agent.name, decision_run.output)
+                            self.limits.record_execution(agent.name)
+                            self._in_flight_attempts.pop(agent.name, None)
+                            self.limits.check_timeout()
+                            self._check_budget()
+
+                            route_result = self._evaluate_routes(agent, decision_run.output)
+
+                            self._emit(
+                                "route_taken",
+                                {
+                                    "from_agent": agent.name,
+                                    "to_agent": route_result.target,
+                                },
+                            )
+
+                            if route_result.target == "$end":
+                                result = self._build_final_output(route_result.output_transform)
+                                self._emit(
+                                    "workflow_completed",
+                                    {
+                                        "elapsed": _time.time() - _workflow_start,
+                                        "output": result,
+                                    },
+                                )
+                                return result
+
+                            current_agent_name = await self._follow_route(agent.name, route_result)
+
+                            interrupt_result = await self._check_interrupt(current_agent_name)
+                            if interrupt_result is not None:
+                                current_agent_name = await self._handle_interrupt_result(
+                                    interrupt_result, current_agent_name
+                                )
+                            continue
+
                         # Handle sub-workflow steps
                         if isinstance(agent, WorkflowStepDef):
                             _sub_start = _time.time()
@@ -8179,10 +8901,16 @@ class WorkflowEngine:
                                 "executed as a provider-backed agent"
                             )
                         _agent_start = _time.time()
-                        executor = await self._get_executor_for_agent(resolved_agent, agent_realm)
-                        guidance_section = self.context.get_guidance_prompt_section()
-                        event_callback = self._make_event_callback(agent.name)
+                        # Close the lifecycle opened by agent_started when
+                        # primary dispatch fails (e.g. a prompt TemplateError).
+                        # Post-completion failures (routing, final output) stay
+                        # outside so a completed agent is never marked failed.
                         try:
+                            executor = await self._get_executor_for_agent(
+                                resolved_agent, agent_realm
+                            )
+                            guidance_section = self.context.get_guidance_prompt_section()
+                            event_callback = self._make_event_callback(agent.name)
                             output, validated = await self._execute_primary_agent(
                                 resolved_agent,
                                 executor,
@@ -8196,6 +8924,17 @@ class WorkflowEngine:
                         except ValidatorInterrupted:
                             current_agent_name = await self._resume_interrupted_step(agent.name)
                             continue
+                        except Exception as exc:
+                            self._emit(
+                                "agent_failed",
+                                {
+                                    "agent_name": agent.name,
+                                    "elapsed": _time.time() - _agent_start,
+                                    "error_type": type(exc).__name__,
+                                    "message": str(exc),
+                                },
+                            )
+                            raise
                         _agent_elapsed = _time.time() - _agent_start
 
                         if output.partial and not output.content:
@@ -9328,6 +10067,36 @@ class WorkflowEngine:
                     )
                     return (agent.name, mcp_envelope)
 
+                # `decision` steps run on the root Copilot provider without a
+                # session. An ``ok: false`` result is an ordinary member
+                # output, not a member failure; only template/eligibility
+                # errors reach the except arm below.
+                if isinstance(agent, DecisionStepDef):
+                    self._emit(
+                        "parallel_agent_started",
+                        {
+                            "group_name": parallel_group.name,
+                            "agent_name": agent.name,
+                            "agent_type": "decision",
+                            "provider": self._decision_root_provider_name(),
+                        },
+                    )
+                    decision_run = await self._run_decision_step(
+                        agent, agent_context, usage_label=agent.name
+                    )
+                    self._emit(
+                        "parallel_agent_completed",
+                        {
+                            "group_name": parallel_group.name,
+                            "agent_name": agent.name,
+                            "elapsed": decision_run.elapsed,
+                            **decision_run.event_fields(),
+                            "context_window_used": None,
+                            "context_window_max": None,
+                        },
+                    )
+                    return (agent.name, decision_run.output)
+
                 # Resolve working_dir / settings_dir for provider-backed LLM agents against
                 # this agent's own (pre-group snapshot) context. `set` steps
                 # returned above; other types in a parallel group are LLM agents.
@@ -9339,6 +10108,8 @@ class WorkflowEngine:
                         "in a parallel group"
                     )
                 realm = self._agent_realm(agent.name)
+                if realm is not None and realm.name == "docker":
+                    agent_context = self._oci_container_context(agent_context)
                 resolved_agent = self._resolve_agent_working_dir(agent, agent_context, realm)
 
                 # LLM-only per-member start event: emitted only here (after the
@@ -9720,7 +10491,9 @@ class WorkflowEngine:
         # rejects these, but a directly-constructed engine skips it; the
         # per-item guard in execute_single_item stays as a second line.
         inline_agent = for_each_group.agent
-        if not isinstance(inline_agent, (AgentDef, WorkflowStepDef, SetStepDef, MCPStepDef)):
+        if not isinstance(
+            inline_agent, (AgentDef, WorkflowStepDef, SetStepDef, MCPStepDef, DecisionStepDef)
+        ):
             raise ExecutionError(
                 f"Step of type {inline_agent.type!r} cannot execute "
                 f"as the inline agent of for-each group '{for_each_group.name}'"
@@ -9929,6 +10702,29 @@ class WorkflowEngine:
                     )
                     return (key, mcp_envelope)
 
+                # `decision` steps per item: one request per item carrying
+                # the item's context and every question. An ``ok: false``
+                # result is an ordinary item output, never an item failure,
+                # so failure_mode only reacts to template/eligibility errors.
+                if isinstance(for_each_group.agent, DecisionStepDef):
+                    decision_run = await self._run_decision_step(
+                        for_each_group.agent,
+                        agent_context,
+                        usage_label=f"{for_each_group.name}[{key}]",
+                    )
+                    self._emit(
+                        "for_each_item_completed",
+                        {
+                            "group_name": for_each_group.name,
+                            "item_key": key,
+                            "index": index,
+                            "elapsed": decision_run.elapsed,
+                            **decision_run.event_fields(),
+                            "output": decision_run.output,
+                        },
+                    )
+                    return (key, decision_run.output)
+
                 # Qualify the per-iteration agent name so that any verbose
                 # provider-side logging (e.g. CopilotProvider tool/reasoning
                 # lines) can attribute interleaved output to a specific
@@ -9951,6 +10747,8 @@ class WorkflowEngine:
                 # agent_context so a `{{ item }}` (or `{{ <as_> }}`) template in
                 # the path resolves to this iteration's value.
                 realm = self._agent_realm(inline_agent.name, for_each_group=for_each_group.name)
+                if realm is not None and realm.name == "docker":
+                    agent_context = self._oci_container_context(agent_context)
                 qualified_agent = self._resolve_agent_working_dir(
                     qualified_agent, agent_context, realm
                 )

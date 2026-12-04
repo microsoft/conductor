@@ -9,37 +9,34 @@ from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import TYPE_CHECKING, Annotated, Final
-
-from pydantic import BaseModel, ConfigDict, Field
+from typing import TYPE_CHECKING
 
 from conductor.bundle import store
 from conductor.bundle.errors import BundleError
 from conductor.bundle.importer import verify_bundle
-from conductor.bundle.oci import OciConfig, OciReference, _load, _root_entrypoint
+from conductor.bundle.oci import (
+    _OFFLINE_LIMIT,
+    OciConfig,
+    OciReference,
+    _load,
+    _root_entrypoint,
+    _Selector,
+    receipt_bytes,
+)
+from conductor.bundle.oci import (
+    OciReceipt as OciReceipt,
+)
 
 if TYPE_CHECKING:
     from conductor.bundle.oci_remote import AuthBackend
-
-_OFFLINE_LIMIT: Final = 4 * 1024 * 1024
 
 
 class OciReceiptError(BundleError):
     """The local OCI selector could not be recorded or verified."""
 
 
-class _Selector(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
-
-    version: Annotated[int, Field(ge=1, le=1)]
-    ref: str
-
-
-class OciReceipt(_Selector):
-    """Immutable mapping from a repository manifest digest to verified content."""
-
-    bundle_digest: str
-    entrypoint: str
+class OciReceiptMissing(OciReceiptError):
+    """The selector record does not exist, rather than failing verification."""
 
 
 class _TagPointer(_Selector):
@@ -62,7 +59,11 @@ def _key(directory: Path, ref: str) -> Path:
 
 def _read[T: _Selector](directory: Path, ref: str, model: type[T]) -> T:
     path = _key(directory, ref)
-    if not stat.S_ISREG(store._plain_stat(path).st_mode):
+    try:
+        info = store._plain_stat(path)
+    except FileNotFoundError:
+        raise _missing(ref) from None
+    if not stat.S_ISREG(info.st_mode):
         raise OciReceiptError("OCI selector is not a regular file")
     with path.open("rb") as contents:
         result = model.model_validate(_load(contents.read(_OFFLINE_LIMIT + 1), _OFFLINE_LIMIT))
@@ -71,13 +72,20 @@ def _read[T: _Selector](directory: Path, ref: str, model: type[T]) -> T:
     return result
 
 
-def _write(directory: Path, selector: _Selector) -> None:
+def _missing(ref: str) -> OciReceiptMissing:
+    pull_ref = f'"{ref}"' if ref.startswith("oci://[") else ref
+    return OciReceiptMissing(
+        f"No local OCI receipt for {ref}. Run conductor bundle pull {pull_ref} without --offline."
+    )
+
+
+def _write(directory: Path, selector: _Selector, raw: bytes) -> None:
     # Close the file before replacement on Windows and clean up on interruption.
     with ExitStack() as cleanup:
         with NamedTemporaryFile(dir=directory, delete=False) as temporary:
             path = Path(temporary.name)
             cleanup.callback(path.unlink, missing_ok=True)
-            temporary.write(selector.model_dump_json().encode("utf-8"))
+            temporary.write(raw)
         os.replace(path, _key(directory, selector.ref))
         cleanup.pop_all()
 
@@ -95,11 +103,16 @@ def record_receipt(
         raise OciReceiptError("OCI receipt digest does not match the requested digest")
     immutable = str(replace(reference, selector=manifest_digest))
     receipt = OciReceipt(
-        version=1, ref=immutable, bundle_digest=config.bundle_digest, entrypoint=config.entrypoint
+        version=1,
+        ref=immutable,
+        bundle_digest=config.bundle_digest,
+        entrypoint=config.entrypoint,
+        bindings=config.bindings,
     )
+    raw = receipt_bytes(receipt)
     try:
         directory = _directory(create=True)
-        _write(directory, receipt)
+        _write(directory, receipt, raw)
     except (OSError, OciReceiptError) as exc:
         # Quote IPv6 brackets in the command, not in the standalone reference.
         pull_ref = f'"{immutable}"' if reference.authority.startswith("[") else immutable
@@ -114,7 +127,7 @@ def record_receipt(
     if not reference.is_digest:
         pointer = _TagPointer(version=1, ref=str(reference), manifest_digest=manifest_digest)
         try:
-            _write(directory, pointer)
+            _write(directory, pointer, pointer.model_dump_json().encode("utf-8"))
         except OSError as exc:
             raise OciReceiptError(
                 f"Could not update the local tag pointer: {exc}\n"
@@ -125,23 +138,26 @@ def record_receipt(
 
 def resolve_receipt(reference: OciReference) -> OciReceipt:
     """Resolve a local selector and verify its existing CAS without repairing it."""
+    immutable = str(reference)
     try:
-        directory = _directory()
-        immutable = str(reference)
+        try:
+            directory = _directory()
+        except FileNotFoundError:
+            raise _missing(immutable) from None
         if not reference.is_digest:
             pointer = _read(directory, immutable, _TagPointer)
             store.bundle_store_key(pointer.manifest_digest)
             immutable = str(replace(reference, selector=pointer.manifest_digest))
         receipt = _read(directory, immutable, OciReceipt)
         store.bundle_store_key(receipt.bundle_digest)
-    except FileNotFoundError:
+    except ValueError:
         raise OciReceiptError(
-            f"No local OCI receipt for {reference}. Run bundle pull without --offline to fetch it."
+            f"Cannot read local OCI receipt for {reference}: invalid record"
         ) from None
-    except (OSError, ValueError) as exc:
+    except OSError as exc:
         raise OciReceiptError(f"Cannot read local OCI receipt for {reference}: {exc}") from exc
 
-    manifest = verify_bundle(receipt.bundle_digest)
+    manifest = verify_bundle(receipt.bundle_digest, bindings=receipt.bindings)
     if receipt.entrypoint != _root_entrypoint(manifest):
         raise OciReceiptError("OCI receipt entrypoint does not match the verified bundle")
     return receipt
