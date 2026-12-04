@@ -1866,6 +1866,87 @@ fetches scoped. A failure acquiring any regular file in that subtree,
 including one the workflow does not itself reference, blocks the fetch
 entirely rather than proceeding with a partial cache.
 
+#### Declared requirements
+
+Code or data shared between workflows (for example a Python package that
+several workflows' scripts import) must live either in the workflow's own
+directory or in the directory of a workflow it declares in the registry
+index under `requires`:
+
+```yaml
+# index.yaml at the registry root
+workflows:
+  issue-triage:
+    description: Triage a new issue
+    path: workflows/issue-triage/workflow.yaml
+    requires: [shared-lib]
+  shared-lib:
+    description: Helpers imported by several workflows
+    path: lib/shared/workflow.yaml
+```
+
+```
+workflows/issue-triage/
+  workflow.yaml
+  scripts/label.py
+lib/shared/
+  workflow.yaml
+  sharedpkg/__init__.py
+```
+
+Fetching `issue-triage` also fetches every regular file beneath
+`lib/shared/`, preserving the repository-relative layout, so a script can
+reach the shared code at `{{ workflow.dir }}/../../lib/shared`.
+`requires` controls acquisition only: it neither configures Python imports
+nor includes files in a run bundle. For Docker or retained local execution,
+declare the directories in `workflow.bundle.assets`:
+
+```yaml
+workflow:
+  bundle:
+    assets:
+      - scripts
+      - ../../lib/shared
+```
+
+See [Run Bundles](workflow-syntax.md#run-bundles) for asset selection and
+authorized roots. Requirements:
+
+- name workflows in the **same index**, not `name@registry` or
+  `owner/repo` references;
+- are resolved transitively (cycles and duplicates are fine), and every
+  member is fetched at the **same commit SHA** as the requested workflow;
+- are validated before anything downloads: a name missing from the index
+  fails with an error naming both the declaring workflow and the missing
+  requirement, and an unsafe path fails the same way;
+- are only downloaded — a required workflow is never executed;
+- follow the same all-or-nothing rule: if any member fails to download,
+  the requested workflow is not marked as cached.
+
+After the whole index passes schema validation, missing requirements or
+unsafe paths in unrelated entries do not affect the selected closure's
+fetch. Path registries read the source directory directly, so requirements
+need no special handling there.
+A required workflow at the repository root still brings the whole
+repository along.
+
+The cache records each workflow's resolved requirements in its readiness
+marker. A later run that finds a requirement's directory missing — or a
+cache entry written by a Conductor version before `requires` existed —
+re-fetches the closure once at the original SHA. `conductor run` and
+`conductor resume` on a cached workflow path, background resumes, and
+relative sub-workflows that already exist in the cache all perform this
+check first, using the source and SHA recorded in the cache's own metadata
+rather than the current registry configuration or branch. Valid
+`source.json` metadata is required even when all cached workflow files are
+intact; if `source.json` is missing or invalid, verification fails rather
+than guessing the source or revision. A missing or unreadable cached index
+may also require network access to load the index at the recorded SHA,
+even when the files are intact. With network access disabled, an incomplete
+or unverifiable snapshot fails with an error instead of being refilled.
+Run the workflow again by its registry reference if its source metadata
+cannot be recovered.
+
 See [design/registry.md](./design/registry.md) for the full design.
 
 ## `conductor mcp serve`

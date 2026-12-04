@@ -422,7 +422,7 @@ def test_pinned_registry_subworkflow_uses_cache_namespace(
     )
     sentinel = _sentinel_path("_adhoc/acme/flows", sha, "child")
     sentinel.parent.mkdir(parents=True, exist_ok=True)
-    sentinel.write_text(_readiness_marker_payload(), encoding="utf-8")
+    sentinel.write_text(_readiness_marker_payload({}), encoding="utf-8")
     root = tmp_path / "workflow.yaml"
     root.write_text(
         """\

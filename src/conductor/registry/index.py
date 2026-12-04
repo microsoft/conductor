@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Annotated
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from ruamel.yaml import YAML, YAMLError
 
 from conductor.config.schema import InputDef, McpConfig
@@ -51,11 +52,20 @@ class WorkflowInfo(BaseModel):
     ``input``). ``None`` when the index does not declare it.
     """
 
+    requires: list[Annotated[str, Field(min_length=1)]] = Field(default_factory=list)
+    """Names of other workflows in this same index whose directories must be
+    fetched alongside this one (transitively, at the same commit).
+
+    Entries are index keys, not registry references: ``name@registry`` or
+    ``owner/repo`` syntax is not supported. Requirements are only downloaded;
+    they are never executed. Empty when omitted.
+    """
+
 
 class RegistryIndex(BaseModel):
     """Parsed registry index."""
 
-    workflows: dict[str, WorkflowInfo] = {}
+    workflows: dict[Annotated[str, Field(min_length=1)], WorkflowInfo] = {}
 
 
 # ---------------------------------------------------------------------------

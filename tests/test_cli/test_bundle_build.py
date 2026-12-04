@@ -195,7 +195,7 @@ class TestRegistryBuild:
         )
         sentinel = _sentinel_path("_adhoc/acme/flows", _FAKE_SHA, "qa-bot")
         sentinel.parent.mkdir(parents=True, exist_ok=True)
-        sentinel.write_text(_readiness_marker_payload(), encoding="utf-8")
+        sentinel.write_text(_readiness_marker_payload({}), encoding="utf-8")
 
     def test_registry_ref_build_records_resolved_sha(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

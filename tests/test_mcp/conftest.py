@@ -107,23 +107,25 @@ def populate_github_warm_cache(
         _write_ref_pointer(registry_name, ref if ref != "main" else None, sha)
 
 
-def write_workflow_ready_marker(meta_dir: Path, workflow_name: str) -> None:
-    """Write a current-layout-version readiness marker for *workflow_name*.
+def write_workflow_ready_marker(
+    meta_dir: Path, workflow_name: str, requires: dict[str, str] | None = None
+) -> None:
+    """Write a current-format readiness marker for *workflow_name*.
 
-    Mirrors ``conductor.registry.cache._sentinel_path`` /
-    ``_write_readiness_marker`` — a bare empty file (the pre-v4 marker
-    format) is no longer treated as "ready" by ``get_cached_workflow_path``
-    (issue #530), so any test that hand-populates a workflow's cache entry
-    as already-fetched must write this versioned payload instead of an
-    empty file. The marker lives under a dedicated ``workflows/``
-    subdirectory of ``meta_dir`` so a workflow named e.g. ``tools`` cannot
-    collide with the SHA-keyed parse cache's own ``tools.complete``.
+    Uses ``conductor.registry.cache``'s canonical payload builder with an
+    explicit dependency map (empty unless *requires* is given): bare empty
+    files and version-only markers are not treated as "ready" by
+    ``get_cached_workflow_path``. The marker lives under a dedicated
+    ``workflows/`` subdirectory of ``meta_dir`` so a workflow named e.g.
+    ``tools`` cannot collide with the SHA-keyed parse cache's own
+    ``tools.complete``.
     """
-    safe_name = workflow_name.replace("/", "_").replace("\\", "_")
+    from conductor.registry.cache import _readiness_marker_payload, _workflow_marker_filename
+
     sentinel_dir = meta_dir / "workflows"
     sentinel_dir.mkdir(parents=True, exist_ok=True)
-    (sentinel_dir / f"{safe_name}.complete").write_text(
-        json.dumps({"cache_layout_version": CACHE_LAYOUT_VERSION}, sort_keys=True),
+    (sentinel_dir / _workflow_marker_filename(workflow_name)).write_text(
+        _readiness_marker_payload(requires or {}),
         encoding="utf-8",
     )
 

@@ -74,6 +74,12 @@ user sees them, read the [MCP server user guide](../mcp-server.md). The MCP *cli
   against the schema-resolution budget; a slow lookup must not starve later registries or
   `--workflow-dir` files into permissive `degraded` entries
   (`tests/test_mcp/test_serve_catalogue.py::TestSchemaBudget`).
+- Catalogue construction from tier-1 index metadata stays metadata-only: it never downloads
+  workflow directories, including declared `requires`. Invocation
+  (`src/conductor/mcp/serve/invoke.py::_resolve_workflow_path`) calls `fetch_workflow` at the
+  catalogue's pinned SHA, which acquires the requirement closure before launch; a dependency
+  failure prevents the launch, and a requirement hidden by `mcp.expose: false` is still fetched
+  (`tests/test_mcp/test_serve_invoke.py::TestInvokeAcquiresDeclaredRequirements`).
 - Names are bare and registry-qualified only on collision (`src/conductor/mcp/serve/naming.py`,
   DD10); descriptions are sanitized (`src/conductor/mcp/serve/sanitize.py`, NFR4); input schemas
   come from `WorkflowDef.input` and there is NO `outputSchema`

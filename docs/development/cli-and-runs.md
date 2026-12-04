@@ -148,6 +148,39 @@ Implementation parity:
   tasks. The bounds assume a responsive loop; they don't guarantee interpreter exit.
   See [local retained workspace design](../design/local-retained-workspace.md#ownership-and-shutdown).
 
+### Registry cache and declared requirements
+
+- A GitHub-registry fetch (`src/conductor/registry/cache.py::fetch_workflow`) acquires the
+  requested workflow's transitive `requires` closure from the index pinned to the resolved SHA,
+  under one `_cache_write_lock` per registry+SHA. NEVER call `fetch_workflow` recursively while
+  holding that lock; the closure is staged and promoted in one pass. Pinned by
+  `tests/test_registry/test_cache.py::TestRequirementClosureFetch`.
+- The whole index must pass schema validation, then the selected graph's names and paths are
+  validated before anything downloads. Missing requirements or unsafe paths in unrelated entries
+  do not block the selected closure's fetch after that schema validation.
+- Readiness markers carry a mandatory `requires` map (`name -> repository path`, the workflow's own
+  transitive requirements). Markers are published only after promotion and metadata/index
+  persistence, requirements first and the requesting workflow last; any failure leaves the
+  requesting workflow unready. Version-only markers from earlier Conductor builds are misses.
+- A hit (`get_cached_workflow_path`) checks the marker map, every member's current-format marker,
+  and every member's workflow file. The marker map is authoritative; NEVER reconstruct it from the
+  cached `index.yaml`, which an older binary may have rewritten without `requires`. A miss always
+  reloads the upstream index pinned to the SHA. Pinned by
+  `tests/test_registry/test_cache.py::TestRequirementAwareCacheHits`.
+- Stale-metadata cleanup keeps the held `.lock` file (deleting it would let a concurrent fetcher
+  lock a fresh inode) and keeps `source.json` when only the layout version is stale.
+- `ensure_cached_workflow` repairs a cached path using only the cache's recorded `source.json`
+  (source + full SHA), never the current registry configuration or branch. `run_workflow_async`
+  and the non-OCI branch of `resume_workflow_async` call it via `asyncio.to_thread` before the
+  existence check, hash comparison, and config load; `resume`'s file branch in
+  `src/conductor/cli/app.py` calls it before rejecting a missing path (covers background resume).
+  A repair failure stops the run before providers start. Pinned by
+  `tests/test_cli/test_resume_command.py::TestResumeRestoresRegistryRequirements` and
+  `tests/test_registry/test_cache.py::TestEnsureCachedWorkflow`.
+- With `allow_network=False` (`resolve_and_fetch`, including its `file` branch), an incomplete
+  snapshot raises without network access or any cache mutation
+  (`tests/test_registry/test_cache_offline.py`).
+
 ### Background launch (`--web-bg`)
 
 - The child's stdout and stderr MUST be captured to

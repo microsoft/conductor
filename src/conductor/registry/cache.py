@@ -21,7 +21,7 @@ just as they do at the source.
     <base>/<registry>/<sha[:12]>/<repo_path>            # mirrored repo files
     <base>/<registry>/_meta/<sha[:12]>/source.json      # cache metadata
     <base>/<registry>/_meta/<sha[:12]>/index.yaml       # cached registry index
-    <base>/<registry>/_meta/<sha[:12]>/workflows/<workflow>.complete  # readiness sentinel
+    <base>/<registry>/_meta/<sha[:12]>/workflows/<workflow>-<hash>.complete
     <base>/<registry>/_meta/<sha[:12]>/tools.json       # SHA-keyed parse cache
     <base>/<registry>/_meta/<sha[:12]>/tools.complete   # parse-cache sentinel
     <base>/<registry>/_meta/_refs/<ref-slug>.json       # last SHA a floating ref had
@@ -42,14 +42,33 @@ source repo.
 
 A workflow is considered "fully cached" only when its readiness sentinel
 file exists **and** carries a payload naming the current
-:data:`CACHE_LAYOUT_VERSION` (written **last** during a fetch, after every
-file in the workflow's containing directory has been promoted and the
-registry metadata/index have been persisted). This prevents readers from
-observing a partially populated workflow during a concurrent fetch, and
-also means an empty or version-mismatched marker left over from an older
-Conductor is treated as a cache miss rather than a stale hit — see
-"Recursive asset acquisition" below for why the marker's *content*, not
-merely its presence, has to be checked.
+:data:`CACHE_LAYOUT_VERSION` plus the workflow's resolved dependency map
+(written **last** during a fetch, after every file in the workflow's
+containing directory — and in those of its declared requirements — has
+been promoted and the registry metadata/index have been persisted), and
+every requirement in that map is itself ready and present. This prevents
+readers from observing a partially populated workflow during a concurrent
+fetch, and also means an empty, version-mismatched, or map-less marker left
+over from an older Conductor is treated as a cache miss rather than a stale
+hit — see "Recursive asset acquisition" below for why the marker's
+*content*, not merely its presence, has to be checked.
+
+Declared requirements
+=====================
+
+A registry index entry may list ``requires: [other-workflow, ...]`` — names
+of other workflows in the same index whose directories hold code or data
+it needs (for example a shared Python package imported by a script step).
+A fetch resolves the transitive closure from the index pinned to the
+fetched SHA, validates every name and path before downloading anything,
+and acquires each member's containing directory at that same SHA under
+one per-SHA lock. Requirements are only downloaded, never executed. Each
+member's marker records its own transitive requirements as
+``name -> repository path``; the marker map, not the cached index, is
+authoritative on a hit, because an older Conductor may have rewritten the
+cached index without ``requires``. :func:`ensure_cached_workflow` repairs an
+incomplete snapshot given only a cached file path (run, resume, relative
+sub-workflows), recovering the source and SHA from ``source.json``.
 
 Recursive asset acquisition and the failure contract
 =====================================================
@@ -139,7 +158,7 @@ import shutil
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
@@ -183,6 +202,9 @@ _REFS_NAMESPACE = "_refs"
 # versa, and _is_workflow_ready()/load_parsed_tools() would each misread the
 # other's marker.
 _WORKFLOWS_META_NAMESPACE = "workflows"
+
+# Cross-process fetch lock inside each per-SHA meta dir.
+_LOCK_FILENAME = ".lock"
 
 # Current on-disk cache layout version. Bumping this invalidates all existing
 # caches (their source.json will fail validation and the entries are re-fetched).
@@ -245,7 +267,7 @@ def _meta_dir(registry_name: str, sha: str) -> Path:
 
 def _cache_lock_path(registry_name: str, sha: str) -> Path:
     """Return the lock file path guarding cache mutations for a registry+SHA."""
-    return _meta_dir(registry_name, sha) / ".lock"
+    return _meta_dir(registry_name, sha) / _LOCK_FILENAME
 
 
 @contextlib.contextmanager
@@ -329,54 +351,86 @@ def _cache_write_lock(registry_name: str, sha: str, *, blocking: bool = True) ->
         os.close(fd)
 
 
+def _workflow_marker_filename(workflow_name: str) -> str:
+    safe = re.sub(r"[^a-zA-Z0-9_.-]", "_", workflow_name)[:64]
+    digest = hashlib.sha256(workflow_name.encode("utf-8")).hexdigest()
+    return f"{safe}-{digest}.complete"
+
+
 def _sentinel_path(registry_name: str, sha: str, workflow_name: str) -> Path:
-    """Return the readiness sentinel for a single workflow within a SHA dir.
+    """Return a workflow's exact-key-hashed marker under the metadata workflows directory."""
+    return (
+        _meta_dir(registry_name, sha)
+        / _WORKFLOWS_META_NAMESPACE
+        / _workflow_marker_filename(workflow_name)
+    )
 
-    Lives under a dedicated ``workflows/`` subdirectory of the meta dir so a
-    workflow named e.g. ``tools`` can never collide with the SHA-keyed parse
-    cache's own ``tools.complete`` sentinel (or any other registry-level
-    metadata file that lives directly in the meta dir).
+
+def _readiness_marker_payload(requires: Mapping[str, str]) -> str:
+    """Return the payload written to a per-workflow ``.complete`` sentinel.
+
+    *requires* maps each of the workflow's transitive index requirements
+    (excluding itself) to its repository-relative workflow path. A workflow
+    without requirements passes an empty mapping; the key is always present.
     """
-    # workflow_name is a registry index key; sanitize for filesystem use.
-    safe = workflow_name.replace("/", "_").replace("\\", "_")
-    return _meta_dir(registry_name, sha) / _WORKFLOWS_META_NAMESPACE / f"{safe}.complete"
+    return json.dumps(
+        {
+            "cache_layout_version": CACHE_LAYOUT_VERSION,
+            "requires": {name: str(path) for name, path in sorted(requires.items())},
+        },
+        sort_keys=True,
+    )
 
 
-def _readiness_marker_payload() -> str:
-    """Return the versioned payload written to a per-workflow ``.complete`` sentinel."""
-    return json.dumps({"cache_layout_version": CACHE_LAYOUT_VERSION}, sort_keys=True)
+def _write_readiness_marker(sentinel: Path, requires: Mapping[str, str]) -> None:
+    """Atomically write the readiness marker for a workflow.
 
-
-def _write_readiness_marker(sentinel: Path) -> None:
-    """Atomically write the versioned readiness marker for a workflow.
-
-    Unlike the pre-v4 marker (an empty file whose mere *presence* meant
-    "ready"), the payload names the :data:`CACHE_LAYOUT_VERSION` that
-    produced it. This lets :func:`_is_workflow_ready` distinguish a fully
-    recursive v4 fetch from an older Conductor's shallow-siblings fetch —
-    which left an empty marker behind — even when a metadata-only refresh
-    (``mcp/serve/catalogue.py::_resolve_registry_index``) has already
-    bumped ``source.json`` to the current layout version without ever
-    re-running :func:`_fetch_github`.
+    The payload names the :data:`CACHE_LAYOUT_VERSION` that produced it and
+    the workflow's resolved dependency map, so a reader can tell a complete
+    dependency closure apart from both an older Conductor's shallow fetch and
+    a marker written before index ``requires`` existed (which carries no
+    map). Neither case requires re-running :func:`_fetch_github` to detect,
+    even after a metadata-only refresh
+    (``mcp/serve/catalogue.py::_resolve_registry_index``) has bumped
+    ``source.json``.
     """
-    _atomic_write_text(sentinel, _readiness_marker_payload())
+    _atomic_write_text(sentinel, _readiness_marker_payload(requires))
 
 
-def _is_workflow_ready(sentinel: Path) -> bool:
-    """Return ``True`` only if *sentinel* exists and names the current layout version.
+def _read_readiness_marker(sentinel: Path) -> dict[str, str] | None:
+    """Return a ready marker's dependency map, or ``None`` when it is not ready.
 
-    An empty marker (pre-v4), one from a different layout version, or one
-    that fails to parse is treated as a cache miss rather than a stale hit.
+    Empty markers, other layout versions, version-only markers without a
+    dependency map, and malformed maps (non-string names, or unsafe paths)
+    are all treated as cache misses rather than stale hits.
     """
     try:
         text = sentinel.read_text(encoding="utf-8")
     except (FileNotFoundError, NotADirectoryError, OSError):
-        return False
+        return None
     try:
         data = json.loads(text)
     except json.JSONDecodeError:
-        return False
-    return isinstance(data, dict) and data.get("cache_layout_version") == CACHE_LAYOUT_VERSION
+        return None
+    if not isinstance(data, dict) or data.get("cache_layout_version") != CACHE_LAYOUT_VERSION:
+        return None
+    raw = data.get("requires")
+    if not isinstance(raw, dict):
+        return None
+    requires: dict[str, str] = {}
+    for name, path in raw.items():
+        if not isinstance(name, str) or not name or not isinstance(path, str):
+            return None
+        try:
+            requires[name] = str(_safe_repo_path(path))
+        except RegistryError:
+            return None
+    return requires
+
+
+def _is_workflow_ready(sentinel: Path) -> bool:
+    """Return ``True`` only if *sentinel* is a current-format readiness marker."""
+    return _read_readiness_marker(sentinel) is not None
 
 
 def _invalidate_readiness_marker(sentinel: Path) -> None:
@@ -785,15 +839,22 @@ def get_cached_workflow_path(
     A workflow is considered fully cached when:
 
     1. The per-workflow readiness sentinel
-       (``_meta/<sha>/<workflow_name>.complete``) exists **and** names the
-       current :data:`CACHE_LAYOUT_VERSION` (see :func:`_is_workflow_ready`)
-       — an empty or version-mismatched marker left over from an older
-       Conductor is a miss, not a stale hit.
+       (``_meta/<sha>/workflows/<workflow_name>-<hash>.complete``) is a current
+       format marker (see :func:`_read_readiness_marker`) — an empty,
+       version-mismatched, or dependency-map-less marker left over from an
+       older Conductor is a miss, not a stale hit.
     2. The workflow file itself exists at the expected mirrored path.
+    3. Every requirement named in the marker's dependency map has its own
+       current-format marker and its workflow file in the mirror.
+
+    The marker's dependency map is authoritative: it is never reconstructed
+    from the cached index, which an older Conductor may have rewritten
+    without ``requires`` declarations.
 
     When ``workflow_repo_path`` is omitted, this falls back to looking up the
     path in the cached registry index (``_meta/<sha>/index.yaml``). If
-    neither is available, returns ``None``.
+    neither is available, returns ``None``. An explicit path never skips the
+    dependency checks.
 
     Args:
         registry_name: Name of the registry.
@@ -807,8 +868,8 @@ def get_cached_workflow_path(
     Returns:
         ``Path`` to the cached workflow YAML, or ``None`` when not cached.
     """
-    sentinel = _sentinel_path(registry_name, sha, workflow_name)
-    if not _is_workflow_ready(sentinel):
+    requires = _read_readiness_marker(_sentinel_path(registry_name, sha, workflow_name))
+    if requires is None:
         return None
 
     repo_path = workflow_repo_path
@@ -824,15 +885,137 @@ def get_cached_workflow_path(
     except RegistryError:
         return None
 
-    workflow_path = _sha_dir(registry_name, sha) / safe
-    if not workflow_path.is_file():
+    if not _snapshot_files_present(registry_name, sha, safe, requires):
         return None
-    return workflow_path
+    return _sha_dir(registry_name, sha) / safe
+
+
+def _cached_file_present(sha_root: Path, repo_path: PurePosixPath) -> bool:
+    """Return ``True`` when *repo_path* is a regular file contained in *sha_root*."""
+    try:
+        return _resolve_within(sha_root, repo_path).is_file()
+    except (RegistryError, OSError):
+        return False
+
+
+def _snapshot_files_present(
+    registry_name: str, sha: str, own_path: PurePosixPath, requires: Mapping[str, str]
+) -> bool:
+    """Return ``True`` when a workflow and every recorded requirement are present.
+
+    Each requirement must carry its own current-format readiness marker and
+    have its workflow file in the SHA mirror.
+    """
+    sha_root = _sha_dir(registry_name, sha)
+    if not _cached_file_present(sha_root, own_path):
+        return False
+    for dep_name, dep_path in requires.items():
+        if _read_readiness_marker(_sentinel_path(registry_name, sha, dep_name)) is None:
+            return False
+        try:
+            safe_dep = _safe_repo_path(dep_path)
+        except RegistryError:
+            return False
+        if not _cached_file_present(sha_root, safe_dep):
+            return False
+    return True
 
 
 # ---------------------------------------------------------------------------
 # Fetch + cache
 # ---------------------------------------------------------------------------
+
+
+def _requirement_closure(index: RegistryIndex, workflow_name: str, registry_name: str) -> list[str]:
+    """Return *workflow_name*'s transitive requirement closure, dependencies first.
+
+    The result names every workflow reachable through ``requires`` exactly
+    once and ends with *workflow_name* itself. Cycles and self-references
+    are tolerated. Side-effect free: only the given index is consulted.
+
+    Raises:
+        RegistryError: If a reachable ``requires`` entry names a workflow
+            missing from the index.
+    """
+    order: list[str] = []
+    seen = {workflow_name}
+    stack: list[tuple[str, Iterator[str]]] = [
+        (workflow_name, iter(index.workflows[workflow_name].requires))
+    ]
+    while stack:
+        name, pending = stack[-1]
+        for required in pending:
+            if required not in index.workflows:
+                raise RegistryError(
+                    f"Workflow '{name}' in registry '{registry_name}' requires '{required}', "
+                    "which is not listed in the registry index.",
+                    suggestion=(
+                        f"Add '{required}' to the registry index, or remove it from "
+                        f"'{name}'s 'requires' list. Requirements name workflows in the "
+                        "same index, not registry references."
+                    ),
+                )
+            if required in seen:
+                continue
+            seen.add(required)
+            stack.append((required, iter(index.workflows[required].requires)))
+            break
+        else:
+            stack.pop()
+            order.append(name)
+    return order
+
+
+def _requirement_paths(
+    index: RegistryIndex, closure: list[str], workflow_name: str, registry_name: str
+) -> dict[str, PurePosixPath]:
+    """Validate and return the repository path of every workflow in *closure*.
+
+    Raises:
+        RegistryError: If any selected path is unsafe. A requirement's error
+            names the workflow that pulled it in.
+    """
+    paths: dict[str, PurePosixPath] = {}
+    for name in closure:
+        if name == workflow_name:
+            paths[name] = _safe_repo_path(index.workflows[name].path)
+            continue
+        try:
+            paths[name] = _safe_repo_path(index.workflows[name].path)
+        except RegistryError as exc:
+            raise RegistryError(
+                f"Required workflow '{name}' (needed by '{workflow_name}') in registry "
+                f"'{registry_name}' has an invalid path: {exc.args[0]}",
+                suggestion=exc.suggestion,
+            ) from exc
+    return paths
+
+
+def _dependency_map(
+    index: RegistryIndex,
+    workflow_name: str,
+    registry_name: str,
+    paths: Mapping[str, PurePosixPath],
+) -> dict[str, str]:
+    """Return *workflow_name*'s own transitive requirements as ``name -> path``."""
+    closure = _requirement_closure(index, workflow_name, registry_name)
+    return {name: str(paths[name]) for name in closure if name != workflow_name}
+
+
+def _coalesce_fetch_scopes(names: list[str], paths: Mapping[str, PurePosixPath]) -> list[str]:
+    """Pick one workflow per distinct fetch scope, dropping covered scopes.
+
+    A workflow's fetch scope is its containing directory. A scope at or below
+    another selected scope is already acquired by that scope's recursive
+    listing, so only the outermost representative is kept.
+    """
+    chosen: list[tuple[PurePosixPath, str]] = []
+    for name in sorted(names, key=lambda n: (len(paths[n].parent.parts), str(paths[n]))):
+        scope = paths[name].parent
+        if any(_is_within_directory(scope, str(outer)) for outer, _ in chosen):
+            continue
+        chosen.append((scope, name))
+    return [name for _, name in chosen]
 
 
 def _resolve_sha_offline(registry_name: str, ref: str | None) -> str:
@@ -872,8 +1055,9 @@ def _try_cached_workflow_hit(
     """Return the cached workflow path if a valid, ready cache entry exists.
 
     Read-only — requires matching source metadata, a cached index naming
-    *workflow_name*, and a readiness marker naming the current cache layout
-    version (see :func:`get_cached_workflow_path`). Used both for the fast
+    *workflow_name*, a current-format readiness marker, and every
+    requirement in that marker's dependency map (see
+    :func:`get_cached_workflow_path`). Used both for the fast
     uncontended check in :func:`fetch_workflow` and, after acquiring
     :func:`_cache_write_lock`, to detect that a concurrent fetcher already
     published the exact entry this call needs — so a slower caller reuses
@@ -912,14 +1096,16 @@ def fetch_workflow(
 
     1. Resolve ``ref`` (or "latest") to a concrete git ref name and
        materialize to an immutable commit SHA.
-    2. If the source metadata already matches and the per-workflow readiness
-       marker names the current cache layout version, return the cached
-       path.
-    3. Otherwise, load the index pinned to the SHA (preferring the cached
-       copy under ``_meta/<sha>/index.yaml``), recursively fetch every
-       regular file beneath the workflow's containing directory into a
-       staging dir, atomically promote each file into the shared SHA root,
-       and finally write the readiness marker.
+    2. If the source metadata already matches and the workflow and every
+       requirement in its readiness marker's dependency map are present,
+       return the cached path.
+    3. Otherwise, under the per-SHA lock, load the index pinned to the SHA
+       from upstream, resolve the workflow's transitive ``requires``
+       closure, recursively fetch every regular file beneath the containing
+       directory of each missing or incomplete member into one staging dir,
+       atomically promote the files into the shared SHA root, and finally
+       write readiness markers — requirements first, the requested
+       workflow last.
 
     Args:
         registry_name: Configured registry name.
@@ -945,12 +1131,15 @@ def fetch_workflow(
 
     Raises:
         RegistryError: On fetch failure, missing workflow, cache miss while
-            ``allow_network=False``, or an I/O error. A failure listing or
-            downloading *any* regular file beneath the workflow's
-            containing directory — including one the workflow does not
-            itself reference — aborts the whole fetch; there is no
-            best-effort partial acquisition.
+            ``allow_network=False``, an unknown or unsafe requirement, or an
+            I/O error. A failure listing or downloading *any* regular file
+            beneath the containing directory of the workflow or one of its
+            requirements — including one nothing references — aborts the
+            whole fetch; there is no best-effort partial acquisition.
     """
+    if not workflow_name:
+        raise RegistryError("Workflow name must not be empty.")
+
     # Path registries: read directly from source. resolve_ref raises if a
     # ref was supplied, propagating a clear error to the caller. No network
     # is ever involved, so allow_network is a no-op here.
@@ -1017,67 +1206,118 @@ def fetch_workflow(
         if cached is not None:
             return cached
 
-        meta = _meta_dir(registry_name, sha)
-        metadata = _read_source_metadata(meta)
-        matches = _metadata_matches(metadata, registry_entry, sha)
-        if not matches and metadata is not None:
-            # Stale metadata — clear it to avoid serving an inconsistent
-            # index/source on a subsequent miss. The lock file we hold must
-            # survive (see _cache_write_lock). Don't touch the SHA mirror
-            # itself; new fetches will overwrite content-addressed files.
-            _clear_stale_metadata(meta)
+        return _fetch_workflow_closure_locked(registry_name, registry_entry, workflow_name, sha)
 
-        # Fetch the index from the upstream registry (pinned to SHA) and persist it.
-        index = load_index(registry_entry, ref=sha)
-        if workflow_name not in index.workflows:
-            raise RegistryError(
-                f"Workflow '{workflow_name}' not found in registry '{registry_name}'",
-                suggestion=(
-                    f"Run 'conductor registry list {registry_name}' to see available workflows."
-                ),
-            )
-        workflow_info = index.workflows[workflow_name]
-        safe_path = _safe_repo_path(workflow_info.path)
 
-        sentinel = _sentinel_path(registry_name, sha, workflow_name)
-        # Invalidate any existing readiness marker *before* rebuilding — a
-        # concurrent reader must never observe an older-version (or otherwise
-        # stale) marker while this fetch is overwriting the mirrored files it
-        # describes in place. Safe under the lock: any marker still present
-        # here was not published by a sibling we already deferred to above.
-        _invalidate_readiness_marker(sentinel)
+def _fetch_workflow_closure_locked(
+    registry_name: str, registry_entry: RegistryEntry, workflow_name: str, sha: str
+) -> Path:
+    """Acquire *workflow_name* and its requirement closure at *sha*.
 
-        sha_root = _sha_dir(registry_name, sha)
+    Must be called with :func:`_cache_write_lock` held for
+    ``(registry_name, sha)``. Complete members are reused; every missing or
+    incomplete member is staged together and promoted, metadata and index
+    are persisted, and only then are readiness markers published —
+    requirements first, the requesting workflow last. Any failure leaves the
+    requesting workflow unready.
+    """
+    meta = _meta_dir(registry_name, sha)
+    metadata = _read_source_metadata(meta)
+    matches = _metadata_matches(metadata, registry_entry, sha)
+    if not matches and metadata is not None:
+        # Stale metadata — clear it so a subsequent miss never serves an
+        # inconsistent index/source. The held lock file stays put, and the
+        # SHA mirror itself is untouched; new fetches overwrite
+        # content-addressed files. When only the layout version is stale,
+        # the recorded identity is still true and is kept until replaced.
+        same_identity = (
+            metadata.registry_type == registry_entry.type.value
+            and metadata.source == registry_entry.source
+            and metadata.full_sha == sha
+        )
+        _clear_stale_metadata(meta, keep_source=same_identity)
+
+    # Always load the index pinned to the SHA from upstream on a miss: a
+    # cached copy may have been rewritten by an older Conductor that dropped
+    # unknown fields such as `requires`.
+    index = load_index(registry_entry, ref=sha)
+    if workflow_name not in index.workflows:
+        raise RegistryError(
+            f"Workflow '{workflow_name}' not found in registry '{registry_name}'",
+            suggestion=(
+                f"Run 'conductor registry list {registry_name}' to see available workflows."
+            ),
+        )
+
+    # Validate the whole selected graph before downloading anything.
+    closure = _requirement_closure(index, workflow_name, registry_name)
+    paths = _requirement_paths(index, closure, workflow_name, registry_name)
+    dependency_maps = {name: _dependency_map(index, name, registry_name, paths) for name in closure}
+
+    def _member_complete(name: str) -> bool:
+        recorded = _read_readiness_marker(_sentinel_path(registry_name, sha, name))
+        return (
+            recorded is not None
+            and recorded == dependency_maps[name]
+            and _snapshot_files_present(registry_name, sha, paths[name], recorded)
+        )
+
+    pending = [name for name in closure if not (matches and _member_complete(name))]
+
+    # Invalidate markers *before* rebuilding — a concurrent reader must never
+    # observe a stale marker while this fetch overwrites the mirrored files it
+    # describes. Safe under the lock: any marker still present here was not
+    # published by a sibling we already deferred to.
+    for name in pending:
+        _invalidate_readiness_marker(_sentinel_path(registry_name, sha, name))
+
+    sha_root = _sha_dir(registry_name, sha)
+    if pending:
         sha_root.mkdir(parents=True, exist_ok=True)
-
-        # Stage everything in a temp dir under the meta dir (intra-filesystem,
-        # so per-file os.replace into sha_root is atomic).
+        # Stage in a temp dir under the meta dir (intra-filesystem, so
+        # per-file os.replace into sha_root is atomic).
         meta.mkdir(parents=True, exist_ok=True)
-        tmp_dir = Path(tempfile.mkdtemp(prefix=f".tmp-{workflow_name}-", dir=meta))
+        safe_name = workflow_name.replace("/", "_").replace("\\", "_")
+        tmp_dir = Path(tempfile.mkdtemp(prefix=f".tmp-{safe_name}-", dir=meta))
         try:
-            _fetch_github(registry_entry, str(safe_path), sha, tmp_dir)
+            for name in _coalesce_fetch_scopes(pending, paths):
+                _fetch_github(registry_entry, str(paths[name]), sha, tmp_dir)
+            for name in pending:
+                staged = tmp_dir / paths[name]
+                if staged.is_symlink() or not staged.is_file():
+                    raise RegistryError(
+                        f"Workflow file '{paths[name]}' for workflow '{name}' not found in "
+                        "cache after fetch",
+                        suggestion="The registry index may reference a file that does not exist.",
+                    )
             _promote_staged_files(tmp_dir, sha_root)
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
-        # Persist metadata + cached index, then write the readiness marker
-        # **last** so concurrent readers never observe a partial fetch.
-        _write_source_metadata(meta, registry_entry, sha)
-        _save_cached_index(meta, _index_to_yaml(index))
+    # Persist metadata + cached index, then write readiness markers **last**
+    # so concurrent readers never observe a partial fetch.
+    _write_source_metadata(meta, registry_entry, sha)
+    _save_cached_index(meta, _index_to_yaml(index))
 
-        workflow_path = _resolve_within(sha_root, safe_path)
-        if not workflow_path.is_file():
+    for name in pending:
+        if not _cached_file_present(sha_root, paths[name]):
             raise RegistryError(
-                f"Workflow file '{safe_path}' not found in cache after fetch",
+                f"Workflow file '{paths[name]}' for workflow '{name}' not found in cache after "
+                "fetch",
                 suggestion="The registry index may reference a file that does not exist.",
             )
+    workflow_path = _resolve_within(sha_root, paths[workflow_name])
 
-        _write_readiness_marker(sentinel)
+    # `closure` is dependency-first and ends with the requesting workflow, so
+    # its marker is always published last.
+    for name in closure:
+        if name in pending:
+            _write_readiness_marker(_sentinel_path(registry_name, sha, name), dependency_maps[name])
 
-        return workflow_path
+    return workflow_path
 
 
-def _clear_stale_metadata(meta: Path) -> None:
+def _clear_stale_metadata(meta: Path, *, keep_source: bool = False) -> None:
     """Remove every entry of a SHA's meta dir except its ``.lock`` file.
 
     The caller must hold :func:`_cache_write_lock` for the same SHA. The
@@ -1085,7 +1325,11 @@ def _clear_stale_metadata(meta: Path) -> None:
     for the same lock inode. ``source.json`` is removed first so lock-free
     readers observe a miss as early as possible. Failures are logged and
     tolerated: the fetch that follows rewrites every file it relies on.
+    With *keep_source*, ``source.json`` also survives so a failed refill
+    does not erase the provenance :func:`ensure_cached_workflow` relies on;
+    it never certifies readiness on its own.
     """
+    kept = {_LOCK_FILENAME, "source.json"} if keep_source else {_LOCK_FILENAME}
     try:
         children = sorted(meta.iterdir(), key=lambda child: child.name != "source.json")
     except FileNotFoundError:
@@ -1094,7 +1338,7 @@ def _clear_stale_metadata(meta: Path) -> None:
         logger.warning("Could not list stale cache metadata %s: %s", meta, exc)
         return
     for child in children:
-        if child.name == ".lock":
+        if child.name in kept:
             continue
         try:
             if child.is_dir() and not child.is_symlink():
@@ -1158,8 +1402,10 @@ def resolve_and_fetch(resolved: ResolvedRef, *, allow_network: bool = True) -> P
     Single dispatcher used by the CLI, engine, and validator so each call
     site does not need to switch on ``ResolvedRef.kind``. Behavior by kind:
 
-    * ``file``: returns ``resolved.path`` unchanged. Caller is responsible
-      for verifying the path exists.
+    * ``file``: returns ``resolved.path`` unchanged after
+      :func:`ensure_cached_workflow` has completed an indexed registry-cache
+      path's dependency closure. Caller is responsible for verifying the
+      path exists.
     * ``registry``: fetches via :func:`fetch_workflow` (cached under the
       configured registry name).
     * ``adhoc``: fetches via :func:`fetch_workflow_adhoc` (cached under the
@@ -1169,9 +1415,9 @@ def resolve_and_fetch(resolved: ResolvedRef, *, allow_network: bool = True) -> P
         resolved: A :class:`~conductor.registry.resolver.ResolvedRef` from
             :func:`~conductor.registry.resolver.resolve_ref`.
         allow_network: When ``False``, resolve entirely from the local
-            cache for ``registry``/``adhoc`` kinds — see
-            :func:`fetch_workflow` for the full contract. Has no effect on
-            the ``file`` kind, which never touches the network.
+            cache — see :func:`fetch_workflow` for the full contract. For
+            the ``file`` kind, an incomplete registry-cache snapshot then
+            fails without network access or cache mutation.
 
     Returns:
         A local ``Path`` to the workflow YAML file.
@@ -1183,7 +1429,7 @@ def resolve_and_fetch(resolved: ResolvedRef, *, allow_network: bool = True) -> P
     if resolved.kind == "file":
         if resolved.path is None:
             raise ValueError("ResolvedRef(kind='file') must have a non-None path")
-        return resolved.path
+        return ensure_cached_workflow(resolved.path, allow_network=allow_network)
 
     if resolved.kind == "registry":
         if (
@@ -1358,6 +1604,139 @@ def auto_fetch_relative_workflow(absolute_path: Path) -> Path | None:
     return fetched
 
 
+_GITHUB_SOURCE_RE = re.compile(r"^[^/\s]+/[^/\s]+$")
+
+
+def _cache_provenance(location: _CacheLocation) -> tuple[RegistryEntry, str] | None:
+    """Recover the registry entry and full SHA a cache SHA root was fetched from.
+
+    Trusts only the recorded ``source.json``: it must name a GitHub source,
+    a full SHA matching the directory name, and (for ad-hoc caches) the same
+    ``owner/repo`` encoded in the namespace. An older layout version is
+    accepted because source identity does not depend on layout. Returns
+    ``None`` when any of that is missing or inconsistent.
+    """
+    metadata = _read_source_metadata(_meta_dir(location.registry_name, location.sha))
+    if metadata is None or metadata.registry_type != RegistryType.github.value:
+        return None
+    full_sha = metadata.full_sha.lower()
+    if not _FULL_SHA_RE.match(full_sha) or not full_sha.startswith(location.sha):
+        return None
+    if not _GITHUB_SOURCE_RE.match(metadata.source):
+        return None
+    adhoc_prefix = f"{_ADHOC_NAMESPACE}/"
+    if location.registry_name.startswith(adhoc_prefix) and (
+        location.registry_name[len(adhoc_prefix) :] != metadata.source
+    ):
+        return None
+    return RegistryEntry(type=RegistryType.github, source=metadata.source), full_sha
+
+
+def ensure_cached_workflow(path: Path, *, allow_network: bool = True) -> Path:
+    """Make sure a registry-cached workflow file has its complete dependency closure.
+
+    Paths outside the registry cache are returned unchanged. Cached paths
+    require valid source metadata and index verification, which may need
+    network access if the index is missing. Unindexed files then pass through;
+    indexed files are checked and repaired at the recorded source and SHA,
+    never the current registry configuration or branch.
+
+    Args:
+        path: Workflow file path, possibly inside the registry cache.
+        allow_network: When ``False``, an incomplete snapshot raises instead
+            of fetching, and the cache is left untouched.
+
+    Returns:
+        *path*, unchanged.
+
+    Raises:
+        RegistryError: If the cache metadata is missing or invalid, the
+            snapshot is incomplete while ``allow_network=False``, or the
+            refill fails.
+    """
+    location = find_registry_cache_location(path)
+    if location is None:
+        return path
+    try:
+        rel_in_repo = PurePosixPath(
+            Path(path).resolve().relative_to(location.sha_root.resolve()).as_posix()
+        )
+    except (ValueError, OSError):
+        return path
+    if not rel_in_repo.parts:
+        return path
+
+    meta_file = _meta_dir(location.registry_name, location.sha) / "source.json"
+    try:
+        provenance = _cache_provenance(location)
+    except (OSError, UnicodeError) as exc:
+        raise RegistryError(
+            f"Cannot read registry cache metadata ({meta_file}) for workflow '{path}': {exc}",
+            suggestion=(
+                "Repair the metadata file or refetch through the original pinned registry "
+                "reference (for example 'name@registry#<sha>')."
+            ),
+        ) from exc
+    if provenance is None:
+        raise RegistryError(
+            f"Cannot verify registry-cached workflow '{path}': its cache metadata "
+            f"({meta_file}) is missing or invalid, so the registry source and commit it "
+            "came from are unknown.",
+            suggestion=(
+                "Run the workflow by its registry reference (for example "
+                "'name@registry#<sha>') to fetch a complete snapshot. Conductor will not "
+                "guess the revision from the current registry configuration."
+            ),
+        )
+    entry, full_sha = provenance
+    registry_name = location.registry_name
+
+    index = _load_cached_index(_meta_dir(registry_name, full_sha))
+    if index is None:
+        if not allow_network:
+            raise RegistryError(
+                f"Cannot verify registry-cached workflow '{path}': the cached index for "
+                f"registry '{registry_name}' at {full_sha[:12]} is missing and network access "
+                "is not permitted.",
+                suggestion="Re-run with network access to restore the cached snapshot.",
+            )
+        index = load_index(entry, ref=full_sha)
+
+    names: list[str] = []
+    for name, info in index.workflows.items():
+        try:
+            if _safe_repo_path(info.path) == rel_in_repo:
+                names.append(name)
+        except RegistryError:
+            continue
+    if not names:
+        return path
+
+    incomplete = [
+        name
+        for name in names
+        if _try_cached_workflow_hit(registry_name, entry, name, full_sha) is None
+    ]
+    if not incomplete:
+        return path
+
+    if not allow_network:
+        label = ", ".join(f"'{name}'" for name in incomplete)
+        raise RegistryError(
+            f"Registry-cached workflow '{path}' is incomplete: {label} in registry "
+            f"'{registry_name}' at {full_sha[:12]} (or a workflow it requires) is missing from "
+            "the local cache and network access is not permitted.",
+            suggestion=(
+                "Re-run with network access so Conductor can restore the snapshot at the "
+                "recorded commit."
+            ),
+        )
+
+    for name in incomplete:
+        fetch_workflow(registry_name, entry, name, ref=full_sha)
+    return path
+
+
 # ---------------------------------------------------------------------------
 # GitHub fetch + staging
 # ---------------------------------------------------------------------------
@@ -1505,10 +1884,10 @@ def _index_to_yaml(index: RegistryIndex) -> str:
 def _workflow_info_to_dict(info: WorkflowInfo) -> dict:
     """Render a single ``WorkflowInfo`` to a plain, YAML-safe dict.
 
-    Omits ``input``/``mcp`` entirely when unset (``None``) rather than
-    writing an explicit ``null``, so a cached index for a workflow that
-    never declared them round-trips byte-for-byte in shape to one that
-    never had the fields at all.
+    Omits ``input``/``mcp`` entirely when unset (``None``) and ``requires``
+    when empty, rather than writing an explicit ``null`` or ``[]``, so a
+    cached index for a workflow that never declared them round-trips
+    byte-for-byte in shape to one that never had the fields at all.
     """
     result: dict = {"description": info.description, "path": info.path}
     if info.input is not None:
@@ -1518,6 +1897,8 @@ def _workflow_info_to_dict(info: WorkflowInfo) -> dict:
         }
     if info.mcp is not None:
         result["mcp"] = info.mcp.model_dump(mode="json")
+    if info.requires:
+        result["requires"] = list(info.requires)
     return result
 
 

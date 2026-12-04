@@ -149,6 +149,11 @@ for GitHub registries they are auto-discovered from the registry repo's git
 tags; for path registries no versioning exists. Conductor does not
 auto-discover YAML files in a registry — the maintainer curates the index.
 
+An entry may also list `requires: [other-workflow, ...]`: other workflows in
+the same index whose directories are fetched with it, transitively and at the
+same commit. See
+[Declared requirements](../cli-reference.md#declared-requirements).
+
 ### Versioning
 
 Versioning is automatic and tag-driven for GitHub registries:

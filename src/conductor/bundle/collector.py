@@ -71,6 +71,7 @@ from conductor.registry.cache import (
     _meta_dir,
     _read_source_metadata,
     auto_fetch_relative_workflow,
+    ensure_cached_workflow,
     find_registry_cache_location,
     resolve_and_fetch,
 )
@@ -420,6 +421,12 @@ class _Collector:
             if runtime_candidate != candidate.resolve():
                 raise OciFormatError(f"Cannot preserve OCI workflow route for {reference!r}")
         if is_file_strict(candidate):
+            try:
+                candidate = ensure_cached_workflow(candidate, allow_network=self.allow_network)
+            except RegistryError as exc:
+                raise BundleUnfetchedError(
+                    f"Sub-workflow {reference!r} is not available for bundling: {exc}"
+                ) from exc
             return candidate, ResolvedRef(kind="file", path=candidate)
 
         looks_like_file = "@" not in reference and (

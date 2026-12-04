@@ -1436,7 +1436,7 @@ def resume(
     # Resolve a legacy workflow ref if provided.
     resolved_workflow: Path | None = None
     if workflow is not None and oci_selector is None and (from_checkpoint is None or web_bg):
-        from conductor.registry.cache import resolve_and_fetch
+        from conductor.registry.cache import ensure_cached_workflow, resolve_and_fetch
         from conductor.registry.errors import RegistryError
         from conductor.registry.resolver import resolve_ref
 
@@ -1444,7 +1444,8 @@ def resume(
             ref = resolve_ref(workflow)
             if ref.kind == "file":
                 assert ref.path is not None
-                resolved_workflow = ref.path.resolve()
+                # A registry-cached path may be restorable at its recorded SHA.
+                resolved_workflow = ensure_cached_workflow(ref.path.resolve())
                 if not resolved_workflow.exists():
                     console.print(
                         styled("[bold red]Error:[/bold red] Workflow file not found: {}", workflow)

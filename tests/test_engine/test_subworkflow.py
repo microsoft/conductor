@@ -2694,7 +2694,11 @@ class TestCrossWorkflowRegistryRef:
         import json
         from unittest.mock import patch
 
-        from conductor.registry.cache import CACHE_LAYOUT_VERSION, _sentinel_path
+        from conductor.registry.cache import (
+            CACHE_LAYOUT_VERSION,
+            _readiness_marker_payload,
+            _sentinel_path,
+        )
 
         # Point CONDUCTOR_HOME at a temp dir so the cache lives there.
         home = tmp_path / "conductor_home"
@@ -2753,9 +2757,7 @@ class TestCrossWorkflowRegistryRef:
         )
         sdd_plan_sentinel = _sentinel_path("official", sha, "sdd-plan")
         sdd_plan_sentinel.parent.mkdir(parents=True, exist_ok=True)
-        sdd_plan_sentinel.write_text(
-            json.dumps({"cache_layout_version": CACHE_LAYOUT_VERSION}, sort_keys=True)
-        )
+        sdd_plan_sentinel.write_text(_readiness_marker_payload({}))
 
         # Document-review YAML that the engine will auto-fetch.
         sub_yaml = textwrap.dedent(
@@ -2834,6 +2836,270 @@ class TestCrossWorkflowRegistryRef:
         assert nested_asset.read_text() == "Review the document thoroughly.\n"
         # And its sentinel was written.
         assert _sentinel_path("official", sha, "document-review").exists()
+
+    @staticmethod
+    def _seed_registry_cache(
+        home: Path, *, child_ref: str, child_rel: str, index_yaml: str
+    ) -> tuple[Path, Path, str]:
+        """Cache a ready ``sdd-plan`` parent plus an already-present child YAML."""
+        import json
+
+        from conductor.registry.cache import (
+            CACHE_LAYOUT_VERSION,
+            _readiness_marker_payload,
+            _sentinel_path,
+        )
+
+        sha = "a" * 40
+        cache_base = home / "cache" / "registries"
+        sha_root = cache_base / "official" / sha[:12]
+        parent_path = sha_root / "sdd-plan" / "plan.yaml"
+        parent_path.parent.mkdir(parents=True)
+        _write_yaml(
+            parent_path,
+            f"""\
+            workflow:
+              name: sdd-plan
+              entry_point: sub
+              runtime:
+                provider: copilot
+              limits:
+                max_iterations: 10
+            agents:
+              - name: sub
+                type: workflow
+                workflow: {child_ref}
+                routes:
+                  - to: "$end"
+            output:
+              result: "{{{{ sub.output.verdict }}}}"
+            """,
+        )
+        child_path = sha_root / child_rel
+        child_path.parent.mkdir(parents=True, exist_ok=True)
+        _write_yaml(
+            child_path,
+            """\
+            workflow:
+              name: document-review
+              entry_point: reviewer
+              runtime:
+                provider: copilot
+              limits:
+                max_iterations: 10
+            agents:
+              - name: reviewer
+                type: agent
+                prompt: review the doc
+                routes:
+                  - to: "$end"
+            output:
+              verdict: "{{ reviewer.output.verdict }}"
+            """,
+        )
+        meta_dir = cache_base / "official" / "_meta" / sha[:12]
+        meta_dir.mkdir(parents=True)
+        (meta_dir / "source.json").write_text(
+            json.dumps(
+                {
+                    "cache_layout_version": CACHE_LAYOUT_VERSION,
+                    "registry_type": "github",
+                    "source": "myorg/workflows",
+                    "full_sha": sha,
+                }
+            )
+        )
+        (meta_dir / "index.yaml").write_text(index_yaml)
+        sentinel = _sentinel_path("official", sha, "sdd-plan")
+        sentinel.parent.mkdir(parents=True, exist_ok=True)
+        sentinel.write_text(_readiness_marker_payload({}))
+        return parent_path, sha_root, sha
+
+    @pytest.mark.asyncio
+    async def test_existing_child_with_missing_requirement_is_repaired_first(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import patch
+
+        from conductor.config.loader import load_config
+        from conductor.registry.cache import _sentinel_path, get_cached_workflow_path
+        from conductor.registry.index import RegistryIndex, WorkflowInfo
+
+        home = tmp_path / "conductor_home"
+        home.mkdir()
+        monkeypatch.setenv("CONDUCTOR_HOME", str(home))
+        index_yaml = (
+            "workflows:\n"
+            "  sdd-plan:\n    description: ''\n    path: sdd-plan/plan.yaml\n"
+            "  document-review:\n    description: ''\n    path: document-review/workflow.yaml\n"
+            "    requires: [shared]\n"
+            "  shared:\n    description: ''\n    path: shared/workflow.yaml\n"
+        )
+        parent_path, sha_root, sha = self._seed_registry_cache(
+            home,
+            child_ref="../document-review/workflow.yaml",
+            child_rel="document-review/workflow.yaml",
+            index_yaml=index_yaml,
+        )
+        index_obj = RegistryIndex(
+            workflows={
+                "sdd-plan": WorkflowInfo(path="sdd-plan/plan.yaml"),
+                "document-review": WorkflowInfo(
+                    path="document-review/workflow.yaml", requires=["shared"]
+                ),
+                "shared": WorkflowInfo(path="shared/workflow.yaml"),
+            }
+        )
+        child_bytes = (sha_root / "document-review" / "workflow.yaml").read_bytes()
+        fetched: list[str] = []
+
+        def fake_fetch_github(entry, workflow_path, sha_arg, dest_dir):
+            assert sha_arg == sha
+            fetched.append(workflow_path)
+            if workflow_path.startswith("shared/"):
+                (dest_dir / "shared" / "lib").mkdir(parents=True)
+                (dest_dir / "shared" / "workflow.yaml").write_text("workflow: {name: shared}\n")
+                (dest_dir / "shared" / "lib" / "helper.py").write_text("X = 1\n")
+            else:
+                target = dest_dir / workflow_path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(child_bytes)
+
+        helper = sha_root / "shared" / "lib" / "helper.py"
+        seen: list[bool] = []
+
+        def mock_handler(agent, prompt, context):
+            seen.append(helper.is_file())
+            return {"verdict": "approved"}
+
+        config = load_config(parent_path)
+        with (
+            patch("conductor.registry.cache.materialize_to_sha", return_value=sha),
+            patch("conductor.registry.cache.resolve_ref", return_value=sha),
+            patch("conductor.registry.cache.load_index", return_value=index_obj),
+            patch("conductor.registry.cache._fetch_github", side_effect=fake_fetch_github),
+        ):
+            engine = WorkflowEngine(
+                config, CopilotProvider(mock_handler=mock_handler), workflow_path=parent_path
+            )
+            result = await engine.run({})
+
+        assert result.get("result") == "approved"
+        assert seen == [True]
+        assert sorted(fetched) == ["document-review/workflow.yaml", "shared/workflow.yaml"]
+        assert _sentinel_path("official", sha, "document-review").exists()
+        assert get_cached_workflow_path("official", "document-review", sha) is not None
+
+    @pytest.mark.asyncio
+    async def test_existing_child_requirement_download_failure_stops_parent(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import patch
+
+        from conductor.config.loader import load_config
+        from conductor.registry.errors import RegistryError
+        from conductor.registry.index import RegistryIndex, WorkflowInfo
+
+        home = tmp_path / "conductor_home"
+        home.mkdir()
+        monkeypatch.setenv("CONDUCTOR_HOME", str(home))
+        child_ref = "../document-review/workflow.yaml"
+        parent_path, sha_root, sha = self._seed_registry_cache(
+            home,
+            child_ref=child_ref,
+            child_rel="document-review/workflow.yaml",
+            index_yaml=(
+                "workflows:\n"
+                "  sdd-plan:\n    description: ''\n    path: sdd-plan/plan.yaml\n"
+                "  document-review:\n    description: ''\n    path: document-review/workflow.yaml\n"
+                "    requires: [shared]\n"
+                "  shared:\n    description: ''\n    path: shared/workflow.yaml\n"
+            ),
+        )
+        index_obj = RegistryIndex(
+            workflows={
+                "sdd-plan": WorkflowInfo(path="sdd-plan/plan.yaml"),
+                "document-review": WorkflowInfo(
+                    path="document-review/workflow.yaml", requires=["shared"]
+                ),
+                "shared": WorkflowInfo(path="shared/workflow.yaml"),
+            }
+        )
+        child_bytes = (sha_root / "document-review" / "workflow.yaml").read_bytes()
+        asset_path = "shared/lib/helper.py"
+        download_failure = RegistryError("connection reset while downloading required asset")
+
+        def list_files(owner, repo, directory, ref):
+            assert (owner, repo, ref) == ("myorg", "workflows", sha)
+            return {
+                "document-review": ["document-review/workflow.yaml"],
+                "shared": ["shared/workflow.yaml", asset_path],
+            }[directory]
+
+        def fetch_file(owner, repo, path, ref):
+            assert (owner, repo, ref) == ("myorg", "workflows", sha)
+            if path == asset_path:
+                raise download_failure
+            return {
+                "document-review/workflow.yaml": child_bytes,
+                "shared/workflow.yaml": b"workflow: {name: shared}\n",
+            }[path]
+
+        provider = CopilotProvider(mock_handler=lambda *_a: {"verdict": "unexpected"})
+        engine = WorkflowEngine(load_config(parent_path), provider, workflow_path=parent_path)
+        with (
+            patch("conductor.registry.cache.materialize_to_sha", return_value=sha),
+            patch("conductor.registry.cache.resolve_ref", return_value=sha),
+            patch("conductor.registry.cache.load_index", return_value=index_obj),
+            patch("conductor.registry.cache.list_files_recursive", side_effect=list_files),
+            patch("conductor.registry.cache.fetch_file", side_effect=fetch_file) as download,
+            patch.object(provider, "execute") as execute,
+            pytest.raises(ExecutionError) as exc_info,
+        ):
+            await engine.run({})
+
+        message = str(exc_info.value)
+        assert f"sub-workflow '{child_ref}'" in message
+        assert "referenced by agent 'sub'" in message
+        assert asset_path in message
+        assert str(download_failure) in message
+        download.assert_any_call("myorg", "workflows", asset_path, ref=sha)
+        execute.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_existing_unindexed_nested_child_runs_unchanged(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import patch
+
+        from conductor.config.loader import load_config
+
+        home = tmp_path / "conductor_home"
+        home.mkdir()
+        monkeypatch.setenv("CONDUCTOR_HOME", str(home))
+        parent_path, _sha_root, _sha = self._seed_registry_cache(
+            home,
+            child_ref="nested/child.yaml",
+            child_rel="sdd-plan/nested/child.yaml",
+            index_yaml=(
+                "workflows:\n  sdd-plan:\n    description: ''\n    path: sdd-plan/plan.yaml\n"
+            ),
+        )
+
+        def no_network(*_args, **_kwargs):
+            raise AssertionError("an unindexed nested child must not trigger a fetch")
+
+        config = load_config(parent_path)
+        with (
+            patch("conductor.registry.cache.load_index", side_effect=no_network),
+            patch("conductor.registry.cache._fetch_github", side_effect=no_network),
+            patch("conductor.registry.cache.materialize_to_sha", side_effect=no_network),
+        ):
+            provider = CopilotProvider(mock_handler=lambda *_a: {"verdict": "nested"})
+            engine = WorkflowEngine(config, provider, workflow_path=parent_path)
+            result = await engine.run({})
+
+        assert result.get("result") == "nested"
 
 
 class TestSubWorkflowTerminate:
