@@ -1167,7 +1167,7 @@ class TestRegistryUpdateDuringActiveRun:
 
             assert not worker.is_alive()
             assert update.exit_code == 0, update.output
-            assert "Registry 'acme-wf' updated." in update.output
+            assert "Registry 'acme-wf' index re-fetched and validated" in update.output
             assert "error" not in outcome, outcome.get("error")
             result = outcome["result"]
             assert isinstance(result, dict)

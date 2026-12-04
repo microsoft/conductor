@@ -312,7 +312,7 @@ def _populate_snapshot(namespace_root: Path, sha: str, *, staging: bool = False)
     (meta / "index.yaml").write_text("workflows: {}\n", encoding="utf-8")
     (meta / "workflows" / "poller.complete").write_text("{}", encoding="utf-8")
     (meta / "tools.json").write_text("{}", encoding="utf-8")
-    (meta / ".lock").write_bytes(b"")
+    (meta / ".lock").write_bytes(b"\0")
     refs = namespace_root / "_meta" / "_refs"
     refs.mkdir(parents=True, exist_ok=True)
     (refs / "_default.json").write_text(json.dumps({"ref": None, "sha": sha}), encoding="utf-8")
@@ -354,7 +354,8 @@ class TestUpdate:
             result = runner.invoke(app, ["registry", "update", "team"])
 
         assert result.exit_code == 0, result.output
-        assert "Registry 'team' updated." in result.output
+        assert "Registry 'team' index re-fetched and validated" in result.output
+        assert "not persisted; cached ref pointers unchanged" in " ".join(result.output.split())
         assert "Pruned" not in result.output
         mock_load.assert_called_once_with(
             RegistryEntry(type=RegistryType.github, source="acme/workflows")
@@ -373,8 +374,8 @@ class TestUpdate:
             result = runner.invoke(app, ["registry", "update"])
 
         assert result.exit_code == 0, result.output
-        assert "Registry 'team' updated." in result.output
-        assert "Registry 'other' updated." in result.output
+        assert "Registry 'team' index re-fetched and validated" in result.output
+        assert "Registry 'other' index re-fetched and validated" in result.output
         assert [call.args[0].source for call in mock_load.call_args_list] == [
             "acme/workflows",
             "acme/other",
@@ -430,6 +431,8 @@ class TestUpdate:
         output = " ".join(result.output.split())
         assert "without removing cached workflows" in output
         assert "Cached workflow snapshots are kept" in output
+        assert "without persisting it or advancing cached ref pointers" in output
+        assert "does not prime offline resolution" in output
         assert "clear" not in output.lower()
 
 

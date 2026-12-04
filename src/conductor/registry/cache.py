@@ -81,12 +81,17 @@ Dedicated workflow directories keep acquisition scoped and fast.
 Retention and lock lifetime
 ===========================
 
-Snapshots are retained: Conductor never deletes a ``<sha[:12]>`` mirror,
-and its ``_meta/<sha[:12]>`` metadata is only ever rewritten in place by a
-fetch that found it stale. A running workflow reads its
+Snapshots are retained: Conductor never deletes a ``<sha[:12]>`` mirror.
+Bulk stale-metadata invalidation must hold the SHA lock and preserve
+``.lock``; individual metadata writers can replace files atomically without
+that lock, and sibling fetches also write metadata. A running workflow reads its
 scripts, prompts and relative sub-workflows from its snapshot path for as
-long as it runs (and again on resume), so ``conductor registry update``
-only refreshes indexes. Online fetches re-resolve floating refs, so newer
+long as it runs. Resume retains that snapshot with
+``conductor resume --from <checkpoint.json>`` without a workflow argument,
+or with an explicitly pinned original path/commit; a floating registry
+argument resolves again and overrides the checkpoint path even with ``--from``.
+``conductor registry update`` re-fetches and parses indexes without persisting
+them or advancing ref pointers. Online fetches re-resolve floating refs, so newer
 runs pick up newer commits in new SHA directories while older runs keep
 theirs. Retained ``source.json`` and ``index.yaml`` also let
 :func:`auto_fetch_relative_workflow` fetch a not-yet-cached sibling at the
@@ -124,6 +129,7 @@ network I/O (MCP server plan E5 — see
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import logging
@@ -289,12 +295,14 @@ def _cache_write_lock(registry_name: str, sha: str, *, blocking: bool = True) ->
                 os.write(fd, b"\0")
             mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
             while True:
+                os.lseek(fd, 0, os.SEEK_SET)
                 try:
-                    os.lseek(fd, 0, os.SEEK_SET)
                     msvcrt.locking(fd, mode, 1)
                     acquired = True
                     break
-                except OSError:
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EDEADLK):
+                        raise
                     if not blocking:
                         acquired = False
                         break
@@ -446,17 +454,23 @@ def _read_ref_pointer(registry_name: str, ref: str | None) -> str | None:
 def _write_ref_pointer(registry_name: str, ref: str | None, sha: str) -> None:
     """Record which SHA a ref resolved to, for the offline fallback.
 
-    Best-effort: an unwritable cache costs a future offline run its fallback,
-    which is not worth failing a working online fetch over. Uses the same
-    atomic temp-file-plus-rename convention as the rest of this module so a
-    concurrent reader never observes a half-written pointer.
+    Writes atomically and warns on failure without failing an online fetch.
+    A failed write can leave offline resolution using an older commit, or
+    without a fallback if no pointer exists.
     """
     pointer = _ref_pointer_path(registry_name, ref)
     try:
         payload = json.dumps({"ref": ref, "sha": sha}, sort_keys=True)
         _atomic_write_text(pointer, payload)
     except OSError as exc:
-        logger.debug("Could not record ref pointer %s: %s", pointer, exc)
+        logger.warning(
+            "Could not record ref pointer %s for ref %r at SHA %s: %s; "
+            "offline resolution may use an older commit or have no fallback",
+            pointer,
+            ref,
+            sha,
+            exc,
+        )
 
 
 def _safe_repo_path(repo_path: str) -> PurePosixPath:

@@ -375,13 +375,19 @@ Implementation parity:
 
 - A registry-fetched workflow runs from its SHA snapshot
   (`<cache>/registries/<registry>/<sha[:12]>/`, or the `_adhoc/<owner>/<repo>/` equivalent) for
-  the whole run and again on resume: `{{ workflow.dir }}` scripts, `!file` assets and relative
-  sub-workflows are read from that path while the run is in flight. Cache cleanup MUST NOT
+  the whole run: `{{ workflow.dir }}` scripts, `!file` assets and relative
+  sub-workflows are read from that path while the run is in flight. Resume retains the original
+  snapshot with `conductor resume --from <checkpoint.json>` without a workflow argument, or
+  with an explicitly pinned original path/commit. A floating registry argument resolves again
+  and takes precedence over the checkpoint path, even with `--from`. Cache cleanup MUST NOT
   delete a snapshot, its `_meta/<sha[:12]>/` metadata (`source.json`, `index.yaml`, readiness
-  markers) or the `_meta/_refs/` pointers. Only a fetch holding the SHA's lock may rewrite stale
-  metadata. `auto_fetch_relative_workflow` needs the metadata to fetch an uncached sibling at the
-  original SHA, and cache-only resolution needs the pointers. `conductor registry update`
-  (`src/conductor/cli/registry.py`) therefore only refreshes indexes; newer commits arrive
+  markers) or the `_meta/_refs/` pointers. Bulk stale-metadata invalidation must hold the SHA's
+  lock and preserve `.lock`; individual metadata writers can replace files atomically without
+  that lock, and sibling fetches also write metadata. `auto_fetch_relative_workflow` needs the
+  metadata to fetch an uncached sibling at the original SHA, and cache-only resolution needs
+  the pointers. `conductor registry update`
+  (`src/conductor/cli/registry.py`) re-fetches and parses upstream indexes without persisting them
+  or advancing cached ref pointers; it does not prime offline resolution. Newer commits arrive
   through `fetch_workflow`'s own online re-resolution of floating refs.
 - `src/conductor/registry/cache.py::prune_temp_dirs` removes only `.tmp-*` directories that are
   direct children of `_meta/<12-hex-sha>/`. It never searches snapshot payloads (a workflow may

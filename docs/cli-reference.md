@@ -1725,7 +1725,7 @@ conductor registry <subcommand> [OPTIONS]
 | `add <NAME> <SOURCE>` | Add a new registry (GitHub `owner/repo` or local path) |
 | `remove <NAME>` | Remove a registry |
 | `set-default <NAME>` | Set the default registry |
-| `update [NAME]` | Refresh the index for one or all registries without removing cached workflows. For GitHub registries, the index is re-fetched via a SHA-pinned raw URL that bypasses Fastly's CDN, so updates always reflect the current state of the registry repo. See [Updating registries](#updating-registries). |
+| `update [NAME]` | Re-fetch and parse the upstream index for one or all registries without persisting it, advancing cached ref pointers, or removing cached workflows. For GitHub registries, resolves the default branch through the GitHub API and fetches a commit-SHA raw URL to avoid stale mutable-ref responses. See [Updating registries](#updating-registries). |
 | `show <NAME>` | Show details for a single configured registry: type, source, default status, and (for GitHub registries) a "Latest tags:" footer listing up to 5 newest tags discovered on the registry repo. Use `list <NAME>` to inspect the workflows it contains. |
 
 ### Options
@@ -1755,7 +1755,7 @@ conductor registry show official
 # Set a different default
 conductor registry set-default local
 
-# Refresh registry indexes (cached workflows are kept)
+# Validate upstream registry indexes (cached workflows are kept)
 conductor registry update
 
 # Remove a registry
@@ -1764,13 +1764,20 @@ conductor registry remove local
 
 ### Updating registries
 
-`conductor registry update` refreshes indexes; it does not delete cached
-workflows. Each fetched workflow is cached as an immutable snapshot of the
+`conductor registry update` re-fetches and parses upstream indexes, reporting
+validation errors without persisting the indexes or advancing cached ref pointers.
+It does not prime offline resolution or delete cached workflows.
+Each fetched workflow is cached as an immutable snapshot of the
 commit it resolved to, together with its scripts, prompts, sibling
 workflows, and the metadata used to fetch further siblings later. Runs that
-are already executing (or that you resume later) keep using their snapshot,
+are already executing keep using their snapshot,
 so a script referenced through `{{ workflow.dir }}` is still there on the
 next poll after an update.
+
+To resume with the original snapshot, use `conductor resume --from <checkpoint.json>`
+without a workflow argument, or explicitly pin the original snapshot path or commit.
+A floating registry workflow argument is resolved again, even with `--from`, and
+its resulting path takes precedence over the checkpoint's path.
 
 You do not need to run `update` to pick up new commits: whenever a
 registry reference is fetched with network access (for example by
