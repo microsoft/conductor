@@ -67,7 +67,10 @@ dependencies = [
     "httpx>=0.27.0",
     "oras==0.2.44",
     "packaging>=21.0",
-    "opentelemetry-api>=1.45.2",
+    # <1.46: 1.46.0 made the private `_logs.get_logger` keyword-only, and
+    # FastAPI 0.165's native telemetry still calls it positionally, so every
+    # request (including the runner's /health) fails with HTTP 500.
+    "opentelemetry-api>=1.45.2,<1.46",
     # Timeout-bounded regex matching for output field constraints and provider
     # response normalization. Ships typed stubs and supports per-match deadlines.
     "regex>=2024.11.6",
