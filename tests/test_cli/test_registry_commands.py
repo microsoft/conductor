@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import io
 import json
+import re
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,6 +18,7 @@ from conductor.registry.config import RegistriesConfig, RegistryEntry, RegistryT
 from conductor.registry.index import RegistryIndex, WorkflowInfo
 
 runner = CliRunner()
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 registry_module = importlib.import_module("conductor.cli.registry")
 
 
@@ -428,7 +430,8 @@ class TestUpdate:
         result = runner.invoke(app, ["registry", "update", "--help"])
 
         assert result.exit_code == 0
-        output = " ".join(result.output.split())
+        # CI forces color, so strip ANSI codes Rich inserts around wrapped lines.
+        output = " ".join(_ANSI_RE.sub("", result.output).split())
         assert "without removing cached workflows" in output
         assert "Cached workflow snapshots are kept" in output
         assert "without persisting it or advancing cached ref pointers" in output
