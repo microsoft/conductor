@@ -216,7 +216,7 @@ class TestDiscovery:
             inventory = adapter.discover()
         assert inventory.runs[0].at_gate is True
         assert inventory.runs[0].ownership == Ownership(True, "mon", "abc")
-        assert str(log) in caplog.text
+        assert repr(str(log)) in caplog.text
         assert "access denied" in caplog.text
 
 
@@ -361,7 +361,7 @@ class TestGateEvidence:
         record = make_record("r1")
         record = type(record)(**{**record.to_dict(), "event_log_path": str(log)})
         assert CliServiceAdapter(interpreter="python")._at_gate(record) is True
-        assert str(log) in caplog.text
+        assert repr(str(log)) in caplog.text
         assert "Could not read gate state" in caplog.text
 
 

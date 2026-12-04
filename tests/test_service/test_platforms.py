@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import plistlib
+import re
 import subprocess
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
@@ -289,7 +290,7 @@ class TestLaunchd:
         manager = self._manager(tmp_path, FakeRunner())
         manager.plist_path.parent.mkdir(parents=True)
         manager.plist_path.write_bytes(b"<?xml version='1.0'?><plist><dict>")
-        with pytest.raises(ServiceManagerError, match=str(manager.plist_path)):
+        with pytest.raises(ServiceManagerError, match=re.escape(str(manager.plist_path))):
             manager.status()
 
 
@@ -399,7 +400,7 @@ class TestSystemd:
         )
         manager.unit_dir.mkdir()
         manager.unit_path.write_bytes(payload)
-        with pytest.raises(ServiceManagerError, match=str(manager.unit_path)):
+        with pytest.raises(ServiceManagerError, match=re.escape(str(manager.unit_path))):
             manager.status()
 
     def test_manager_can_report_a_definition_not_loaded_yet(self, tmp_path: Path) -> None:

@@ -479,7 +479,8 @@ class TestServiceCommandsRenderRuntimeValues:
         )
         result = runner.invoke(app, ["service", "validate", str(config)])
         assert result.exit_code == 0, result.output
-        assert marker in "".join(result.output.split())
+        # The path is printed resolved, so Windows shows the marker with backslashes.
+        assert str(Path(marker)) in "".join(result.output.split())
 
     @pytest.mark.parametrize("marker", [CRASHING, DELETED])
     def test_validate_error_text_survives(self, tmp_path: Path, marker: str) -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import threading
 from pathlib import Path
 
@@ -143,7 +144,7 @@ class TestRejections:
         daemon.iterate()
         path.write_text(valid + f"    {invalid}\n", encoding="utf-8")
 
-        with pytest.raises(ServiceConfigError, match=str(path)):
+        with pytest.raises(ServiceConfigError, match=re.escape(str(path))):
             load_config(path)
         daemon.reload()
 
