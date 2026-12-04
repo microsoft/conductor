@@ -40,7 +40,7 @@ import socket
 import subprocess
 import sys
 import textwrap
-from collections.abc import Generator
+from collections.abc import Callable, Generator, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -54,13 +54,17 @@ import pytest
 from anyio.abc import ByteReceiveStream
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
+from conductor.bundle.collector import collect_bundle
+from conductor.bundle.importer import import_bundle, prepare_bundle_push
+from conductor.bundle.oci_source import OciWorkflowFiles, OciWorkflowIdentity, OciWorkflowSource
 from conductor.config.environment import resolve_environment
-from conductor.config.loader import load_config
+from conductor.config.loader import ConfigLoader, load_config
 from conductor.engine import workflow as workflow_module
 from conductor.engine.checkpoint import CheckpointManager
 from conductor.engine.context import WorkflowContext
+from conductor.engine.execution_resolution import BACKEND_FACTORIES
 from conductor.engine.limits import LimitEnforcer
-from conductor.engine.workflow import WorkflowEngine
+from conductor.engine.workflow import RunContext, WorkflowEngine
 from conductor.events import WorkflowEvent, WorkflowEventEmitter
 from conductor.exceptions import ConfigurationError, ExecutionError
 from conductor.execution.agent_wire import (
@@ -69,6 +73,7 @@ from conductor.execution.agent_wire import (
     agent_spec_to_wire_body,
 )
 from conductor.execution.docker import (
+    _AUXILIARY_TIMEOUT_SECONDS,
     _STAGING_COPY_MODE,
     DockerRunnerBackend,
 )
@@ -580,6 +585,123 @@ async def test_e2e_digest_pinned_image_reproducibility(
     assert volumes_after == volumes_before, (
         f"workspace volume leaked: before={volumes_before} after={volumes_after}"
     )
+
+
+async def test_oci_docker_step_uses_working_dir_created_by_setup(
+    docker_daemon: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: an OCI Docker step can use a directory created by an earlier step
+    # in the live volume even though that directory is absent from the verified bundle.
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("CONDUCTOR_HOME", str(home))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    with mock.patch.dict(
+        os.environ,
+        {
+            **{name: os.environ[name] for name in ("PATH", "SYSTEMROOT") if name in os.environ},
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "DOCKER_CONFIG": str(home),
+        },
+        clear=True,
+    ):
+        backend = DockerRunnerBackend()
+
+    run_id = uuid4().hex
+    receipt = tmp_path / "docker-resources.json"
+    resources = [f"conductor-ws-{run_id}"]
+    receipt.write_text(json.dumps(resources), encoding="utf-8")
+    run_docker = backend._run_docker
+
+    async def run_offline(
+        argv: Sequence[str],
+        *,
+        stdin_bytes: bytes | None = None,
+        timeout: float | None = _AUXILIARY_TIMEOUT_SECONDS,
+        diagnostics: Callable[[str], None] | None = None,
+    ) -> tuple[int, str, str]:
+        assert argv[0] != "pull", f"Preload {PINNED_BUSYBOX} before running this test"
+        if argv[0] == "create":
+            resources.append(argv[argv.index("--name") + 1])
+            receipt.write_text(json.dumps(resources), encoding="utf-8")
+            argv = ("create", "--pull=never", *argv[1:])
+        return await run_docker(
+            argv, stdin_bytes=stdin_bytes, timeout=timeout, diagnostics=diagnostics
+        )
+
+    monkeypatch.setattr(backend, "_run_docker", run_offline)
+    monkeypatch.setitem(BACKEND_FACTORIES, "docker", lambda: backend)
+    rc, _, stderr = await run_docker(("image", "inspect", PINNED_BUSYBOX))
+    assert rc == 0, f"Preload {PINNED_BUSYBOX} before running this test: {stderr}"
+
+    environment_file = tmp_path / "environment.yaml"
+    environment_file.write_text(
+        f"default: container\nprofiles:\n  container:\n    backend: docker\n"
+        f"    docker:\n      image: {PINNED_BUSYBOX}\n      network: none\n",
+        encoding="utf-8",
+    )
+    producer = tmp_path / "producer"
+    producer.mkdir()
+    workflow = producer / "workflow.yaml"
+    workflow.write_text(
+        """\
+workflow:
+  name: oci-live-cwd
+  entry_point: setup
+agents:
+  - name: setup
+    type: script
+    working_dir: .
+    command: sh
+    args: [-ec, 'mkdir generated && printf "%s" "created by setup" > generated/value.txt']
+    routes: [{to: use}]
+  - name: use
+    type: script
+    working_dir: generated
+    command: cat
+    args: [value.txt]
+    routes: [{to: '$end'}]
+output:
+  value: '{{ use.output.stdout }}'
+""",
+        encoding="utf-8",
+    )
+    environment = resolve_environment(str(environment_file), workflow_dir=producer)
+    collected = collect_bundle(
+        workflow, environment=environment, allow_network=False, on_warning=pytest.fail, oci=True
+    )
+    with prepare_bundle_push(collected) as (config, _, layer):
+        store = import_bundle(layer, config)
+    pin = "oci://registry.example/repo@sha256:" + "e" * 64
+    files = OciWorkflowFiles(
+        OciWorkflowSource(
+            OciWorkflowIdentity(pin, pin, config.bundle_digest, config.entrypoint),
+            store,
+            config.bindings,
+        )
+    )
+    generated = store / "tree" / "main" / "generated"
+    assert not generated.exists()
+    engine = WorkflowEngine(
+        ConfigLoader(oci_files=files).load(files.entrypoint),
+        workflow_path=files.entrypoint,
+        oci_files=files,
+        run_context=RunContext(run_id=run_id),
+        execution_environment=environment,
+    )
+    try:
+        result = await engine.run({})
+        assert result["value"] == "created by setup"
+        assert not generated.exists()
+    finally:
+        for args in (("ps", "-aq"), ("volume", "ls", "-q")):
+            rc, stdout, stderr = await run_docker(
+                (*args, "--filter", f"label=io.conductor.run_id={run_id}")
+            )
+            assert rc == 0, stderr
+            assert not stdout.strip(), f"Resources leaked for {run_id}: {stdout}"
 
 
 @pytest.mark.asyncio

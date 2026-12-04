@@ -710,6 +710,7 @@ def _check_oci_inline_prompts(data: dict[str, Any], path: Path) -> None:
 
 def _check_oci_prompt_tree(prompt: FileString, files: OciWorkflowFiles) -> None:
     path, _ = files.declared.file(files.owner(prompt.source_path))
+    search_root = files.owner(path.parent)
     pending = [(path, path.read_text(encoding="utf-8"), str(prompt))]
     selected = {path}
     while pending:
@@ -717,7 +718,9 @@ def _check_oci_prompt_tree(prompt: FileString, files: OciWorkflowFiles) -> None:
         for kind, targets, ignore_missing in check_oci_template_routes(raw, effective, current):
             found = False
             for target in targets:
-                candidate = files.declared.plain_template(files.owner(path.parent / target))
+                candidate = files.declared.plain_template(
+                    files.owner(path.parent / target), search_root=search_root
+                )
                 if candidate is None:
                     continue
                 found = True

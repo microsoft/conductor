@@ -212,19 +212,32 @@ def test_oci_source_uses_canonical_home_throughout(
 
 
 @pytest.mark.parametrize(
+    "projection",
+    [
+        "tree/main",
+        "tree/roots/00",
+        "tree/registry/team/aaaaaaaaaaaa",
+        "tree/registry/_adhoc/acme/flows/aaaaaaaaaaaa",
+        "tree/plugins/example",
+    ],
+    ids=["main", "additional", "named-registry", "adhoc-registry", "unproven"],
+)
+@pytest.mark.parametrize(
     ("route", "expected"),
     [
         ("'optional.md' ignore missing", "before--after"),
         ("['optional.md', 'fallback.md']", "before-selected-after"),
         ("'optional.md'", None),
+        ("'nested/optional.md' ignore missing", "before--after"),
     ],
-    ids=["ignore-missing", "fallback", "required"],
+    ids=["ignore-missing", "fallback", "required", "nested-missing"],
 )
 def test_oci_jinja_lookup_is_scoped_to_the_prompt_projection(
-    route: str, expected: str | None
+    projection: str, route: str, expected: str | None
 ) -> None:
-    # Requirement: another projection cannot supply or obstruct a missing Jinja candidate.
+    # Requirement: only the prompt's proven projection can establish Jinja absence.
     owner = "tree/main/start.yaml"
+    prompt_path = f"{projection}/prompts/root.md"
     files = {
         owner: (
             b"workflow: {name: sample, entry_point: step}\n"
@@ -233,16 +246,26 @@ def test_oci_jinja_lookup_is_scoped_to_the_prompt_projection(
             b"    prompt: !file prompts/root.md\n"
             b"    routes: [{to: '$end'}]\n"
         ),
-        "tree/main/prompts/root.md": f"before-{{% include {route} %}}-after".encode(),
-        "tree/main/prompts/fallback.md": b"selected",
-        "tree/roots/00/prompts/optional.md": b"unrelated",
-        "tree/plugins/example/optional.md": b"also unrelated",
+        prompt_path: f"before-{{% include {route} %}}-after".encode(),
+        f"{projection}/prompts/fallback.md": b"selected",
+        f"{projection}/prompts/nested/keep.md": b"nested directory is declared",
+        "tree/roots/01/prompts/optional.md": b"unrelated",
     }
-    pulled = artifact(owner, files, (), {})
+    binding = OciBinding(
+        kind="file", owner=owner, ref_digest=digest(b"prompts/root.md"), targets=(prompt_path,)
+    )
+    pulled = artifact(owner, files, (binding,) if projection != "tree/main" else (), {})
+    import_bundle(pulled.layer_path, pulled.config)
     oci_receipts.record_receipt(parse_oci_reference(TAG), pulled.manifest_digest, pulled.config)
     oci_files = OciWorkflowFiles(resolve_oci_source(TAG, offline=True))
     loader = ConfigLoader(oci_files=oci_files)
 
+    if projection == "tree/plugins/example" or (
+        projection != "tree/main" and route.startswith("'nested/")
+    ):
+        with pytest.raises(BundleError, match="Cannot prove an OCI Jinja template"):
+            loader.load(oci_files.entrypoint)
+        return
     if expected is None:
         with pytest.raises(ConfigurationError, match="has no declared target"):
             loader.load(oci_files.entrypoint)

@@ -36,6 +36,7 @@ from conductor.bundle.oci import (
     check_receipt_size,
     encode_oci_config,
     prepare_oci_config,
+    projected_relative_path,
 )
 from conductor.filesystem import stat_or_none
 
@@ -168,7 +169,7 @@ class OciDeclaredFiles:
             _plain(physical)
         return physical, entry
 
-    def plain_template(self, logical_path: str) -> Path | None:
+    def plain_template(self, logical_path: str, *, search_root: str) -> Path | None:
         """Check the prompt's projected address; other roots are not Jinja search paths."""
         path = self.store_path / logical_path
         with _diagnose():
@@ -176,12 +177,27 @@ class OciDeclaredFiles:
                 raise BundleImportError(f"Cannot preserve Jinja route for {logical_path!r}")
             if logical_path in self._tree.entries:
                 return self.file(logical_path)[0]
-            if (
-                logical_path.startswith("tree/main/")
-                and logical_path not in self._tree.directories
-                and stat_or_none(path) is None
-            ):
-                return None
+            if logical_path not in self._tree.directories:
+                parent, _, name = logical_path.rpartition("/")
+                if (
+                    parent == search_root
+                    and parent in self._tree.directories
+                    and projected_relative_path(logical_path, name) == logical_path
+                ):
+                    _components(logical_path)
+                    _plain(path.parent, directory=True)
+                    try:
+                        path.lstat()
+                    except FileNotFoundError:
+                        return None
+                elif (
+                    parent != search_root
+                    and (search_root == "tree/main" or search_root.startswith("tree/main/"))
+                    and logical_path.startswith(f"{search_root}/")
+                    and stat_or_none(path) is None
+                ):
+                    # Preserve existing nested lookups in the main projection.
+                    return None
         raise BundleImportError(f"Cannot prove an OCI Jinja template: {logical_path!r}")
 
     def verify_projection(self, work: Path, logical: str) -> Path:

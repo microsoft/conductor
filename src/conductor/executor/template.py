@@ -89,7 +89,7 @@ class _OciFileSystemLoader(_EnvResolvingFileSystemLoader):
         from jinja2.loaders import split_template_path
 
         logical = self.files.owner(self.path.joinpath(*split_template_path(template)))
-        path = self.files.declared.plain_template(logical)
+        path = self.files.declared.plain_template(logical, search_root=self.files.owner(self.path))
         if path is None:
             raise TemplateNotFound(template)
         raw = path.read_text(encoding="utf-8")
