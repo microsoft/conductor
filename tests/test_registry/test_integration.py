@@ -594,13 +594,16 @@ class TestAdhocRefIntegration:
 # ---------------------------------------------------------------------------
 
 
-def _build_git_trees(files: dict[str, bytes], root_sha: str) -> dict[str, list[dict]]:
+def _build_git_trees(
+    files: dict[str, bytes], root_sha: str, *, tree_prefix: str = "tree"
+) -> dict[str, list[dict]]:
     """Build a ``tree_sha -> tree-entries`` mapping for a synthetic repo.
 
     ``root_sha`` doubles as the tree identity for the repository root, so a
     request for ``git/trees/<root_sha>`` (which GitHub resolves
     automatically from a commit SHA to its root tree) is served identically
-    to any other directory's own tree SHA.
+    to any other directory's own tree SHA. ``tree_prefix`` keeps
+    subdirectory tree identities distinct when several commits are served.
     """
     dir_children: dict[str, dict[str, tuple[str, str, str]]] = {}
 
@@ -608,7 +611,7 @@ def _build_git_trees(files: dict[str, bytes], root_sha: str) -> dict[str, list[d
         # No '/' in the synthetic identity: a real tree SHA never contains
         # one, and `_get()` below extracts it from the URL's final path
         # segment, which a literal '/' would corrupt.
-        return root_sha if dirpath == "" else f"tree_{dirpath.replace('/', '__')}"
+        return root_sha if dirpath == "" else f"{tree_prefix}_{dirpath.replace('/', '__')}"
 
     for path in files:
         parts = path.split("/")
@@ -951,3 +954,254 @@ class TestNestedRegistryAssetsRegression:
 
         assert result.exit_code != 0
         assert failing_path in result.output
+
+
+# ---------------------------------------------------------------------------
+# Registry update during an active run (issue #688)
+# ---------------------------------------------------------------------------
+
+
+def _make_multi_commit_github_http_get(
+    *,
+    owner: str,
+    repo: str,
+    commits: dict[str, dict[str, bytes]],
+    head: dict[str, str],
+    default_branch: str = "main",
+) -> tuple[object, list[tuple[str, str]]]:
+    """Build an ``httpx.get`` stand-in serving several commits of one repo.
+
+    ``head["sha"]`` is the commit the default branch currently points at; a
+    test advances the branch by reassigning it. Pinned full-SHA lookups and
+    raw downloads are served from the matching entry in *commits*. Returns
+    ``(get_fn, downloads)`` where ``downloads`` records ``(sha, path)`` for
+    every raw file served.
+    """
+    import httpx as httpx_module
+
+    trees: dict[str, list[dict]] = {}
+    for sha, files in commits.items():
+        trees.update(_build_git_trees(files, sha, tree_prefix=f"tree{sha[:8]}"))
+    repo_prefix = f"https://api.github.com/repos/{owner}/{repo}"
+    raw_prefix = f"https://raw.githubusercontent.com/{owner}/{repo}/"
+    downloads: list[tuple[str, str]] = []
+
+    def _response(status_code: int = 200, json_data: object = None, content: bytes = b"") -> object:
+        resp = MagicMock(spec=httpx_module.Response)
+        resp.status_code = status_code
+        resp.is_success = 200 <= status_code < 300
+        resp.content = content
+        resp.links = {}
+        if json_data is not None:
+            resp.json.return_value = json_data
+        return resp
+
+    def _get(url: str, *_args: object, **_kwargs: object) -> object:
+        if url == repo_prefix:
+            return _response(json_data={"default_branch": default_branch})
+        if url.startswith(f"{repo_prefix}/commits/"):
+            ref = url.rsplit("/", 1)[-1]
+            if ref in commits:
+                return _response(json_data={"sha": ref})
+            if ref == default_branch:
+                return _response(json_data={"sha": head["sha"]})
+            return _response(status_code=404)
+        if url.startswith(f"{repo_prefix}/git/trees/"):
+            entries = trees.get(url.rsplit("/", 1)[-1])
+            if entries is None:
+                return _response(status_code=404)
+            return _response(json_data={"sha": url.rsplit("/", 1)[-1], "tree": entries})
+        if url.startswith(raw_prefix):
+            sha, _, repo_path = url[len(raw_prefix) :].partition("/")
+            content = commits.get(sha, {}).get(repo_path)
+            if content is None:
+                return _response(status_code=404)
+            downloads.append((sha, repo_path))
+            return _response(content=content)
+        raise AssertionError(f"Unexpected GitHub URL requested in test: {url}")
+
+    return _get, downloads
+
+
+_POLL_SCRIPT = """\
+import json
+import pathlib
+
+print(json.dumps({{"snapshot": "{label}", "script": str(pathlib.Path(__file__).resolve())}}))
+"""
+
+
+def _poller_workflow_yaml(label: str) -> str:
+    # json.dumps yields a valid YAML double-quoted scalar for any interpreter
+    # path, including Windows paths with backslashes.
+    import json
+    import sys
+
+    python = json.dumps(sys.executable)
+    return f"""\
+workflow:
+  name: poller-{label.lower()}
+  entry_point: poll
+  limits:
+    max_iterations: 10
+agents:
+  - name: poll
+    type: script
+    command: {python}
+    args: ["{{{{ workflow.dir }}}}/scripts/poll.py"]
+    routes:
+      - to: wait
+  - name: wait
+    type: script
+    command: {python}
+    args: ["-c", "print('waiting')"]
+    routes:
+      - to: poll_again
+  - name: poll_again
+    type: script
+    command: {python}
+    args: ["{{{{ workflow.dir }}}}/scripts/poll.py"]
+    routes:
+      - to: $end
+output:
+  first: "{{{{ poll.output.snapshot }}}}"
+  second: "{{{{ poll_again.output.snapshot }}}}"
+  second_script: "{{{{ poll_again.output.script }}}}"
+"""
+
+
+def _poller_repo_files(label: str) -> dict[str, bytes]:
+    return {
+        "index.yaml": (
+            b"workflows:\n"
+            b"  poller:\n"
+            b"    description: Polls until done\n"
+            b"    path: workflows/poller/workflow.yaml\n"
+            b"  sibling:\n"
+            b"    description: Fetched lazily by relative path\n"
+            b"    path: workflows/sibling/workflow.yaml\n"
+        ),
+        "workflows/poller/workflow.yaml": _poller_workflow_yaml(label).encode("utf-8"),
+        "workflows/poller/scripts/poll.py": _POLL_SCRIPT.format(label=label).encode("utf-8"),
+        "workflows/sibling/workflow.yaml": f"# sibling {label}\n".encode(),
+    }
+
+
+class TestRegistryUpdateDuringActiveRun:
+    """Regression for issue #688: ``conductor registry update`` must not delete
+    a snapshot an in-flight run is still executing scripts from.
+
+    Only the GitHub transport and authentication are mocked; reference
+    resolution, fetching, the engine, script execution and the real
+    ``registry update`` command all run for real.
+    """
+
+    _OWNER = "acme"
+    _REPO = "workflows"
+    _SHA_A = "a1" * 20
+    _SHA_B = "b2" * 20
+
+    @pytest.mark.parametrize(
+        "update_argv",
+        [["registry", "update", "acme-wf"], ["registry", "update"]],
+        ids=["named", "global"],
+    )
+    def test_active_run_keeps_polling_its_snapshot_across_update(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, update_argv: list[str]
+    ) -> None:
+        import asyncio
+        import threading
+
+        from conductor.engine.workflow import WorkflowEngine
+        from conductor.events import WorkflowEvent, WorkflowEventEmitter
+        from conductor.registry.cache import auto_fetch_relative_workflow
+
+        _setup_home(tmp_path, monkeypatch)
+        monkeypatch.setattr("conductor.registry.github._get_auth_token", lambda: None)
+        add_registry("acme-wf", f"{self._OWNER}/{self._REPO}", registry_type=RegistryType.github)
+        commits = {self._SHA_A: _poller_repo_files("A"), self._SHA_B: _poller_repo_files("B")}
+        head = {"sha": self._SHA_A}
+        mock_get, downloads = _make_multi_commit_github_http_get(
+            owner=self._OWNER, repo=self._REPO, commits=commits, head=head
+        )
+
+        paused = threading.Event()
+        resume = threading.Event()
+        outcome: dict[str, object] = {}
+
+        def _pause_at_wait(event: WorkflowEvent) -> None:
+            if event.type == "script_completed" and event.data.get("agent_name") == "wait":
+                paused.set()
+                resume.wait(timeout=60)
+
+        with patch("conductor.registry.github.httpx.get", side_effect=mock_get):
+            cached_a = resolve_and_fetch(resolve_ref("poller@acme-wf"))
+            adhoc_a = resolve_and_fetch(resolve_ref(f"poller@{self._OWNER}/{self._REPO}"))
+            assert self._SHA_A[:12] in cached_a.parts
+
+            emitter = WorkflowEventEmitter()
+            emitter.subscribe(_pause_at_wait)
+            engine = WorkflowEngine(
+                load_workflow_config(cached_a),
+                MagicMock(),
+                workflow_path=cached_a,
+                event_emitter=emitter,
+            )
+
+            def _run() -> None:
+                try:
+                    outcome["result"] = asyncio.run(engine.run({}))
+                except BaseException as exc:  # surfaced via the assertion below
+                    outcome["error"] = exc
+
+            worker = threading.Thread(target=_run, daemon=True)
+            worker.start()
+            try:
+                assert paused.wait(timeout=60), "run never reached the controlled wait"
+                # Upstream moves on while the run is paused between polls.
+                head["sha"] = self._SHA_B
+                update = runner.invoke(app, update_argv)
+            finally:
+                resume.set()
+                worker.join(timeout=60)
+
+            assert not worker.is_alive()
+            assert update.exit_code == 0, update.output
+            assert "Registry 'acme-wf' index re-fetched and validated" in update.output
+            assert "error" not in outcome, outcome.get("error")
+            result = outcome["result"]
+            assert isinstance(result, dict)
+            assert result["first"] == "A"
+            assert result["second"] == "A"
+            script_a = cached_a.parent / "scripts" / "poll.py"
+            assert Path(result["second_script"]) == script_a.resolve()
+
+            # A fresh online resolution discovers the new commit ...
+            cached_b = resolve_and_fetch(resolve_ref("poller@acme-wf"))
+            assert self._SHA_B[:12] in cached_b.parts
+            assert cached_b != cached_a
+            assert b"poller-b" in cached_b.read_bytes()
+
+        # ... while snapshot A stays readable at its original paths.
+        assert cached_a.read_bytes() == commits[self._SHA_A]["workflows/poller/workflow.yaml"]
+        assert script_a.read_bytes() == commits[self._SHA_A]["workflows/poller/scripts/poll.py"]
+        assert adhoc_a.read_bytes() == commits[self._SHA_A]["workflows/poller/workflow.yaml"]
+
+        def _no_network(url: str, *_args: object, **_kwargs: object) -> object:
+            raise AssertionError(f"offline resolution touched the network: {url}")
+
+        entry = load_config().registries["acme-wf"]
+        with patch("conductor.registry.github.httpx.get", side_effect=_no_network):
+            assert (
+                fetch_workflow("acme-wf", entry, "poller", ref=self._SHA_A, allow_network=False)
+                == cached_a
+            )
+
+        # A relative sibling never fetched before still resolves at A from the
+        # retained metadata, even though the branch now points at B.
+        sibling = cached_a.parent.parent / "sibling" / "workflow.yaml"
+        assert not sibling.exists()
+        with patch("conductor.registry.github.httpx.get", side_effect=mock_get):
+            assert auto_fetch_relative_workflow(sibling) == sibling.resolve()
+        assert sibling.read_bytes() == b"# sibling A\n"
+        assert (self._SHA_A, "workflows/sibling/workflow.yaml") in downloads

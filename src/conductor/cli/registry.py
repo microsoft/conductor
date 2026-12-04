@@ -10,7 +10,7 @@ from rich.table import Table
 from rich.text import Text
 
 from conductor.console import make_console, select_console_glyph, styled
-from conductor.registry.cache import clear_cache, prune_temp_dirs
+from conductor.registry.cache import prune_temp_dirs
 from conductor.registry.config import (
     RegistryEntry,
     RegistryType,
@@ -199,12 +199,15 @@ def set_default(
 
 @registry_app.command(
     help=(
-        "Refresh registry index and clear cached workflows.\n\n"
-        "Re-fetches the latest index from each configured registry and clears "
-        "locally-cached workflow files. Index fetches always bypass GitHub's CDN "
-        "cache (via SHA-based URLs), so this primarily clears cached workflow "
-        "contents pinned to mutable refs (branches). Also prunes orphaned "
-        "'.tmp-*' directories left behind by interrupted fetches."
+        "Validate upstream registry indexes without removing cached workflows.\n\n"
+        "Re-fetches and parses each configured registry's index without persisting "
+        "it or advancing cached ref pointers; this does not prime offline resolution. "
+        "For GitHub, resolves the default branch through the GitHub API and fetches "
+        "a commit-SHA URL to avoid stale mutable-ref responses. Cached "
+        "workflow snapshots are kept, so runs already using them are unaffected; "
+        "the next online run of a branch or 'latest' reference resolves the "
+        "newest commit and caches it alongside the older snapshots. Also removes "
+        "'.tmp-*' staging directories left behind by interrupted fetches."
     ),
 )
 def update(
@@ -213,13 +216,13 @@ def update(
         typer.Argument(help="Registry to update (all if omitted)."),
     ] = None,
 ) -> None:
-    """Refresh registry index and clear cached workflows.
+    """Re-fetch and validate indexes without persisting them or advancing ref pointers.
 
-    Re-fetches the latest index from each configured registry and clears
-    locally-cached workflow files. Index fetches always bypass GitHub's CDN
-    cache (via SHA-based URLs), so this primarily clears cached workflow
-    contents pinned to mutable refs (branches). Additionally prunes any
-    orphaned ``.tmp-*`` directories left behind by interrupted fetches.
+    Cached snapshots are immutable per commit SHA and may belong to active
+    or resumable runs, so they are retained; later online fetches resolve
+    floating refs to the current commit on their own. Only orphaned
+    staging directories are pruned (see
+    :func:`~conductor.registry.cache.prune_temp_dirs`).
     """
     try:
         config = load_config()
@@ -230,23 +233,21 @@ def update(
                     f"Registry '{name}' not found",
                     suggestion="Run 'conductor registry list' to see available registries.",
                 )
-            clear_cache(name)
-            pruned = prune_temp_dirs(name)
-            if pruned > 0:
-                output_console.print(f"Pruned {pruned} stale .tmp-* directories.")
-            load_index(config.registries[name])
-            output_console.print(f"Registry '{name}' updated.")
+            entries = {name: config.registries[name]}
         else:
             if not config.registries:
                 output_console.print("No registries configured.")
                 return
-            clear_cache()
-            pruned = prune_temp_dirs()
-            if pruned > 0:
-                output_console.print(f"Pruned {pruned} stale .tmp-* directories.")
-            for reg_name, entry in config.registries.items():
-                load_index(entry)
-                output_console.print(f"Registry '{reg_name}' updated.")
+            entries = config.registries
+        pruned = prune_temp_dirs(name)
+        if pruned > 0:
+            output_console.print(f"Pruned {pruned} stale .tmp-* directories.")
+        for reg_name, entry in entries.items():
+            load_index(entry)
+            output_console.print(
+                f"Registry '{reg_name}' index re-fetched and validated "
+                "(not persisted; cached ref pointers unchanged)."
+            )
     except RegistryError as e:
         console.print(styled("[bold red]Error:[/bold red] {}", e))
         raise typer.Exit(code=1) from None
