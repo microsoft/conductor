@@ -21,7 +21,7 @@ just as they do at the source.
     <base>/<registry>/<sha[:12]>/<repo_path>            # mirrored repo files
     <base>/<registry>/_meta/<sha[:12]>/source.json      # cache metadata
     <base>/<registry>/_meta/<sha[:12]>/index.yaml       # cached registry index
-    <base>/<registry>/_meta/<sha[:12]>/workflows/<workflow>.complete  # readiness sentinel
+    <base>/<registry>/_meta/<sha[:12]>/workflows/<workflow>-<hash>.complete
     <base>/<registry>/_meta/<sha[:12]>/tools.json       # SHA-keyed parse cache
     <base>/<registry>/_meta/<sha[:12]>/tools.complete   # parse-cache sentinel
     <base>/<registry>/_meta/_refs/<ref-slug>.json       # last SHA a floating ref had
@@ -351,17 +351,19 @@ def _cache_write_lock(registry_name: str, sha: str, *, blocking: bool = True) ->
         os.close(fd)
 
 
-def _sentinel_path(registry_name: str, sha: str, workflow_name: str) -> Path:
-    """Return the readiness sentinel for a single workflow within a SHA dir.
+def _workflow_marker_filename(workflow_name: str) -> str:
+    safe = re.sub(r"[^a-zA-Z0-9_.-]", "_", workflow_name)[:64]
+    digest = hashlib.sha256(workflow_name.encode("utf-8")).hexdigest()
+    return f"{safe}-{digest}.complete"
 
-    Lives under a dedicated ``workflows/`` subdirectory of the meta dir so a
-    workflow named e.g. ``tools`` can never collide with the SHA-keyed parse
-    cache's own ``tools.complete`` sentinel (or any other registry-level
-    metadata file that lives directly in the meta dir).
-    """
-    # workflow_name is a registry index key; sanitize for filesystem use.
-    safe = workflow_name.replace("/", "_").replace("\\", "_")
-    return _meta_dir(registry_name, sha) / _WORKFLOWS_META_NAMESPACE / f"{safe}.complete"
+
+def _sentinel_path(registry_name: str, sha: str, workflow_name: str) -> Path:
+    """Return a workflow's exact-key-hashed marker under the metadata workflows directory."""
+    return (
+        _meta_dir(registry_name, sha)
+        / _WORKFLOWS_META_NAMESPACE
+        / _workflow_marker_filename(workflow_name)
+    )
 
 
 def _readiness_marker_payload(requires: Mapping[str, str]) -> str:
@@ -837,7 +839,7 @@ def get_cached_workflow_path(
     A workflow is considered fully cached when:
 
     1. The per-workflow readiness sentinel
-       (``_meta/<sha>/workflows/<workflow_name>.complete``) is a current
+       (``_meta/<sha>/workflows/<workflow_name>-<hash>.complete``) is a current
        format marker (see :func:`_read_readiness_marker`) — an empty,
        version-mismatched, or dependency-map-less marker left over from an
        older Conductor is a miss, not a stale hit.
@@ -1135,6 +1137,9 @@ def fetch_workflow(
             requirements — including one nothing references — aborts the
             whole fetch; there is no best-effort partial acquisition.
     """
+    if not workflow_name:
+        raise RegistryError("Workflow name must not be empty.")
+
     # Path registries: read directly from source. resolve_ref raises if a
     # ref was supplied, propagating a clear error to the caller. No network
     # is ever involved, so allow_network is a no-op here.
@@ -1630,13 +1635,11 @@ def _cache_provenance(location: _CacheLocation) -> tuple[RegistryEntry, str] | N
 def ensure_cached_workflow(path: Path, *, allow_network: bool = True) -> Path:
     """Make sure a registry-cached workflow file has its complete dependency closure.
 
-    Paths outside the registry cache, and cache files that no index entry
-    names (e.g. nested sub-workflow files), are returned unchanged. For an
-    indexed cache path, the original source and full SHA are recovered from
-    the cache's own metadata — never from the current registry configuration
-    or branch — and every index entry sharing that path is checked. A
-    complete snapshot returns immediately; otherwise the regular fetch
-    pipeline refills it at the recorded SHA.
+    Paths outside the registry cache are returned unchanged. Cached paths
+    require valid source metadata and index verification, which may need
+    network access if the index is missing. Unindexed files then pass through;
+    indexed files are checked and repaired at the recorded source and SHA,
+    never the current registry configuration or branch.
 
     Args:
         path: Workflow file path, possibly inside the registry cache.
@@ -1664,7 +1667,16 @@ def ensure_cached_workflow(path: Path, *, allow_network: bool = True) -> Path:
         return path
 
     meta_file = _meta_dir(location.registry_name, location.sha) / "source.json"
-    provenance = _cache_provenance(location)
+    try:
+        provenance = _cache_provenance(location)
+    except (OSError, UnicodeError) as exc:
+        raise RegistryError(
+            f"Cannot read registry cache metadata ({meta_file}) for workflow '{path}': {exc}",
+            suggestion=(
+                "Repair the metadata file or refetch through the original pinned registry "
+                "reference (for example 'name@registry#<sha>')."
+            ),
+        ) from exc
     if provenance is None:
         raise RegistryError(
             f"Cannot verify registry-cached workflow '{path}': its cache metadata "

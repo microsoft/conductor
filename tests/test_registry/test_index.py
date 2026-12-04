@@ -587,11 +587,19 @@ class TestWorkflowInfoRequires:
         idx = load_index(entry)
         assert idx.workflows["triage"].requires == ["shared-lib"]
 
-    @pytest.mark.parametrize("value", ["shared-lib", [1], None, {"shared-lib": True}])
+    @pytest.mark.parametrize("value", ["shared-lib", [1], None, {"shared-lib": True}, [""]])
     def test_malformed_requires_rejected(self, tmp_path: Path, value: object) -> None:
         (tmp_path / "index.json").write_text(
             json.dumps({"workflows": {"wf": {"path": "wf.yaml", "requires": value}}}),
             encoding="utf-8",
+        )
+        entry = RegistryEntry(type=RegistryType.path, source=str(tmp_path))
+        with pytest.raises(RegistryError, match="Malformed registry index"):
+            load_index(entry)
+
+    def test_empty_workflow_key_rejected(self, tmp_path: Path) -> None:
+        (tmp_path / "index.json").write_text(
+            json.dumps({"workflows": {"": {"path": "wf.yaml"}}}), encoding="utf-8"
         )
         entry = RegistryEntry(type=RegistryType.path, source=str(tmp_path))
         with pytest.raises(RegistryError, match="Malformed registry index"):

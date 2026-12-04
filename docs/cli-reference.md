@@ -1888,7 +1888,7 @@ workflows:
 ```
 workflows/issue-triage/
   workflow.yaml
-  scripts/label.py          # sys.path points at ../../../lib/shared
+  scripts/label.py
 lib/shared/
   workflow.yaml
   sharedpkg/__init__.py
@@ -1896,7 +1896,21 @@ lib/shared/
 
 Fetching `issue-triage` also fetches every regular file beneath
 `lib/shared/`, preserving the repository-relative layout, so a script can
-reach the shared code relative to `{{ workflow.dir }}`. Requirements:
+reach the shared code at `{{ workflow.dir }}/../../lib/shared`.
+`requires` controls acquisition only: it neither configures Python imports
+nor includes files in a run bundle. For Docker or retained local execution,
+declare the directories in `workflow.bundle.assets`:
+
+```yaml
+workflow:
+  bundle:
+    assets:
+      - scripts
+      - ../../lib/shared
+```
+
+See [Run Bundles](workflow-syntax.md#run-bundles) for asset selection and
+authorized roots. Requirements:
 
 - name workflows in the **same index**, not `name@registry` or
   `owner/repo` references;
@@ -1909,8 +1923,10 @@ reach the shared code relative to `{{ workflow.dir }}`. Requirements:
 - follow the same all-or-nothing rule: if any member fails to download,
   the requested workflow is not marked as cached.
 
-Unrelated index entries never affect a fetch, and path registries read the
-source directory directly, so requirements need no special handling there.
+After the whole index passes schema validation, missing requirements or
+unsafe paths in unrelated entries do not affect the selected closure's
+fetch. Path registries read the source directory directly, so requirements
+need no special handling there.
 A required workflow at the repository root still brings the whole
 repository along.
 
@@ -1921,12 +1937,15 @@ re-fetches the closure once at the original SHA. `conductor run` and
 `conductor resume` on a cached workflow path, background resumes, and
 relative sub-workflows that already exist in the cache all perform this
 check first, using the source and SHA recorded in the cache's own metadata
-rather than the current registry configuration or branch. With network
-access disabled, an incomplete snapshot fails with an error instead of
-being refilled. If both the cached files and their metadata have been
-deleted, the original commit can no longer be recovered and resume reports
-that rather than using a different revision; run the workflow again by its
-registry reference.
+rather than the current registry configuration or branch. Valid
+`source.json` metadata is required even when all cached workflow files are
+intact; if `source.json` is missing or invalid, verification fails rather
+than guessing the source or revision. A missing or unreadable cached index
+may also require network access to load the index at the recorded SHA,
+even when the files are intact. With network access disabled, an incomplete
+or unverifiable snapshot fails with an error instead of being refilled.
+Run the workflow again by its registry reference if its source metadata
+cannot be recovered.
 
 See [design/registry.md](./design/registry.md) for the full design.
 

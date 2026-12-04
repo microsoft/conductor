@@ -83,9 +83,11 @@ human-in-the-loop surfaces (gates and the Esc/Ctrl+G interrupt listener).
 
 - `WorkflowEngine._resolve_subworkflow_path_uncached` passes an existing relative child file to
   `src/conductor/registry/cache.py::ensure_cached_workflow` before returning it: an existing cached
-  YAML does not prove its declared `requires` are present. Ordinary local files and cache files no
-  index entry names pass through unchanged; a missing sibling still goes through
-  `auto_fetch_relative_workflow`. Pinned by
+  YAML does not prove its declared `requires` are present. Ordinary local files pass through
+  unchanged. Cache files no index entry names pass through only after valid source metadata and
+  a parsed index establish that they are unindexed; metadata is required even for intact files,
+  and a missing or unreadable cached index may require network access at the recorded SHA.
+  A missing sibling still goes through `auto_fetch_relative_workflow`. Pinned by
   `tests/test_engine/test_subworkflow.py::TestCrossWorkflowRegistryRef`.
 - When a script step's routing raises `TemplateError` or `ValueError` and the real
   `ScriptOutput.exit_code` is nonzero, the message is prefixed in place with the script name, exit

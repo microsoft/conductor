@@ -2991,6 +2991,82 @@ class TestCrossWorkflowRegistryRef:
         assert get_cached_workflow_path("official", "document-review", sha) is not None
 
     @pytest.mark.asyncio
+    async def test_existing_child_requirement_download_failure_stops_parent(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import patch
+
+        from conductor.config.loader import load_config
+        from conductor.registry.errors import RegistryError
+        from conductor.registry.index import RegistryIndex, WorkflowInfo
+
+        home = tmp_path / "conductor_home"
+        home.mkdir()
+        monkeypatch.setenv("CONDUCTOR_HOME", str(home))
+        child_ref = "../document-review/workflow.yaml"
+        parent_path, sha_root, sha = self._seed_registry_cache(
+            home,
+            child_ref=child_ref,
+            child_rel="document-review/workflow.yaml",
+            index_yaml=(
+                "workflows:\n"
+                "  sdd-plan:\n    description: ''\n    path: sdd-plan/plan.yaml\n"
+                "  document-review:\n    description: ''\n    path: document-review/workflow.yaml\n"
+                "    requires: [shared]\n"
+                "  shared:\n    description: ''\n    path: shared/workflow.yaml\n"
+            ),
+        )
+        index_obj = RegistryIndex(
+            workflows={
+                "sdd-plan": WorkflowInfo(path="sdd-plan/plan.yaml"),
+                "document-review": WorkflowInfo(
+                    path="document-review/workflow.yaml", requires=["shared"]
+                ),
+                "shared": WorkflowInfo(path="shared/workflow.yaml"),
+            }
+        )
+        child_bytes = (sha_root / "document-review" / "workflow.yaml").read_bytes()
+        asset_path = "shared/lib/helper.py"
+        download_failure = RegistryError("connection reset while downloading required asset")
+
+        def list_files(owner, repo, directory, ref):
+            assert (owner, repo, ref) == ("myorg", "workflows", sha)
+            return {
+                "document-review": ["document-review/workflow.yaml"],
+                "shared": ["shared/workflow.yaml", asset_path],
+            }[directory]
+
+        def fetch_file(owner, repo, path, ref):
+            assert (owner, repo, ref) == ("myorg", "workflows", sha)
+            if path == asset_path:
+                raise download_failure
+            return {
+                "document-review/workflow.yaml": child_bytes,
+                "shared/workflow.yaml": b"workflow: {name: shared}\n",
+            }[path]
+
+        provider = CopilotProvider(mock_handler=lambda *_a: {"verdict": "unexpected"})
+        engine = WorkflowEngine(load_config(parent_path), provider, workflow_path=parent_path)
+        with (
+            patch("conductor.registry.cache.materialize_to_sha", return_value=sha),
+            patch("conductor.registry.cache.resolve_ref", return_value=sha),
+            patch("conductor.registry.cache.load_index", return_value=index_obj),
+            patch("conductor.registry.cache.list_files_recursive", side_effect=list_files),
+            patch("conductor.registry.cache.fetch_file", side_effect=fetch_file) as download,
+            patch.object(provider, "execute") as execute,
+            pytest.raises(ExecutionError) as exc_info,
+        ):
+            await engine.run({})
+
+        message = str(exc_info.value)
+        assert f"sub-workflow '{child_ref}'" in message
+        assert "referenced by agent 'sub'" in message
+        assert asset_path in message
+        assert str(download_failure) in message
+        download.assert_any_call("myorg", "workflows", asset_path, ref=sha)
+        execute.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_existing_unindexed_nested_child_runs_unchanged(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

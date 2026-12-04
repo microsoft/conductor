@@ -2626,6 +2626,8 @@ async def run_workflow_async(
             if oci_files is not None
             else load_config(workflow_path)
         )
+        if oci_files is None:
+            await asyncio.to_thread(_prepare_subworkflow_sources, config, Path(workflow_path))
         verbose_log_timing("Configuration loaded", time.time() - load_start)
 
         # Merge CLI metadata on top of YAML-declared metadata
@@ -3668,6 +3670,8 @@ async def resume_workflow_async(
             if oci_files is not None
             else load_config(resolved_workflow_path)
         )
+        if oci_files is None:
+            await asyncio.to_thread(_prepare_subworkflow_sources, config, resolved_workflow_path)
 
         # Merge CLI metadata on top of YAML-declared metadata (parity with run)
         if metadata:
@@ -4269,6 +4273,48 @@ async def resume_workflow_async(
             from conductor.interrupt.listener import restore_terminal_baseline
 
             restore_terminal_baseline(clear=True)
+
+
+def _prepare_subworkflow_sources(config: WorkflowConfig, workflow_path: Path) -> None:
+    """Acquire static child workflows and their requirements before offline engine preflight."""
+    from conductor.bundle.collector import MAX_SUBWORKFLOW_DEPTH, _Collector
+    from conductor.bundle.errors import BundleCycleError, BundleError
+
+    if not any(_Collector._workflow_steps(config)):
+        return
+
+    resolver = _Collector(workflow_path, None, True, lambda message: logger.warning("%s", message))
+
+    def walk(
+        config: WorkflowConfig,
+        path: Path,
+        depth: int,
+        chain: tuple[tuple[int, int], ...],
+        names: tuple[str, ...],
+    ) -> None:
+        for step in resolver._workflow_steps(config):
+            if depth >= MAX_SUBWORKFLOW_DEPTH:
+                raise BundleError(
+                    f"Sub-workflow depth cap ({MAX_SUBWORKFLOW_DEPTH}) exceeded at "
+                    f"{step.workflow!r}. Reduce workflow nesting."
+                )
+            child, _resolved = resolver._resolve_subworkflow(step.workflow, path.parent)
+            info = child.stat()
+            identity = (info.st_dev, info.st_ino)
+            if identity in chain:
+                cycle = " -> ".join((*names, child.name))
+                raise BundleCycleError(f"Circular sub-workflow reference detected: {cycle}")
+            walk(
+                load_config(child),
+                child,
+                depth + 1,
+                (*chain, identity),
+                (*names, child.name),
+            )
+
+    path = workflow_path.resolve()
+    info = path.stat()
+    walk(config, path, 0, ((info.st_dev, info.st_ino),), (path.name,))
 
 
 async def _prefetch_plugin_sources(config: Any, workflow_path: Path) -> dict[str, Any]:

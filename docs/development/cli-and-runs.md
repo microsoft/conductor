@@ -155,8 +155,9 @@ Implementation parity:
   under one `_cache_write_lock` per registry+SHA. NEVER call `fetch_workflow` recursively while
   holding that lock; the closure is staged and promoted in one pass. Pinned by
   `tests/test_registry/test_cache.py::TestRequirementClosureFetch`.
-- The whole selected graph (names and paths) is validated before anything downloads; unrelated
-  index entries never block a fetch.
+- The whole index must pass schema validation, then the selected graph's names and paths are
+  validated before anything downloads. Missing requirements or unsafe paths in unrelated entries
+  do not block the selected closure's fetch after that schema validation.
 - Readiness markers carry a mandatory `requires` map (`name -> repository path`, the workflow's own
   transitive requirements). Markers are published only after promotion and metadata/index
   persistence, requirements first and the requesting workflow last; any failure leaves the

@@ -2667,6 +2667,80 @@ class TestResumeRestoresRegistryRequirements:
         assert json.loads(result.stdout) == {"value": "from-shared-lib"}
         self._assert_restored_at_recorded_sha(cached, trace)
 
+    @pytest.mark.parametrize("registry_change", ["removed", "repointed"])
+    def test_resume_repairs_from_original_source_after_registry_changes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, registry_change: str
+    ) -> None:
+        import shutil
+
+        from conductor.registry.config import RegistryType, add_registry, remove_registry
+
+        cached, checkpoint = self._prime(tmp_path, monkeypatch)
+        remove_registry("acme-wf")
+        if registry_change == "repointed":
+            add_registry("acme-wf", "elsewhere/other-workflows", registry_type=RegistryType.github)
+        shutil.rmtree(cached.parents[2] / "lib" / "shared")
+        get, trace = self._moved_branch_http()
+
+        with patch("conductor.registry.github.httpx.get", side_effect=get):
+            result = runner.invoke(app, ["resume", "--from", str(checkpoint), "--no-interactive"])
+
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout) == {"value": "from-shared-lib"}
+        self._assert_restored_at_recorded_sha(cached, trace)
+        _, urls = trace
+        assert urls
+        for url in urls:
+            assert url.startswith(
+                (
+                    f"https://api.github.com/repos/{self._OWNER}/{self._REPO}/",
+                    f"https://raw.githubusercontent.com/{self._OWNER}/{self._REPO}/{self._SHA}/",
+                )
+            ), url
+            if "/commits/" in url:
+                assert url.endswith(f"/commits/{self._SHA}"), url
+
+    async def test_direct_run_restores_deleted_requirement_before_execution(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import shutil
+
+        from conductor.cli.run import run_workflow_async
+
+        cached, _checkpoint = self._prime(tmp_path, monkeypatch)
+        shutil.rmtree(cached.parents[2] / "lib" / "shared")
+        get, trace = self._moved_branch_http()
+
+        with patch("conductor.registry.github.httpx.get", side_effect=get):
+            result = await run_workflow_async(cached, {}, no_interactive=True)
+
+        assert result == {"value": "from-shared-lib"}
+        self._assert_restored_at_recorded_sha(cached, trace)
+
+    async def test_direct_run_repair_failure_stops_before_providers(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import shutil
+
+        from conductor.cli.run import run_workflow_async
+        from conductor.registry.cache import _sentinel_path
+        from conductor.registry.errors import RegistryError
+
+        cached, _checkpoint = self._prime(tmp_path, monkeypatch)
+        shutil.rmtree(cached.parents[2] / "lib" / "shared")
+        failing = "lib/shared/sharedpkg/__init__.py"
+        get, _trace = self._moved_branch_http(unavailable=frozenset({failing}))
+
+        with (
+            patch("conductor.registry.github.httpx.get", side_effect=get),
+            patch("conductor.cli.run.ProviderRegistry") as providers,
+            pytest.raises(RegistryError, match=re.escape(failing)),
+        ):
+            await run_workflow_async(cached, {}, no_interactive=True)
+
+        providers.assert_not_called()
+        assert not _sentinel_path("acme-wf", self._SHA, "compute").exists()
+
     def test_resume_refills_pre_requires_marker_and_index(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2765,6 +2839,49 @@ class TestResumeRestoresRegistryRequirements:
 
         assert result.exit_code != 0
         assert "missing or invalid" in " ".join(result.output.split())
+
+    @pytest.mark.parametrize("damage", ["unreadable", "directory", "invalid-utf8"])
+    def test_unreadable_provenance_reports_actionable_registry_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+    ) -> None:
+        from conductor.registry.cache import _meta_dir, ensure_cached_workflow
+        from conductor.registry.errors import RegistryError
+
+        cached, checkpoint = self._prime(tmp_path, monkeypatch)
+        source = _meta_dir("acme-wf", self._SHA) / "source.json"
+        if damage == "directory":
+            source.unlink()
+            source.mkdir()
+        elif damage == "invalid-utf8":
+            source.write_bytes(b"\xff")
+        else:
+            read_text = Path.read_text
+
+            def read_with_permission_error(path: Path, *args: Any, **kwargs: Any) -> str:
+                if path == source:
+                    raise PermissionError(f"Permission denied: {source}")
+                return read_text(path, *args, **kwargs)
+
+            monkeypatch.setattr(Path, "read_text", read_with_permission_error)
+
+        with (
+            patch("conductor.cli.run.ProviderRegistry") as providers,
+            patch(
+                "conductor.registry.github.httpx.get",
+                side_effect=AssertionError("unverifiable provenance must not trigger network"),
+            ),
+        ):
+            with pytest.raises(RegistryError, match=r"source\.json") as error:
+                ensure_cached_workflow(cached)
+            assert error.value.suggestion
+            result = runner.invoke(app, ["resume", "--from", str(checkpoint), "--no-interactive"])
+
+        assert result.exit_code == 1, result.output
+        output = " ".join(result.output.split())
+        assert "source.json" in output
+        assert "registry reference" in output
+        assert "name@registry#<sha>" in output
+        providers.assert_not_called()
 
     def test_explicit_cached_path_is_restored(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

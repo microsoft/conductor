@@ -537,16 +537,7 @@ class TestFetchWorkflowGitHub:
         assert result == expected
 
         # Sentinel was written
-        sentinel = (
-            home
-            / "cache"
-            / "registries"
-            / "official"
-            / "_meta"
-            / _SHA_DIR
-            / "workflows"
-            / "qa-bot.complete"
-        )
+        sentinel = _sentinel_path("official", _FAKE_SHA, "qa-bot")
         assert sentinel.is_file()
 
         # Source metadata was written and matches
@@ -683,16 +674,7 @@ class TestFetchWorkflowGitHub:
             fetch_workflow("official", entry, "qa-bot", ref="v1.0.0")
 
         # Sentinel was NEVER written — cache hit must fail on retry.
-        sentinel = (
-            home
-            / "cache"
-            / "registries"
-            / "official"
-            / "_meta"
-            / _SHA_DIR
-            / "workflows"
-            / "qa-bot.complete"
-        )
+        sentinel = _sentinel_path("official", _FAKE_SHA, "qa-bot")
         assert not sentinel.exists()
 
         # No leftover .tmp-* directories under the meta dir.
@@ -1101,16 +1083,7 @@ class TestFetchWorkflowFailureContract:
         with pytest.raises(RegistryError, match="workflows/prompts/system.md"):
             fetch_workflow("official", entry, "qa-bot", ref="v1.0.0")
 
-        sentinel = (
-            home
-            / "cache"
-            / "registries"
-            / "official"
-            / "_meta"
-            / _SHA_DIR
-            / "workflows"
-            / "qa-bot.complete"
-        )
+        sentinel = _sentinel_path("official", _FAKE_SHA, "qa-bot")
         assert not sentinel.exists()
         meta_root = home / "cache" / "registries" / "official" / "_meta"
         if meta_root.exists():
@@ -1138,7 +1111,7 @@ class TestFetchWorkflowFailureContract:
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        home = _setup_conductor_home(tmp_path, monkeypatch)
+        _setup_conductor_home(tmp_path, monkeypatch)
         mock_resolve_ref.return_value = "v1.0.0"  # type: ignore[union-attr]
         mock_materialize.return_value = _FAKE_SHA  # type: ignore[union-attr]
         mock_load_index.return_value = _make_index()  # type: ignore[union-attr]
@@ -1150,16 +1123,7 @@ class TestFetchWorkflowFailureContract:
         with pytest.raises(RegistryError, match="workflows/nested"):
             fetch_workflow("official", entry, "qa-bot", ref="v1.0.0")
 
-        sentinel = (
-            home
-            / "cache"
-            / "registries"
-            / "official"
-            / "_meta"
-            / _SHA_DIR
-            / "workflows"
-            / "qa-bot.complete"
-        )
+        sentinel = _sentinel_path("official", _FAKE_SHA, "qa-bot")
         assert not sentinel.exists()
 
     @patch("conductor.registry.cache._promote_staged_files")
@@ -1190,16 +1154,7 @@ class TestFetchWorkflowFailureContract:
         with pytest.raises(RegistryError, match="promotion exploded"):
             fetch_workflow("official", entry, "qa-bot", ref="v1.0.0")
 
-        sentinel = (
-            home
-            / "cache"
-            / "registries"
-            / "official"
-            / "_meta"
-            / _SHA_DIR
-            / "workflows"
-            / "qa-bot.complete"
-        )
+        sentinel = _sentinel_path("official", _FAKE_SHA, "qa-bot")
         assert not sentinel.exists()
         meta_root = home / "cache" / "registries" / "official" / "_meta"
         if meta_root.exists():
@@ -1447,16 +1402,7 @@ class TestCacheLayoutUpgrade:
             workflow_repo_path="workflows/qa-bot.yaml",
             registry_source="myorg/workflows",
         )
-        sentinel = (
-            home
-            / "cache"
-            / "registries"
-            / "official"
-            / "_meta"
-            / _SHA_DIR
-            / "workflows"
-            / "qa-bot.complete"
-        )
+        sentinel = _sentinel_path("official", _FAKE_SHA, "qa-bot")
         sentinel.write_text("")  # downgrade to the legacy empty marker
 
         mock_resolve_ref.return_value = "v1.0.0"  # type: ignore[union-attr]
@@ -1488,16 +1434,7 @@ class TestCacheLayoutUpgrade:
             workflow_repo_path="workflows/qa-bot.yaml",
             registry_source="myorg/workflows",
         )
-        sentinel = (
-            home
-            / "cache"
-            / "registries"
-            / "official"
-            / "_meta"
-            / _SHA_DIR
-            / "workflows"
-            / "qa-bot.complete"
-        )
+        sentinel = _sentinel_path("official", _FAKE_SHA, "qa-bot")
         sentinel.write_text("")  # legacy empty marker
         before = sentinel.read_text()
         workflow_file = (
@@ -3273,6 +3210,109 @@ _THREE_LEVEL = {
 
 
 class TestRequirementClosureFetch:
+    def test_colliding_names_have_independent_readiness(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import shutil
+
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        index = _requires_index(
+            {
+                "a_b": ("flows/siblings/plain.yaml", []),
+                "a/b": ("flows/siblings/dependent.yaml", ["shared"]),
+                "shared": ("lib/shared/workflow.yaml", []),
+            }
+        )
+        repo = _FakeRepo(
+            {
+                "flows/siblings/plain.yaml": b"name: plain\n",
+                "flows/siblings/dependent.yaml": b"name: dependent\n",
+                "lib/shared/workflow.yaml": b"name: shared\n",
+                "lib/shared/data.txt": b"shared data\n",
+            }
+        )
+        _patch_fetch(monkeypatch, index, repo)
+
+        plain = fetch_workflow("official", _ENTRY, "a_b", ref=_FAKE_SHA)
+        dependent = plain.with_name("dependent.yaml")
+        assert dependent.is_file()
+        assert _marker_map("a_b") == {}
+        assert _marker_map("a/b") is None
+        assert _sentinel_path("official", _FAKE_SHA, "a_b") != _sentinel_path(
+            "official", _FAKE_SHA, "a/b"
+        )
+        with pytest.raises(RegistryError, match="not available in the local cache"):
+            fetch_workflow("official", _ENTRY, "a/b", ref=_FAKE_SHA, allow_network=False)
+
+        assert fetch_workflow("official", _ENTRY, "a/b", ref=_FAKE_SHA) == dependent
+        assert _marker_map("a_b") == {}
+        assert _marker_map("a/b") == {"shared": "lib/shared/workflow.yaml"}
+        shared = _cache_root(home) / _SHA_DIR / "lib/shared"
+        assert (shared / "data.txt").read_bytes() == b"shared data\n"
+        assert (
+            fetch_workflow("official", _ENTRY, "a/b", ref=_FAKE_SHA, allow_network=False)
+            == dependent
+        )
+
+        shutil.rmtree(shared)
+        assert (
+            fetch_workflow("official", _ENTRY, "a_b", ref=_FAKE_SHA, allow_network=False) == plain
+        )
+        with pytest.raises(RegistryError, match="not available in the local cache"):
+            fetch_workflow("official", _ENTRY, "a/b", ref=_FAKE_SHA, allow_network=False)
+        repo.fail_paths = frozenset({"lib/shared/workflow.yaml"})
+        with pytest.raises(RegistryError, match="Failed to download"):
+            fetch_workflow("official", _ENTRY, "a/b", ref=_FAKE_SHA)
+        assert get_cached_workflow_path("official", "a/b", _FAKE_SHA) is None
+        assert get_cached_workflow_path("official", "a_b", _FAKE_SHA) == plain
+
+    @pytest.mark.parametrize("name", ["a/b", "a_b"])
+    def test_ambiguous_legacy_marker_is_a_miss(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+    ) -> None:
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        index = _requires_index(
+            {
+                "a_b": ("flows/siblings/plain.yaml", []),
+                "a/b": ("flows/siblings/dependent.yaml", ["shared"]),
+                "shared": ("lib/shared/workflow.yaml", []),
+            }
+        )
+        repo = _FakeRepo(
+            {
+                "flows/siblings/plain.yaml": b"name: plain\n",
+                "flows/siblings/dependent.yaml": b"name: dependent\n",
+            }
+        )
+        _patch_fetch(monkeypatch, index, repo)
+        fetch_workflow("official", _ENTRY, "a_b", ref=_FAKE_SHA)
+        marker = _sentinel_path("official", _FAKE_SHA, "a_b")
+        marker.rename(marker.with_name("a_b.complete"))
+        before = _tree_snapshot(_cache_root(home))
+
+        with pytest.raises(RegistryError, match="not available in the local cache"):
+            fetch_workflow("official", _ENTRY, name, ref=_FAKE_SHA, allow_network=False)
+
+        assert _tree_snapshot(_cache_root(home)) == before
+
+    def test_empty_workflow_name_rejected_before_acquisition(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _setup_conductor_home(tmp_path, monkeypatch)
+        _patch_all_github_functions_to_raise(monkeypatch)
+        with pytest.raises(RegistryError, match="must not be empty"):
+            fetch_workflow("official", _ENTRY, "", ref=_FAKE_SHA)
+
+    @pytest.mark.parametrize("names", [["shared"], ["a/b", "a_b"], ["κοινό", " shared "]])
+    def test_accepted_requirement_names_round_trip_readiness(
+        self, tmp_path: Path, names: list[str]
+    ) -> None:
+        info = WorkflowInfo(path="flows/main.yaml", requires=names)
+        requires = {name: f"lib/{n}/workflow.yaml" for n, name in enumerate(info.requires)}
+        sentinel = tmp_path / "workflow.complete"
+        _write_readiness_marker(sentinel, requires)
+        assert _read_readiness_marker(sentinel) == requires
+
     def test_direct_requirement_is_fetched_at_same_sha(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -3325,20 +3365,22 @@ class TestRequirementClosureFetch:
 
         _setup_conductor_home(tmp_path, monkeypatch)
         _patch_fetch(monkeypatch, _requires_index(_THREE_LEVEL), _FakeRepo(_REPO_FILES))
-        order: list[str] = []
+        order: list[Path] = []
         original = cache_module._write_readiness_marker
 
         def _record(sentinel: Path, requires: dict[str, str]) -> None:
             assert (sentinel.parent.parent / "source.json").is_file()
             assert (sentinel.parent.parent / "index.yaml").is_file()
-            order.append(sentinel.stem)
+            order.append(sentinel)
             original(sentinel, requires)
 
         monkeypatch.setattr(cache_module, "_write_readiness_marker", _record)
 
         fetch_workflow("official", _ENTRY, "main")
 
-        assert order == ["deep", "shared", "main"]
+        assert order == [
+            _sentinel_path("official", _FAKE_SHA, n) for n in ("deep", "shared", "main")
+        ]
 
     def test_cycles_and_self_references_terminate(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -3704,7 +3746,7 @@ class TestRequirementAwareCacheHits:
 
         def _checking_fetch(entry: object, path: str, sha: str, dest: Path) -> None:
             seen.append(lock.stat().st_ino)
-            assert not (meta / "workflows" / "main.complete").exists()
+            assert not _sentinel_path("official", _FAKE_SHA, "main").exists()
             repo(entry, path, sha, dest)
 
         monkeypatch.setattr("conductor.registry.cache._fetch_github", _checking_fetch)

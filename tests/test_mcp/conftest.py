@@ -120,12 +120,11 @@ def write_workflow_ready_marker(
     ``tools`` cannot collide with the SHA-keyed parse cache's own
     ``tools.complete``.
     """
-    from conductor.registry.cache import _readiness_marker_payload
+    from conductor.registry.cache import _readiness_marker_payload, _workflow_marker_filename
 
-    safe_name = workflow_name.replace("/", "_").replace("\\", "_")
     sentinel_dir = meta_dir / "workflows"
     sentinel_dir.mkdir(parents=True, exist_ok=True)
-    (sentinel_dir / f"{safe_name}.complete").write_text(
+    (sentinel_dir / _workflow_marker_filename(workflow_name)).write_text(
         _readiness_marker_payload(requires or {}),
         encoding="utf-8",
     )
