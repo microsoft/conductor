@@ -1,10 +1,11 @@
 # CLI and Run Lifecycle
 
 How the Typer CLI is organized, how `run` and `resume` stay in parity, how a `--web-bg` launch
-is gated and torn down, and how every run is made discoverable (run records, terminal records,
-legacy PID files, self-exclusion, retention). Also covers the small leaf modules the run path
-depends on (`src/conductor/run_id.py`, `src/conductor/rundir.py`,
-`src/conductor/install_hint.py`, `src/conductor/settings.py`) and `conductor update`.
+is gated and torn down, how every run is made discoverable (run records, terminal records,
+legacy PID files, self-exclusion, retention), and how registry snapshots outlive the runs that
+use them. Also covers the small leaf modules the run path depends on
+(`src/conductor/run_id.py`, `src/conductor/rundir.py`, `src/conductor/install_hint.py`,
+`src/conductor/settings.py`) and `conductor update`.
 
 ## When to read
 
@@ -15,6 +16,8 @@ depends on (`src/conductor/run_id.py`, `src/conductor/rundir.py`,
 - Changing run records, terminal records, `conductor stop` / `status` / `fleet list` scope, or
   event-log retention (`src/conductor/fleet/records.py`, `src/conductor/fleet/retention.py`).
 - Changing the run-id format, the runs directory, install hints, or `~/.conductor/config.toml`.
+- Changing `conductor registry update` or anything that removes registry cache entries
+  (`src/conductor/registry/cache.py`).
 - Debugging a background launch that failed or a run that is not discoverable (start with
   [debugging background launches](../cli-reference.md#debugging-background-launches)).
 
@@ -400,6 +403,38 @@ Implementation parity:
   log, and separately bounds orphaned terminal records. Pinned by
   `tests/test_fleet/test_retention.py`.
 
+### Registry snapshot lifetime
+
+- A registry-fetched workflow runs from its SHA snapshot
+  (`<cache>/registries/<registry>/<sha[:12]>/`, or the `_adhoc/<owner>/<repo>/` equivalent) for
+  the whole run: `{{ workflow.dir }}` scripts, `!file` assets and relative
+  sub-workflows are read from that path while the run is in flight. Resume retains the original
+  snapshot with `conductor resume --from <checkpoint.json>` without a workflow argument, or
+  with an explicitly pinned original path/commit. A floating registry argument resolves again
+  and takes precedence over the checkpoint path, even with `--from`. Cache cleanup MUST NOT
+  delete a snapshot, its `_meta/<sha[:12]>/` metadata (`source.json`, `index.yaml`, readiness
+  markers) or the `_meta/_refs/` pointers. Bulk stale-metadata invalidation must hold the SHA's
+  lock and preserve `.lock`; individual metadata writers can replace files atomically without
+  that lock, and sibling fetches also write metadata. `auto_fetch_relative_workflow` needs the
+  metadata to fetch an uncached sibling at the original SHA, and cache-only resolution needs
+  the pointers. `conductor registry update`
+  (`src/conductor/cli/registry.py`) re-fetches and parses upstream indexes without persisting them
+  or advancing cached ref pointers; it does not prime offline resolution. Newer commits arrive
+  through `fetch_workflow`'s own online re-resolution of floating refs.
+- `src/conductor/registry/cache.py::prune_temp_dirs` removes only `.tmp-*` directories that are
+  direct children of `_meta/<12-hex-sha>/`. It never searches snapshot payloads (a workflow may
+  ship its own `.tmp-*` directories) and skips symlinks and regular `.tmp-*` files, which belong
+  to lock-free atomic metadata writes. It takes each SHA's fetch lock without blocking and holds
+  it while listing and removing staging, so an in-progress fetch is skipped.
+- `_meta/<sha>/.lock` lives as long as its metadata directory. Stale-metadata invalidation in
+  `fetch_workflow` clears everything except the lock; unlinking a held lock would let another
+  process lock a new inode at the same path and interleave with the holder.
+- Pinned by `tests/test_registry/test_integration.py::TestRegistryUpdateDuringActiveRun` (a
+  real polling script survives named and global updates),
+  `tests/test_cli/test_registry_commands.py` (`TestUpdate`, `TestUpdatePrunesTempDirs`) and
+  `tests/test_registry/test_cache.py` (`TestPruneTempDirs`, `TestCacheWriteLockNonblocking`,
+  `TestConcurrentFetchDoesNotInvalidatePublishedCache`).
+
 ## Change checklist
 
 - [ ] New command: choose flat vs sub-app, set `rich_help_panel`, update
@@ -418,6 +453,8 @@ Implementation parity:
 - [ ] Any new filesystem probe of runs/ uses `rundir.runs_dir()` via the module attribute.
 - [ ] Any change to install extras logic: update both `src/conductor/install_hint.py` and both
       install scripts.
+- [ ] Registry cache cleanup: never delete SHA snapshots, their metadata or `.lock` files; keep
+      cleanup limited to unlocked `_meta/<sha>/.tmp-*` staging directories.
 - [ ] User-facing change: add a `changelog.d/` fragment.
 
 ## Rationale and evidence
@@ -463,6 +500,13 @@ launch paths.
 **Mode normalisation.** A newer Conductor's mode value would otherwise make an older one delete a
 live run's record; folding an unknown foreground variant into `bg` would silently drop the
 foreground stop confirmation.
+
+**Registry update retains snapshots (#688).** `registry update` used to delete every cached
+snapshot, so a run polling a `{{ workflow.dir }}` script lost the file between polls and failed
+with a confusing routing error. Per-run copies or active-run leases were rejected: they would
+change checkpoint identity, background launch and relative sub-workflow resolution. Retention
+costs disk space (no snapshot garbage collection yet) and means update no longer forces a
+same-SHA re-download; a repair or purge command is separate work.
 
 **Extras preservation (#441).** `--force` rewrites the uv tool's requirement set and `uv sync` is
 exact by default, so a hint or upgrade naming only one extra uninstalled the others; and pip

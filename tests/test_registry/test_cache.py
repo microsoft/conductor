@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import os
+import subprocess
+import sys
 import textwrap
 import time
+from collections.abc import Iterator
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
 from conductor.registry.cache import (
     CACHE_LAYOUT_VERSION,
     ParsedToolInfo,
+    _cache_write_lock,
     _is_workflow_ready,
     _read_readiness_marker,
     _readiness_marker_payload,
@@ -22,7 +28,6 @@ from conductor.registry.cache import (
     _write_readiness_marker,
     _write_ref_pointer,
     auto_fetch_relative_workflow,
-    clear_cache,
     ensure_cached_workflow,
     fetch_workflow,
     find_registry_cache_location,
@@ -1303,6 +1308,106 @@ class TestConcurrentFetchDoesNotInvalidatePublishedCache:
         cached = get_cached_workflow_path("official", "qa-bot", _FAKE_SHA)
         assert cached == results["a"]
 
+    def test_stale_metadata_invalidation_preserves_lock_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Clearing stale metadata keeps the held ``.lock`` inode in place, so a
+        competing fetcher still contends for the same lock and reuses the
+        winner's entry instead of interleaving with it."""
+        import threading
+
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        entry = RegistryEntry(type=RegistryType.github, source="myorg/workflows")
+        # Stale entry: metadata names a different source for the same SHA.
+        _pre_populate_cache(
+            home,
+            registry_name="official",
+            workflow_name="qa-bot",
+            sha=_FAKE_SHA,
+            workflow_repo_path="workflows/qa-bot.yaml",
+            registry_source="someone-else/workflows",
+        )
+        meta = home / "cache" / "registries" / "official" / "_meta" / _SHA_DIR
+        lock_file = meta / ".lock"
+        lock_file.touch()
+        lock_identity = (os.stat(lock_file).st_dev, os.stat(lock_file).st_ino)
+        stale_tools = meta / "tools.json"
+        stale_tools.write_text("{}", encoding="utf-8")
+
+        a_in_lock_fetching = threading.Event()
+        release_a = threading.Event()
+        results: dict[str, object] = {}
+        observed: dict[str, object] = {}
+        call_count = {"n": 0}
+        call_count_lock = threading.Lock()
+
+        monkeypatch.setattr("conductor.registry.cache.resolve_ref", lambda *_a, **_k: "v1.0.0")
+        monkeypatch.setattr(
+            "conductor.registry.cache.materialize_to_sha", lambda *_a, **_k: _FAKE_SHA
+        )
+        monkeypatch.setattr("conductor.registry.cache.load_index", lambda *_a, **_k: _make_index())
+        monkeypatch.setattr(
+            "conductor.registry.cache.list_files_recursive",
+            lambda *_a, **_k: ["workflows/qa-bot.yaml"],
+        )
+
+        def _fetch_file(owner: str, repo: str, path: str, ref: str) -> bytes:
+            with call_count_lock:
+                call_count["n"] += 1
+                this_call = call_count["n"]
+            if this_call == 1:
+                a_in_lock_fetching.set()
+                release_a.wait(timeout=5)
+                return b"name: qa-bot\n"
+            raise RegistryError("simulated follower failure — must never be reached")
+
+        monkeypatch.setattr("conductor.registry.cache.fetch_file", _fetch_file)
+
+        def run(key: str) -> None:
+            if key == "b":
+                assert a_in_lock_fetching.wait(timeout=5)
+            try:
+                results[key] = fetch_workflow("official", entry, "qa-bot", ref="v1.0.0")
+            except Exception as exc:  # pragma: no cover - surfaced via assertion below
+                results[f"{key}_error"] = exc
+
+        thread_a = threading.Thread(target=run, args=("a",))
+        thread_b = threading.Thread(target=run, args=("b",))
+        thread_a.start()
+        thread_b.start()
+        try:
+            assert a_in_lock_fetching.wait(timeout=5)
+            # A has invalidated the stale metadata and still holds the lock.
+            observed["source_json"] = (meta / "source.json").exists()
+            observed["tools_json"] = stale_tools.exists()
+            observed["lock_identity"] = (
+                (os.stat(lock_file).st_dev, os.stat(lock_file).st_ino)
+                if lock_file.exists()
+                else None
+            )
+            with _cache_write_lock("official", _FAKE_SHA, blocking=False) as acquired:
+                observed["third_party_acquired"] = acquired
+            time.sleep(0.2)
+        finally:
+            release_a.set()
+            thread_a.join(timeout=5)
+            thread_b.join(timeout=5)
+
+        assert not thread_a.is_alive()
+        assert not thread_b.is_alive()
+        assert observed == {
+            "source_json": False,
+            "tools_json": False,
+            "lock_identity": lock_identity,
+            "third_party_acquired": False,
+        }
+        assert "a_error" not in results
+        assert "b_error" not in results
+        assert results["a"] == results["b"]
+        assert call_count["n"] == 1
+        assert lock_file.is_file()
+        assert get_cached_workflow_path("official", "qa-bot", _FAKE_SHA) == results["a"]
+
 
 class TestCacheLayoutUpgrade:
     """Upgrade tests (issue #530): a legacy pre-v4 marker requires an
@@ -1465,49 +1570,53 @@ class TestCacheLayoutUpgrade:
 
 
 # ---------------------------------------------------------------------------
-# clear_cache
-# ---------------------------------------------------------------------------
-
-
-class TestClearCache:
-    def test_clear_all(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        home = _setup_conductor_home(tmp_path, monkeypatch)
-        cache_base = home / "cache" / "registries"
-
-        (cache_base / "reg-a" / _SHA_DIR / "wf").mkdir(parents=True)
-        (cache_base / "reg-b" / _SHA_DIR2 / "wf").mkdir(parents=True)
-
-        clear_cache()
-
-        assert not cache_base.exists()
-
-    def test_clear_specific_registry(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        home = _setup_conductor_home(tmp_path, monkeypatch)
-        cache_base = home / "cache" / "registries"
-
-        (cache_base / "reg-a" / _SHA_DIR / "wf").mkdir(parents=True)
-        (cache_base / "reg-b" / _SHA_DIR2 / "wf").mkdir(parents=True)
-
-        clear_cache(registry_name="reg-a")
-
-        assert not (cache_base / "reg-a").exists()
-        assert (cache_base / "reg-b").exists()
-
-    def test_clear_nonexistent_is_noop(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        _setup_conductor_home(tmp_path, monkeypatch)
-        # Should not raise
-        clear_cache(registry_name="does-not-exist")
-        clear_cache()
-
-
-# ---------------------------------------------------------------------------
 # prune_temp_dirs
 # ---------------------------------------------------------------------------
 
 
+_CROSS_PROCESS_LOCK_HOLDER = """
+import sys
+from pathlib import Path
+
+from conductor.registry.cache import _cache_write_lock
+
+with _cache_write_lock(sys.argv[1], sys.argv[2]):
+    Path(sys.argv[3]).write_text("locked", encoding="utf-8")
+    sys.stdin.readline()
+"""
+
+
+def _run_cache_contender(home: Path, script: str, *args: str) -> str:
+    return subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(script), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+        env={**os.environ, "CONDUCTOR_HOME": str(home)},
+    ).stdout.strip()
+
+
+def _probe_cache_lock(home: Path, registry_name: str, sha: str) -> bool:
+    result = _run_cache_contender(
+        home,
+        """
+        import sys
+        from conductor.registry.cache import _cache_write_lock
+
+        with _cache_write_lock(sys.argv[1], sys.argv[2], blocking=False) as acquired:
+            print(acquired)
+        """,
+        registry_name,
+        sha,
+    )
+    assert result in {"True", "False"}
+    return result == "True"
+
+
 class TestPruneTempDirs:
+    """``prune_temp_dirs`` removes only orphaned fetch staging directories."""
+
     def test_prune_temp_dirs_removes_orphans(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1535,14 +1644,16 @@ class TestPruneTempDirs:
 
         orphan_a = cache_base / "reg-a" / "_meta" / _SHA_DIR / ".tmp-aaa"
         orphan_b = cache_base / "reg-b" / "_meta" / _SHA_DIR2 / ".tmp-bbb"
-        orphan_a.mkdir(parents=True)
-        orphan_b.mkdir(parents=True)
+        orphan_adhoc = cache_base / "_adhoc" / "acme" / "repo" / "_meta" / _SHA_DIR / ".tmp-ccc"
+        for orphan in (orphan_a, orphan_b, orphan_adhoc):
+            orphan.mkdir(parents=True)
 
         removed = prune_temp_dirs("reg-a")
 
         assert removed == 1
         assert not orphan_a.exists()
         assert orphan_b.exists()
+        assert orphan_adhoc.exists()
 
     def test_prune_temp_dirs_returns_count(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1560,6 +1671,29 @@ class TestPruneTempDirs:
 
         assert removed == 4
 
+    def test_prune_temp_dirs_global_includes_adhoc_namespaces(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        cache_base = home / "cache" / "registries"
+        adhoc_root = cache_base / "_adhoc" / "acme" / "repo"
+        snapshot = adhoc_root / _SHA_DIR / "workflows" / "qa-bot.yaml"
+        snapshot.parent.mkdir(parents=True)
+        snapshot.write_text("name: qa-bot\n", encoding="utf-8")
+        source = adhoc_root / "_meta" / _SHA_DIR / "source.json"
+        source.parent.mkdir(parents=True)
+        source.write_text("{}", encoding="utf-8")
+        orphan = adhoc_root / "_meta" / _SHA_DIR / ".tmp-qa-bot-123"
+        orphan.mkdir()
+
+        assert prune_temp_dirs() == 1
+
+        assert not orphan.exists()
+        assert snapshot.is_file()
+        assert source.is_file()
+        # The cleanup lock was taken under the ad-hoc namespace's own meta dir.
+        assert (adhoc_root / "_meta" / _SHA_DIR / ".lock").is_file()
+
     def test_prune_temp_dirs_missing_base_returns_zero(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1567,6 +1701,375 @@ class TestPruneTempDirs:
         # No cache dir at all
         assert prune_temp_dirs() == 0
         assert prune_temp_dirs("reg-a") == 0
+
+    def test_prune_temp_dirs_missing_registry_or_meta_returns_zero(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        cache_base = home / "cache" / "registries"
+        (cache_base / "reg-a" / _SHA_DIR).mkdir(parents=True)
+        (cache_base / "_adhoc" / "acme").mkdir(parents=True)
+
+        assert prune_temp_dirs("missing") == 0
+        assert prune_temp_dirs("reg-a") == 0
+        assert prune_temp_dirs() == 0
+
+    def test_prune_temp_dirs_never_searches_snapshot_payloads(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A workflow may ship its own ``.tmp-*`` directories; they are payload."""
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        cache_base = home / "cache" / "registries"
+        payload_dirs = [
+            cache_base / "reg-a" / _SHA_DIR / "workflows" / ".tmp-fixtures",
+            cache_base / "reg-a" / _SHA_DIR / ".tmp-root-asset",
+            cache_base / "reg-a" / "wf" / ".tmp-orphan",
+            cache_base / "_adhoc" / "acme" / "repo" / _SHA_DIR / ".tmp-data",
+            # Nested below a staging directory's level, not a direct child.
+            cache_base / "reg-a" / "_meta" / _SHA_DIR / "workflows" / ".tmp-nested",
+            # Not a SHA metadata directory.
+            cache_base / "reg-a" / "_meta" / "_refs" / ".tmp-refs",
+            cache_base / "reg-a" / "_meta" / "not-a-sha" / ".tmp-other",
+        ]
+        for path in payload_dirs:
+            path.mkdir(parents=True)
+            (path / "keep.txt").write_text("keep", encoding="utf-8")
+
+        assert prune_temp_dirs() == 0
+        assert prune_temp_dirs("reg-a") == 0
+
+        for path in payload_dirs:
+            assert (path / "keep.txt").is_file(), path
+
+    def test_prune_temp_dirs_skips_regular_temp_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Atomic metadata writes use ``.tmp-*`` *files* outside the fetch lock."""
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        meta = home / "cache" / "registries" / "reg-a" / "_meta" / _SHA_DIR
+        meta.mkdir(parents=True)
+        temp_file = meta / ".tmp-tools.json-abc"
+        temp_file.write_text("{}", encoding="utf-8")
+
+        assert prune_temp_dirs() == 0
+        assert temp_file.is_file()
+
+    def test_prune_temp_dirs_skips_symlinks(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        cache_base = home / "cache" / "registries"
+        meta = cache_base / "reg-a" / "_meta" / _SHA_DIR
+        meta.mkdir(parents=True)
+        outside = tmp_path / "outside"
+        (outside / _SHA_DIR / ".tmp-target").mkdir(parents=True)
+        (outside / _SHA_DIR / ".tmp-target" / "keep.txt").write_text("keep", encoding="utf-8")
+        try:
+            (meta / ".tmp-link").symlink_to(outside / _SHA_DIR / ".tmp-target", True)
+            (cache_base / "reg-b").mkdir()
+            (cache_base / "reg-b" / "_meta").symlink_to(outside, True)
+        except OSError as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+
+        assert prune_temp_dirs() == 0
+
+        assert (meta / ".tmp-link").is_symlink()
+        assert (outside / _SHA_DIR / ".tmp-target" / "keep.txt").is_file()
+
+    def test_prune_temp_dirs_skips_staging_while_fetch_lock_is_held(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        staging = home / "cache" / "registries" / "reg-a" / "_meta" / _SHA_DIR / ".tmp-wf-1"
+        staging.mkdir(parents=True)
+
+        assert (
+            _run_cache_contender(
+                home,
+                """
+                import sys
+                from conductor.registry.cache import _cache_write_lock, prune_temp_dirs
+
+                with _cache_write_lock("reg-a", sys.argv[1]):
+                    print(prune_temp_dirs())
+                """,
+                _FAKE_SHA,
+            )
+            == "0"
+        )
+        assert staging.is_dir()
+
+        assert prune_temp_dirs() == 1
+        assert not staging.exists()
+
+    def test_prune_temp_dirs_holds_lock_during_deletion(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import shutil
+
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        staging = home / "cache" / "registries" / "reg-a" / "_meta" / _SHA_DIR / ".tmp-wf-1"
+        staging.mkdir(parents=True)
+        real_rmtree = shutil.rmtree
+        deleted: list[Path] = []
+
+        def _rmtree(path: Path, *args: object, **kwargs: object) -> None:
+            assert Path(path) == staging
+            assert not _probe_cache_lock(home, "reg-a", _FAKE_SHA)
+            real_rmtree(path)
+            deleted.append(Path(path))
+
+        monkeypatch.setattr("conductor.registry.cache.shutil.rmtree", _rmtree)
+
+        assert prune_temp_dirs() == 1
+        assert deleted == [staging]
+        assert not staging.exists()
+        assert _probe_cache_lock(home, "reg-a", _FAKE_SHA)
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows junctions only")
+    def test_prune_temp_dirs_skips_meta_junction(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        registry = home / "cache" / "registries" / "reg-a"
+        registry.mkdir(parents=True)
+        target = tmp_path / "junction-target"
+        staging = target / _SHA_DIR / ".tmp-wf-1"
+        staging.mkdir(parents=True)
+        payload = staging / "keep.txt"
+        payload.write_text("keep", encoding="utf-8")
+        junction = registry / "_meta"
+        try:
+            result = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(junction), str(target)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            pytest.skip(f"junctions unavailable: {exc}")
+        if result.returncode:
+            pytest.skip(f"junctions unavailable: {result.stdout} {result.stderr}")
+
+        try:
+            assert junction.is_junction()
+            assert prune_temp_dirs() == 0
+            assert prune_temp_dirs("reg-a") == 0
+            assert staging.is_dir()
+            assert payload.read_text(encoding="utf-8") == "keep"
+        finally:
+            junction.rmdir()
+
+    def test_prune_temp_dirs_respects_lock_held_by_another_process(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        cache_base = home / "cache" / "registries"
+        staging = cache_base / "_adhoc" / "acme" / "repo" / "_meta" / _SHA_DIR / ".tmp-wf-1"
+        staging.mkdir(parents=True)
+        (staging / "partial.yaml").write_text("x", encoding="utf-8")
+
+        ready = home / "lock-holder.ready"
+        holder = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                _CROSS_PROCESS_LOCK_HOLDER,
+                "_adhoc/acme/repo",
+                _FAKE_SHA,
+                str(ready),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            env={**os.environ, "CONDUCTOR_HOME": str(home)},
+        )
+        try:
+            assert holder.stdin is not None
+            deadline = time.monotonic() + 15
+            while not ready.exists():
+                assert holder.poll() is None, "lock holder exited before becoming ready"
+                assert time.monotonic() < deadline, "lock holder readiness timed out"
+                time.sleep(0.01)
+
+            assert (
+                _run_cache_contender(
+                    home,
+                    """
+                    from conductor.registry.cache import prune_temp_dirs
+                    print(prune_temp_dirs())
+                    """,
+                )
+                == "0"
+            )
+            assert (staging / "partial.yaml").is_file()
+
+            holder.stdin.write("release\n")
+            holder.stdin.flush()
+            assert holder.wait(timeout=15) == 0
+        finally:
+            if holder.poll() is None:
+                holder.kill()
+            holder.communicate(timeout=15)
+
+        assert prune_temp_dirs() == 1
+        assert not staging.exists()
+        assert (staging.parent / ".lock").is_file()
+
+    def test_prune_temp_dirs_counts_only_successful_removals(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        import shutil
+
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        meta = home / "cache" / "registries" / "reg-a" / "_meta" / _SHA_DIR
+        failing = meta / ".tmp-fails"
+        vanished = meta / ".tmp-vanished"
+        removable = meta / ".tmp-ok"
+        for path in (failing, vanished, removable):
+            path.mkdir(parents=True)
+
+        real_rmtree = shutil.rmtree
+
+        def _rmtree(path: Path, *args: object, **kwargs: object) -> None:
+            if Path(path) == failing:
+                raise PermissionError(13, "denied", str(path))
+            if Path(path) == vanished:
+                real_rmtree(path)
+                raise FileNotFoundError(2, "gone", str(path))
+            real_rmtree(path)
+
+        monkeypatch.setattr("conductor.registry.cache.shutil.rmtree", _rmtree)
+
+        with caplog.at_level("WARNING", logger="conductor.registry.cache"):
+            assert prune_temp_dirs() == 1
+
+        assert failing.is_dir()
+        assert not removable.exists()
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == 1
+        assert ".tmp-fails" in warnings[0]
+
+    def test_prune_temp_dirs_warns_on_inspection_errors(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from conductor.filesystem import is_dir_strict
+
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        cache_base = home / "cache" / "registries"
+        unreadable = cache_base / "reg-a" / "_meta" / _SHA_DIR / ".tmp-unreadable"
+        removable = cache_base / "reg-b" / "_meta" / _SHA_DIR / ".tmp-ok"
+        unreadable.mkdir(parents=True)
+        removable.mkdir(parents=True)
+
+        def _probe(path: Path) -> bool:
+            if path == unreadable.parent:
+                raise PermissionError(13, "denied", str(path))
+            return is_dir_strict(path)
+
+        monkeypatch.setattr("conductor.registry.cache.is_dir_strict", _probe)
+
+        with caplog.at_level("WARNING", logger="conductor.registry.cache"):
+            assert prune_temp_dirs() == 1
+
+        assert unreadable.is_dir()
+        assert not removable.exists()
+        assert any("Could not inspect" in r.getMessage() for r in caplog.records)
+
+    def test_prune_temp_dirs_warns_when_lock_cannot_be_opened(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        import contextlib
+
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        staging = home / "cache" / "registries" / "reg-a" / "_meta" / _SHA_DIR / ".tmp-wf"
+        staging.mkdir(parents=True)
+
+        @contextlib.contextmanager
+        def _broken_lock(*_args: object, **_kwargs: object) -> Iterator[bool]:
+            raise PermissionError(13, "denied")
+            yield True  # pragma: no cover
+
+        monkeypatch.setattr("conductor.registry.cache._cache_write_lock", _broken_lock)
+
+        with caplog.at_level("WARNING", logger="conductor.registry.cache"):
+            assert prune_temp_dirs() == 0
+
+        assert staging.is_dir()
+        assert any("Could not lock" in r.getMessage() for r in caplog.records)
+
+
+class TestCacheWriteLockNonblocking:
+    @pytest.mark.parametrize("error", [errno.EACCES, errno.EDEADLK])
+    def test_windows_lock_contention(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: int
+    ) -> None:
+        _setup_conductor_home(tmp_path, monkeypatch)
+        windows = Mock()
+        windows.locking.side_effect = OSError(error, "lock contention")
+        monkeypatch.setattr("conductor.registry.cache.msvcrt", windows)
+
+        with _cache_write_lock("reg-a", _FAKE_SHA, blocking=False) as acquired:
+            assert acquired is False
+        windows.locking.assert_called_once_with(
+            windows.locking.call_args.args[0], windows.LK_NBLCK, 1
+        )
+
+    @pytest.mark.parametrize(
+        ("operation", "error"),
+        [("locking", errno.EIO), ("locking", errno.EBADF), ("lseek", errno.EACCES)],
+    )
+    def test_windows_lock_errors_warn_during_pruning(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        operation: str,
+        error: int,
+    ) -> None:
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        staging = home / "cache" / "registries" / "reg-a" / "_meta" / _SHA_DIR / ".tmp-wf"
+        staging.mkdir(parents=True)
+        windows = Mock()
+        monkeypatch.setattr("conductor.registry.cache.msvcrt", windows)
+        failure = OSError(error, "unexpected lock failure")
+        if operation == "locking":
+            windows.locking.side_effect = failure
+        else:
+            monkeypatch.setattr("conductor.registry.cache.os.lseek", Mock(side_effect=failure))
+
+        with caplog.at_level("WARNING", logger="conductor.registry.cache"):
+            assert prune_temp_dirs() == 0
+
+        assert staging.is_dir()
+        assert any(
+            "Could not lock" in record.getMessage()
+            and "unexpected lock failure" in record.getMessage()
+            for record in caplog.records
+        )
+
+    def test_nonblocking_acquire_reports_free_and_busy(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+
+        _run_cache_contender(
+            home,
+            """
+            import sys
+            from conductor.registry.cache import _cache_write_lock
+
+            with _cache_write_lock("reg-a", sys.argv[1], blocking=False) as acquired:
+                assert acquired is True
+                with _cache_write_lock("reg-a", sys.argv[1], blocking=False) as nested:
+                    assert nested is False
+
+            with _cache_write_lock("reg-a", sys.argv[1], blocking=False) as again:
+                assert again is True
+            """,
+            _FAKE_SHA,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2301,15 +2804,32 @@ class TestRefPointer:
         assert calls[0].name.endswith(".json")
 
     def test_write_failure_is_best_effort_and_does_not_raise(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
+        from conductor.registry.cache import _read_ref_pointer, _ref_pointer_path
+
         _setup_conductor_home(tmp_path, monkeypatch)
+        _write_ref_pointer("official", "main", _FAKE_SHA)
+        pointer = _ref_pointer_path("official", "main")
+        old_contents = pointer.read_bytes()
         monkeypatch.setattr(
             "conductor.registry.cache._atomic_write_text",
             lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")),
         )
-        # Must not raise.
-        _write_ref_pointer("official", "main", _FAKE_SHA)
+        with caplog.at_level("WARNING", logger="conductor.registry.cache"):
+            _write_ref_pointer("official", "main", _FAKE_SHA2)
+
+        assert pointer.read_bytes() == old_contents
+        assert _read_ref_pointer("official", "main") == _FAKE_SHA
+        assert any(
+            str(pointer) in record.getMessage()
+            and "main" in record.getMessage()
+            and _FAKE_SHA2 in record.getMessage()
+            and "disk full" in record.getMessage()
+            and "offline" in record.getMessage().lower()
+            for record in caplog.records
+            if record.levelname == "WARNING"
+        )
 
 
 # ---------------------------------------------------------------------------

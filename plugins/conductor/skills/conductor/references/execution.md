@@ -323,7 +323,7 @@ conductor registry <subcommand> [OPTIONS]
 | `add <name> <source>` | Add a registry. Options: `--type github\|path` (default github), `--default` |
 | `remove <name>` | Remove a registry |
 | `set-default <name>` | Set the default registry |
-| `update [name]` | Refresh index and re-resolve latest versions |
+| `update [name]` | Re-fetch and validate upstream indexes without persisting them, advancing cached ref pointers, or removing snapshots |
 | `show <ref>` | Show metadata for a workflow reference |
 
 **Examples:**
@@ -334,7 +334,7 @@ conductor registry add local /path/to/workflows --type path
 conductor registry list                        # show configured registries
 conductor registry list official               # show workflows in a registry
 conductor registry set-default official
-conductor registry update                      # refresh all indexes
+conductor registry update                      # validate upstream indexes
 conductor registry show qa-bot@official@1.0.0  # show workflow metadata
 ```
 
@@ -349,7 +349,7 @@ conductor run sdd/plan#main              # branch/tag/SHA via "#ref" suffix
 conductor run sdd/plan#abc1234           # explicit commit
 ```
 
-`latest` (and bare `name@registry` refs without a `#ref`) resolve to the **default branch HEAD**, not the newest tag — pin explicitly with `workflow#v1.2.3` for releases. Registry workflows are cached locally at `~/.conductor/cache/registries/`. Explicit refs are immutable; bare names re-resolve on `conductor registry update`.
+`latest` (and bare `name@registry` refs without a `#ref`) resolve to the **default branch HEAD**, not the newest tag — pin explicitly with `workflow#v1.2.3` for releases. Registry workflows are cached locally at `~/.conductor/cache/registries/`. Floating refs resolve during each online workflow fetch; `conductor registry update` preserves snapshots and does not advance cached ref pointers. Pin a commit SHA for an immutable reference.
 
 ## Execution Flow
 
