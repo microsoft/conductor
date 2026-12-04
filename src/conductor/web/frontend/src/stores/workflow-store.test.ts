@@ -2144,3 +2144,82 @@ describe('workflow-store — continue-as-new generations (#669)', () => {
     expect(s.totalTokens).toBe(1000);
   });
 });
+
+describe('workflow-store — decision steps reuse agent lifecycle events (#682)', () => {
+  const topology = {
+    name: 'triage',
+    agents: [{ name: 'triage', type: 'decision' }, { name: 'fallback' }],
+    routes: [
+      { from: 'triage', to: 'fallback', when: '{{ not output.ok }}' },
+      { from: 'fallback', to: '$end' },
+    ],
+    parallel_groups: [],
+    for_each_groups: [],
+    entry_point: 'triage',
+  };
+  const refused = {
+    ok: false,
+    error_kind: 'refused',
+    error: "Decision step 'triage': the decision model refused 1 of 2 question(s): spam.",
+    model: 'dm-1',
+    usage: { input_tokens: 120, output_tokens: 3, cached_input_tokens: 100 },
+    urgent: { kind: 'boolean', probability: 0.91 },
+    spam: { kind: 'refused' },
+  };
+
+  function history(): WorkflowEvent[] {
+    return [
+      event('workflow_started', topology),
+      event('agent_started', { agent_name: 'triage', iteration: 1, agent_type: 'decision', provider: 'copilot' }),
+      event('agent_completed', {
+        agent_name: 'triage',
+        elapsed: 0.2,
+        agent_type: 'decision',
+        model: 'dm-1',
+        tokens: 123,
+        input_tokens: 120,
+        output_tokens: 3,
+        cost_usd: null,
+        ok: false,
+        error_kind: 'refused',
+        output: refused,
+        output_keys: Object.keys(refused),
+      }),
+      event('route_taken', { from_agent: 'triage', to_agent: 'fallback' }),
+      event('agent_started', { agent_name: 'fallback', iteration: 1 }),
+      event('agent_completed', { agent_name: 'fallback', tokens: 10, cost_usd: 0.01 }),
+      event('workflow_completed', { output: {} }),
+    ];
+  }
+
+  function expectDecisionState(): void {
+    const s = useWorkflowStore.getState();
+    const node = s.nodes.triage;
+    expect(node?.type).toBe('decision');
+    expect(node?.status).toBe('completed');
+    expect(node?.model).toBe('dm-1');
+    expect(node?.tokens).toBe(123);
+    expect(node?.input_tokens).toBe(120);
+    expect(node?.cost_usd).toBeNull();
+    expect(node?.output).toEqual(refused);
+    expect(node?.error_type).toBeUndefined();
+    expect(s.workflowStatus).toBe('completed');
+    expect(s.totalTokens).toBe(133);
+    // Decision usage without a price is surfaced as unpriced, never as free.
+    expect(s.unpricedCount).toBe(1);
+  }
+
+  it('ok: false stays a completed node in live state', () => {
+    const { processEvent } = useWorkflowStore.getState();
+    for (const e of history()) processEvent(e);
+    expectDecisionState();
+  });
+
+  it('replayed state matches live state', () => {
+    const { replayState } = useWorkflowStore.getState();
+    replayState(history());
+    expectDecisionState();
+    replayState(history());
+    expectDecisionState();
+  });
+});

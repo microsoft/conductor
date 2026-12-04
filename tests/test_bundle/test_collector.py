@@ -8,6 +8,7 @@ import os
 import subprocess
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from textwrap import indent
 
 import pytest
 
@@ -138,6 +139,74 @@ def test_jinja_recursive_closure_and_include_semantics(tmp_path: Path) -> None:
     assert "tree/main/templates/base.md" in paths
     assert "tree/main/templates/macro.md" in paths
     assert "tree/main/templates/present.md" in paths
+
+
+@pytest.mark.parametrize(
+    "context",
+    [
+        "!file templates/context.md",
+        "\n  nested:\n    - body: !file templates/context.md",
+        "\n  - nested:\n      - body: !file templates/context.md",
+    ],
+    ids=["text", "object-leaf", "array-leaf"],
+)
+@pytest.mark.parametrize("for_each", [False, True], ids=["step", "for-each-inline"])
+def test_decision_context_transitive_includes_affect_bundle_digest(
+    tmp_path: Path, context: str, for_each: bool
+) -> None:
+    templates = tmp_path / "templates"
+    templates.mkdir()
+    (templates / "context.md").write_text("{% include 'partial.md' %}", encoding="utf-8")
+    (templates / "partial.md").write_text("{% include 'leaf.md' %}", encoding="utf-8")
+    leaf = templates / "leaf.md"
+    leaf.write_text("original context", encoding="utf-8")
+    step = (
+        "name: decide\n"
+        "type: decision\n"
+        f"context: {context}\n"
+        "questions:\n"
+        "  relevant:\n"
+        "    kind: boolean\n"
+        "    instructions: Is this relevant?\n"
+    )
+    if for_each:
+        body = (
+            "agents: []\n"
+            "for_each:\n"
+            "  - name: batch\n"
+            "    type: for_each\n"
+            "    source: workflow.input.items\n"
+            "    as: item\n"
+            "    agent:\n"
+            f"{indent(step, '      ')}"
+            "    routes:\n"
+            "      - to: $end\n"
+        )
+    else:
+        body = f"agents:\n  -\n{indent(step, '    ')}    routes:\n      - to: $end\n"
+    workflow = tmp_path / "workflow.yaml"
+    workflow.write_text(
+        "workflow:\n"
+        "  name: decision-bundle\n"
+        f"  entry_point: {'batch' if for_each else 'decide'}\n"
+        f"{body}",
+        encoding="utf-8",
+    )
+
+    original = _collect(workflow)
+
+    assert {
+        "tree/main/templates/context.md",
+        "tree/main/templates/partial.md",
+        "tree/main/templates/leaf.md",
+    } <= {entry.logical_path for entry in original.entries}
+    assert original.files["tree/main/templates/leaf.md"] == b"original context"
+
+    leaf.write_text("changed context", encoding="utf-8")
+    changed = _collect(workflow)
+
+    assert changed.files["tree/main/templates/leaf.md"] == b"changed context"
+    assert changed.manifest.bundle_digest != original.manifest.bundle_digest
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Symlink semantics require POSIX privileges")

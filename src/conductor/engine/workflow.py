@@ -28,6 +28,7 @@ from conductor.config.schema import (
     CONTINUE_TARGET,
     RESERVED_ROUTE_TARGETS,
     AgentDef,
+    DecisionStepDef,
     HumanGateStepDef,
     MCPStepDef,
     QuestionsStepDef,
@@ -98,6 +99,7 @@ from conductor.execution.local import LocalRunnerBackend
 from conductor.execution.types import LocalWorkspaceBinding, ManagedWorkspaceContext, McpServerSpec
 from conductor.executor import questions as questions_mod
 from conductor.executor.agent import AgentExecutor
+from conductor.executor.decision import DecisionExecutor
 from conductor.executor.linkify import linkify_markdown
 from conductor.executor.mcp_step import (
     McpStepExecutor,
@@ -128,6 +130,14 @@ from conductor.gates.interrupt import InterruptAction, InterruptHandler, Interru
 from conductor.mcp_auth import resolve_mcp_server_config
 from conductor.providers.base import AgentOutput, EventCallback
 from conductor.providers.capabilities import get_capabilities, native_otel_spans_active
+from conductor.providers.copilot_decisions import (
+    ERROR_UNAVAILABLE as DECISION_ERROR_UNAVAILABLE,
+)
+from conductor.providers.copilot_decisions import (
+    DecisionOutcome,
+    DecisionProvider,
+    decision_failure,
+)
 from conductor.redaction import RunRedactor
 from conductor.run_id import new_run_id
 from conductor.telemetry import guards
@@ -610,6 +620,36 @@ def _billing_mode_field(mode: BillingMode | None) -> dict[str, BillingMode]:
     return {"billing_mode": mode} if mode is not None else {}
 
 
+_DECISION_PROVIDER_ACQUIRE_TIMEOUT_SECONDS = 120.0
+"""Local bound on constructing the root provider for a decision step."""
+
+
+@dataclass
+class _DecisionRun:
+    """One executed decision step: its context output and accounting."""
+
+    output: dict[str, Any]
+    outcome: DecisionOutcome
+    elapsed: float
+    cost_usd: float | None
+    billing_mode: BillingMode | None = None
+
+    def event_fields(self) -> dict[str, Any]:
+        """Lifecycle-event fields shared by every dispatch site."""
+        output = self.outcome.to_agent_output()
+        return {
+            "agent_type": "decision",
+            "model": self.outcome.model,
+            "tokens": output.tokens_used,
+            "input_tokens": output.input_tokens,
+            "output_tokens": output.output_tokens,
+            "cost_usd": self.cost_usd,
+            "ok": self.outcome.ok,
+            "error_kind": self.outcome.error_kind,
+            **_billing_mode_field(self.billing_mode),
+        }
+
+
 class WorkflowEngine:
     """Orchestrates multi-agent workflow execution.
 
@@ -822,6 +862,7 @@ class WorkflowEngine:
             else self._execution_session.lease_for_backend("local")
         )
         self.set_executor = SetExecutor()
+        self.decision_executor = DecisionExecutor()
         self.mcp_step_executor = McpStepExecutor()
         self.wait_executor = WaitExecutor()
         # Engine-owned MCP manager pool for `type: mcp` steps (lazy connect,
@@ -2607,6 +2648,154 @@ class WorkflowEngine:
         )
         return set_output
 
+    def _decision_steps(self) -> list[DecisionStepDef]:
+        """Every decision step in this workflow, including for-each inline steps."""
+        steps = [step for step in self.config.agents if isinstance(step, DecisionStepDef)]
+        steps.extend(
+            group.agent
+            for group in self.config.for_each
+            if isinstance(group.agent, DecisionStepDef)
+        )
+        return steps
+
+    def _decision_root_provider_name(self) -> ProviderName:
+        """The effective root provider type, inherited by sub-workflows via the registry."""
+        if self._registry is not None:
+            return self._registry.default_provider_type
+        return self.config.workflow.runtime.provider.name
+
+    def _decision_eligibility_error(self) -> str | None:
+        """Explain why this engine cannot run decision steps, without I/O.
+
+        Decision steps always run on the effective root provider (CLI
+        overrides and the root runtime inherited by sub-workflows included),
+        which must be Copilot without custom BYOK routing.
+        """
+        steps = self._decision_steps()
+        if not steps:
+            return None
+        names = ", ".join(sorted({step.name for step in steps}))
+        if self._registry is None:
+            provider = self._single_provider
+            if not isinstance(provider, DecisionProvider):
+                return (
+                    f"Decision step(s) {names} require the workflow's root provider to be "
+                    f"Copilot, but the configured provider "
+                    f"({type(provider).__name__ if provider is not None else 'none'}) "
+                    "cannot run decision models"
+                )
+            return provider.decision_refusal()
+        root = self._decision_root_provider_name()
+        if root != "copilot":
+            return (
+                f"Decision step(s) {names} require the workflow's root provider to be "
+                f"Copilot, but it is '{root}'. Set runtime.provider: copilot on the root "
+                "workflow (agents can still override 'provider:')"
+            )
+        settings = self._registry.provider_settings_for(root)
+        if settings is not None and settings.has_custom_routing():
+            return (
+                f"Decision step(s) {names} cannot run with custom BYOK routing on the root "
+                "Copilot provider: the sessionless decisions API cannot use the configured "
+                "endpoint"
+            )
+        return None
+
+    def _enforce_decision_eligibility(self) -> None:
+        """Refuse decision steps the effective root provider cannot run.
+
+        ``conductor run`` and ``resume`` never call the static validator, so
+        the rule is enforced here before dispatch as well.
+
+        Raises:
+            ConfigurationError: If a decision step cannot run in this workflow.
+        """
+        error = self._decision_eligibility_error()
+        if error is not None:
+            raise ConfigurationError(
+                error,
+                suggestion="Use a Copilot root provider without custom routing, or replace "
+                "the decision step with an agent step",
+            )
+
+    async def _acquire_decision_provider(self) -> DecisionProvider:
+        """Resolve the root provider instance that answers decision steps."""
+        if self._registry is not None:
+            provider: Any = await self._registry.get_root_provider()
+        else:
+            provider = self._single_provider
+        if not isinstance(provider, DecisionProvider):
+            raise ConfigurationError(
+                "Decision steps require the workflow's root provider to be Copilot"
+            )
+        return provider
+
+    async def _run_decision_step(
+        self, step: DecisionStepDef, agent_context: dict[str, Any], *, usage_label: str
+    ) -> _DecisionRun:
+        """Render, ask and account for one decision step.
+
+        Shared by the main loop, parallel groups and for-each items. Template
+        and eligibility errors raise; provider acquisition and every
+        operational failure become a routable ``ok: false`` output. Reported
+        usage (including a refused response) is recorded exactly once under
+        ``usage_label`` with no provider pricing hook, so only workflow
+        ``cost.pricing`` (or the static table) prices decision models. No
+        usage is recorded when the backend reports none.
+
+        Raises:
+            TemplateError: A decision template failed to render.
+            ExecutionError: A rendered value has an invalid shape.
+            ConfigurationError: The root provider cannot run decisions.
+        """
+        start = _time.time()
+        prepared = self.decision_executor.prepare(step, agent_context)
+        self._enforce_decision_eligibility()
+        try:
+            async with asyncio.timeout(_DECISION_PROVIDER_ACQUIRE_TIMEOUT_SECONDS) as bound:
+                provider = await self._acquire_decision_provider()
+        except ConfigurationError:
+            raise
+        except TimeoutError as exc:
+            # Workflow deadlines and cancellation reach this frame as
+            # CancelledError; a TimeoutError is this bound or provider startup.
+            detail = (
+                "The Copilot provider could not be created within "
+                f"{_DECISION_PROVIDER_ACQUIRE_TIMEOUT_SECONDS:g}s."
+                if bound.expired()
+                else f"The Copilot provider could not be created: {exc or 'timed out'}"
+            )
+            outcome = decision_failure(prepared, DECISION_ERROR_UNAVAILABLE, detail)
+        except Exception as exc:  # noqa: BLE001 - acquisition failure is routable
+            outcome = decision_failure(
+                prepared,
+                DECISION_ERROR_UNAVAILABLE,
+                f"The Copilot provider could not be created: {exc}",
+            )
+        else:
+            outcome = await provider.ask_decisions(prepared)
+        elapsed = _time.time() - start
+        cost_usd: float | None = None
+        billing_mode: BillingMode | None = None
+        if outcome.usage is not None:
+            usage = self.usage_tracker.record(
+                usage_label, outcome.to_agent_output(), elapsed, PricingSource()
+            )
+            cost_usd = usage.cost_usd
+            billing_mode = usage.billing_mode
+        if not outcome.ok:
+            diagnostic = outcome.error
+            if (redactor := redaction.current()) is not None:
+                diagnostic = redactor.scrub(diagnostic)
+            logger.info("%s", diagnostic)
+        return _DecisionRun(
+            output=outcome.to_output(),
+            outcome=outcome,
+            elapsed=elapsed,
+            cost_usd=cost_usd,
+            billing_mode=billing_mode,
+        )
+
     async def _run_mcp_step(
         self,
         agent: MCPStepDef,
@@ -4224,6 +4413,7 @@ class WorkflowEngine:
             if self._subworkflow_depth == 0:
                 self._execution_resolver.refresh_manifest()
             self._enforce_continuation_scope()
+            self._enforce_decision_eligibility()
             persistence = self._workspace_persistence()
             if self._subworkflow_depth == 0 and persistence is not None:
                 if not self._run_id:
@@ -4381,6 +4571,7 @@ class WorkflowEngine:
             if self._subworkflow_depth == 0:
                 self._execution_resolver.refresh_manifest()
             self._enforce_continuation_scope()
+            self._enforce_decision_eligibility()
             persistence = self._workspace_persistence()
             root_spec = self._execution_session._root_run_spec
             if persistence is not None or (
@@ -5095,6 +5286,17 @@ class WorkflowEngine:
             if not supported:
                 errors.append(
                     f"agent '{agent.name}' uses provider '{provider_type}', which cannot "
+                    "reset its sessions for a new generation"
+                )
+        decision_steps = self._decision_steps()
+        if decision_steps and self._registry is not None:
+            # Decision steps run on the root provider even in a workflow with
+            # no agents, so its reset support is checked here too.
+            root = self._decision_root_provider_name()
+            if not self._registry.supports_generation_reset(root):
+                names = ", ".join(sorted({step.name for step in decision_steps}))
+                errors.append(
+                    f"decision step(s) {names} use the root provider '{root}', which cannot "
                     "reset its sessions for a new generation"
                 )
         errors.extend(self._active_provider_reset_refusals())
@@ -7345,6 +7547,8 @@ class WorkflowEngine:
                         event_provider = (
                             self._provider_name_for(resolved_agent)
                             if resolved_agent is not None
+                            else self._decision_root_provider_name()
+                            if isinstance(agent, DecisionStepDef)
                             else self.config.workflow.runtime.provider.name
                         )
 
@@ -8011,6 +8215,118 @@ class WorkflowEngine:
                             self.limits.check_timeout()
 
                             route_result = self._evaluate_routes(agent, mcp_envelope)
+
+                            self._emit(
+                                "route_taken",
+                                {
+                                    "from_agent": agent.name,
+                                    "to_agent": route_result.target,
+                                },
+                            )
+
+                            if route_result.target == "$end":
+                                result = self._build_final_output(route_result.output_transform)
+                                self._emit(
+                                    "workflow_completed",
+                                    {
+                                        "elapsed": _time.time() - _workflow_start,
+                                        "output": result,
+                                    },
+                                )
+                                return result
+
+                            current_agent_name = await self._follow_route(agent.name, route_result)
+
+                            interrupt_result = await self._check_interrupt(current_agent_name)
+                            if interrupt_result is not None:
+                                current_agent_name = await self._handle_interrupt_result(
+                                    interrupt_result, current_agent_name
+                                )
+                            continue
+
+                        # Handle decision steps. Sessionless Copilot decision
+                        # models: an operational failure or refusal is an
+                        # ordinary ``ok: false`` output that routes normally;
+                        # only template/eligibility errors fail the step.
+                        if isinstance(agent, DecisionStepDef):
+                            _decision_start = _time.time()
+                            decision_run = None
+                            try:
+                                decision_call = self._run_decision_step(
+                                    agent, agent_context, usage_label=agent.name
+                                )
+                                if self._interrupt_event is None:
+                                    decision_run = await decision_call
+                                else:
+                                    decision_task = asyncio.create_task(decision_call)
+                                    decision_stop_task = asyncio.create_task(
+                                        self._interrupt_event.wait()
+                                    )
+                                    try:
+                                        await asyncio.wait(
+                                            {decision_task, decision_stop_task},
+                                            return_when=asyncio.FIRST_COMPLETED,
+                                        )
+                                        # Interrupts take precedence over routing a result.
+                                        if self._interrupt_event.is_set():
+                                            await _cancel_and_drain_group_tasks([decision_task])
+                                        else:
+                                            decision_run = decision_task.result()
+                                    except BaseException:
+                                        await _cancel_and_drain_group_tasks(
+                                            [decision_task, decision_stop_task]
+                                        )
+                                        raise
+                                    finally:
+                                        decision_stop_task.cancel()
+                                        with contextlib.suppress(asyncio.CancelledError):
+                                            await decision_stop_task
+                            except Exception as exc:
+                                self._emit(
+                                    "agent_failed",
+                                    {
+                                        "agent_name": agent.name,
+                                        "elapsed": _time.time() - _decision_start,
+                                        "agent_type": "decision",
+                                        "error_type": type(exc).__name__,
+                                        "message": str(exc),
+                                    },
+                                )
+                                raise
+                            if decision_run is None:
+                                pause_outcome = await self._handle_web_pause(agent.name, None)
+                                if pause_outcome.handled or self._web_dashboard is not None:
+                                    if pause_outcome.reason == "disconnect":
+                                        self._emit(
+                                            "agent_resumed",
+                                            {"agent_name": agent.name, "with_guidance": False},
+                                        )
+                                    if self._interrupt_event is not None:
+                                        self._interrupt_event.clear()
+                                else:
+                                    interrupt_result = await self._check_interrupt(agent.name)
+                                    if interrupt_result is not None:
+                                        current_agent_name = await self._handle_interrupt_result(
+                                            interrupt_result, agent.name
+                                        )
+                                continue
+                            self._emit(
+                                "agent_completed",
+                                {
+                                    "agent_name": agent.name,
+                                    "elapsed": decision_run.elapsed,
+                                    **decision_run.event_fields(),
+                                    "output": decision_run.output,
+                                    "output_keys": list(decision_run.output.keys()),
+                                },
+                            )
+                            self.context.store(agent.name, decision_run.output)
+                            self.limits.record_execution(agent.name)
+                            self._in_flight_attempts.pop(agent.name, None)
+                            self.limits.check_timeout()
+                            self._check_budget()
+
+                            route_result = self._evaluate_routes(agent, decision_run.output)
 
                             self._emit(
                                 "route_taken",
@@ -9298,6 +9614,36 @@ class WorkflowEngine:
                     )
                     return (agent.name, mcp_envelope)
 
+                # `decision` steps run on the root Copilot provider without a
+                # session. An ``ok: false`` result is an ordinary member
+                # output, not a member failure; only template/eligibility
+                # errors reach the except arm below.
+                if isinstance(agent, DecisionStepDef):
+                    self._emit(
+                        "parallel_agent_started",
+                        {
+                            "group_name": parallel_group.name,
+                            "agent_name": agent.name,
+                            "agent_type": "decision",
+                            "provider": self._decision_root_provider_name(),
+                        },
+                    )
+                    decision_run = await self._run_decision_step(
+                        agent, agent_context, usage_label=agent.name
+                    )
+                    self._emit(
+                        "parallel_agent_completed",
+                        {
+                            "group_name": parallel_group.name,
+                            "agent_name": agent.name,
+                            "elapsed": decision_run.elapsed,
+                            **decision_run.event_fields(),
+                            "context_window_used": None,
+                            "context_window_max": None,
+                        },
+                    )
+                    return (agent.name, decision_run.output)
+
                 # Resolve working_dir / settings_dir for provider-backed LLM agents against
                 # this agent's own (pre-group snapshot) context. `set` steps
                 # returned above; other types in a parallel group are LLM agents.
@@ -9684,7 +10030,9 @@ class WorkflowEngine:
         # rejects these, but a directly-constructed engine skips it; the
         # per-item guard in execute_single_item stays as a second line.
         inline_agent = for_each_group.agent
-        if not isinstance(inline_agent, (AgentDef, WorkflowStepDef, SetStepDef, MCPStepDef)):
+        if not isinstance(
+            inline_agent, (AgentDef, WorkflowStepDef, SetStepDef, MCPStepDef, DecisionStepDef)
+        ):
             raise ExecutionError(
                 f"Step of type {inline_agent.type!r} cannot execute "
                 f"as the inline agent of for-each group '{for_each_group.name}'"
@@ -9892,6 +10240,29 @@ class WorkflowEngine:
                         },
                     )
                     return (key, mcp_envelope)
+
+                # `decision` steps per item: one request per item carrying
+                # the item's context and every question. An ``ok: false``
+                # result is an ordinary item output, never an item failure,
+                # so failure_mode only reacts to template/eligibility errors.
+                if isinstance(for_each_group.agent, DecisionStepDef):
+                    decision_run = await self._run_decision_step(
+                        for_each_group.agent,
+                        agent_context,
+                        usage_label=f"{for_each_group.name}[{key}]",
+                    )
+                    self._emit(
+                        "for_each_item_completed",
+                        {
+                            "group_name": for_each_group.name,
+                            "item_key": key,
+                            "index": index,
+                            "elapsed": decision_run.elapsed,
+                            **decision_run.event_fields(),
+                            "output": decision_run.output,
+                        },
+                    )
+                    return (key, decision_run.output)
 
                 # Qualify the per-iteration agent name so that any verbose
                 # provider-side logging (e.g. CopilotProvider tool/reasoning

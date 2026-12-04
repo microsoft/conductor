@@ -1032,3 +1032,58 @@ describe('buildGraphElements — continue-as-new routes (#669)', () => {
     expect((restart[0]!.data as Record<string, unknown>).when).toBeUndefined();
   });
 });
+
+describe('buildGraphElements — decision steps', () => {
+  function seedDecisionWorkflow(): void {
+    const { processEvent } = useWorkflowStore.getState();
+    processEvent(
+      event('workflow_started', {
+        name: 'triage',
+        agents: [
+          { name: 'triage', type: 'decision' },
+          { name: 'fallback', type: 'agent' },
+          { name: 'judge', type: 'decision' },
+          { name: 'tag', type: 'set' },
+        ],
+        routes: [
+          { from: 'triage', to: 'pg', when: '{{ output.ok }}' },
+          { from: 'triage', to: 'fallback', when: '{{ not output.ok }}' },
+          { from: 'fallback', to: '$end' },
+          { from: 'pg', to: '$end' },
+        ],
+        parallel_groups: [{ name: 'pg', agents: ['judge', 'tag'] }],
+        for_each_groups: [],
+        entry_point: 'triage',
+      }),
+    );
+  }
+
+  it('keeps the decision type and renders it with the generic agent node', () => {
+    seedDecisionWorkflow();
+    const { nodes } = buildGraphElements(rootBase(), [], new Set());
+
+    const triage = nodes.find((n) => n.id === nodeKey([], 'triage'));
+    expect(triage).toBeDefined();
+    expect(triage!.type).toBe('agentNode');
+    expect(triage!.data.type).toBe('decision');
+  });
+
+  it('keeps both outgoing routes of a decision step', () => {
+    seedDecisionWorkflow();
+    const { edges } = buildGraphElements(rootBase(), [], new Set());
+
+    const fromTriage = edges.filter((e) => e.source === nodeKey([], 'triage'));
+    const targets = fromTriage.map((e) => parseNodeKey(e.target).name).sort();
+    expect(targets).toEqual(['fallback', 'pg']);
+  });
+
+  it('places a decision member inside its parallel group', () => {
+    seedDecisionWorkflow();
+    const { nodes } = buildGraphElements(rootBase(), [], new Set());
+
+    const judge = nodes.find((n) => parseNodeKey(n.id).name === 'judge');
+    expect(judge).toBeDefined();
+    expect(judge!.data.type).toBe('decision');
+    expect(judge!.parentId).toBe(nodeKey([], 'pg'));
+  });
+});

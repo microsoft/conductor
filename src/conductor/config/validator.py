@@ -18,6 +18,9 @@ from jinja2 import Environment, meta, nodes
 
 from conductor.config.schema import (
     AgentDef,
+    DecisionBooleanQuestion,
+    DecisionChoiceQuestion,
+    DecisionStepDef,
     ExecutableStepBase,
     HumanGateStepDef,
     MCPStepDef,
@@ -548,10 +551,14 @@ def validate_workflow_config(
     errors.extend(tmpl_errors)
     warnings.extend(tmpl_warnings)
 
+    # Decision steps run on the effective root provider (inherited by
+    # sub-workflows). The engine enforces the same rule at run time.
+    errors.extend(_validate_decision_steps(config, _root_runtime))
+
     # Continue-as-new routes: carried inputs, scope, and placement. The engine
     # enforces the scope rules again at run time.
     cont_errors, cont_warnings = _validate_continuation(
-        config, _environment_context, _subworkflow_depth
+        config, _environment_context, _subworkflow_depth, _root_runtime
     )
     errors.extend(cont_errors)
     warnings.extend(cont_warnings)
@@ -623,10 +630,54 @@ def _validate_agent_routes(
     return errors
 
 
+def _decision_steps(config: WorkflowConfig) -> list[DecisionStepDef]:
+    """Every decision step, including for-each inline steps."""
+    steps = [step for step in config.agents if isinstance(step, DecisionStepDef)]
+    steps.extend(
+        group.agent for group in config.for_each if isinstance(group.agent, DecisionStepDef)
+    )
+    return steps
+
+
+def _validate_decision_steps(config: WorkflowConfig, root_runtime: RuntimeConfig) -> list[str]:
+    """Require a Copilot root provider without custom routing for decision steps.
+
+    Decision steps always run on the root workflow's provider, which
+    sub-workflows inherit, so the check uses ``root_runtime`` rather than this
+    workflow's own runtime. Per-agent ``provider:`` overrides are unaffected.
+
+    Args:
+        config: The workflow configuration.
+        root_runtime: The root workflow's runtime.
+
+    Returns:
+        Error messages.
+    """
+    steps = _decision_steps(config)
+    if not steps:
+        return []
+    names = ", ".join(f"'{step.name}'" for step in steps)
+    settings = root_runtime.provider
+    if settings.name != "copilot":
+        return [
+            f"Decision step(s) {names} require the root workflow's provider to be 'copilot' "
+            f"(it is '{settings.name}'). Decision models are a Copilot runtime feature; "
+            "agents can still use other providers through 'provider:'."
+        ]
+    if settings.has_custom_routing():
+        return [
+            f"Decision step(s) {names} cannot run with custom BYOK routing on the root "
+            "Copilot provider: the sessionless decisions API cannot use the configured "
+            "endpoint, so context would bypass it."
+        ]
+    return []
+
+
 def _validate_continuation(
     config: WorkflowConfig,
     environment_context: _EnvironmentValidationContext | None,
     subworkflow_depth: int,
+    root_runtime: RuntimeConfig | None = None,
 ) -> tuple[list[str], list[str]]:
     """Validate ``$continue`` routes and the scope that may use them.
 
@@ -656,7 +707,11 @@ def _validate_continuation(
         return errors, warnings
     if subworkflow_depth and environment_context is not None:
         if environment_context.get("continuation_root"):
-            errors.extend(_continuation_placement_errors(config, environment_context, child=True))
+            errors.extend(
+                _continuation_placement_errors(
+                    config, environment_context, child=True, root_runtime=root_runtime
+                )
+            )
         return errors, warnings
     if not routes:
         return errors, warnings
@@ -683,7 +738,11 @@ def _validate_continuation(
                 for name in sorted(refs.workflow_inputs):
                     if declared and name not in declared:
                         errors.append(f"{location} references undeclared input '{name}'")
-    errors.extend(_continuation_placement_errors(config, environment_context, child=False))
+    errors.extend(
+        _continuation_placement_errors(
+            config, environment_context, child=False, root_runtime=root_runtime
+        )
+    )
     return errors, warnings
 
 
@@ -692,6 +751,7 @@ def _continuation_placement_errors(
     environment_context: _EnvironmentValidationContext | None,
     *,
     child: bool,
+    root_runtime: RuntimeConfig | None = None,
 ) -> list[str]:
     """Report retained workspaces and non-local placements in a continuing run."""
     prefix = "Sub-workflow of a continuing workflow" if child else "Workflow routes to '$continue'"
@@ -735,6 +795,15 @@ def _continuation_placement_errors(
                 "reset its sessions for a new generation; "
                 "continue-as-new requires ordinary local execution"
             )
+    decision_steps = _decision_steps(config)
+    root_settings = (root_runtime or config.workflow.runtime).provider
+    if decision_steps and not generation_reset_supported(root_settings.name, root_settings):
+        names = ", ".join(f"'{step.name}'" for step in decision_steps)
+        errors.append(
+            f"{prefix} but decision step(s) {names} use the root provider "
+            f"'{root_settings.name}', which cannot reset its sessions for a new generation; "
+            "continue-as-new requires ordinary local execution"
+        )
     return errors
 
 
@@ -1176,12 +1245,13 @@ def _validate_parallel_groups(config: WorkflowConfig) -> list[str]:
                             "on each other."
                         )
 
-            # For 'set' and 'mcp' steps, also walk their value/values.*
-            # (resp. arguments.*) templates — they can reference siblings
-            # directly without declaring them in input:.
+            # For 'set', 'mcp' and 'decision' steps, also walk their
+            # value/values.* (resp. arguments.*, context/questions) templates —
+            # they can reference siblings directly without declaring them in
+            # input:.
             # Parallel execution uses a pre-group snapshot, so any reference
             # to a same-group member would silently miss its output.
-            if agent.type in ("set", "mcp"):
+            if agent.type in ("set", "mcp", "decision"):
                 for source_label, template_str in _collect_template_strings(agent):
                     refs = _extract_template_refs(template_str)
                     cross_refs = refs.agent_refs & pg_agents_set
@@ -1710,7 +1780,9 @@ def _collect_template_strings(agent: StepDef) -> list[tuple[str, str]]:
 
     # Questions steps: text/hint/choices are Jinja2-rendered by the engine, so
     # bad refs must fail at validate-time like every other rendered field.
-    questions = getattr(agent, "questions", None)
+    # Narrowed to QuestionsStepDef: a decision step's ``questions`` is a
+    # mapping of typed questions, collected separately below.
+    questions = agent.questions if isinstance(agent, QuestionsStepDef) else None
     if questions:
         for i, question in enumerate(questions):
             templates.append((f"agent '{agent.name}' questions[{i}].text", question.text))
@@ -1719,6 +1791,41 @@ def _collect_template_strings(agent: StepDef) -> list[tuple[str, str]]:
             for j, choice in enumerate(question.choices or []):
                 templates.append((f"agent '{agent.name}' questions[{i}].choices[{j}]", choice))
 
+    if isinstance(agent, DecisionStepDef):
+        templates.extend(_collect_decision_template_strings(agent))
+
+    return templates
+
+
+def _collect_decision_template_strings(step: DecisionStepDef) -> list[tuple[str, str]]:
+    """Collect every rendered field of a decision step.
+
+    Context (text, or string leaves of a structured context), model,
+    instructions and every description are rendered at run time. Option
+    values and level labels are identifiers and are never rendered.
+    """
+    prefix = f"agent '{step.name}'"
+    templates: list[tuple[str, str]] = []
+    if isinstance(step.context, str):
+        templates.append((f"{prefix} context", step.context))
+    else:
+        templates.extend(_collect_argument_strings(f"{prefix} context", step.context))
+    if step.model is not None:
+        templates.append((f"{prefix} model", step.model))
+    for name, question in step.questions.items():
+        where = f"{prefix} questions.{name}"
+        templates.append((f"{where}.instructions", question.instructions))
+        if isinstance(question, DecisionBooleanQuestion):
+            if question.when_true:
+                templates.append((f"{where}.when_true", question.when_true))
+            if question.when_false:
+                templates.append((f"{where}.when_false", question.when_false))
+        elif isinstance(question, DecisionChoiceQuestion):
+            for value, description in question.options.items():
+                templates.append((f"{where}.options.{value}", description))
+        else:
+            for index, level in enumerate(question.levels):
+                templates.append((f"{where}.levels[{index}].description", level.description))
     return templates
 
 
@@ -3028,7 +3135,16 @@ def _validate_template_references(
                 elif (
                     is_explicit
                     and agent.type
-                    not in ("script", "set", "workflow", "human_gate", "questions", "wait", "mcp")
+                    not in (
+                        "script",
+                        "set",
+                        "workflow",
+                        "human_gate",
+                        "questions",
+                        "wait",
+                        "mcp",
+                        "decision",
+                    )
                     and input_name not in declared_workflow_inputs
                 ):
                     warnings.append(
