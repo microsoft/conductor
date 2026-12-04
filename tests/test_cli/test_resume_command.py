@@ -2571,3 +2571,246 @@ class TestContinuationResumeSeeding:
             json.loads(line) for line in Path(captured["engine"]._log_file).read_text().splitlines()
         ]
         assert sum(e["type"] == "guidance_applied" for e in persisted) == 1
+
+
+# ---------------------------------------------------------------------------
+# Registry-cached workflows with declared requirements (issue #690)
+# ---------------------------------------------------------------------------
+
+
+class TestResumeRestoresRegistryRequirements:
+    """Resume restores a registry-cached workflow's declared requirements at
+    the SHA recorded in its cache metadata before anything executes."""
+
+    _OWNER = "acme"
+    _REPO = "workflows"
+    _SHA = "e" * 40
+    _MOVED_SHA = "f" * 40
+
+    @staticmethod
+    def _files() -> dict[str, bytes]:
+        from tests.test_registry.test_integration import TestDeclaredRequirementsRegression
+
+        return TestDeclaredRequirementsRegression()._files()
+
+    def _prime(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+        """Fetch ``compute`` into an isolated cache; return (cached, checkpoint)."""
+        from conductor.registry.cache import resolve_and_fetch
+        from conductor.registry.config import RegistryType, add_registry
+        from conductor.registry.resolver import resolve_ref
+        from tests.test_registry.test_integration import _make_github_http_get
+
+        home = tmp_path / "conductor_home"
+        home.mkdir()
+        monkeypatch.setenv("CONDUCTOR_HOME", str(home))
+        monkeypatch.setattr("conductor.registry.github._get_auth_token", lambda: None)
+        add_registry("acme-wf", f"{self._OWNER}/{self._REPO}", registry_type=RegistryType.github)
+        mock_get, _downloaded = _make_github_http_get(
+            owner=self._OWNER,
+            repo=self._REPO,
+            sha=self._SHA,
+            default_branch="main",
+            files=self._files(),
+        )
+        with patch("conductor.registry.github.httpx.get", side_effect=mock_get):
+            cached = resolve_and_fetch(resolve_ref("compute@acme-wf"))
+        checkpoints = tmp_path / "checkpoints"
+        checkpoints.mkdir()
+        checkpoint = _write_checkpoint(checkpoints, cached, current_agent="compute")
+        monkeypatch.setattr(CheckpointManager, "get_checkpoints_dir", lambda: checkpoints)
+        return cached, checkpoint
+
+    def _moved_branch_http(self, *, unavailable: frozenset[str] = frozenset()) -> tuple[Any, list]:
+        """GitHub transport where ``main`` has moved past the recorded SHA."""
+        from tests.test_registry.test_integration import _make_github_http_get
+
+        pinned_get, downloaded = _make_github_http_get(
+            owner=self._OWNER,
+            repo=self._REPO,
+            sha=self._SHA,
+            default_branch="main",
+            files=self._files(),
+            unavailable_paths=unavailable,
+        )
+        urls: list[str] = []
+
+        def _get(url: str, *args: object, **kwargs: object) -> object:
+            urls.append(url)
+            response = pinned_get(url, *args, **kwargs)
+            if url.endswith("/commits/main"):
+                response.json.return_value = {"sha": self._MOVED_SHA}  # type: ignore[attr-defined]
+            return response
+
+        return _get, [downloaded, urls]
+
+    def _assert_restored_at_recorded_sha(self, cached: Path, trace: list) -> None:
+        downloaded, urls = trace
+        sha_root = cached.parents[2]
+        assert (sha_root / "lib" / "shared" / "sharedpkg" / "__init__.py").is_file()
+        assert "lib/shared/sharedpkg/__init__.py" in downloaded
+        assert not any(url.endswith("/commits/main") for url in urls)
+        assert not any(self._MOVED_SHA in url for url in urls)
+
+    def test_resume_restores_deleted_requirement_before_execution(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import shutil
+
+        cached, checkpoint = self._prime(tmp_path, monkeypatch)
+        shutil.rmtree(cached.parents[2] / "lib" / "shared")
+        get, trace = self._moved_branch_http()
+
+        with patch("conductor.registry.github.httpx.get", side_effect=get):
+            result = runner.invoke(app, ["resume", "--from", str(checkpoint), "--no-interactive"])
+
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout) == {"value": "from-shared-lib"}
+        self._assert_restored_at_recorded_sha(cached, trace)
+
+    def test_resume_refills_pre_requires_marker_and_index(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import shutil
+
+        from conductor.registry.cache import CACHE_LAYOUT_VERSION, _meta_dir, _sentinel_path
+
+        cached, checkpoint = self._prime(tmp_path, monkeypatch)
+        meta = _meta_dir("acme-wf", self._SHA)
+        (meta / "index.yaml").write_text(
+            "workflows:\n  compute:\n    description: ''\n    path: flows/main/workflow.yaml\n"
+        )
+        for name in ("compute", "shared-lib"):
+            _sentinel_path("acme-wf", self._SHA, name).write_text(
+                json.dumps({"cache_layout_version": CACHE_LAYOUT_VERSION})
+            )
+        shutil.rmtree(cached.parents[2] / "lib")
+        get, trace = self._moved_branch_http()
+
+        with patch("conductor.registry.github.httpx.get", side_effect=get):
+            result = runner.invoke(app, ["resume", "--from", str(checkpoint), "--no-interactive"])
+
+        assert result.exit_code == 0, result.output
+        self._assert_restored_at_recorded_sha(cached, trace)
+
+    def test_resume_restores_deleted_sha_mirror_from_surviving_metadata(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import shutil
+
+        cached, checkpoint = self._prime(tmp_path, monkeypatch)
+        shutil.rmtree(cached.parents[2])
+        get, trace = self._moved_branch_http()
+
+        with patch("conductor.registry.github.httpx.get", side_effect=get):
+            result = runner.invoke(app, ["resume", "--from", str(checkpoint), "--no-interactive"])
+
+        assert result.exit_code == 0, result.output
+        assert cached.is_file()
+        self._assert_restored_at_recorded_sha(cached, trace)
+
+    def test_complete_warm_cache_resumes_without_network(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _cached, checkpoint = self._prime(tmp_path, monkeypatch)
+
+        def _no_network(url: str, *args: object, **kwargs: object) -> object:
+            raise AssertionError(f"unexpected network request: {url}")
+
+        with patch("conductor.registry.github.httpx.get", side_effect=_no_network):
+            result = runner.invoke(app, ["resume", "--from", str(checkpoint), "--no-interactive"])
+
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout) == {"value": "from-shared-lib"}
+
+    def test_repair_failure_stops_before_execution(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import shutil
+
+        from conductor.registry.cache import _sentinel_path
+
+        cached, checkpoint = self._prime(tmp_path, monkeypatch)
+        shutil.rmtree(cached.parents[2] / "lib")
+        failing = "lib/shared/sharedpkg/__init__.py"
+        get, _trace = self._moved_branch_http(unavailable=frozenset({failing}))
+        providers = MagicMock(side_effect=AssertionError("providers must not start"))
+
+        with (
+            patch("conductor.registry.github.httpx.get", side_effect=get),
+            patch("conductor.cli.run.ProviderRegistry", providers),
+        ):
+            result = runner.invoke(app, ["resume", "--from", str(checkpoint), "--no-interactive"])
+
+        assert result.exit_code != 0
+        assert failing in " ".join(result.output.split())
+        providers.assert_not_called()
+        assert not _sentinel_path("acme-wf", self._SHA, "compute").exists()
+
+    def test_unrecoverable_provenance_is_reported(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import shutil
+
+        from conductor.registry.cache import _meta_dir
+
+        cached, checkpoint = self._prime(tmp_path, monkeypatch)
+        shutil.rmtree(cached.parents[2])
+        shutil.rmtree(_meta_dir("acme-wf", self._SHA))
+
+        def _no_network(url: str, *args: object, **kwargs: object) -> object:
+            raise AssertionError(f"unexpected network request: {url}")
+
+        with patch("conductor.registry.github.httpx.get", side_effect=_no_network):
+            result = runner.invoke(app, ["resume", "--from", str(checkpoint), "--no-interactive"])
+
+        assert result.exit_code != 0
+        assert "missing or invalid" in " ".join(result.output.split())
+
+    def test_explicit_cached_path_is_restored(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import shutil
+
+        cached, _checkpoint = self._prime(tmp_path, monkeypatch)
+        shutil.rmtree(cached.parents[2] / "lib")
+        get, trace = self._moved_branch_http()
+
+        with patch("conductor.registry.github.httpx.get", side_effect=get):
+            result = runner.invoke(app, ["resume", str(cached), "--no-interactive"])
+
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout) == {"value": "from-shared-lib"}
+        self._assert_restored_at_recorded_sha(cached, trace)
+
+    def test_background_handoff_restores_before_launch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import shutil
+
+        from conductor.cli.bg_runner import BackgroundLaunch
+
+        cached, _checkpoint = self._prime(tmp_path, monkeypatch)
+        shared = cached.parents[2] / "lib" / "shared"
+        shutil.rmtree(shared)
+        get, trace = self._moved_branch_http()
+        seen_at_launch: list[bool] = []
+
+        def _launch(**kwargs: Any) -> BackgroundLaunch:
+            seen_at_launch.append((shared / "sharedpkg" / "__init__.py").is_file())
+            assert kwargs["workflow_path"] == cached
+            return BackgroundLaunch(
+                url="http://127.0.0.1:9092",
+                stderr_log=tmp_path / "x-abcdef01.bg.stderr.log",
+                stdout_log=tmp_path / "x-abcdef01.bg.stdout.log",
+                run_id="abcdef01",
+            )
+
+        with (
+            patch("conductor.registry.github.httpx.get", side_effect=get),
+            patch("conductor.cli.bg_runner.launch_background_resume", side_effect=_launch),
+        ):
+            result = runner.invoke(app, ["resume", str(cached), "--web-bg"])
+
+        assert result.exit_code == 0, result.output
+        assert seen_at_launch == [True]
+        self._assert_restored_at_recorded_sha(cached, trace)

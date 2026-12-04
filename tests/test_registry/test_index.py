@@ -537,6 +537,96 @@ class TestWorkflowInfoInputMcpFields:
         assert restored.mcp.destructive is True
 
 
+class TestWorkflowInfoRequires:
+    """``requires`` names same-index workflows fetched alongside a workflow."""
+
+    def test_defaults_to_empty_list_when_absent(self) -> None:
+        info = WorkflowInfo(path="wf.yaml")
+        assert info.requires == []
+
+    def test_default_lists_are_independent(self) -> None:
+        first = WorkflowInfo(path="a.yaml")
+        second = WorkflowInfo(path="b.yaml")
+        first.requires.append("shared")
+        assert second.requires == []
+
+    def test_explicit_empty_list(self) -> None:
+        info = WorkflowInfo.model_validate({"path": "wf.yaml", "requires": []})
+        assert info.requires == []
+
+    def test_yaml_index_parses_requires(self, tmp_path: Path) -> None:
+        (tmp_path / "index.yaml").write_text(
+            "workflows:\n"
+            "  triage:\n"
+            "    path: triage/workflow.yaml\n"
+            "    requires: [shared-lib, helpers]\n"
+            "  shared-lib:\n"
+            "    path: shared/workflow.yaml\n"
+            "  helpers:\n"
+            "    path: helpers/workflow.yaml\n",
+            encoding="utf-8",
+        )
+        entry = RegistryEntry(type=RegistryType.path, source=str(tmp_path))
+        idx = load_index(entry)
+        assert idx.workflows["triage"].requires == ["shared-lib", "helpers"]
+        assert idx.workflows["shared-lib"].requires == []
+
+    def test_json_index_parses_requires(self, tmp_path: Path) -> None:
+        (tmp_path / "index.json").write_text(
+            json.dumps(
+                {
+                    "workflows": {
+                        "triage": {"path": "triage/workflow.yaml", "requires": ["shared-lib"]},
+                        "shared-lib": {"path": "shared/workflow.yaml"},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        entry = RegistryEntry(type=RegistryType.path, source=str(tmp_path))
+        idx = load_index(entry)
+        assert idx.workflows["triage"].requires == ["shared-lib"]
+
+    @pytest.mark.parametrize("value", ["shared-lib", [1], None, {"shared-lib": True}])
+    def test_malformed_requires_rejected(self, tmp_path: Path, value: object) -> None:
+        (tmp_path / "index.json").write_text(
+            json.dumps({"workflows": {"wf": {"path": "wf.yaml", "requires": value}}}),
+            encoding="utf-8",
+        )
+        entry = RegistryEntry(type=RegistryType.path, source=str(tmp_path))
+        with pytest.raises(RegistryError, match="Malformed registry index"):
+            load_index(entry)
+
+    def test_cached_index_round_trip_preserves_requires_with_input_and_mcp(self) -> None:
+        from conductor.config.schema import InputDef, McpConfig
+        from conductor.registry.cache import _index_to_yaml
+        from conductor.registry.index import parse_index_text
+
+        idx = RegistryIndex(
+            workflows={
+                "triage": WorkflowInfo(
+                    description="Triage",
+                    path="triage/workflow.yaml",
+                    input={"issue": InputDef(type="number", required=True)},
+                    mcp=McpConfig(mode="sync"),
+                    requires=["shared-lib"],
+                ),
+                "shared-lib": WorkflowInfo(path="shared/workflow.yaml"),
+            }
+        )
+        text = _index_to_yaml(idx)
+        restored = parse_index_text(text, "yaml", "<cached>")
+        assert restored.workflows["triage"].requires == ["shared-lib"]
+        assert restored.workflows["triage"].input is not None
+        assert restored.workflows["triage"].mcp is not None
+        assert restored.workflows["triage"].mcp.mode == "sync"
+        assert restored.workflows["shared-lib"].requires == []
+        # Empty declarations keep the ordinary serialized shape.
+        data = YAML(typ="safe").load(text)
+        assert "requires" not in data["workflows"]["shared-lib"]
+        assert data["workflows"]["triage"]["requires"] == ["shared-lib"]
+
+
 # ---------------------------------------------------------------------------
 # Tests: get_workflow_info
 # ---------------------------------------------------------------------------

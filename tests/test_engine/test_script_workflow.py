@@ -287,6 +287,116 @@ class TestScriptRouteDiagnostics:
             assert "handler" in engine.context.agent_outputs
 
 
+class TestScriptFailureLeadsRouteDiagnostics:
+    """A nonzero script exit is named before the route error it caused."""
+
+    _FAILING = (
+        "import json, sys; "
+        "sys.stderr.write('Traceback (most recent call last):\\n'); "
+        "sys.stderr.write('  File \"run.py\", line 3\\n'); "
+        "sys.stderr.write(\"ModuleNotFoundError: No module named 'shared'\\n\\n\"); "
+        "print(json.dumps({'other': 1})); sys.exit(1)"
+    )
+
+    _config = staticmethod(TestScriptRouteDiagnostics._config)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("resume", [False, True])
+    async def test_nonzero_exit_leads_template_route_error(self, resume: bool) -> None:
+        events: list[WorkflowEvent] = []
+        emitter = WorkflowEventEmitter()
+        emitter.subscribe(events.append)
+        routes = [RouteDef(to="handler", when="{{ output.passed }}"), RouteDef(to="$end")]
+        engine = WorkflowEngine(
+            self._config(["-c", self._FAILING], routes), MagicMock(), event_emitter=emitter
+        )
+        with pytest.raises(TemplateError) as exc_info:
+            if resume:
+                await engine.resume("detector")
+            else:
+                await engine.run({})
+        error = exc_info.value
+        message = str(error)
+        assert message.startswith(
+            "Script 'detector' exited with code 1 "
+            "(last stderr line: ModuleNotFoundError: No module named 'shared'); "
+            "Route from 'detector' to 'handler' condition '{{ output.passed }}' failed"
+        )
+        assert "script exit 1; stdout: JSON object; stderr: Traceback" in message
+        assert isinstance(error.__cause__, TemplateError)
+        assert error.template_string is not None
+
+        control = WorkflowEngine(
+            self._config(["-c", "import json; print(json.dumps({'other': 1}))"], routes),
+            MagicMock(),
+        )
+        with pytest.raises(TemplateError) as control_info:
+            await control.run({})
+        assert "exited with code" not in str(control_info.value)
+        assert error.suggestion == control_info.value.suggestion
+        assert error.undefined_variable == control_info.value.undefined_variable
+
+        completed = next(e for e in events if e.type == "script_completed")
+        assert completed.data["exit_code"] == 1
+        failed = next(e for e in events if e.type == "workflow_failed")
+        assert failed.data["message"].startswith("Script 'detector' exited with code 1")
+        assert not any(e.type == "route_taken" for e in events)
+        assert not any(e.type == "script_failed" for e in events)
+
+    @pytest.mark.asyncio
+    async def test_long_last_stderr_line_is_bounded(self) -> None:
+        program = "import sys; sys.stderr.write('x' * 5000 + 'END\\n'); sys.exit(2)"
+        routes = [RouteDef(to="handler", when="{{ output.passed }}")]
+        engine = WorkflowEngine(self._config(["-c", program], routes), MagicMock())
+        with pytest.raises(TemplateError) as exc_info:
+            await engine.run({})
+        lead = str(exc_info.value).split("; Route from", 1)[0]
+        assert lead.startswith("Script 'detector' exited with code 2 (last stderr line: ...")
+        assert lead.endswith("END)")
+        assert len(lead) < 400
+
+    @pytest.mark.asyncio
+    async def test_raw_exit_code_is_used_despite_json_shadowing(self) -> None:
+        routes = [RouteDef(to="handler", when="{{ output.passed }}")]
+        shadow_zero = (
+            "import json, sys; print(json.dumps({'exit_code': 0, 'stderr': 'fake'})); sys.exit(4)"
+        )
+        engine = WorkflowEngine(self._config(["-c", shadow_zero], routes), MagicMock())
+        with pytest.raises(TemplateError) as exc_info:
+            await engine.run({})
+        assert str(exc_info.value).startswith("Script 'detector' exited with code 4;")
+
+        shadow_nonzero = "import json; print(json.dumps({'exit_code': 3}))"
+        engine = WorkflowEngine(self._config(["-c", shadow_nonzero], routes), MagicMock())
+        with pytest.raises(TemplateError) as exc_info:
+            await engine.run({})
+        assert "exited with code" not in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_simpleeval_routing_error_leads_with_script_failure(self) -> None:
+        routes = [RouteDef(to="handler", when="passed == True"), RouteDef(to="$end")]
+        engine = WorkflowEngine(self._config(["-c", self._FAILING], routes), MagicMock())
+        with pytest.raises(ValueError) as exc_info:
+            await engine.run({})
+        message = str(exc_info.value)
+        assert message.startswith(
+            "Script 'detector' exited with code 1 "
+            "(last stderr line: ModuleNotFoundError: No module named 'shared'); "
+            "Route from 'detector' to 'handler' condition 'passed == True' failed"
+        )
+        assert exc_info.value.__cause__ is not None
+
+    @pytest.mark.asyncio
+    async def test_authored_failure_route_still_handles_nonzero_exit(self) -> None:
+        routes = [
+            RouteDef(to="handler", when="{{ output.exit_code != 0 }}"),
+            RouteDef(to="$end"),
+        ]
+        engine = WorkflowEngine(self._config(["-c", self._FAILING], routes), MagicMock())
+        await engine.run({})
+        assert "handler" in engine.context.agent_outputs
+
+
 class TestScriptRoutingFailureAndJinja:
     @pytest.mark.asyncio
     async def test_route_on_exit_code_simpleeval_failure(self) -> None:

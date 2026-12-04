@@ -14,13 +14,16 @@ from conductor.registry.cache import (
     CACHE_LAYOUT_VERSION,
     ParsedToolInfo,
     _is_workflow_ready,
+    _read_readiness_marker,
     _readiness_marker_payload,
     _ref_slug,
     _safe_repo_path,
     _sentinel_path,
+    _write_readiness_marker,
     _write_ref_pointer,
     auto_fetch_relative_workflow,
     clear_cache,
+    ensure_cached_workflow,
     fetch_workflow,
     find_registry_cache_location,
     get_cache_base,
@@ -160,7 +163,7 @@ def _pre_populate_cache(
 
     sentinel = _sentinel_path(registry_name, sha, workflow_name)
     sentinel.parent.mkdir(parents=True, exist_ok=True)
-    sentinel.write_text(_readiness_marker_payload(), encoding="utf-8")
+    sentinel.write_text(_readiness_marker_payload({}), encoding="utf-8")
 
     return workflow_path
 
@@ -286,7 +289,7 @@ class TestGetCachedWorkflowPath:
         meta_dir.mkdir(parents=True)
         sentinel = _sentinel_path("myregistry", _FAKE_SHA, "qa-bot")
         sentinel.parent.mkdir(parents=True, exist_ok=True)
-        sentinel.write_text(_readiness_marker_payload())
+        sentinel.write_text(_readiness_marker_payload({}))
         (meta_dir / "index.yaml").write_text(
             "workflows:\n  qa-bot:\n    description: ''\n    path: workflows/qa-bot.yaml\n"
         )
@@ -365,7 +368,7 @@ class TestGetCachedWorkflowPath:
         meta_dir.mkdir(parents=True)
         sentinel = _sentinel_path("myregistry", _FAKE_SHA, "qa-bot")
         sentinel.parent.mkdir(parents=True, exist_ok=True)
-        sentinel.write_text(_readiness_marker_payload())
+        sentinel.write_text(_readiness_marker_payload({}))
         # No index.yaml on disk — should still work because we pass the path.
 
         sha_root = home / "cache" / "registries" / "myregistry" / _SHA_DIR
@@ -2647,3 +2650,748 @@ class TestWarmCacheZeroNetworkIO:
         assert loaded["qa-bot"].input["question"].type == "string"
         assert loaded["qa-bot"].mcp.mode == "sync"
         assert loaded["qa-bot"].mcp.read_only is True
+
+
+# ---------------------------------------------------------------------------
+# Declared requirements (issue #690)
+# ---------------------------------------------------------------------------
+
+_ENTRY = RegistryEntry(type=RegistryType.github, source="myorg/workflows")
+
+
+def _cache_root(home: Path, registry: str = "official") -> Path:
+    return home / "cache" / "registries" / registry
+
+
+def _requires_index(spec: dict[str, tuple[str, list[str]]]) -> RegistryIndex:
+    """Build an index from ``name -> (path, requires)``."""
+    return RegistryIndex(
+        workflows={
+            name: WorkflowInfo(path=path, requires=list(requires))
+            for name, (path, requires) in spec.items()
+        }
+    )
+
+
+class _FakeRepo:
+    """Stands in for ``_fetch_github`` over a synthetic repository.
+
+    Writes every file beneath the workflow's containing directory into the
+    staging dir, mirroring the real recursive acquisition, and records each
+    ``(workflow_path, sha)`` call.
+    """
+
+    def __init__(self, files: dict[str, bytes], *, fail_paths: frozenset[str] = frozenset()):
+        self.files = files
+        self.fail_paths = fail_paths
+        self.calls: list[tuple[str, str]] = []
+
+    def __call__(self, entry: object, workflow_path: str, sha: str, dest_dir: Path) -> None:
+        self.calls.append((workflow_path, sha))
+        if workflow_path in self.fail_paths:
+            raise RegistryError(f"Failed to download '{workflow_path}'")
+        parent = str(Path(workflow_path).parent).replace("\\", "/")
+        for repo_path, content in self.files.items():
+            if parent == "." or repo_path.startswith(parent + "/"):
+                target = dest_dir / repo_path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(content)
+
+    @property
+    def paths(self) -> list[str]:
+        return [path for path, _ in self.calls]
+
+
+_REPO_FILES: dict[str, bytes] = {
+    "flows/main/workflow.yaml": b"name: main\n",
+    "flows/main/scripts/run.py": b"import shared\n",
+    "lib/shared/workflow.yaml": b"name: shared\n",
+    "lib/shared/shared/__init__.py": b"VALUE = 1\n",
+    "lib/deep/workflow.yaml": b"name: deep\n",
+    "lib/deep/data.txt": b"deep data\n",
+    "other/unrelated/workflow.yaml": b"name: unrelated\n",
+}
+
+
+def _patch_fetch(
+    monkeypatch: pytest.MonkeyPatch, index: RegistryIndex, repo: _FakeRepo
+) -> list[str | None]:
+    """Patch ref resolution, index loading, and ``_fetch_github``."""
+    load_refs: list[str | None] = []
+
+    def _load_index(entry: object, ref: str | None = None) -> RegistryIndex:
+        load_refs.append(ref)
+        return index
+
+    monkeypatch.setattr("conductor.registry.cache.resolve_ref", lambda entry, ref: ref or "main")
+    monkeypatch.setattr("conductor.registry.cache.materialize_to_sha", lambda *_a: _FAKE_SHA)
+    monkeypatch.setattr("conductor.registry.cache.load_index", _load_index)
+    monkeypatch.setattr("conductor.registry.cache._fetch_github", repo)
+    return load_refs
+
+
+def _marker_map(name: str) -> dict[str, str] | None:
+    return _read_readiness_marker(_sentinel_path("official", _FAKE_SHA, name))
+
+
+def _tree_snapshot(root: Path) -> dict[str, tuple[bytes, int]]:
+    if not root.exists():
+        return {}
+    return {
+        str(path.relative_to(root)): (path.read_bytes(), path.stat().st_mtime_ns)
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+_THREE_LEVEL = {
+    "main": ("flows/main/workflow.yaml", ["shared"]),
+    "shared": ("lib/shared/workflow.yaml", ["deep"]),
+    "deep": ("lib/deep/workflow.yaml", []),
+    "unrelated": ("other/unrelated/workflow.yaml", []),
+}
+
+
+class TestRequirementClosureFetch:
+    def test_direct_requirement_is_fetched_at_same_sha(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        index = _requires_index(
+            {
+                "main": ("flows/main/workflow.yaml", ["shared"]),
+                "shared": ("lib/shared/workflow.yaml", []),
+                "unrelated": ("other/unrelated/workflow.yaml", []),
+            }
+        )
+        repo = _FakeRepo(_REPO_FILES)
+        load_refs = _patch_fetch(monkeypatch, index, repo)
+
+        result = fetch_workflow("official", _ENTRY, "main", ref="main")
+
+        root = _cache_root(home) / _SHA_DIR
+        assert result == (root / "flows/main/workflow.yaml").resolve()
+        assert (root / "lib/shared/shared/__init__.py").read_bytes() == b"VALUE = 1\n"
+        assert not (root / "other").exists()
+        assert sorted(repo.paths) == ["flows/main/workflow.yaml", "lib/shared/workflow.yaml"]
+        assert {sha for _, sha in repo.calls} == {_FAKE_SHA}
+        assert load_refs == [_FAKE_SHA]
+        assert _marker_map("main") == {"shared": "lib/shared/workflow.yaml"}
+        assert _marker_map("shared") == {}
+        assert _marker_map("unrelated") is None
+
+    def test_transitive_requirements_record_their_own_maps(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        repo = _FakeRepo(_REPO_FILES)
+        _patch_fetch(monkeypatch, _requires_index(_THREE_LEVEL), repo)
+
+        fetch_workflow("official", _ENTRY, "main")
+
+        assert (_cache_root(home) / _SHA_DIR / "lib/deep/data.txt").is_file()
+        assert _marker_map("main") == {
+            "shared": "lib/shared/workflow.yaml",
+            "deep": "lib/deep/workflow.yaml",
+        }
+        assert _marker_map("shared") == {"deep": "lib/deep/workflow.yaml"}
+        assert _marker_map("deep") == {}
+        assert get_cached_workflow_path("official", "main", _FAKE_SHA) is not None
+
+    def test_markers_published_dependencies_first_requester_last(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import conductor.registry.cache as cache_module
+
+        _setup_conductor_home(tmp_path, monkeypatch)
+        _patch_fetch(monkeypatch, _requires_index(_THREE_LEVEL), _FakeRepo(_REPO_FILES))
+        order: list[str] = []
+        original = cache_module._write_readiness_marker
+
+        def _record(sentinel: Path, requires: dict[str, str]) -> None:
+            assert (sentinel.parent.parent / "source.json").is_file()
+            assert (sentinel.parent.parent / "index.yaml").is_file()
+            order.append(sentinel.stem)
+            original(sentinel, requires)
+
+        monkeypatch.setattr(cache_module, "_write_readiness_marker", _record)
+
+        fetch_workflow("official", _ENTRY, "main")
+
+        assert order == ["deep", "shared", "main"]
+
+    def test_cycles_and_self_references_terminate(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _setup_conductor_home(tmp_path, monkeypatch)
+        index = _requires_index(
+            {
+                "main": ("flows/main/workflow.yaml", ["main", "shared"]),
+                "shared": ("lib/shared/workflow.yaml", ["main"]),
+            }
+        )
+        repo = _FakeRepo(_REPO_FILES)
+        _patch_fetch(monkeypatch, index, repo)
+
+        fetch_workflow("official", _ENTRY, "main")
+
+        assert sorted(repo.paths) == ["flows/main/workflow.yaml", "lib/shared/workflow.yaml"]
+        assert _marker_map("main") == {"shared": "lib/shared/workflow.yaml"}
+        assert _marker_map("shared") == {"main": "flows/main/workflow.yaml"}
+        assert get_cached_workflow_path("official", "shared", _FAKE_SHA) is not None
+
+    def test_duplicate_and_diamond_requirements_fetch_each_member_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _setup_conductor_home(tmp_path, monkeypatch)
+        files = {**_REPO_FILES, "lib/other/workflow.yaml": b"name: other\n"}
+        index = _requires_index(
+            {
+                "main": ("flows/main/workflow.yaml", ["shared", "other", "shared"]),
+                "shared": ("lib/shared/workflow.yaml", ["deep"]),
+                "other": ("lib/other/workflow.yaml", ["deep"]),
+                "deep": ("lib/deep/workflow.yaml", []),
+            }
+        )
+        repo = _FakeRepo(files)
+        _patch_fetch(monkeypatch, index, repo)
+
+        fetch_workflow("official", _ENTRY, "main")
+
+        assert sorted(repo.paths) == [
+            "flows/main/workflow.yaml",
+            "lib/deep/workflow.yaml",
+            "lib/other/workflow.yaml",
+            "lib/shared/workflow.yaml",
+        ]
+        assert set(_marker_map("main") or {}) == {"shared", "other", "deep"}
+
+    def test_overlapping_directories_are_coalesced(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        files = {
+            "lib/workflow.yaml": b"name: lib\n",
+            "lib/helper.py": b"x = 1\n",
+            "lib/nested/workflow.yaml": b"name: nested\n",
+            "lib/nested/data.txt": b"nested\n",
+            "flows/main/workflow.yaml": b"name: main\n",
+        }
+        index = _requires_index(
+            {
+                "main": ("flows/main/workflow.yaml", ["nested", "lib"]),
+                "lib": ("lib/workflow.yaml", []),
+                "nested": ("lib/nested/workflow.yaml", []),
+            }
+        )
+        repo = _FakeRepo(files)
+        _patch_fetch(monkeypatch, index, repo)
+
+        fetch_workflow("official", _ENTRY, "main")
+
+        assert sorted(repo.paths) == ["flows/main/workflow.yaml", "lib/workflow.yaml"]
+        assert (_cache_root(home) / _SHA_DIR / "lib/nested/data.txt").is_file()
+        assert _marker_map("nested") == {}
+
+    def test_covered_member_without_entrypoint_fails(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _setup_conductor_home(tmp_path, monkeypatch)
+        files = {"lib/workflow.yaml": b"name: lib\n", "flows/main/workflow.yaml": b"x\n"}
+        index = _requires_index(
+            {
+                "main": ("flows/main/workflow.yaml", ["lib", "ghost"]),
+                "lib": ("lib/workflow.yaml", []),
+                "ghost": ("lib/ghost/workflow.yaml", []),
+            }
+        )
+        _patch_fetch(monkeypatch, index, _FakeRepo(files))
+
+        with pytest.raises(RegistryError, match="ghost"):
+            fetch_workflow("official", _ENTRY, "main")
+
+        assert _marker_map("main") is None
+        assert _marker_map("lib") is None
+
+    def test_unknown_transitive_requirement_fails_before_download(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        index = _requires_index(
+            {
+                "main": ("flows/main/workflow.yaml", ["shared"]),
+                "shared": ("lib/shared/workflow.yaml", ["missing-lib"]),
+            }
+        )
+        repo = _FakeRepo(_REPO_FILES)
+        _patch_fetch(monkeypatch, index, repo)
+
+        with pytest.raises(RegistryError) as exc_info:
+            fetch_workflow("official", _ENTRY, "main")
+
+        message = str(exc_info.value)
+        assert "'shared'" in message
+        assert "'missing-lib'" in message
+        assert repo.calls == []
+        assert not (_cache_root(home) / _SHA_DIR).exists()
+        assert _marker_map("main") is None
+
+    def test_unsafe_dependency_path_fails_before_download(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _setup_conductor_home(tmp_path, monkeypatch)
+        index = _requires_index(
+            {
+                "main": ("flows/main/workflow.yaml", ["evil"]),
+                "evil": ("../escape/workflow.yaml", []),
+            }
+        )
+        repo = _FakeRepo(_REPO_FILES)
+        _patch_fetch(monkeypatch, index, repo)
+
+        with pytest.raises(RegistryError, match=r"'evil'.*needed by 'main'"):
+            fetch_workflow("official", _ENTRY, "main")
+        assert repo.calls == []
+
+    def test_unrelated_broken_entries_do_not_block_fetch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _setup_conductor_home(tmp_path, monkeypatch)
+        index = _requires_index(
+            {
+                "main": ("flows/main/workflow.yaml", []),
+                "broken": ("../escape.yaml", ["missing"]),
+            }
+        )
+        repo = _FakeRepo(_REPO_FILES)
+        _patch_fetch(monkeypatch, index, repo)
+
+        assert fetch_workflow("official", _ENTRY, "main").is_file()
+        assert repo.paths == ["flows/main/workflow.yaml"]
+
+    def test_complete_dependency_is_reused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _setup_conductor_home(tmp_path, monkeypatch)
+        repo = _FakeRepo(_REPO_FILES)
+        _patch_fetch(monkeypatch, _requires_index(_THREE_LEVEL), repo)
+
+        fetch_workflow("official", _ENTRY, "shared")
+        fetch_workflow("official", _ENTRY, "unrelated")
+        repo.calls.clear()
+        fetch_workflow("official", _ENTRY, "main")
+
+        assert repo.paths == ["flows/main/workflow.yaml"]
+        # Unrelated ready workflows are preserved.
+        assert get_cached_workflow_path("official", "unrelated", _FAKE_SHA) is not None
+
+    @pytest.mark.parametrize("stage", ["download", "promote", "metadata"])
+    def test_failure_leaves_requester_and_dependencies_unready(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+    ) -> None:
+        import conductor.registry.cache as cache_module
+
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        fail = frozenset({"lib/shared/workflow.yaml"}) if stage == "download" else frozenset()
+        _patch_fetch(
+            monkeypatch, _requires_index(_THREE_LEVEL), _FakeRepo(_REPO_FILES, fail_paths=fail)
+        )
+
+        def _boom(*_a: object, **_k: object) -> None:
+            raise RegistryError(f"{stage} exploded")
+
+        if stage == "promote":
+            monkeypatch.setattr(cache_module, "_promote_staged_files", _boom)
+        elif stage == "metadata":
+            monkeypatch.setattr(cache_module, "_save_cached_index", _boom)
+
+        with pytest.raises(RegistryError):
+            fetch_workflow("official", _ENTRY, "main")
+
+        for name in ("main", "shared", "deep"):
+            assert not _sentinel_path("official", _FAKE_SHA, name).exists()
+        leftovers = [p for p in (_cache_root(home) / "_meta").rglob(".tmp-*") if p.is_dir()]
+        assert leftovers == []
+        assert get_cached_workflow_path("official", "main", _FAKE_SHA) is None
+
+    def test_identical_sha_for_floating_ref_even_if_branch_moves_later(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _setup_conductor_home(tmp_path, monkeypatch)
+        repo = _FakeRepo(_REPO_FILES)
+        _patch_fetch(monkeypatch, _requires_index(_THREE_LEVEL), repo)
+        shas = iter([_FAKE_SHA, _FAKE_SHA2])
+        monkeypatch.setattr("conductor.registry.cache.materialize_to_sha", lambda *_a: next(shas))
+
+        fetch_workflow("official", _ENTRY, "main", ref="main")
+
+        assert len(repo.calls) == 3
+        assert {sha for _, sha in repo.calls} == {_FAKE_SHA}
+
+
+class TestRequirementAwareCacheHits:
+    def _fetch_all(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, _FakeRepo]:
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        repo = _FakeRepo(_REPO_FILES)
+        _patch_fetch(monkeypatch, _requires_index(_THREE_LEVEL), repo)
+        fetch_workflow("official", _ENTRY, "main")
+        repo.calls.clear()
+        return home, repo
+
+    def test_missing_dependency_directory_is_a_miss_and_refetches(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import shutil
+
+        home, repo = self._fetch_all(tmp_path, monkeypatch)
+        shutil.rmtree(_cache_root(home) / _SHA_DIR / "lib" / "deep")
+
+        assert get_cached_workflow_path("official", "main", _FAKE_SHA) is None
+        assert get_cached_workflow_path("official", "shared", _FAKE_SHA) is None
+
+        fetch_workflow("official", _ENTRY, "main")
+        assert (_cache_root(home) / _SHA_DIR / "lib/deep/data.txt").is_file()
+        assert "lib/deep/workflow.yaml" in repo.paths
+        assert get_cached_workflow_path("official", "main", _FAKE_SHA) is not None
+
+    def test_missing_dependency_marker_is_a_miss(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._fetch_all(tmp_path, monkeypatch)
+        _sentinel_path("official", _FAKE_SHA, "deep").unlink()
+        assert get_cached_workflow_path("official", "main", _FAKE_SHA) is None
+
+    @pytest.mark.parametrize(
+        "requires",
+        [
+            ["shared"],
+            {"shared": "../escape.yaml"},
+            {"shared": 1},
+            {"": "lib/shared/workflow.yaml"},
+            None,
+        ],
+        ids=["list", "unsafe-path", "non-string", "empty-name", "null"],
+    )
+    def test_malformed_dependency_map_is_a_miss(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requires: object
+    ) -> None:
+        self._fetch_all(tmp_path, monkeypatch)
+        sentinel = _sentinel_path("official", _FAKE_SHA, "main")
+        sentinel.write_text(
+            json.dumps({"cache_layout_version": CACHE_LAYOUT_VERSION, "requires": requires})
+        )
+        assert get_cached_workflow_path("official", "main", _FAKE_SHA) is None
+
+    def test_explicit_repo_path_does_not_bypass_dependency_checks(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import shutil
+
+        home, _repo = self._fetch_all(tmp_path, monkeypatch)
+        shutil.rmtree(_cache_root(home) / _SHA_DIR / "lib" / "shared")
+        assert (
+            get_cached_workflow_path(
+                "official", "main", _FAKE_SHA, workflow_repo_path="flows/main/workflow.yaml"
+            )
+            is None
+        )
+
+    def test_version_only_marker_with_fresh_metadata_refetches(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        _pre_populate_cache(
+            home,
+            registry_name="official",
+            workflow_name="main",
+            sha=_FAKE_SHA,
+            workflow_repo_path="flows/main/workflow.yaml",
+            registry_source="myorg/workflows",
+        )
+        sentinel = _sentinel_path("official", _FAKE_SHA, "main")
+        sentinel.write_text(json.dumps({"cache_layout_version": CACHE_LAYOUT_VERSION}))
+        assert get_cached_workflow_path("official", "main", _FAKE_SHA) is None
+
+        repo = _FakeRepo(_REPO_FILES)
+        load_refs = _patch_fetch(monkeypatch, _requires_index(_THREE_LEVEL), repo)
+        fetch_workflow("official", _ENTRY, "main")
+
+        assert load_refs == [_FAKE_SHA]
+        assert _marker_map("main") == {
+            "shared": "lib/shared/workflow.yaml",
+            "deep": "lib/deep/workflow.yaml",
+        }
+
+    def test_old_cached_index_without_requires_is_not_trusted_on_miss(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An older binary rewrote index.yaml without `requires`; the miss
+        must reload the pinned upstream index and fetch the requirement."""
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        _pre_populate_cache(
+            home,
+            registry_name="official",
+            workflow_name="main",
+            sha=_FAKE_SHA,
+            workflow_repo_path="flows/main/workflow.yaml",
+            registry_source="myorg/workflows",
+        )
+        _sentinel_path("official", _FAKE_SHA, "main").write_text(
+            json.dumps({"cache_layout_version": CACHE_LAYOUT_VERSION})
+        )
+        repo = _FakeRepo(_REPO_FILES)
+        load_refs = _patch_fetch(monkeypatch, _requires_index(_THREE_LEVEL), repo)
+
+        fetch_workflow("official", _ENTRY, "main")
+
+        assert load_refs == [_FAKE_SHA]
+        assert "lib/shared/workflow.yaml" in repo.paths
+        cached_index = (_cache_root(home) / "_meta" / _SHA_DIR / "index.yaml").read_text()
+        assert "requires" in cached_index
+
+    def test_marker_map_is_authoritative_over_rewritten_cached_index(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home, _repo = self._fetch_all(tmp_path, monkeypatch)
+        meta = _cache_root(home) / "_meta" / _SHA_DIR
+        (meta / "index.yaml").write_text(
+            "workflows:\n  main:\n    description: ''\n    path: flows/main/workflow.yaml\n"
+        )
+        import shutil
+
+        shutil.rmtree(_cache_root(home) / _SHA_DIR / "lib" / "shared")
+        assert get_cached_workflow_path("official", "main", _FAKE_SHA) is None
+
+    def test_stale_metadata_cleanup_keeps_lock_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        _pre_populate_cache(
+            home,
+            registry_name="official",
+            workflow_name="main",
+            sha=_FAKE_SHA,
+            workflow_repo_path="flows/main/workflow.yaml",
+            registry_source="someone-else/workflows",
+        )
+        meta = _cache_root(home) / "_meta" / _SHA_DIR
+        lock = meta / ".lock"
+        lock.touch()
+        inode = lock.stat().st_ino
+        repo = _FakeRepo(_REPO_FILES)
+        _patch_fetch(monkeypatch, _requires_index(_THREE_LEVEL), repo)
+        seen: list[int] = []
+
+        def _checking_fetch(entry: object, path: str, sha: str, dest: Path) -> None:
+            seen.append(lock.stat().st_ino)
+            assert not (meta / "workflows" / "main.complete").exists()
+            repo(entry, path, sha, dest)
+
+        monkeypatch.setattr("conductor.registry.cache._fetch_github", _checking_fetch)
+
+        fetch_workflow("official", _ENTRY, "main")
+
+        assert seen and set(seen) == {inode}
+        assert json.loads((meta / "source.json").read_text())["source"] == "myorg/workflows"
+
+
+def _populate_closure(home: Path, *, registry: str = "official", sha: str = _FAKE_SHA) -> None:
+    """Write a complete, current-format cache for main -> shared -> deep."""
+    root = home / "cache" / "registries" / registry
+    for repo_path, content in _REPO_FILES.items():
+        if repo_path.startswith("other/"):
+            continue
+        target = root / sha[:12] / repo_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+    meta = root / "_meta" / sha[:12]
+    meta.mkdir(parents=True, exist_ok=True)
+    source = registry.split("/", 1)[1] if registry.startswith("_adhoc/") else "myorg/workflows"
+    (meta / "source.json").write_text(
+        json.dumps(
+            {
+                "cache_layout_version": CACHE_LAYOUT_VERSION,
+                "registry_type": "github",
+                "source": source,
+                "full_sha": sha,
+            }
+        )
+    )
+    from conductor.registry.cache import _index_to_yaml
+
+    (meta / "index.yaml").write_text(_index_to_yaml(_requires_index(_THREE_LEVEL)))
+    maps = {
+        "main": {"shared": "lib/shared/workflow.yaml", "deep": "lib/deep/workflow.yaml"},
+        "shared": {"deep": "lib/deep/workflow.yaml"},
+        "deep": {},
+    }
+    for name, requires in maps.items():
+        _write_readiness_marker(_sentinel_path(registry, sha, name), requires)
+
+
+class TestEnsureCachedWorkflow:
+    def test_ordinary_local_path_is_unchanged(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _setup_conductor_home(tmp_path, monkeypatch)
+        _patch_all_github_functions_to_raise(monkeypatch)
+        local = tmp_path / "workflow.yaml"
+        assert ensure_cached_workflow(local) == local
+
+    def test_complete_snapshot_returns_without_network(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        _populate_closure(home)
+        _patch_all_github_functions_to_raise(monkeypatch)
+        path = _cache_root(home) / _SHA_DIR / "flows/main/workflow.yaml"
+        before = _tree_snapshot(_cache_root(home))
+
+        assert ensure_cached_workflow(path) == path
+        assert _tree_snapshot(_cache_root(home)) == before
+
+    def test_incomplete_snapshot_is_refilled_at_recorded_sha(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import shutil
+
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        _populate_closure(home)
+        shutil.rmtree(_cache_root(home) / _SHA_DIR / "lib")
+        repo = _FakeRepo(_REPO_FILES)
+        _patch_fetch(monkeypatch, _requires_index(_THREE_LEVEL), repo)
+        refs: list[str | None] = []
+        monkeypatch.setattr(
+            "conductor.registry.cache.resolve_ref",
+            lambda entry, ref: refs.append(ref) or ref,
+        )
+        path = _cache_root(home) / _SHA_DIR / "flows/main/workflow.yaml"
+
+        assert ensure_cached_workflow(path) == path
+
+        assert refs == [_FAKE_SHA]
+        assert (_cache_root(home) / _SHA_DIR / "lib/shared/shared/__init__.py").is_file()
+        assert get_cached_workflow_path("official", "main", _FAKE_SHA) is not None
+
+    def test_offline_incomplete_snapshot_fails_without_mutation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import shutil
+
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        _populate_closure(home)
+        shutil.rmtree(_cache_root(home) / _SHA_DIR / "lib" / "deep")
+        _patch_all_github_functions_to_raise(monkeypatch)
+        before = _tree_snapshot(_cache_root(home))
+        path = _cache_root(home) / _SHA_DIR / "flows/main/workflow.yaml"
+
+        with pytest.raises(RegistryError, match="network access is not permitted"):
+            ensure_cached_workflow(path, allow_network=False)
+        assert _tree_snapshot(_cache_root(home)) == before
+
+    def test_aliases_sharing_a_path_are_all_ensured(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        spec = {
+            **_THREE_LEVEL,
+            "main-alias": ("flows/main/workflow.yaml", ["deep"]),
+        }
+        repo = _FakeRepo(_REPO_FILES)
+        _patch_fetch(monkeypatch, _requires_index(spec), repo)
+        fetch_workflow("official", _ENTRY, "main")
+        assert _marker_map("main-alias") is None
+        path = _cache_root(home) / _SHA_DIR / "flows/main/workflow.yaml"
+
+        ensure_cached_workflow(path)
+
+        assert _marker_map("main-alias") == {"deep": "lib/deep/workflow.yaml"}
+        assert get_cached_workflow_path("official", "main", _FAKE_SHA) is not None
+
+    def test_unindexed_nested_file_is_unchanged(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        _populate_closure(home)
+        _patch_all_github_functions_to_raise(monkeypatch)
+        nested = _cache_root(home) / _SHA_DIR / "flows/main/sub/child.yaml"
+        assert ensure_cached_workflow(nested) == nested
+
+    @pytest.mark.parametrize("damage", ["missing", "malformed", "wrong-sha", "path-type"])
+    def test_missing_or_invalid_provenance_is_actionable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+    ) -> None:
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        _populate_closure(home)
+        _patch_all_github_functions_to_raise(monkeypatch)
+        source = _cache_root(home) / "_meta" / _SHA_DIR / "source.json"
+        data = json.loads(source.read_text())
+        if damage == "missing":
+            source.unlink()
+        elif damage == "malformed":
+            source.write_text("{not json")
+        elif damage == "wrong-sha":
+            source.write_text(json.dumps({**data, "full_sha": "c" * 40}))
+        else:
+            source.write_text(json.dumps({**data, "registry_type": "path"}))
+        path = _cache_root(home) / _SHA_DIR / "flows/main/workflow.yaml"
+
+        with pytest.raises(RegistryError, match="missing or invalid") as exc_info:
+            ensure_cached_workflow(path)
+        assert "registry reference" in (exc_info.value.suggestion or "")
+
+    def test_adhoc_namespace_must_match_recorded_source(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        _populate_closure(home, registry="_adhoc/acme/flows")
+        _patch_all_github_functions_to_raise(monkeypatch)
+        path = _cache_root(home, "_adhoc/acme/flows") / _SHA_DIR / "flows/main/workflow.yaml"
+        assert ensure_cached_workflow(path) == path
+
+        source = _cache_root(home, "_adhoc/acme/flows") / "_meta" / _SHA_DIR / "source.json"
+        data = json.loads(source.read_text())
+        source.write_text(json.dumps({**data, "source": "evil/flows"}))
+        with pytest.raises(RegistryError, match="missing or invalid"):
+            ensure_cached_workflow(path)
+
+    def test_provenance_survives_failed_refill_of_older_layout(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import shutil
+
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        _populate_closure(home)
+        meta = _cache_root(home) / "_meta" / _SHA_DIR
+        source = meta / "source.json"
+        data = json.loads(source.read_text())
+        source.write_text(json.dumps({**data, "cache_layout_version": CACHE_LAYOUT_VERSION - 1}))
+        shutil.rmtree(_cache_root(home) / _SHA_DIR / "lib")
+        failing = _FakeRepo(_REPO_FILES, fail_paths=frozenset({"lib/shared/workflow.yaml"}))
+        _patch_fetch(monkeypatch, _requires_index(_THREE_LEVEL), failing)
+        path = _cache_root(home) / _SHA_DIR / "flows/main/workflow.yaml"
+
+        with pytest.raises(RegistryError):
+            ensure_cached_workflow(path)
+        retained = json.loads(source.read_text())
+        assert retained["source"] == "myorg/workflows"
+        assert retained["full_sha"] == _FAKE_SHA
+
+        monkeypatch.setattr("conductor.registry.cache._fetch_github", _FakeRepo(_REPO_FILES))
+        assert ensure_cached_workflow(path) == path
+        assert get_cached_workflow_path("official", "main", _FAKE_SHA) is not None
+
+    def test_file_dispatcher_uses_ensure(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from conductor.registry.cache import resolve_and_fetch
+        from conductor.registry.resolver import ResolvedRef
+
+        home = _setup_conductor_home(tmp_path, monkeypatch)
+        _populate_closure(home)
+        _sentinel_path("official", _FAKE_SHA, "deep").unlink()
+        _patch_all_github_functions_to_raise(monkeypatch)
+        path = _cache_root(home) / _SHA_DIR / "flows/main/workflow.yaml"
+
+        with pytest.raises(RegistryError, match="incomplete"):
+            resolve_and_fetch(ResolvedRef(kind="file", path=path), allow_network=False)

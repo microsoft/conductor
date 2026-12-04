@@ -84,6 +84,7 @@ from conductor.exceptions import (
     MaxGenerationsError,
     MaxIterationsError,
     SubworkflowTerminatedError,
+    TemplateError,
     ValidationError,
     WorkflowTerminated,
 )
@@ -3629,9 +3630,11 @@ class WorkflowEngine:
 
         Resolution order:
         1. If ``agent_workflow`` resolves to an existing file relative to
-           ``base_dir``, return that path immediately. This preserves
+           ``base_dir``, return that path. This preserves
            backward-compatibility for bare names like ``analysis`` that refer
-           to a sibling file without a ``.yaml`` extension.
+           to a sibling file without a ``.yaml`` extension. An indexed
+           registry-cache file first has its declared requirements restored
+           via :func:`~conductor.registry.cache.ensure_cached_workflow`.
         1b. If the candidate path looks like a file (has separators or a
             YAML extension) and the parent workflow lives inside a registry
             cache, attempt to auto-fetch a sibling workflow from the same
@@ -3672,6 +3675,7 @@ class WorkflowEngine:
         """
         from conductor.registry.cache import (
             auto_fetch_relative_workflow,
+            ensure_cached_workflow,
             resolve_and_fetch,
         )
         from conductor.registry.errors import RegistryError
@@ -3684,6 +3688,19 @@ class WorkflowEngine:
         if not registry_only:
             candidate = candidate.resolve()
             if candidate.is_file():
+                # An existing cached YAML does not prove its declared
+                # requirements are present; ordinary files pass through.
+                try:
+                    await asyncio.to_thread(ensure_cached_workflow, candidate)
+                except RegistryError as exc:
+                    raise ExecutionError(
+                        f"Failed to prepare sub-workflow '{agent_workflow}' "
+                        f"(referenced by agent '{agent_name}'): {exc}",
+                        suggestion=(
+                            "The sub-workflow lives in a registry cache, but its declared "
+                            "requirements could not be restored at the cached commit."
+                        ),
+                    ) from exc
                 return candidate, True
 
         # Step 1b: when the parent workflow lives inside a registry SHA cache,
@@ -8381,13 +8398,20 @@ class WorkflowEngine:
                             self.limits.check_timeout()
                             self._check_budget()
 
-                            route_result = self._evaluate_routes(
-                                agent,
-                                output_content,
-                                diagnostic_context=self._script_route_diagnostics(
-                                    script_output, parsed_json, json_parse_error
-                                ),
-                            )
+                            try:
+                                route_result = self._evaluate_routes(
+                                    agent,
+                                    output_content,
+                                    diagnostic_context=self._script_route_diagnostics(
+                                        script_output, parsed_json, json_parse_error
+                                    ),
+                                )
+                            except (TemplateError, ValueError) as exc:
+                                # A failed script is the likely root cause of a
+                                # route that cannot read its output; say so first.
+                                if script_output.exit_code != 0:
+                                    self._lead_with_script_failure(exc, agent.name, script_output)
+                                raise
 
                             self._emit(
                                 "route_taken",
@@ -11097,6 +11121,28 @@ class WorkflowEngine:
         """
         result = self._evaluate_routes(agent, output)
         return result.target
+
+    @staticmethod
+    def _lead_with_script_failure(exc: Exception, script_name: str, output: ScriptOutput) -> None:
+        """Prefix a routing error with a nonzero script exit, in place.
+
+        Mutating ``args`` keeps the exception type, its metadata (suggestion,
+        template details) and its ``__cause__`` chain intact.
+        """
+        if not exc.args or not isinstance(exc.args[0], str):
+            return
+        lead = f"Script '{script_name}' exited with code {output.exit_code}"
+        last_line = next(
+            (line.strip() for line in reversed(output.stderr.splitlines()) if line.strip()),
+            "",
+        )
+        if last_line:
+            limit = 300
+            marker = "...[truncated] "
+            if len(last_line) > limit:
+                last_line = marker + last_line[-(limit - len(marker)) :]
+            lead += f" (last stderr line: {last_line})"
+        exc.args = (f"{lead}; {exc.args[0]}", *exc.args[1:])
 
     @staticmethod
     def _script_route_diagnostics(

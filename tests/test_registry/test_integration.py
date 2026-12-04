@@ -951,3 +951,106 @@ class TestNestedRegistryAssetsRegression:
 
         assert result.exit_code != 0
         assert failing_path in result.output
+
+
+# ---------------------------------------------------------------------------
+# Declared requirements (issue #690)
+# ---------------------------------------------------------------------------
+
+_COMPUTE_WORKFLOW_YAML = """\
+workflow:
+  name: compute
+  entry_point: compute
+agents:
+  - name: compute
+    type: script
+    command: {python}
+    args:
+      - "{{{{ workflow.dir }}}}/scripts/run.py"
+    routes:
+      - to: $end
+output:
+  value: "{{{{ compute.output.value }}}}"
+"""
+
+_COMPUTE_SCRIPT = b"""\
+import json
+import pathlib
+import sys
+
+sha_root = pathlib.Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(sha_root / "lib" / "shared"))
+import sharedpkg  # noqa: E402
+
+print(json.dumps({"value": sharedpkg.VALUE}))
+"""
+
+
+class TestDeclaredRequirementsRegression:
+    """A script in one workflow imports a module shipped in a required
+    workflow's directory. Only HTTP/auth are faked; real resolution,
+    closure acquisition, promotion, loading, and execution all run."""
+
+    _OWNER = "acme"
+    _REPO = "workflows"
+    _SHA = "e" * 40
+
+    def _files(self) -> dict[str, bytes]:
+        import json as _json
+        import sys
+
+        return {
+            "index.yaml": (
+                b"workflows:\n"
+                b"  compute:\n"
+                b"    path: flows/main/workflow.yaml\n"
+                b"    requires: [shared-lib]\n"
+                b"  shared-lib:\n"
+                b"    path: lib/shared/workflow.yaml\n"
+                b"  unrelated:\n"
+                b"    path: other/unrelated/workflow.yaml\n"
+            ),
+            "flows/main/workflow.yaml": _COMPUTE_WORKFLOW_YAML.format(
+                python=_json.dumps(sys.executable)
+            ).encode(),
+            "flows/main/scripts/run.py": _COMPUTE_SCRIPT,
+            "lib/shared/workflow.yaml": b"workflow:\n  name: shared-lib\n",
+            "lib/shared/sharedpkg/__init__.py": b"VALUE = 'from-shared-lib'\n",
+            "other/unrelated/workflow.yaml": b"workflow:\n  name: unrelated\n",
+            "other/unrelated/big.bin": b"\x00" * 64,
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("named", [True, False], ids=["named", "adhoc"])
+    async def test_script_imports_module_from_required_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, named: bool
+    ) -> None:
+        from conductor.engine.workflow import WorkflowEngine
+
+        _setup_home(tmp_path, monkeypatch)
+        monkeypatch.setattr("conductor.registry.github._get_auth_token", lambda: None)
+        if named:
+            add_registry(
+                "acme-wf", f"{self._OWNER}/{self._REPO}", registry_type=RegistryType.github
+            )
+        registry = "acme-wf" if named else f"{self._OWNER}/{self._REPO}"
+        files = self._files()
+        mock_get, downloaded = _make_github_http_get(
+            owner=self._OWNER, repo=self._REPO, sha=self._SHA, default_branch="main", files=files
+        )
+
+        with patch("conductor.registry.github.httpx.get", side_effect=mock_get):
+            cached = resolve_and_fetch(resolve_ref(f"compute@{registry}"))
+
+        sha_root = cached.parents[2]
+        assert cached == sha_root / "flows" / "main" / "workflow.yaml"
+        assert (sha_root / "lib" / "shared" / "sharedpkg" / "__init__.py").read_bytes() == (
+            files["lib/shared/sharedpkg/__init__.py"]
+        )
+        assert not (sha_root / "other").exists()
+        assert not any(path.startswith("other/") for path in downloaded)
+
+        config = load_workflow_config(cached)
+        engine = WorkflowEngine(config, MagicMock(), workflow_path=cached)
+        result = await engine.run({})
+        assert result == {"value": "from-shared-lib"}

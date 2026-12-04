@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from ruamel.yaml import YAML, YAMLError
 
 from conductor.config.schema import InputDef, McpConfig
@@ -49,6 +49,15 @@ class WorkflowInfo(BaseModel):
     """Optional ``workflow.mcp:`` block for this workflow, authored
     directly in the registry index (the same tier-1 shortcut as
     ``input``). ``None`` when the index does not declare it.
+    """
+
+    requires: list[str] = Field(default_factory=list)
+    """Names of other workflows in this same index whose directories must be
+    fetched alongside this one (transitively, at the same commit).
+
+    Entries are index keys, not registry references: ``name@registry`` or
+    ``owner/repo`` syntax is not supported. Requirements are only downloaded;
+    they are never executed. Empty when omitted.
     """
 
 

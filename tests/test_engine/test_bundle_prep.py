@@ -763,7 +763,7 @@ def test_scan_finds_cached_registry_child_docker(
     )
     sentinel = _sentinel_path("_adhoc/acme/flows", sha, "child")
     sentinel.parent.mkdir(parents=True, exist_ok=True)
-    sentinel.write_text(_readiness_marker_payload(), encoding="utf-8")
+    sentinel.write_text(_readiness_marker_payload({}), encoding="utf-8")
     root = tmp_path / "root.yaml"
     root.write_text(
         textwrap.dedent(

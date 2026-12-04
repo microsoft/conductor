@@ -978,3 +978,184 @@ class TestLaunchDirectoryReachesLaunch:
         # ...and never as the launch's actual working directory.
         assert calls[0]["cwd"] == options.launch_dir
         assert calls[0]["cwd"] != attacker_supplied_dir
+
+
+# ---------------------------------------------------------------------------
+# Declared registry requirements reach the pinned invocation fetch (#690)
+# ---------------------------------------------------------------------------
+
+
+class TestInvokeAcquiresDeclaredRequirements:
+    """Catalogue construction stays metadata-only (tier-1 index schema);
+    invocation fetches the workflow and its requirements at the pinned SHA
+    before launching. Only GitHub transport/auth and the launch are faked."""
+
+    _OWNER = "acme"
+    _REPO = "workflows"
+    _SHA = "c" * 40
+    _MOVED_SHA = "d" * 40
+
+    def _files(self) -> dict[str, bytes]:
+        return {
+            "index.yaml": textwrap.dedent(
+                """\
+                workflows:
+                  triage:
+                    description: Triage an issue.
+                    path: flows/triage/workflow.yaml
+                    requires: [shared-lib]
+                    input:
+                      issue:
+                        type: number
+                        required: true
+                    mcp:
+                      mode: async
+                  shared-lib:
+                    description: Shared helpers.
+                    path: lib/shared/workflow.yaml
+                    input: {}
+                    mcp:
+                      expose: false
+                """
+            ).encode(),
+            "flows/triage/workflow.yaml": textwrap.dedent(
+                """\
+                workflow:
+                  name: triage
+                  entry_point: worker
+                  input:
+                    issue:
+                      type: number
+                      required: true
+                agents:
+                  - name: worker
+                    prompt: "Triage {{ issue }}"
+                    routes:
+                      - to: $end
+                """
+            ).encode(),
+            "flows/triage/scripts/run.py": b"import sharedpkg\n",
+            "lib/shared/workflow.yaml": b"workflow:\n  name: shared-lib\n",
+            "lib/shared/sharedpkg/__init__.py": b"VALUE = 1\n",
+        }
+
+    def _transport(
+        self, *, unavailable: frozenset[str] = frozenset()
+    ) -> tuple[Any, list[str], list[str], dict[str, bool]]:
+        from tests.test_registry.test_integration import _make_github_http_get
+
+        pinned_get, downloaded = _make_github_http_get(
+            owner=self._OWNER,
+            repo=self._REPO,
+            sha=self._SHA,
+            default_branch="main",
+            files=self._files(),
+            unavailable_paths=unavailable,
+        )
+        urls: list[str] = []
+        state = {"moved": False}
+
+        def _get(url: str, *args: object, **kwargs: object) -> object:
+            urls.append(url)
+            response = pinned_get(url, *args, **kwargs)
+            if state["moved"] and url.endswith("/commits/main"):
+                response.json.return_value = {"sha": self._MOVED_SHA}  # type: ignore[attr-defined]
+            return response
+
+        return _get, downloaded, urls, state
+
+    def _catalogue(self, monkeypatch: pytest.MonkeyPatch, get: Any) -> tuple[RegistriesConfig, Any]:
+        from unittest.mock import patch
+
+        from conductor.registry.config import RegistryEntry, RegistryType
+
+        monkeypatch.setattr("conductor.registry.github._get_auth_token", lambda: None)
+        registries_config = RegistriesConfig(
+            registries={
+                "acme": RegistryEntry(
+                    type=RegistryType.github, source=f"{self._OWNER}/{self._REPO}"
+                )
+            }
+        )
+        with patch("conductor.registry.github.httpx.get", side_effect=get):
+            catalogue = build_catalogue(ServeOptions(), registries_config=registries_config)
+        return registries_config, catalogue
+
+    async def test_invocation_fetches_requirements_at_catalogue_sha_before_launch(
+        self, conductor_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import patch
+
+        from conductor.registry.cache import _read_readiness_marker, _sentinel_path
+
+        get, downloaded, urls, state = self._transport()
+        registries_config, catalogue = self._catalogue(monkeypatch, get)
+
+        assert set(catalogue.reverse) == {"triage"}
+        assert downloaded == ["index.yaml"]
+        sha_root = conductor_home / "cache" / "registries" / "acme" / self._SHA[:12]
+        assert not sha_root.exists()
+
+        state["moved"] = True
+        urls.clear()
+        launched: list[dict[str, Any]] = []
+        record_launch = _make_fake_launch_background(launched)
+
+        def _launch(**kwargs: Any) -> BackgroundLaunch:
+            assert (sha_root / "lib/shared/sharedpkg/__init__.py").is_file()
+            assert (sha_root / "flows/triage/scripts/run.py").is_file()
+            assert _read_readiness_marker(_sentinel_path("acme", self._SHA, "triage")) == {
+                "shared-lib": "lib/shared/workflow.yaml"
+            }
+            assert _read_readiness_marker(_sentinel_path("acme", self._SHA, "shared-lib")) == {}
+            return record_launch(**kwargs)
+
+        monkeypatch.setattr("conductor.mcp.serve.invoke.launch_background", _launch)
+        with patch("conductor.registry.github.httpx.get", side_effect=get):
+            await invoke_workflow_tool(
+                "triage",
+                {"issue": 7, "_wait_seconds": 0},
+                catalogue=catalogue,
+                options=ServeOptions(),
+                tracker=LaunchTracker(),
+                registries_config=registries_config,
+            )
+
+        assert len(launched) == 1
+        assert launched[0]["workflow_path"] == sha_root / "flows/triage/workflow.yaml"
+        raw = [url for url in urls if url.startswith("https://raw.githubusercontent.com/")]
+        assert raw and all(f"/{self._SHA}/" in url for url in raw)
+        assert not any(self._MOVED_SHA in url for url in urls)
+        assert not any(url.endswith("/commits/main") for url in urls)
+
+    async def test_requirement_failure_prevents_launch(
+        self, conductor_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import patch
+
+        from conductor.registry.cache import _sentinel_path
+        from conductor.registry.errors import RegistryError
+
+        failing = "lib/shared/sharedpkg/__init__.py"
+        get, _downloaded, _urls, _state = self._transport(unavailable=frozenset({failing}))
+        registries_config, catalogue = self._catalogue(monkeypatch, get)
+        launched: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            "conductor.mcp.serve.invoke.launch_background", _make_fake_launch_background(launched)
+        )
+
+        with (
+            patch("conductor.registry.github.httpx.get", side_effect=get),
+            pytest.raises(RegistryError, match=failing),
+        ):
+            await invoke_workflow_tool(
+                "triage",
+                {"issue": 7},
+                catalogue=catalogue,
+                options=ServeOptions(),
+                tracker=LaunchTracker(),
+                registries_config=registries_config,
+            )
+
+        assert launched == []
+        assert not _sentinel_path("acme", self._SHA, "triage").exists()

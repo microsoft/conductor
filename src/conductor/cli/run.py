@@ -2612,6 +2612,13 @@ async def run_workflow_async(
         # Log workflow loading
         verbose_log(f"Loading workflow: {workflow_path}")
 
+        if oci_files is None:
+            # A registry-cached path must carry its declared requirements
+            # before anything loads or runs; repair it at its recorded SHA.
+            from conductor.registry.cache import ensure_cached_workflow
+
+            workflow_path = await asyncio.to_thread(ensure_cached_workflow, Path(workflow_path))
+
         # Load configuration
         load_start = time.time()
         config = (
@@ -3620,6 +3627,14 @@ async def resume_workflow_async(
                     ref.path.resolve() if ref.path is not None else resolve_and_fetch(ref)
                 )
             resolved_workflow_path = workflow_path or Path(cp.workflow_path)
+            # Restore a registry-cached workflow (and its declared
+            # requirements) at the SHA recorded in its cache metadata before
+            # the existence check, hash comparison, and config load.
+            from conductor.registry.cache import ensure_cached_workflow
+
+            resolved_workflow_path = await asyncio.to_thread(
+                ensure_cached_workflow, resolved_workflow_path
+            )
         if not resolved_workflow_path.exists():
             raise CheckpointError(
                 f"Workflow file not found: {resolved_workflow_path}",
