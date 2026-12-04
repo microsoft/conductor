@@ -11,6 +11,45 @@ Pending changes are collected as fragment files in [`changelog.d/`](changelog.d/
 and compiled into this file at release time.
 
 <!-- towncrier release notes start -->
+## [0.1.50] - 2026-12-04
+
+### Added
+
+- `conductor service` keeps monitor workflows running in the background. Declare
+  monitors in `$CONDUCTOR_HOME/service.yaml`; a per-user supervisor (launchd,
+  a systemd user unit, or a Task Scheduler logon task) keeps exactly one
+  background run of each, restarts it with capped backoff, adopts existing runs
+  instead of duplicating them, and replaces a run only after its stop is
+  confirmed. `install`, `status`, `validate`, `stop`, `start`, `uninstall` and
+  `run --once` manage it; see `docs/service.md`. Stop the service before
+  upgrading Conductor and reinstall it afterwards. (#678)
+- Registry indexes can declare `requires: [other-workflow, ...]` so the
+  directories of other workflows in the same index are fetched alongside a
+  workflow, transitively and at the same commit. Shared code such as a Python
+  package imported by a script step now arrives with the workflow. `run` and
+  `resume` on a cached workflow path, background resumes, and cached relative
+  sub-workflows restore missing requirements at the originally recorded commit
+  first. When a script exits nonzero and a route then cannot read its output,
+  the error now leads with the script name, exit code, and last stderr line. (#690)
+
+### Fixed
+
+- OpenAI and Claude retries now respect the server's minimum wait after HTTP
+  429. The wait honors agent and workflow timeouts and can be interrupted
+  without sending a new request. Copilot reports the HTTP status and error codes
+  supplied by its SDK without changing its backoff. (#666)
+- **`conductor registry update` no longer deletes cached workflows**: runs
+  already executing from a registry snapshot keep their scripts, prompts and
+  sibling workflows, so a `{{ workflow.dir }}` script polled after an update
+  still exists. Newer commits are still picked up by the next online run.
+  Cleanup now removes only staging directories left by interrupted fetches,
+  skipping any fetch still in progress and never touching workflow files that
+  happen to be named `.tmp-*`. (#688)
+- Conductor now requires `opentelemetry-api` below 1.46. Version 1.46.0 broke
+  FastAPI's telemetry middleware, so an unconstrained install answered every
+  request to the Docker runner server, including its health check, with HTTP 500. (#689)
+
+
 ## [0.1.49] - 2026-12-04
 
 ### Added
