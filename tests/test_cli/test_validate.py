@@ -32,6 +32,23 @@ from conductor.exceptions import ConfigurationError
 runner = CliRunner()
 
 
+def test_cold_oci_validate_suggests_pull_without_opening_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Requirement: strict validation must not pull a cold tag or fall back to registry lookup.
+    from conductor.bundle.oci_remote import OciRemote
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("strict validate opened OCI transport")
+
+    monkeypatch.setattr(OciRemote, "__init__", forbidden)
+    selector = "oci://registry.example/team/run:live"
+    result = runner.invoke(app, ["validate", selector])
+
+    assert result.exit_code == 1, result.output
+    assert f"conductorbundlepull{selector}" in re.sub(r"[\s│]+", "", result.output)
+
+
 @pytest.fixture
 def retained_validation_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
     monkeypatch.setenv("CONDUCTOR_HOME", str(tmp_path / "home[qa]"))

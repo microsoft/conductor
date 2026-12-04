@@ -33,6 +33,42 @@ from conductor.mcp_auth import resolve_mcp_env_vars
 runner = CliRunner()
 
 
+def test_oci_dry_run_uses_the_local_pin_without_creating_a_work_copy(tmp_path: Path) -> None:
+    # Requirement: plan from the imported entrypoint without allocating an execution workspace.
+    from hashlib import sha256
+
+    from conductor.bundle.collector import collect_bundle
+    from conductor.bundle.importer import import_bundle, prepare_bundle_push
+    from conductor.bundle.oci import parse_oci_reference
+    from conductor.bundle.oci_receipts import record_receipt
+
+    entry = tmp_path / "not-workflow.yaml"
+    entry.write_text(
+        "workflow: {name: pinned-preview, entry_point: step}\n"
+        "agents: [{name: step, type: set, value: planned, routes: [{to: '$end'}]}]\n",
+        encoding="utf-8",
+    )
+    collected = collect_bundle(
+        entry, environment=None, allow_network=False, on_warning=lambda _: None, oci=True
+    )
+    with prepare_bundle_push(collected) as (config, raw, layer):
+        digest = f"sha256:{sha256(raw).hexdigest()}"
+        pin = parse_oci_reference(f"oci://registry.example/repo@{digest}")
+        import_bundle(layer, config)
+        record_receipt(pin, digest, config)
+    entry.rename(tmp_path / "unavailable")
+
+    with patch(
+        "conductor.engine.workflow.WorkflowEngine._prepare_oci_work_copy",
+        side_effect=AssertionError("dry-run attempted to allocate a work copy"),
+    ):
+        result = runner.invoke(app, ["run", str(pin), "--dry-run"])
+
+    assert result.exit_code == 0, result.output
+    assert "pinned-preview" in result.output
+    assert "step" in result.output
+
+
 def _unwrapped(panel_text: str) -> str:
     """Strip whitespace and panel borders so text Rich wrapped mid-token still matches."""
     return re.sub(r"[\s│]+", "", panel_text)

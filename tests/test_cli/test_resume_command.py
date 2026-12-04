@@ -14,7 +14,9 @@ import json
 import re
 import sys
 from collections.abc import Callable
-from pathlib import Path
+from io import StringIO
+from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -25,6 +27,187 @@ from conductor.cli.app import app
 from conductor.engine.checkpoint import CheckpointManager
 
 runner = CliRunner()
+
+
+def test_oci_resume_hint_prints_a_copyable_powershell_command() -> None:
+    # Requirement: Windows users can paste a literal spaced path into PowerShell intact.
+    from conductor.cli import run
+    from conductor.console import make_console
+
+    path = PureWindowsPath(r"C:\Run files\[state]\O'Brien $work`“one”.json")
+    engine = MagicMock(_last_checkpoint_path=path, workflow_path=None, oci_identity=True)
+    output = StringIO()
+    with (
+        patch.object(run, "sys", SimpleNamespace(platform="win32")),
+        patch.object(run, "_verbose_console", make_console(file=output, width=60)),
+    ):
+        run._print_resume_instructions(engine)
+
+    command = next(line for line in output.getvalue().splitlines() if "conductor resume" in line)
+    assert "PowerShell" in command
+    expected_path = r'''"C:\Run files\[state]\O'Brien `$work```“one`”.json"'''
+    assert command.endswith(f"conductor resume --from {expected_path}")
+
+
+@pytest.mark.parametrize(
+    ("case", "error"),
+    [
+        ("pinned", None),
+        ("different-checkpoint", "does not match the checkpoint"),
+        ("missing-identity", "Missing OCI background workflow identity"),
+        ("missing-marker", "OCI handoff is only valid for a background worker"),
+    ],
+)
+def test_oci_background_resume_checks_identity_before_dispatch(
+    case: str, error: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: the worker resumes the launched version offline, or rejects an invalid
+    # launcher/checkpoint pair before dispatching any agent.
+    from conductor.bundle.oci_source import OciWorkflowFiles, OciWorkflowSource
+    from conductor.cli import bg_runner
+    from conductor.config.loader import ConfigLoader
+    from conductor.engine.context import WorkflowContext
+    from conductor.engine.limits import LimitEnforcer
+    from conductor.engine.workflow import WorkflowEngine
+    from conductor.providers.copilot import CopilotProvider
+    from conductor.web.server import WebDashboard
+    from tests.oci_handoff_fixture import publish_artifact
+
+    def checkpoint_for(source: OciWorkflowSource) -> Path:
+        files = OciWorkflowFiles(source)
+        config = ConfigLoader(oci_files=files).load(files.entrypoint)
+        engine = WorkflowEngine(config, workflow_path=files.entrypoint, oci_files=files)
+        checkpoint = CheckpointManager.save_checkpoint(
+            files.entrypoint,
+            WorkflowContext(),
+            LimitEnforcer(),
+            "probe",
+            None,
+            {},
+            run_id="handoff-test",
+            resume_contract=engine._resume_contract(),
+            workflow_source=source.identity,
+        )
+        assert checkpoint is not None
+        return checkpoint
+
+    monkeypatch.chdir(tmp_path)
+    for key in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(key, str(tmp_path))
+    for key in ("OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("CONDUCTOR_NO_UPDATE_CHECK", "1")
+
+    with patch(
+        "conductor.bundle.oci_remote.OciRemote",
+        side_effect=AssertionError("OCI transport forbidden"),
+    ) as transport:
+        selected = publish_artifact("selected-a", provider_probe=True).select()
+        checkpoint = checkpoint_for(selected)
+        with patch.object(bg_runner, "_spawn_bg_child") as spawn:
+            bg_runner.launch_background_resume(
+                workflow_path=None, checkpoint_path=checkpoint, web_port=9401
+            )
+        args = spawn.call_args.kwargs["cmd"][4:]
+
+        moved = publish_artifact("moved-b", provider_probe=True).select()
+        assert moved.identity.pinned_ref != selected.identity.pinned_ref
+        if case == "different-checkpoint":
+            checkpoint.write_bytes(checkpoint_for(moved).read_bytes())
+        if case == "missing-identity":
+            del args[1 : args.index("--oci-handoff") + 2]
+
+        monkeypatch.setenv("CONDUCTOR_WEB_PORT", "9401")
+        if case == "missing-marker":
+            monkeypatch.delenv("CONDUCTOR_WEB_BG", raising=False)
+        else:
+            monkeypatch.setenv("CONDUCTOR_WEB_BG", "1")
+
+        handle = MagicMock(return_value={"result": "offline"})
+        provider = CopilotProvider(mock_handler=handle)
+        with (
+            patch("conductor.providers.registry.create_provider", return_value=provider),
+            patch.object(WebDashboard, "start"),
+            patch.object(WebDashboard, "wait_for_clients_disconnect"),
+        ):
+            result = runner.invoke(app, args)
+        transport.assert_not_called()
+
+    if error is None:
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout) == {"branch": "selected-a"}
+        handle.assert_called_once()
+    else:
+        assert result.exit_code == 1, result.output
+        assert error in " ".join(result.output.split())
+        handle.assert_not_called()
+
+
+def test_exact_legacy_resume_fetches_registry_selector_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: foreground REF --from resumes the first registry selection without refetching.
+    from conductor.registry import cache, resolver
+    from conductor.registry.errors import RegistryError
+
+    selected = tmp_path / "selected.yaml"
+    selected.write_text(
+        "workflow: {name: selected, entry_point: greeter}\n"
+        "agents: [{name: greeter, type: set, value: done, routes: [{to: '$end'}]}]\n"
+        "output: {selection: first-registry-selection}\n",
+        encoding="utf-8",
+    )
+    checkpoint = _write_checkpoint(
+        tmp_path,
+        tmp_path / "previous.yaml",
+        workflow_hash=CheckpointManager.compute_workflow_hash(selected),
+    )
+    resolve_ref = resolver.resolve_ref
+    resolved: list[str] = []
+    fetched: list[resolver.ResolvedRef] = []
+
+    def resolve(selector: str) -> resolver.ResolvedRef:
+        if resolved:
+            raise RegistryError("fixture rejected a second registry lookup")
+        resolved.append(selector)
+        return resolve_ref(selector)
+
+    def fetch(ref: resolver.ResolvedRef) -> Path:
+        if fetched:
+            raise RegistryError("fixture rejected a second registry fetch")
+        fetched.append(ref)
+        return selected
+
+    monkeypatch.setattr(resolver, "resolve_ref", resolve)
+    monkeypatch.setattr(cache, "resolve_and_fetch", fetch)
+    selector = "selected@fixture/workflows#main"
+    result = runner.invoke(app, ["resume", selector, "--from", str(checkpoint), "--no-interactive"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"selection": "first-registry-selection"}
+    assert resolved == [selector]
+    assert len(fetched) == 1
+
+
+def test_explicit_oci_selector_does_not_open_an_exact_legacy_checkpoint_workflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: REF is a matching constraint for --from, not a workflow acquisition request.
+    from conductor.bundle.oci_remote import OciRemote
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("resume opened OCI transport")
+
+    monkeypatch.setattr(OciRemote, "__init__", forbidden)
+    workflow = _write_workflow(tmp_path)
+    checkpoint = _write_checkpoint(tmp_path, workflow)
+    workflow.rename(tmp_path / "unavailable")
+    result = runner.invoke(
+        app, ["resume", "oci://registry.example/team/run:live", "--from", str(checkpoint)]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "does not match the legacy checkpoint" in result.output
 
 
 # ---------------------------------------------------------------------------

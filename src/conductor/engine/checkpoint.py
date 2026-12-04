@@ -13,15 +13,18 @@ import logging
 import os
 import tempfile
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from conductor.engine.context import WorkflowContext
 from conductor.engine.limits import LimitEnforcer
 from conductor.exceptions import CheckpointError
 from conductor.redaction import RunRedactor
+
+if TYPE_CHECKING:
+    from conductor.bundle.oci_source import OciWorkflowIdentity
 
 logger = logging.getLogger(__name__)
 
@@ -122,8 +125,23 @@ _PRESERVE_ALL_KEYS_PATHS: frozenset[tuple[str, ...]] = frozenset(
     }
 )
 
+_OCI_CONTROL_FIELDS = (
+    "workflow_source",
+    "workflow_hash",
+    "resume_contract",
+    "current_agent",
+    "trigger",
+    "created_at",
+    "run_id",
+    "event_log_path",
+    "interrupted_step",
+    "workspace",
+)
 
-def _scrub_checkpoint_payload(redactor: RunRedactor, payload: dict[str, Any]) -> dict[str, Any]:
+
+def _scrub_checkpoint_payload(
+    redactor: RunRedactor, payload: dict[str, Any], *, oci: bool = False
+) -> dict[str, Any]:
     """Scrub a checkpoint payload, preserving fixed protocol keys.
 
     Values are scrubbed everywhere. Dictionary keys are scrubbed except when
@@ -140,10 +158,16 @@ def _scrub_checkpoint_payload(redactor: RunRedactor, payload: dict[str, Any]) ->
         if isinstance(obj, dict):
             # The zone covers its whole subtree (audit rows arrive through
             # lists, which pass the path through unchanged to their items).
-            preserve = any(path[: len(zone)] == zone for zone in _PRESERVE_ALL_KEYS_PATHS)
+            preserve = (oci and path[:1] == ("workflow_source",)) or any(
+                path[: len(zone)] == zone for zone in _PRESERVE_ALL_KEYS_PATHS
+            )
             return {
                 (
-                    key if preserve or key in _CHECKPOINT_PROTOCOL_KEYS else redactor.scrub(key)
+                    key
+                    if preserve
+                    or key in _CHECKPOINT_PROTOCOL_KEYS
+                    or (oci and not path and key == "workflow_source")
+                    else redactor.scrub(key)
                 ): _walk(value, path + (key,) if isinstance(key, str) else path)
                 for key, value in obj.items()
             }
@@ -290,6 +314,9 @@ class CheckpointData:
     interrupted_step: dict[str, Any] | None = None
     """Interrupted step: {name, status: "unknown", attempt_id}; absent in
     legacy checkpoints. attempt_id may be null."""
+    workflow_source: OciWorkflowIdentity | None = None
+    """Portable identity of a root OCI workflow, never a path into the CAS."""
+
     generation: int = 1
     """Generation of a continue-as-new run the checkpoint belongs to; 1 for
     legacy checkpoints and runs that never continued."""
@@ -343,6 +370,54 @@ def _validate_continuation_blocks(checkpoint: dict[str, Any]) -> None:
         LimitEnforcer().restore_accounting_state(accounting.get("limits"))
     except ValueError as exc:
         raise CheckpointError(f"corrupt: accounting {exc}") from exc
+
+
+def _load_oci_identity(data: dict[str, Any]) -> OciWorkflowIdentity | None:
+    """Parse the OCI-only envelope without interpreting it as a legacy workflow path."""
+    contract = data.get("resume_contract")
+    if "workflow_source" not in data:
+        oci_fields = {"provider_override", "environment_source", "environment_path"}
+        if isinstance(contract, dict) and oci_fields.intersection(contract):
+            raise CheckpointError("Corrupt OCI checkpoint: missing workflow_source.")
+        return None
+
+    from conductor.bundle.oci_source import OciWorkflowIdentity
+
+    match data["workflow_source"]:
+        case {
+            "authored_ref": str(authored),
+            "pinned_ref": str(pinned),
+            "bundle_digest": str(digest),
+            "entrypoint": str(entrypoint),
+        } if all((authored, pinned, digest, entrypoint)):
+            identity = OciWorkflowIdentity(authored, pinned, digest, entrypoint)
+        case _:
+            raise CheckpointError("Corrupt OCI checkpoint workflow_source.")
+
+    if not isinstance(contract, dict) or contract.get("bundle_digest") != identity.bundle_digest:
+        raise CheckpointError("Corrupt OCI checkpoint resume_contract.")
+    if "provider_override" not in contract or (
+        contract["provider_override"] is not None
+        and (
+            not isinstance(contract["provider_override"], str) or not contract["provider_override"]
+        )
+    ):
+        raise CheckpointError("Corrupt OCI checkpoint provider_override.")
+    source = contract.get("environment_source")
+    path = contract.get("environment_path")
+    if not (
+        (source == "builtin" and "environment_path" in contract and path is None)
+        or (
+            source in ("path", "project", "user")
+            and isinstance(path, str)
+            and Path(path).is_absolute()
+        )
+    ):
+        raise CheckpointError("Corrupt OCI checkpoint environment selection.")
+    trigger = data.get("trigger")
+    if not isinstance(trigger, str) or trigger not in _KNOWN_TRIGGERS or "workflow_path" in data:
+        raise CheckpointError("Corrupt OCI checkpoint control fields.")
+    return identity
 
 
 def _validate_lifecycle_blocks(checkpoint: dict[str, Any]) -> None:
@@ -452,6 +527,7 @@ class CheckpointManager:
         interrupted_step: dict[str, Any] | None = None,
         generation: int | None = None,
         accounting: dict[str, Any] | None = None,
+        workflow_source: OciWorkflowIdentity | None = None,
     ) -> Path | None:
         """Serialize workflow state to a checkpoint file.
 
@@ -513,10 +589,13 @@ class CheckpointManager:
         try:
             checkpoints_dir = CheckpointManager.get_checkpoints_dir()
 
-            # Compute workflow hash
+            # A failed read cannot produce a recoverable OCI checkpoint.
             try:
                 workflow_hash = CheckpointManager.compute_workflow_hash(workflow_path)
             except OSError:
+                if workflow_source is not None:
+                    logger.warning("Failed to read verified OCI workflow for checkpoint")
+                    return None
                 workflow_hash = "sha256:unknown"
 
             # Build checkpoint dict
@@ -528,11 +607,19 @@ class CheckpointManager:
             suffix = secrets.token_hex(4)
             timestamp = f"{timestamp}-{suffix}"
             created_at = datetime.now(UTC).isoformat()
-            workflow_name = workflow_path.stem
+            workflow_name = (
+                "oci-" + hashlib.sha256(workflow_source.pinned_ref.encode()).hexdigest()
+                if workflow_source is not None
+                else workflow_path.stem
+            )
 
             checkpoint = {
                 "version": CheckpointManager.CHECKPOINT_VERSION,
-                "workflow_path": str(workflow_path.resolve()),
+                **(
+                    {"workflow_source": asdict(workflow_source)}
+                    if workflow_source is not None
+                    else {"workflow_path": str(workflow_path.resolve())}
+                ),
                 "workflow_hash": workflow_hash,
                 "created_at": created_at,
                 "trigger": trigger,
@@ -570,7 +657,15 @@ class CheckpointManager:
             # is never mutated. Zero work when no redactor is set or none
             # are registered, preserving byte parity with unredacted saves.
             if redactor is not None and redactor.active:
-                checkpoint = _scrub_checkpoint_payload(redactor, checkpoint)
+                scrubbed = _scrub_checkpoint_payload(
+                    redactor, checkpoint, oci=workflow_source is not None
+                )
+                if workflow_source is not None and any(
+                    scrubbed.get(key) != checkpoint.get(key) for key in _OCI_CONTROL_FIELDS
+                ):
+                    logger.warning("OCI checkpoint save refused: redaction changes a control field")
+                    return None
+                checkpoint = scrubbed
 
             # Serialize to JSON
             json_data = json.dumps(checkpoint, indent=2)
@@ -637,6 +732,9 @@ class CheckpointManager:
                 checkpoint_path=str(checkpoint_path),
             ) from e
 
+        if not isinstance(data, dict):
+            raise CheckpointError("Checkpoint file must contain a JSON object.")
+
         # Validate version
         version = data.get("version")
         if version is None:
@@ -658,7 +756,7 @@ class CheckpointManager:
 
         # Validate required fields
         required_fields = [
-            "workflow_path",
+            "workflow_source" if "workflow_source" in data else "workflow_path",
             "workflow_hash",
             "created_at",
             "failure",
@@ -683,11 +781,20 @@ class CheckpointManager:
             "generation" in data or "generation" in data["context"]
         ):
             data["context"]["generation"] = generation
-        trigger = data.get("trigger")
+        workflow_source = _load_oci_identity(data)
+        trigger: CheckpointTrigger
+        match data.get("trigger"):
+            case "periodic":
+                trigger = "periodic"
+            case "continuation":
+                trigger = "continuation"
+            case _:
+                # Legacy records may have no trigger or a trigger from a newer release.
+                trigger = "failure"
 
         return CheckpointData(
             version=data["version"],
-            workflow_path=data["workflow_path"],
+            workflow_path=data["workflow_path"] if workflow_source is None else "",
             workflow_hash=data["workflow_hash"],
             created_at=data["created_at"],
             failure=data["failure"],
@@ -703,17 +810,13 @@ class CheckpointManager:
             instructions_preamble=data.get("instructions_preamble"),
             run_id=data.get("run_id", "") or "",
             event_log_path=data.get("event_log_path", "") or "",
-            # Normalize to the known set so the CheckpointTrigger type stays
-            # honest: anything unrecognized (missing, None, empty, a value from
-            # a newer Conductor) loads as "failure".
-            trigger=(
-                trigger if isinstance(trigger, str) and trigger in _KNOWN_TRIGGERS else "failure"
-            ),
+            trigger=trigger,
             workspace=data.get("workspace"),
             resume_contract=data.get("resume_contract"),
             interrupted_step=data.get("interrupted_step"),
             generation=generation,
             accounting=data.get("accounting"),
+            workflow_source=workflow_source,
         )
 
     @staticmethod
@@ -740,7 +843,9 @@ class CheckpointManager:
         return checkpoints[0].file_path
 
     @staticmethod
-    def list_checkpoints(workflow_path: Path | None = None) -> list[CheckpointData]:
+    def list_checkpoints(
+        workflow_path: Path | None = None, *, oci_ref: str | None = None
+    ) -> list[CheckpointData]:
         """List all checkpoint files, optionally filtered by workflow.
 
         Args:
@@ -761,6 +866,14 @@ class CheckpointManager:
         for f in files:
             try:
                 cp = CheckpointManager.load_checkpoint(f)
+                if workflow_path is not None and cp.workflow_source is not None:
+                    continue
+                if oci_ref is not None and (
+                    cp.workflow_source is None
+                    or oci_ref
+                    not in (cp.workflow_source.authored_ref, cp.workflow_source.pinned_ref)
+                ):
+                    continue
                 results.append(cp)
             except CheckpointError:
                 # Skip invalid checkpoint files
@@ -790,7 +903,9 @@ class CheckpointManager:
             logger.warning("Failed to delete checkpoint file %s: %s", checkpoint_path, e)
 
     @staticmethod
-    def _periodic_checkpoints_for_run(workflow_path: Path, run_id: str) -> list[CheckpointData]:
+    def _periodic_checkpoints_for_run(
+        workflow_path: Path, run_id: str, *, oci_pin: str | None = None
+    ) -> list[CheckpointData]:
         """Return this run's periodic checkpoints, newest first.
 
         Filters by ``trigger == "periodic"`` and an exact ``run_id`` match so
@@ -804,15 +919,22 @@ class CheckpointManager:
         Returns:
             Matching checkpoints sorted by ``created_at`` descending.
         """
+        candidates = (
+            CheckpointManager.list_checkpoints(oci_ref=oci_pin)
+            if oci_pin is not None
+            else CheckpointManager.list_checkpoints(workflow_path)
+        )
         return [
             cp
-            for cp in CheckpointManager.list_checkpoints(workflow_path)
-            if cp.trigger == "periodic" and cp.run_id == run_id
+            for cp in candidates
+            if cp.trigger == "periodic"
+            and cp.run_id == run_id
+            and (cp.workflow_source is None or cp.workflow_source.pinned_ref == oci_pin)
         ]
 
     @staticmethod
     def _delete_periodic_checkpoints(
-        workflow_path: Path, run_id: str, *, keep_last: int, action: str
+        workflow_path: Path, run_id: str, *, keep_last: int, action: str, oci_pin: str | None = None
     ) -> None:
         """Delete this run's periodic checkpoints beyond the newest *keep_last*.
 
@@ -827,7 +949,9 @@ class CheckpointManager:
             action: Label used in the failure log (``"rotation"`` / ``"cleanup"``).
         """
         try:
-            candidates = CheckpointManager._periodic_checkpoints_for_run(workflow_path, run_id)
+            candidates = CheckpointManager._periodic_checkpoints_for_run(
+                workflow_path, run_id, oci_pin=oci_pin
+            )
         except Exception as exc:
             logger.warning(
                 "Failed to list checkpoints for %s (run_id=%s, workflow=%s) (%s: %s)",
@@ -844,7 +968,9 @@ class CheckpointManager:
             CheckpointManager.cleanup(cp.file_path)
 
     @staticmethod
-    def rotate_periodic_checkpoints(workflow_path: Path, run_id: str, keep_last: int) -> None:
+    def rotate_periodic_checkpoints(
+        workflow_path: Path, run_id: str, keep_last: int, *, oci_pin: str | None = None
+    ) -> None:
         """Delete old periodic checkpoints for a run, keeping the newest *keep_last*.
 
         Only checkpoints with ``trigger == "periodic"`` and a matching
@@ -861,11 +987,13 @@ class CheckpointManager:
         if keep_last < 1:
             return
         CheckpointManager._delete_periodic_checkpoints(
-            workflow_path, run_id, keep_last=keep_last, action="rotation"
+            workflow_path, run_id, keep_last=keep_last, action="rotation", oci_pin=oci_pin
         )
 
     @staticmethod
-    def cleanup_periodic_for_run(workflow_path: Path, run_id: str) -> None:
+    def cleanup_periodic_for_run(
+        workflow_path: Path, run_id: str, *, oci_pin: str | None = None
+    ) -> None:
         """Delete all periodic checkpoints for a terminated run.
 
         Called once a run reaches a terminal, non-resumable outcome (clean
@@ -878,12 +1006,12 @@ class CheckpointManager:
             run_id: Run identifier to scope cleanup to.
         """
         CheckpointManager._delete_periodic_checkpoints(
-            workflow_path, run_id, keep_last=0, action="cleanup"
+            workflow_path, run_id, keep_last=0, action="cleanup", oci_pin=oci_pin
         )
 
     @staticmethod
     def _checkpoints_for_run(
-        workflow_path: Path, run_id: str, triggers: frozenset[str]
+        workflow_path: Path, run_id: str, triggers: frozenset[str], *, oci_pin: str | None = None
     ) -> list[CheckpointData]:
         """Return this run's checkpoints with one of *triggers*, newest first.
 
@@ -892,14 +1020,23 @@ class CheckpointManager:
         """
         if not run_id:
             return []
+        candidates = (
+            CheckpointManager.list_checkpoints(oci_ref=oci_pin)
+            if oci_pin is not None
+            else CheckpointManager.list_checkpoints(workflow_path)
+        )
         return [
             cp
-            for cp in CheckpointManager.list_checkpoints(workflow_path)
-            if cp.trigger in triggers and cp.run_id == run_id
+            for cp in candidates
+            if cp.trigger in triggers
+            and cp.run_id == run_id
+            and (cp.workflow_source is None or cp.workflow_source.pinned_ref == oci_pin)
         ]
 
     @staticmethod
-    def retain_latest_continuation(workflow_path: Path, run_id: str, keep: Path) -> None:
+    def retain_latest_continuation(
+        workflow_path: Path, run_id: str, keep: Path, *, oci_pin: str | None = None
+    ) -> None:
         """Delete this run's older continuation checkpoints, keeping *keep*.
 
         Only ``trigger == "continuation"`` checkpoints with this exact,
@@ -910,10 +1047,11 @@ class CheckpointManager:
             workflow_path: Path to the workflow YAML file.
             run_id: Run identifier to scope to.
             keep: The continuation checkpoint just written.
+            oci_pin: Exact manifest pin for an OCI workflow.
         """
         try:
             candidates = CheckpointManager._checkpoints_for_run(
-                workflow_path, run_id, frozenset({"continuation"})
+                workflow_path, run_id, frozenset({"continuation"}), oci_pin=oci_pin
             )
         except Exception as exc:
             logger.warning(
@@ -928,7 +1066,9 @@ class CheckpointManager:
                 CheckpointManager.cleanup(cp.file_path)
 
     @staticmethod
-    def cleanup_recovery_for_run(workflow_path: Path, run_id: str) -> None:
+    def cleanup_recovery_for_run(
+        workflow_path: Path, run_id: str, *, oci_pin: str | None = None
+    ) -> None:
         """Delete this run's continuation and periodic checkpoints at a terminal end.
 
         Failure checkpoints are never touched (they are not rotated or removed
@@ -937,10 +1077,11 @@ class CheckpointManager:
         Args:
             workflow_path: Path to the workflow YAML file.
             run_id: Run identifier to scope cleanup to.
+            oci_pin: Exact manifest pin for an OCI workflow.
         """
         try:
             candidates = CheckpointManager._checkpoints_for_run(
-                workflow_path, run_id, frozenset({"continuation", "periodic"})
+                workflow_path, run_id, frozenset({"continuation", "periodic"}), oci_pin=oci_pin
             )
         except Exception as exc:
             logger.warning(

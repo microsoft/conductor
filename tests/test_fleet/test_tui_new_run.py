@@ -232,6 +232,44 @@ class TestNewRunForm:
 
 
 class TestNewRunSubmission:
+    @pytest.mark.parametrize("resolve_again", [False, True])
+    async def test_oci_launch_uses_the_last_resolved_form(self, resolve_again: bool) -> None:
+        # Requirement: moving the tag updates only a subsequent explicit Resolve.
+        from conductor.bundle.oci_source import resolve_oci_source
+        from tests.oci_handoff_fixture import TAG, publish_artifact
+
+        a = publish_artifact("form-a").select()
+        b = publish_artifact("form-b")
+        launch = BackgroundLaunch(
+            url="http://127.0.0.1:8080",
+            stderr_log=a.store_path / "test.stderr.log",
+            stdout_log=a.store_path / "test.stdout.log",
+            run_id="test",
+        )
+        with (
+            patch(
+                "conductor.bundle.oci_source.resolve_oci_source",
+                side_effect=lambda ref: resolve_oci_source(ref, offline=True),
+            ),
+            patch("conductor.cli.bg_runner.launch_background", return_value=launch) as fork,
+        ):
+            async with FleetApp().run_test() as pilot:
+                await _goto_new_run(pilot)
+                field = pilot.app.screen.query_one("#workflow-ref", Input)
+                field.value = TAG
+                await pilot.press("ctrl+r")
+                await settle(pilot)
+                moved = b.select()
+                if resolve_again:
+                    await pilot.press("ctrl+r")
+                    await settle(pilot)
+                await pilot.press("ctrl+s")
+                await settle(pilot)
+
+                assert isinstance(pilot.app.screen, RunsScreen)
+
+        assert fork.call_args.kwargs["oci_identity"] == (moved if resolve_again else a).identity
+
     async def test_submission_invokes_launcher_with_coerced_values(
         self, fleet_env: Path, fixture_workflow: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

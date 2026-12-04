@@ -30,6 +30,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from typing import Literal
 from unittest.mock import patch
 
 import pytest
@@ -200,8 +201,8 @@ def _write_run_record(
     pid: int,
     port: int | None,
     workflow: str = "/tmp/wf.yaml",
-    mode: str = "bg",
-    checkpoint_dir: str | None = "/tmp/conductor/checkpoints",
+    mode: Literal["fg", "fg-web", "bg"] = "bg",
+    checkpoint_dir: str | None = None,
 ) -> Path:
     """Helper to write a Fleet Manager run record (the new, ``run_id``-keyed format)."""
     from conductor.fleet.records import RunRecord, write_run_record
@@ -818,6 +819,82 @@ class TestStopForegroundConfirmation:
             result = runner.invoke(app, ["stop"])
 
         assert "periodic checkpoints found" in result.output.lower()
+
+    @pytest.mark.parametrize(
+        ("checkpoint_run_id", "trigger", "resumable"),
+        [
+            ("oci-run", "periodic", True),
+            ("oci-run-other", "periodic", False),
+            ("oci-run", "failure", False),
+        ],
+    )
+    def test_prompt_reports_only_periodic_oci_checkpoints_for_the_exact_run(
+        self,
+        tmp_path: Path,
+        checkpoint_run_id: str,
+        trigger: Literal["periodic", "failure"],
+        resumable: bool,
+    ) -> None:
+        # Stop must match the saved run ID and trigger, not the OCI pin-derived filename.
+        from conductor.bundle.oci_source import OciWorkflowIdentity
+        from conductor.engine.checkpoint import CheckpointManager
+        from conductor.engine.context import WorkflowContext
+        from conductor.engine.limits import LimitEnforcer
+
+        entry = tmp_path / "wf.yaml"
+        entry.write_text("name: wf\n", encoding="utf-8")
+        digest = "sha256:" + "a" * 64
+        identity = OciWorkflowIdentity(
+            "oci://registry.example/repo:live",
+            f"oci://registry.example/repo@{digest}",
+            digest,
+            "wf.yaml",
+        )
+        limits = LimitEnforcer(max_iterations=10, timeout_seconds=300)
+        limits.start()
+        checkpoint = CheckpointManager.save_checkpoint(
+            entry,
+            WorkflowContext(),
+            limits,
+            "step",
+            None,
+            {},
+            run_id=checkpoint_run_id,
+            trigger=trigger,
+            workflow_source=identity,
+            resume_contract={
+                "workflow_digest": CheckpointManager.compute_workflow_hash(entry),
+                "bundle_digest": digest,
+                "manifest_digest": "manifest",
+                "environment_digest": "environment",
+                "environment_name": "local/default",
+                "environment_source": "builtin",
+                "environment_path": None,
+                "provider_override": None,
+            },
+        )
+        assert checkpoint is not None
+        (checkpoint.parent / "corrupt.json").write_bytes(b"\xff")
+        _write_run_record(
+            "oci-run",
+            os.getpid(),
+            None,
+            str(entry),
+            mode="fg",
+            checkpoint_dir=str(checkpoint.parent),
+        )
+
+        with (
+            patch("conductor.cli.pid.is_process_alive", return_value=True),
+            patch("conductor.cli.app._stdin_is_interactive", return_value=True),
+            patch("rich.prompt.Confirm.ask", return_value=False),
+        ):
+            result = runner.invoke(app, ["stop", "--run-id", "oci-run"])
+
+        assert result.exit_code == 0
+        expected = "resumable after stopping" if resumable else "progress will be lost"
+        warning = next(line for line in result.output.splitlines() if "- wf (PID " in line)
+        assert warning.endswith(expected)
 
     def test_prompt_reports_no_periodic_checkpoints(self, pid_tmpdir: Path, tmp_path: Path) -> None:
         """A checkpoint *directory* existing (shared globally by every run)

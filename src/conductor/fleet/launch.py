@@ -48,6 +48,7 @@ from typing import TYPE_CHECKING, Any
 from conductor.exceptions import ConductorError
 
 if TYPE_CHECKING:
+    from conductor.bundle.oci_source import OciWorkflowIdentity, OciWorkflowSource
     from conductor.cli.bg_runner import BackgroundLaunch
     from conductor.config.schema import InputDef
 
@@ -77,6 +78,8 @@ class ResolvedWorkflow:
     inputs: dict[str, InputDef]
     """The workflow's declared ``workflow.input`` mapping (name -> InputDef),
     the same shape ``conductor show`` renders (``cli/app.py``)."""
+
+    oci_source: OciWorkflowSource | None = None
 
 
 def resolve_workflow(ref: str, *, base_dir: Path | None = None) -> ResolvedWorkflow:
@@ -108,6 +111,25 @@ def resolve_workflow(ref: str, *, base_dir: Path | None = None) -> ResolvedWorkf
         LaunchError: If the reference cannot be resolved, the file does not
             exist, or the workflow fails to parse.
     """
+    if ref.startswith("oci://"):
+        from conductor.bundle.oci import OciFormatError
+        from conductor.bundle.oci_source import OciWorkflowFiles, resolve_oci_source
+        from conductor.config.loader import ConfigLoader
+
+        try:
+            source = resolve_oci_source(ref)
+            files = OciWorkflowFiles(source)
+            config = ConfigLoader(oci_files=files).load(files.entrypoint)
+        except (ConductorError, OciFormatError, OSError) as exc:
+            raise LaunchError(str(exc)) from exc
+        return ResolvedWorkflow(
+            files.entrypoint,
+            config.workflow.name,
+            config.workflow.description,
+            config.workflow.input,
+            oci_source=source,
+        )
+
     from conductor.registry.cache import resolve_and_fetch
     from conductor.registry.errors import RegistryError
     from conductor.registry.resolver import resolve_ref
@@ -295,6 +317,7 @@ def launch_workflow(
     skip_gates: bool = False,
     metadata: dict[str, str] | None = None,
     cwd: Path | None = None,
+    oci_source: OciWorkflowSource | None = None,
 ) -> BackgroundLaunch:
     """Validate/coerce inputs and launch the workflow in the background.
 
@@ -344,6 +367,7 @@ def launch_workflow(
             skip_gates=skip_gates,
             metadata=metadata,
             cwd=cwd,
+            oci_identity=oci_source.identity if oci_source is not None else None,
         )
     except Exception as e:  # noqa: BLE001 - surfaced as a LaunchError, not a traceback
         raise LaunchError(str(e)) from e
@@ -356,6 +380,7 @@ def launch_resume(
     skip_gates: bool = False,
     metadata: dict[str, str] | None = None,
     cwd: Path | None = None,
+    oci_identity: OciWorkflowIdentity | None = None,
 ) -> BackgroundLaunch:
     """Resume a workflow from an on-disk checkpoint in the background (issue #460).
 
@@ -407,6 +432,7 @@ def launch_resume(
             skip_gates=skip_gates,
             metadata=metadata,
             cwd=cwd,
+            oci_identity=oci_identity,
         )
     except Exception as e:  # noqa: BLE001 - surfaced as a LaunchError, not a traceback
         raise LaunchError(str(e)) from e

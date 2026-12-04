@@ -43,6 +43,7 @@ from conductor.plugins.manifest import (
     PLUGIN_MANIFESTS,
     PLUGIN_SKILLS_DIR,
     PluginFlavor,
+    PluginManifest,
     find_manifest,
     manifest_flavor,
     read_plugin_manifest,
@@ -676,6 +677,7 @@ def resolve_plugin(
     on_warning: WarningSink | None = None,
     flavor: PluginFlavor | None = None,
     mcp_source_mapper: Callable[[Path, Path], Path] | None = None,
+    manifest_reader: Callable[[str, bool], PluginManifest] | None = None,
 ) -> ResolvedPlugin:
     """Resolve one ``plugins:`` entry to a plugin and its components.
 
@@ -711,6 +713,7 @@ def resolve_plugin(
             subagent that build ships.
         mcp_source_mapper: Per-call mapper for the manifest's typed MCP
             config-file path, applied before its content is read.
+        manifest_reader: Exact caller-selected source, bypassing installed resolution.
 
     Returns:
         The resolved plugin, with disabled components left empty and
@@ -722,17 +725,21 @@ def resolve_plugin(
         PluginManifestError: If the plugin is present but unusable.
         SkillManifestError: If one of its skills has broken frontmatter.
     """
-    home = Path.home() if home is None else home
-    root = _resolve_entry_root(
-        entry,
-        base_dir=base_dir,
-        home=home,
-        marketplaces=marketplaces,
-        declared_sources=declared_sources,
-        on_warning=on_warning,
-        flavor=flavor,
-    )
-    manifest = read_plugin_manifest(root, prefer=flavor, mcp_source_mapper=mcp_source_mapper)
+    if manifest_reader is not None:
+        manifest = manifest_reader(entry, want_mcp)
+        root = manifest.root
+    else:
+        home = Path.home() if home is None else home
+        root = _resolve_entry_root(
+            entry,
+            base_dir=base_dir,
+            home=home,
+            marketplaces=marketplaces,
+            declared_sources=declared_sources,
+            on_warning=on_warning,
+            flavor=flavor,
+        )
+        manifest = read_plugin_manifest(root, prefer=flavor, mcp_source_mapper=mcp_source_mapper)
 
     skills = _plugin_skills(root, entry, on_warning) if want_skills else []
     # The agent file convention comes from the manifest that actually
@@ -825,6 +832,9 @@ def resolve_plugins(
     on_warning: WarningSink | None = None,
     flavor: PluginFlavor | None = None,
     mcp_source_mapper: Callable[[Path, Path], Path] | None = None,
+    on_selection: Callable[[ResolvedPlugin], None] | None = None,
+    manifest_reader: Callable[[str, bool], PluginManifest] | None = None,
+    unavailable_inherited: Collection[str] = (),
 ) -> list[ResolvedPlugin]:
     """Resolve a whole ``plugins:`` list.
 
@@ -842,6 +852,9 @@ def resolve_plugins(
         flavor: The requesting agent's provider's plugin flavor. See
             :func:`resolve_plugin` for what this does and does not gate.
         mcp_source_mapper: Per-call typed config-file mapper, forwarded unchanged.
+        on_selection: Observe each exact authored selection before root deduplication.
+            Observations are provisional until the entire call succeeds.
+        manifest_reader: Exact caller-selected source, bypassing installed resolution.
 
     Returns:
         One :class:`ResolvedPlugin` per entry, in order, with duplicate
@@ -867,6 +880,13 @@ def resolve_plugins(
 
     switches: dict[Path, tuple[bool, bool, bool]] = {}
     for entry in entries:
+        if unavailable_inherited and "@" in entry.name and not is_path_entry(entry.name):
+            marketplace = entry.name.rsplit("@", 1)[1]
+            if marketplace in unavailable_inherited:
+                raise PluginNotFoundError(
+                    f"Plugin {entry.name!r} uses unavailable OCI marketplace {marketplace!r}; "
+                    "declare its source in the external workflow."
+                )
         wanted = (bool(entry.skills), bool(entry.agents), bool(entry.mcp))
         want_skills, want_agents, want_mcp = wanted
         plugin = resolve_plugin(
@@ -881,7 +901,10 @@ def resolve_plugins(
             on_warning=on_warning,
             flavor=flavor,
             mcp_source_mapper=mcp_source_mapper,
+            **({"manifest_reader": manifest_reader} if manifest_reader is not None else {}),
         )
+        if on_selection is not None:
+            on_selection(plugin)
         if plugin.root in by_root:
             # The same plugin reached twice — a name and its equivalent path,
             # or two spellings of one path. Identical switches are a harmless

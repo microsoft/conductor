@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from jinja2 import (
     BaseLoader,
@@ -21,9 +22,12 @@ from jinja2 import (
 )
 from jinja2 import UndefinedError as Jinja2UndefinedError
 
-from conductor.config.loader import resolve_env_vars
+from conductor.config.loader import check_oci_template_routes, resolve_env_vars
 from conductor.exceptions import ConfigurationError, TemplateError
 from conductor.file_string import FileString
+
+if TYPE_CHECKING:
+    from conductor.bundle.oci_source import OciWorkflowFiles
 
 
 class _DictSafeEnvironment(Environment):
@@ -73,6 +77,27 @@ class _EnvResolvingFileSystemLoader(FileSystemLoader):
         return resolve_env_vars(source), filename, uptodate
 
 
+class _OciFileSystemLoader(_EnvResolvingFileSystemLoader):
+    """Keep the ordinary fixed search root, restricted to declared template files."""
+
+    def __init__(self, path: Path, files: OciWorkflowFiles) -> None:
+        super().__init__(str(path))
+        self.path = path
+        self.files = files
+
+    def get_source(self, environment: Environment, template: str) -> tuple[str, str, Any]:
+        from jinja2.loaders import split_template_path
+
+        logical = self.files.owner(self.path.joinpath(*split_template_path(template)))
+        path = self.files.declared.plain_template(logical, search_root=self.files.owner(self.path))
+        if path is None:
+            raise TemplateNotFound(template)
+        raw = path.read_text(encoding="utf-8")
+        effective = resolve_env_vars(raw)
+        check_oci_template_routes(raw, effective, path)
+        return effective, str(path), None
+
+
 class TemplateRenderer:
     """Jinja2-based template renderer for prompts and expressions.
 
@@ -87,8 +112,9 @@ class TemplateRenderer:
         'Data: [\\n  "a",\\n  "b"\\n]'
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, oci_files: OciWorkflowFiles | None = None) -> None:
         """Initialize the template renderer with Jinja2 environment."""
+        self._oci_files = oci_files
         self.env = _DictSafeEnvironment(
             loader=BaseLoader(),
             undefined=StrictUndefined,  # Fail fast on missing variables
@@ -185,7 +211,11 @@ class TemplateRenderer:
         """
         loader = None
         is_file_backed = False
-        if isinstance(template, FileString) and not template.source_path.is_file():
+        if (
+            self._oci_files is None
+            and isinstance(template, FileString)
+            and not template.source_path.is_file()
+        ):
             raise TemplateError(
                 f"File-backed prompt source is no longer available: "
                 f"'{template.source_path}' (loaded via !file).",
@@ -197,7 +227,11 @@ class TemplateRenderer:
         try:
             if isinstance(template, FileString):
                 is_file_backed = True
-                loader = _EnvResolvingFileSystemLoader(str(template.source_path.parent))
+                loader = (
+                    _OciFileSystemLoader(template.source_path.parent, self._oci_files)
+                    if self._oci_files is not None
+                    else _EnvResolvingFileSystemLoader(str(template.source_path.parent))
+                )
                 env = _DictSafeEnvironment(
                     loader=loader,
                     undefined=StrictUndefined,
@@ -205,6 +239,10 @@ class TemplateRenderer:
                     keep_trailing_newline=True,
                 )
                 self._register_filters(env)
+                if self._oci_files is not None:
+                    logical = self._oci_files.owner(template.source_path)
+                    path, _ = self._oci_files.declared.file(logical)
+                    check_oci_template_routes(path.read_text(encoding="utf-8"), template, path)
                 code = env.compile(str(template), filename=str(template.source_path))
                 tmpl = env.template_class.from_code(env, code, env.globals)
             else:

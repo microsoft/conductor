@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import re
+import socket
 import ssl
 import subprocess
 import sys
@@ -29,6 +30,7 @@ _IMAGE: Final = (
 )
 _DIGEST: Final = r"sha256:[0-9a-f]{64}"
 _ENTRYPOINT: Final = "tree/main/workflow.yaml"
+_RESULT: Final = "oci-pinned-script-ran"
 
 
 def _run(
@@ -84,7 +86,7 @@ async def _wait_for_registry_listener(command: list[str], env: Mapping[str, str]
 
 
 @pytest.fixture
-def registry(base_env: Mapping[str, str]) -> Iterator[str]:
+def registry(base_env: Mapping[str, str]) -> Iterator[tuple[str, str]]:
     """Start a loopback-only registry and remove only the container we created."""
     docker = which("docker", path=base_env.get("PATH", ""))
     if docker is None:
@@ -137,7 +139,7 @@ def registry(base_env: Mapping[str, str]) -> Iterator[str]:
             anonymous = client.get(f"https://{authority}/v2/")
         assert anonymous.status_code == 401, anonymous.text
         assert anonymous.headers["www-authenticate"].lower().startswith("basic ")
-        yield authority
+        yield authority, container
     finally:
         removed = _run([docker, "rm", "--force", "--volumes", container], base_env, timeout=30)
         assert removed.returncode == 0, (
@@ -163,16 +165,33 @@ def _cli_env(base_env: Mapping[str, str], home: Path, authority: str) -> Mapping
 
 
 def test_oci_bundle_round_trip_over_https_basic(
-    tmp_path: Path, registry: str, base_env: Mapping[str, str]
+    tmp_path: Path, registry: tuple[str, str], base_env: Mapping[str, str]
 ) -> None:
     # Requirement: the real CLI transfers a verified bundle into a fresh CAS via TLS and Basic auth.
-    workflow = tmp_path / "workflow.yaml"
-    workflow.write_bytes((_FIXTURES.parent / "valid_simple.yaml").read_bytes())
+    authority, container = registry
+    producer = tmp_path / "producer"
+    producer.mkdir()
+    workflow = producer / "workflow.yaml"
+    workflow.write_text(
+        "workflow:\n"
+        "  name: oci-script\n"
+        "  entry_point: probe\n"
+        "agents:\n"
+        "  - name: probe\n"
+        "    type: script\n"
+        f"    command: {json.dumps(sys.executable)}\n"
+        f"    args: {json.dumps(['-c', f'print({_RESULT!r}, end="")'])}\n"
+        "    routes:\n"
+        "      - to: $end\n"
+        "output:\n"
+        '  result: "{{ probe.output.stdout }}"\n',
+        encoding="utf-8",
+    )
     executable = Path(sys.executable).with_name("conductor.exe" if os.name == "nt" else "conductor")
     command = [str(executable), "bundle"]
-    repository = f"oci://{registry}/test/runbundle"
-    push_env = _cli_env(base_env, tmp_path / "push-home", registry)
-    pull_env = _cli_env(base_env, tmp_path / "pull-home", registry)
+    repository = f"oci://{authority}/test/runbundle"
+    push_env = _cli_env(base_env, tmp_path / "push-home", authority)
+    pull_env = _cli_env(base_env, tmp_path / "pull-home", authority)
 
     pushed = _run(
         [*command, "push", str(workflow), "--to", f"{repository}:round-trip", "--auth", "basic"],
@@ -197,3 +216,34 @@ def test_oci_bundle_round_trip_over_https_basic(
     # Requirement: online pull prints the verified CAS path as its last stdout line.
     assert pulled.stdout.splitlines()[-1] == f"Store: {pull_cache / key}"
     assert (pull_cache / key / _ENTRYPOINT).read_bytes() == workflow.read_bytes()
+
+    docker = which("docker", path=base_env.get("PATH", ""))
+    assert docker is not None
+    before = _run([docker, "logs", container], base_env)
+    assert before.returncode == 0, before.stderr
+    request_count = (before.stdout + before.stderr).count("http.request.method=")
+    assert request_count > 0
+
+    # Requirement: cold validation refuses to fetch and tells the operator which pin to pull.
+    cold_env = {**_cli_env(base_env, tmp_path / "cold-home", authority), "COLUMNS": "160"}
+    validated = _run([str(executable), "validate", manifest[1]], cold_env)
+    assert validated.returncode == 1, validated.stdout + validated.stderr
+    diagnostic = validated.stdout + validated.stderr
+    assert "No local OCI receipt" in diagnostic, diagnostic
+    suggestion = " ".join(line.strip(" │") for line in diagnostic.splitlines())
+    assert f"conductor bundle pull {manifest[1]} without --offline" in suggestion, diagnostic
+    after = _run([docker, "logs", container], base_env)
+    assert after.returncode == 0, after.stderr
+    assert (after.stdout + after.stderr).count("http.request.method=") == request_count
+
+    producer.rename(tmp_path / "offline-producer")
+    stopped = _run([docker, "stop", container], base_env, timeout=30)
+    assert stopped.returncode == 0, stopped.stderr
+    host, _, port = authority.partition(":")
+    with pytest.raises(ConnectionRefusedError), socket.create_connection((host, int(port)), 1):
+        pytest.fail("The registry is still reachable")
+
+    # Requirement: a pinned run executes from the verified local copy without a second pull.
+    ran = _run([str(executable), "run", manifest[1], "--no-interactive"], pull_env)
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    assert f'"result": "{_RESULT}"' in ran.stdout, ran.stdout

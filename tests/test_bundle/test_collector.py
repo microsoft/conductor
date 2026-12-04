@@ -22,12 +22,21 @@ from conductor.bundle.errors import (
     BundleRootEscapeError,
     BundleSymlinkEscapeError,
 )
+from conductor.bundle.importer import import_bundle, prepare_bundle_push
 from conductor.bundle.model import compute_bundle_digest
+from conductor.bundle.oci import (
+    OciFormatError,
+    encode_oci_config,
+    parse_oci_config,
+    prepare_oci_config,
+)
+from conductor.bundle.oci_source import OciWorkflowFiles, OciWorkflowIdentity, OciWorkflowSource
 from conductor.bundle.store import publish_bundle
 from conductor.config.schema import PluginDef
 from conductor.config.validator import _MAX_SUBWORKFLOW_VALIDATION_DEPTH
 from conductor.exceptions import ConfigurationError
 from conductor.executor.agent import _merge_skills
+from conductor.plugins.errors import PluginNotFoundError
 from conductor.plugins.registry import resolve_plugins
 from conductor.registry.cache import CACHE_LAYOUT_VERSION, _readiness_marker_payload, _sentinel_path
 from conductor.skills.discovery import DiscoverySource, resolve_effective_skills
@@ -49,8 +58,85 @@ agents:
 """
 
 
-def _collect(path: Path) -> CollectedBundle:
-    return collect_bundle(path, environment=None, allow_network=False, on_warning=lambda _m: None)
+def _collect(path: Path, *, oci: bool = False) -> CollectedBundle:
+    return collect_bundle(
+        path, environment=None, allow_network=False, on_warning=lambda _m: None, oci=oci
+    )
+
+
+@pytest.fixture
+def imported_workflow_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> OciWorkflowFiles:
+    producer = tmp_path / "producer"
+    producer.mkdir()
+    root = producer / "start.yaml"
+    root.write_text(
+        """\
+workflow:
+  name: root
+  entry_point: explicit
+  bundle:
+    assets: [explicit.yaml, 'glob-*.yaml']
+agents:
+  - name: explicit
+    type: workflow
+    workflow: ./explicit.yaml
+    routes: [{to: globbed}]
+  - name: globbed
+    type: workflow
+    workflow: ./glob-child.yaml
+    routes: [{to: review}]
+  - name: review
+    prompt: Sample
+    skills: [./local-skills, ./local-skills/review, ./local-skills/./review, ./local-skills]
+    routes: [{to: '$end'}]
+""",
+        encoding="utf-8",
+    )
+    for child in ("explicit.yaml", "glob-child.yaml"):
+        (producer / child).write_text(_workflow("Sample"), encoding="utf-8")
+    for name in ("review", "summary"):
+        skill = producer / "local-skills" / name
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: Test.\n---\n", encoding="utf-8"
+        )
+
+    monkeypatch.setenv("CONDUCTOR_HOME", str(tmp_path / "publisher-store"))
+    with prepare_bundle_push(_collect(root, oci=True)) as (_, raw, layer):
+        producer.rename(tmp_path / "unavailable-producer")
+        monkeypatch.setenv("CONDUCTOR_HOME", str(tmp_path / "reader-store"))
+        config = parse_oci_config(raw)
+        path = import_bundle(layer, config)
+    ref = f"oci://registry.example/team/run@sha256:{'a' * 64}"
+    return OciWorkflowFiles(
+        OciWorkflowSource(
+            OciWorkflowIdentity(ref, ref, config.bundle_digest, config.entrypoint),
+            path,
+            config.bindings,
+        )
+    )
+
+
+@pytest.mark.parametrize("filename", ["explicit.yaml", "glob-child.yaml"])
+def test_oci_child_also_declared_as_asset_opens(
+    imported_workflow_files: OciWorkflowFiles, filename: str
+) -> None:
+    # Requirement: a reachable child remains openable when an asset stages it first.
+    files = imported_workflow_files
+    assert files.child(files.entrypoint, f"./{filename}") == files.entrypoint.parent / filename
+
+
+def test_oci_overlapping_skill_selections_keep_exact_targets(
+    imported_workflow_files: OciWorkflowFiles,
+) -> None:
+    # Requirement: each authored selector opens its exact targets; overlap enables each skill once.
+    files = imported_workflow_files
+    owner = files.owner(files.entrypoint)
+    selectors = ["./local-skills", "./local-skills/review", "./local-skills/./review"]
+    expected_targets = [["review", "summary"], ["review"], ["review"]]
+    for selector, expected in zip(selectors, expected_targets, strict=True):
+        assert [skill.name for skill in files.skills(owner, [selector])] == expected
+    assert [skill.name for skill in files.skills(owner, selectors)] == ["review", "summary"]
 
 
 def _write_plugin(root: Path, *, skill: str = "plugin-skill") -> None:
@@ -100,6 +186,13 @@ def test_loader_graph_and_payload_are_complete(tmp_path: Path) -> None:
     )
 
     bundle = _collect(workflow)
+    portable = _collect(workflow, oci=True)
+
+    # Requirement: reconstructible includes do not change B or add optional OCI config fields.
+    assert portable.manifest == bundle.manifest
+    assert prepare_oci_config(portable.manifest, portable.oci_bindings)[1] == encode_oci_config(
+        bundle.manifest
+    )
 
     assert {"tree/main/workflow.yaml", "tree/main/prompt.md", "tree/main/metadata.yaml"} <= {
         entry.logical_path for entry in bundle.entries
@@ -274,6 +367,31 @@ for_each:
     assert "tree/main/two/prompt.md" in paths
 
 
+@pytest.mark.parametrize("inline", [False, True])
+def test_oci_refuses_interpolated_workflow_selectors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inline: bool
+) -> None:
+    # Requirement: root and inline workflow selectors are checked before substitution.
+    (tmp_path / "child.yaml").write_text(_workflow("ok"), encoding="utf-8")
+    monkeypatch.delenv("TEST_OCI_CHILD", raising=False)
+    root = tmp_path / "workflow.yaml"
+    step = 'name: nested, type: workflow, workflow: "${TEST_OCI_CHILD:-./child.yaml}"'
+    if inline:
+        body = (
+            "agents: []\nfor_each:\n  - name: batch\n    type: for_each\n"
+            "    source: workflow.input.items\n"
+            f"    as: item\n    agent: {{{step}}}\n    routes: [{{to: $end}}]\n"
+        )
+    else:
+        body = f"agents: [{{{step}, routes: [{{to: $end}}]}}]\n"
+    entry = "batch" if inline else "nested"
+    root.write_text(f"workflow: {{name: root, entry_point: {entry}}}\n{body}", encoding="utf-8")
+    assert "tree/main/child.yaml" in _collect(root).files
+
+    with pytest.raises(ConfigurationError, match="cannot use environment substitution"):
+        _collect(root, oci=True)
+
+
 def test_pinned_registry_subworkflow_uses_cache_namespace(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -420,6 +538,72 @@ def test_plugin_component_switches_exclude_agents_and_mcp(tmp_path: Path) -> Non
         "origin": "path",
         "sha": None,
     }
+
+
+def test_oci_keeps_both_aliases_for_one_plugin_projection(tmp_path: Path) -> None:
+    # Requirement: aliases survive deduplication, but component switches still have to agree.
+    _write_plugin(tmp_path / "plugin")
+    workflow = tmp_path / "workflow.yaml"
+    aliases = ("./plugin", "./plugin/.")
+    workflow.write_text(_plugin_workflow("".join(f"      - {alias}\n" for alias in aliases)))
+
+    collected = _collect(workflow, oci=True)
+
+    target = "tree/plugins/review/.github/plugin/plugin.json"
+    assert {
+        binding.ref_digest: binding.targets
+        for binding in collected.oci_bindings
+        if binding.kind == "plugin"
+    } == {f"sha256:{hashlib.sha256(alias.encode()).hexdigest()}": (target,) for alias in aliases}
+    assert collected.agent_dependencies[0].plugins == (("./plugin", "plugins/review"),)
+    assert collected.manifest == _collect(workflow).manifest
+
+    workflow.write_text(
+        _plugin_workflow("      - ./plugin\n      - name: ./plugin/.\n        mcp: false\n")
+    )
+    with pytest.raises(PluginNotFoundError, match="different components"):
+        _collect(workflow, oci=True)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_oci_selected_empty_mcp_preserves_only_enabled_address(
+    tmp_path: Path, enabled: bool
+) -> None:
+    # Requirement: the selected flavor's explicit empty MCP file survives only when enabled.
+    plugin = tmp_path / "plugin"
+    _write_plugin(plugin)
+    (plugin / ".mcp.json").write_text('{"mcpServers":{}}', encoding="utf-8")
+    alternate = plugin / ".claude-plugin/plugin.json"
+    alternate.parent.mkdir()
+    alternate.write_text('{"name":"review","mcpServers":"missing.json"}', encoding="utf-8")
+    workflow = tmp_path / "workflow.yaml"
+    switch = str(enabled).lower()
+    workflow.write_text(_plugin_workflow(f"      - name: ./plugin\n        mcp: {switch}\n"))
+    collected = _collect(workflow, oci=True)
+
+    manifest = json.loads(collected.files["tree/plugins/review/.github/plugin/plugin.json"])
+    assert manifest.get("mcpServers") == (".mcp.json" if enabled else None)
+    assert ("tree/plugins/review/.mcp.json" in collected.files) is enabled
+    assert "tree/plugins/review/missing.json" not in collected.files
+    # Requirement: a reconstructible MCP path does not need an explicit binding.
+    assert all(binding.kind != "plugin_mcp" for binding in collected.oci_bindings)
+
+
+@pytest.mark.parametrize("source", ['{% include "${CHILD:-a.txt}" %}', "${EXTRA}"])
+def test_oci_rejects_environment_changes_to_jinja_declarations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    # Requirement: replacing an existing target or adding a directive fails before lookup.
+    workflow = tmp_path / "workflow.yaml"
+    workflow.write_text(_workflow("!file prompt.md"), encoding="utf-8")
+    (tmp_path / "prompt.md").write_text(source, encoding="utf-8")
+    (tmp_path / "b.txt").write_text("ordinary text", encoding="utf-8")
+    monkeypatch.setenv("CHILD", "b.txt")
+    monkeypatch.setenv("EXTRA", '{% include "b.txt" %}')
+    assert "tree/main/b.txt" in _collect(workflow).files
+
+    with pytest.raises(OciFormatError, match="changes Jinja routes"):
+        _collect(workflow, oci=True)
 
 
 def test_plugin_manifest_selected_mcp_file_is_collected_only_when_enabled(tmp_path: Path) -> None:
@@ -609,8 +793,23 @@ def test_plugin_skill_symlink_cycle_is_rejected(tmp_path: Path) -> None:
         _collect(workflow)
 
 
-def test_per_agent_provider_override_selects_plugin_flavor(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("child_default", "explicit", "child_source", "expected"),
+    [
+        (None, "claude-agent-sdk", False, "claude"),
+        ("claude-agent-sdk", None, False, "copilot"),
+        ("copilot", "claude-agent-sdk", True, "claude"),
+    ],
+)
+def test_per_agent_provider_override_selects_plugin_flavor(
+    tmp_path: Path,
+    child_default: str | None,
+    explicit: str | None,
+    child_source: bool,
+    expected: str,
+) -> None:
     # Requirement: each agent resolves plugins with its effective provider's flavor.
+    # An OCI file child inherits both the marketplace and the root registry default.
     checkout = tmp_path / "checkout"
     copilot = checkout / "copilot-plugin"
     claude = checkout / "claude-plugin"
@@ -631,8 +830,7 @@ def test_per_agent_provider_override_selects_plugin_flavor(tmp_path: Path) -> No
         encoding="utf-8",
     )
     workflow = tmp_path / "workflow.yaml"
-    workflow.write_text(
-        """\
+    top = """\
 workflow:
   name: provider-flavor
   entry_point: agent
@@ -641,21 +839,50 @@ workflow:
     plugin_sources:
       acme:
         source: ./checkout
+"""
+    step = """\
 agents:
   - name: agent
-    provider: claude-agent-sdk
     prompt: test
     plugins: [review@acme]
     routes:
       - to: $end
-""",
-        encoding="utf-8",
-    )
+"""
+    if explicit is not None:
+        step = step.replace("    prompt:", f"    provider: {explicit}\n    prompt:")
+    if child_default is None:
+        workflow.write_text(top + step, encoding="utf-8")
+    else:
+        source = ""
+        if child_source:
+            override = tmp_path / "override/.claude-plugin/plugin.json"
+            override.parent.mkdir(parents=True)
+            override.write_text('{"name":"review","description":"child"}', encoding="utf-8")
+            source = "    plugin_sources: {acme: {source: ./override}}\n"
+        (tmp_path / "child.yaml").write_text(
+            "workflow:\n  name: child\n  entry_point: agent\n  runtime:\n"
+            f"    provider: {child_default}\n{source}{step}",
+            encoding="utf-8",
+        )
+        workflow.write_text(
+            top + "agents:\n  - name: agent\n    type: workflow\n    workflow: ./child.yaml\n"
+            "    routes: [{to: $end}]\n",
+            encoding="utf-8",
+        )
 
-    bundle = _collect(workflow)
+    bundle = _collect(workflow, oci=child_default is not None)
 
-    assert bundle.manifest.plugins_topology["review"].endswith("/.claude-plugin/plugin.json")
-    assert bundle.descriptor.provenance.plugins[0].flavor == "claude"
+    convention = ".claude-plugin" if expected == "claude" else ".github/plugin"
+    target = f"tree/plugins/review/{convention}/plugin.json"
+    assert bundle.manifest.plugins_topology["review"] == target
+    assert bundle.descriptor.provenance.plugins[0].flavor == expected
+    description = json.loads(bundle.files[target]).get("description")
+    assert description == ("child" if child_source else None)
+    if child_default is not None:
+        (binding,) = bundle.oci_bindings
+        assert binding.owner == "tree/main/child.yaml"
+        assert binding.targets == (target,)
+        assert binding.flavor == expected
 
 
 def test_plugin_skills_switch_excludes_skill_content_and_topology(tmp_path: Path) -> None:

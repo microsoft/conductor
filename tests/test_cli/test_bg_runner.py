@@ -54,6 +54,58 @@ import pytest
 from conductor.cli import bg_runner
 
 
+@pytest.mark.parametrize("damage", ["none", "missing", "malformed", "mismatch"])
+def test_oci_worker_uses_the_handoff_or_fails_before_execution(
+    damage: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: the detached CLI opens A locally, never the moved tag or a bad handoff.
+    from typer.testing import CliRunner
+
+    from conductor.cli.app import app
+    from conductor.config.loader import ConfigLoader
+    from tests.oci_handoff_fixture import publish_artifact
+
+    a = publish_artifact("selected-a").select()
+    publish_artifact("moved-b", questions=False).select()
+
+    with patch.object(bg_runner, "_spawn_bg_child") as spawn:
+        bg_runner.launch_background(
+            workflow_path=a.store_path / a.identity.entrypoint,
+            inputs={},
+            web_port=9401,
+            oci_identity=a.identity,
+        )
+    args = spawn.call_args.kwargs["cmd"][4:]
+    assert str(a.store_path) not in " ".join(args)
+    index = args.index("--oci-handoff")
+    if damage == "missing":
+        del args[index : index + 2]
+    elif damage == "malformed":
+        args[index + 1] = "[]"
+    elif damage == "mismatch":
+        wire = json.loads(args[index + 1])
+        wire["entrypoint"] = "tree/app/forged.yaml"
+        args[index + 1] = json.dumps(wire)
+
+    monkeypatch.setenv("CONDUCTOR_WEB_BG", "1")
+    monkeypatch.setenv("CONDUCTOR_WEB_PORT", "9401")
+    with (
+        patch("conductor.bundle.oci_remote.OciRemote", side_effect=AssertionError("network")),
+        patch("conductor.cli.run.run_workflow_async", return_value={}) as execute,
+    ):
+        result = CliRunner().invoke(app, args)
+    if damage == "none":
+        assert result.exit_code == 0, result.output
+        path = execute.call_args.args[0]
+        files = execute.call_args.kwargs["oci_files"]
+        assert files.source.identity == a.identity
+        assert ConfigLoader(oci_files=files).load(path).workflow.name == "selected-a"
+    else:
+        assert result.exit_code == 1, result.output
+        assert "identity" in result.output
+        execute.assert_not_called()
+
+
 def _make_breakaway_denied_error() -> OSError:
     """Build an OSError shaped like the Windows ERROR_ACCESS_DENIED case.
 

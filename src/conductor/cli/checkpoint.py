@@ -89,7 +89,11 @@ def _list_checkpoints_impl(workflow: Path | None) -> None:
     table.add_column("File", style="dim", overflow="ellipsis")
 
     for cp in checkpoint_list:
-        workflow_name = Path(cp.workflow_path).stem
+        workflow_name = (
+            cp.workflow_source.pinned_ref
+            if cp.workflow_source is not None
+            else Path(cp.workflow_path).stem
+        )
         timestamp = cp.created_at
         # Generation rides in the Trigger cell so the six columns stay stable.
         trigger = f"{cp.trigger} (gen {cp.generation})" if cp.generation > 1 else cp.trigger
@@ -100,7 +104,7 @@ def _list_checkpoints_impl(workflow: Path | None) -> None:
         error_type = cp.failure.get("error_type") or "—"
         file_path = str(cp.file_path)
 
-        table.add_row(workflow_name, timestamp, trigger, agent, error_type, file_path)
+        table.add_row(Text(workflow_name), timestamp, trigger, agent, error_type, file_path)
 
     output_console.print(table)
     output_console.print(styled("\n[dim]Total: {} checkpoint(s)[/dim]", len(checkpoint_list)))

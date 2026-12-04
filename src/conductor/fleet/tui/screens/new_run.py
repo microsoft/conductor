@@ -534,7 +534,12 @@ class NewRunScreen(Screen):
 
         try:
             launch = await asyncio.to_thread(
-                launch_workflow, resolved.path, raw_values, resolved.inputs, cwd=cwd
+                launch_workflow,
+                resolved.path,
+                raw_values,
+                resolved.inputs,
+                cwd=cwd,
+                oci_source=resolved.oci_source,
             )
         except LaunchError as e:
             logger.warning("Failed to launch workflow %s", resolved.path, exc_info=True)

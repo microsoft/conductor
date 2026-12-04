@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 import json
+import posixpath
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from ipaddress import IPv4Address, IPv6Address
 from typing import Annotated, Literal, Self, TypeGuard
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    JsonValue,
+    field_validator,
+    model_validator,
+)
 
 from conductor.bundle.model import BundleEntry, BundleManifest, compute_bundle_digest
 from conductor.digest import canonical_json
@@ -24,8 +34,10 @@ MAX_PAYLOAD_BYTES = 512 * 1024**2
 MAX_ENTRIES = 10_000
 MAX_NODES = 50_000
 MAX_PATH_BYTES = 1024
+_OFFLINE_LIMIT = 4 * 1024**2
 
 _SHA256 = r"sha256:[0-9a-f]{64}"
+_BindingKind = Literal["file", "yamlfile", "workflow", "plugin", "skill", "plugin_mcp"]
 _TAG = r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}"
 _COMPONENT = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
 _DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
@@ -148,6 +160,88 @@ def _root_entrypoint(manifest: BundleManifest) -> str:
     return roots[0]
 
 
+def projected_relative_path(owner: str, reference: str, *, anchor: str | None = None) -> str | None:
+    """Resolve an unbound address only if every parent step stays in its projection."""
+    if reference.startswith(("/", "~")) or "\\" in reference or ":" in reference:
+        return None
+    base = anchor if anchor is not None else posixpath.dirname(owner)
+    parts = base.split("/")
+    # Collector namespaces are independent projections, not source siblings.
+    if parts[:2] == ["tree", "main"]:
+        boundary = 2
+    elif parts[:2] == ["tree", "roots"]:
+        boundary = 3
+    elif parts[:2] == ["tree", "registry"]:
+        # Ad-hoc registries nest the SHA under _adhoc/<owner>/<repo>.
+        boundary = 6 if parts[2:3] == ["_adhoc"] else 4
+    elif anchor is not None and parts[:2] == ["tree", "plugins"]:
+        # Plugin MCP collection preserves relative sibling files in tree/plugins.
+        boundary = 2
+    else:
+        return None
+    depth = len(parts)
+    if depth < boundary:
+        return None
+    for part in reference.split("/"):
+        if part == "..":
+            depth -= 1
+            if depth < boundary:
+                return None
+        elif part not in ("", "."):
+            depth += 1
+    return posixpath.normpath(posixpath.join(base, reference))
+
+
+class OciBinding(BaseModel):
+    """A producer-selected dependency address, independent of the shared CAS."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    kind: _BindingKind
+    owner: str
+    ref_digest: Annotated[str, Field(pattern=rf"^{_SHA256}$")]
+    targets: Annotated[tuple[str, ...], Field(min_length=1)]
+    flavor: Literal["copilot", "claude"] | None = None
+
+    @field_validator("targets", mode="before")
+    @classmethod
+    def _wire_targets(cls, value: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+        return tuple(value) if isinstance(value, list) else value
+
+    @model_validator(mode="after")
+    def _check_shape(self) -> Self:
+        if self.kind != "skill" and len(self.targets) != 1:
+            raise OciFormatError("Only a skill binding can have multiple targets")
+        if self.kind != "plugin" and "flavor" in self.model_fields_set:
+            raise OciFormatError("Only a plugin binding can specify a flavor")
+        return self
+
+    @property
+    def key(self) -> tuple[_BindingKind, str, str, Literal["copilot", "claude"] | None]:
+        return self.kind, self.owner, self.ref_digest, self.flavor
+
+
+type OciBindings = tuple[OciBinding, ...]
+
+
+def _wire_bindings(value: OciBindings | list[OciBinding]) -> OciBindings:
+    return tuple(value) if isinstance(value, list) else value
+
+
+type _BindingsField = Annotated[OciBindings, BeforeValidator(_wire_bindings)]
+
+
+def _check_binding_keys(bindings: OciBindings) -> OciBindings:
+    if len({binding.key for binding in bindings}) != len(bindings):
+        raise OciFormatError("Duplicate OCI dependency binding")
+    return bindings
+
+
+def binding_wire(bindings: OciBindings) -> list[dict[str, JsonValue]]:
+    """Keep absent flavor fields absent in both configs and receipts."""
+    return [binding.model_dump(mode="json", exclude_unset=True) for binding in bindings]
+
+
 class OciConfig(BaseModel):
     """Checked RunBundle config, with its original shared content model."""
 
@@ -157,6 +251,7 @@ class OciConfig(BaseModel):
     bundle_digest: Annotated[str, Field(pattern=rf"^{_SHA256}$")]
     entrypoint: str
     manifest: BundleManifest
+    bindings: Annotated[_BindingsField, AfterValidator(_check_binding_keys)] = ()
 
     @field_validator("manifest", mode="before")
     @classmethod
@@ -205,6 +300,51 @@ class OciConfig(BaseModel):
         return self
 
 
+class _Selector(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    version: Annotated[int, Field(ge=1, le=1)]
+    ref: str
+
+
+class OciReceipt(_Selector):
+    """Immutable mapping from a repository manifest digest to verified content."""
+
+    bundle_digest: str
+    entrypoint: str
+    bindings: Annotated[_BindingsField, AfterValidator(_check_binding_keys)] = ()
+
+
+def receipt_bytes(receipt: OciReceipt) -> bytes:
+    """Encode the same bounded record that offline lookup can read."""
+    data = receipt.model_dump(mode="json", exclude={"bindings"})
+    if receipt.bindings:
+        data["bindings"] = binding_wire(receipt.bindings)
+    raw = canonical_json(data).encode("utf-8")
+    if len(raw) > _OFFLINE_LIMIT:
+        raise OciFormatError("OCI receipt exceeds its offline byte limit")
+    return raw
+
+
+def check_receipt_size(config: OciConfig, reference: OciReference | None = None) -> None:
+    """Refuse an oversized record before preparing the CAS or an OCI upload."""
+    digest_placeholder = "sha256:" + "0" * 64
+    ref = (
+        str(replace(reference, selector=digest_placeholder))
+        if reference is not None
+        else f"oci://a/a@{digest_placeholder}"
+    )
+    receipt_bytes(
+        OciReceipt(
+            version=1,
+            ref=ref,
+            bundle_digest=config.bundle_digest,
+            entrypoint=config.entrypoint,
+            bindings=config.bindings,
+        )
+    )
+
+
 class OciDescriptor(BaseModel):
     """Digest and byte size for one config or compressed layer blob."""
 
@@ -249,7 +389,9 @@ def parse_oci_config(raw: bytes) -> OciConfig:
         raise OciFormatError("Invalid OCI RunBundle config") from exc
 
 
-def prepare_oci_config(manifest: BundleManifest) -> tuple[OciConfig, bytes]:
+def prepare_oci_config(
+    manifest: BundleManifest, bindings: OciBindings = ()
+) -> tuple[OciConfig, bytes]:
     """Return a detached checked config and its exact canonical wire bytes."""
     payload = manifest.model_dump(mode="json")
     payload["entries"] = sorted(payload["entries"], key=lambda entry: entry["logical_path"])
@@ -259,6 +401,7 @@ def prepare_oci_config(manifest: BundleManifest) -> tuple[OciConfig, bytes]:
             "bundle_digest": manifest.bundle_digest,
             "entrypoint": _root_entrypoint(manifest),
             "manifest": payload,
+            **({"bindings": binding_wire(bindings)} if bindings else {}),
         }
     ).encode("utf-8")
     return parse_oci_config(raw), raw

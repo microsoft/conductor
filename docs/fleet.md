@@ -216,7 +216,8 @@ stack rather than each managing its own navigation state.
   two deeper screens opens **New run** with that workflow's reference
   already filled in and resolved, so launching what you are looking at
   does not mean escaping back out and retyping it.
-- **New run** (`n`) — enter a file path or registry reference, resolve it,
+- **New run** (`n`) — enter a file path, Git/path registry reference, or
+  [OCI bundle reference](cli-reference.md#running-workflows-from-oci-bundles), resolve it,
   and fill in a form generated from the workflow's declared `input:`
   block (required fields marked, defaults pre-filled, descriptions shown).
   A relative reference resolves against the current
@@ -227,6 +228,9 @@ stack rather than each managing its own navigation state.
   back to Runs, where the new run appears on the next poll tick; the TUI
   never tracks a launched run's lifecycle beyond that (**viewer, not
   supervisor**).
+  For an OCI reference, **Resolve** chooses a manifest pin. **Launch** uses
+  that same pin from the local store, even if the tag moves in between. Resolve
+  the tag again to select its current manifest.
 - **History** (`h`) — every retained run, subject to
   [retention](#retention), regardless of outcome. Enumerated directly
   from retained event logs under `$TMPDIR/conductor/`, not from run
@@ -247,8 +251,12 @@ stack rather than each managing its own navigation state.
   performs itself rather than delegating (replay stays a viewer;
   resuming a run is an action, like Runs killing a process or resolving
   a gate). The key is offered only when a checkpoint correlates to the
-  row **and** its recorded workflow file still exists; availability is
-  entirely **checkpoint-driven, never outcome-driven** — an `unknown` row
+  row **and** its recorded workflow file still exists for a file or Git/path
+  source. For OCI, Resume passes the exact checkpoint to the worker, which
+  verifies the recorded manifest pin locally instead of relying on the old
+  workflow path or resolving the tag again. If the local receipt is missing,
+  pull that exact pin before trying again. Availability is entirely
+  **checkpoint-driven, never outcome-driven** — an `unknown` row
   with a periodic checkpoint offers Resume, while a `failed` row from an
   explicit `type: terminate` does not, because that step writes no
   checkpoint by design. A `completed` row can offer it too, which would
