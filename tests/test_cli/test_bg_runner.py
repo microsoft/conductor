@@ -3633,3 +3633,211 @@ class TestReparentRouting:
 
         mock_helper.assert_not_called()
         mock_popen.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Issue #678: child environment, interpreter, fresh run identity, windowless
+# ---------------------------------------------------------------------------
+
+
+class TestServiceLaunchOptions:
+    """Options ``conductor service`` passes; the defaults stay unchanged."""
+
+    def test_overrides_reach_only_the_child_and_never_the_handoff(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("KEEP_ME", "parent")
+        before = dict(os.environ)
+        env = bg_runner._build_bg_env(
+            "a1b2c3d4",
+            9300,
+            tmp_path / "e.log",
+            tmp_path / "o.log",
+            env_overrides={
+                "SERVICE_ONLY": "child",
+                "KEEP_ME": "override",
+                "CONDUCTOR_RUN_ID": "spoofed",
+                "PYTHONUTF8": "0",
+            },
+        )
+        assert env["SERVICE_ONLY"] == "child"
+        assert env["KEEP_ME"] == "override"
+        assert env["CONDUCTOR_RUN_ID"] == "a1b2c3d4"
+        assert env["PYTHONUTF8"] == "1"
+        assert dict(os.environ) == before
+
+    def test_windows_override_replaces_differently_cased_variable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        base = {"PATH": "a", "Other": "x"}
+        monkeypatch.setattr(bg_runner.sys, "platform", "win32")
+        bg_runner.merge_env_overrides(base, {"Path": "b"})
+        assert base == {"Path": "b", "Other": "x"}
+
+    @pytest.mark.parametrize("resume", [False, True])
+    def test_run_and_resume_forward_the_same_service_options(
+        self, tmp_path: Path, resume: bool
+    ) -> None:
+        wf_path = _write_workflow(tmp_path)
+        with patch.object(bg_runner, "_spawn_bg_child") as spawn:
+            if resume:
+                bg_runner.launch_background_resume(
+                    workflow_path=wf_path,
+                    checkpoint_path=None,
+                    web_port=9680,
+                    env_overrides={"A": "1"},
+                    interpreter="/opt/py/python",
+                    windowless=True,
+                )
+            else:
+                bg_runner.launch_background(
+                    workflow_path=wf_path,
+                    inputs={},
+                    web_port=9680,
+                    env_overrides={"A": "1"},
+                    interpreter="/opt/py/python",
+                    windowless=True,
+                )
+        kwargs = spawn.call_args.kwargs
+        assert kwargs["cmd"][:4] == ["/opt/py/python", "-P", "-m", "conductor"]
+        assert kwargs["env_overrides"] == {"A": "1"}
+        assert kwargs["interpreter"] == "/opt/py/python"
+        assert kwargs["windowless"] is True
+
+    @pytest.mark.parametrize("resume", [False, True])
+    def test_defaults_add_no_new_arguments(self, tmp_path: Path, resume: bool) -> None:
+        wf_path = _write_workflow(tmp_path)
+        with patch.object(bg_runner, "_spawn_bg_child") as spawn:
+            if resume:
+                bg_runner.launch_background_resume(
+                    workflow_path=wf_path, checkpoint_path=None, web_port=9681
+                )
+            else:
+                bg_runner.launch_background(workflow_path=wf_path, inputs={}, web_port=9681)
+        kwargs = spawn.call_args.kwargs
+        assert not {"env_overrides", "interpreter", "windowless"} & set(kwargs)
+        assert kwargs["cmd"][0] == sys.executable
+        if not resume:
+            assert "forced_run_id" not in kwargs
+
+    def test_preallocated_run_id_is_used_for_a_fresh_run(self, tmp_path: Path) -> None:
+        wf_path = _write_workflow(tmp_path)
+        calls: list[dict[str, Any]] = []
+        with patch(
+            "conductor.cli.bg_launcher.launch_via_helper",
+            side_effect=_fake_helper_launch(calls, tmp_path),
+        ):
+            launch = bg_runner.launch_background(
+                workflow_path=wf_path, inputs={}, web_port=9682, run_id="svc-0001", reparent=True
+            )
+        assert calls[0]["run_id"] == "svc-0001"
+        assert launch.run_id == "svc-0001"
+
+    def test_invalid_preallocated_run_id_is_rejected(self, tmp_path: Path) -> None:
+        with (
+            patch.object(bg_runner, "_spawn_bg_child") as spawn,
+            pytest.raises(ValueError, match="run id"),
+        ):
+            bg_runner.launch_background(
+                workflow_path=_write_workflow(tmp_path), inputs={}, run_id="../x"
+            )
+        spawn.assert_not_called()
+
+    def test_resume_keeps_checkpoint_identity(self) -> None:
+        import inspect
+
+        assert "run_id" not in inspect.signature(bg_runner.launch_background_resume).parameters
+
+    def test_direct_spawn_merges_overrides_and_windowless(self, tmp_path: Path) -> None:
+        wf_path = _write_workflow(tmp_path)
+        fake_proc = MagicMock(pid=31)
+        fake_proc.poll.return_value = None
+        with (
+            patch.object(bg_runner, "_spawn_detached", return_value=fake_proc) as spawn,
+            patch.object(bg_runner, "_wait_for_server", return_value=True),
+            patch(
+                "conductor.fleet.records.read_run_record",
+                return_value=MagicMock(pid=31, mode="bg", port=9683),
+            ),
+            patch.object(bg_runner, "_resolve_start_timeout", return_value=0.0),
+        ):
+            bg_runner.launch_background(
+                workflow_path=wf_path,
+                inputs={},
+                web_port=9683,
+                env_overrides={"ONLY_CHILD": "yes"},
+                windowless=True,
+            )
+        env = spawn.call_args.args[1]
+        assert env["ONLY_CHILD"] == "yes"
+        assert spawn.call_args.kwargs["windowless"] is True
+        assert "ONLY_CHILD" not in os.environ
+
+    def test_windows_windowless_spawn_adds_create_no_window(self) -> None:
+        winapi, kernel32 = _make_windows_mocks()
+        with _patched_windows_platform(winapi, kernel32):
+            bg_runner._spawn_detached(["python", "-c", "pass"], {"X": "1"}, windowless=True)
+        flags = winapi.CreateProcess.call_args.args[5]
+        assert flags & bg_runner._CREATE_NO_WINDOW
+        assert flags & bg_runner._CREATE_BREAKAWAY_FROM_JOB
+
+    def test_windows_default_spawn_has_no_create_no_window(self) -> None:
+        winapi, kernel32 = _make_windows_mocks()
+        with _patched_windows_platform(winapi, kernel32):
+            bg_runner._spawn_detached(["python", "-c", "pass"], {"X": "1"})
+        assert not winapi.CreateProcess.call_args.args[5] & bg_runner._CREATE_NO_WINDOW
+
+
+class TestSurvivingChildIsUnconfirmed:
+    """A failed gate whose termination was not confirmed may still be running."""
+
+    def _launched_at(self) -> datetime:
+        return datetime.now(UTC)
+
+    def test_surviving_child_raises_structured_unconfirmed_error(self, tmp_path: Path) -> None:
+        from conductor.exceptions import BackgroundLaunchUnconfirmedError
+
+        proc = MagicMock(pid=111)
+        proc.poll.return_value = None
+        with (
+            patch.object(bg_runner, "_wait_for_server", return_value=False),
+            patch.object(bg_runner, "_peek_confirmed_pid", return_value=222),
+            patch.object(
+                bg_runner,
+                "_terminate_child",
+                return_value=bg_runner._TerminationOutcome(confirmed=False, surviving_pids=(222,)),
+            ),
+            patch.object(bg_runner, "_remove_dead_child_record") as remove,
+            pytest.raises(BackgroundLaunchUnconfirmedError) as excinfo,
+        ):
+            bg_runner._finalize_background_launch(
+                proc, 9690, "deadbeef", tmp_path / "err.log", self._launched_at()
+            )
+        error = excinfo.value
+        assert isinstance(error, RuntimeError)
+        assert error.surviving_pids == (222,)
+        assert error.child_pid == 222
+        assert error.run_id == "deadbeef" and error.web_port == 9690
+        assert "Dashboard did not start" in str(error)
+        assert "could not confirm termination" in str(error).lower()
+        remove.assert_not_called()
+
+    def test_confirmed_termination_stays_an_ordinary_failure(self, tmp_path: Path) -> None:
+        from conductor.exceptions import BackgroundLaunchUnconfirmedError
+
+        proc = MagicMock(pid=111)
+        proc.poll.return_value = None
+        with (
+            patch.object(bg_runner, "_wait_for_server", return_value=False),
+            patch.object(bg_runner, "_peek_confirmed_pid", return_value=None),
+            patch.object(
+                bg_runner,
+                "_terminate_child",
+                return_value=bg_runner._TerminationOutcome(confirmed=True, surviving_pids=()),
+            ),
+            pytest.raises(RuntimeError) as excinfo,
+        ):
+            bg_runner._finalize_background_launch(
+                proc, 9691, "deadbeef", tmp_path / "err.log", self._launched_at()
+            )
+        assert not isinstance(excinfo.value, BackgroundLaunchUnconfirmedError)

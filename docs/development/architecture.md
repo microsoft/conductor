@@ -67,6 +67,7 @@ Step semantics and their invariants live in [workflow-engine.md](workflow-engine
 | `plugins/`, `skills/` | Plugin and skill resolution, plugin sources and fetching | [plugins-and-skills.md](plugins-and-skills.md) |
 | `mcp/` | MCP client used by providers, and `conductor mcp serve` | [mcp-server.md](mcp-server.md) |
 | `fleet/` | Run records, run summaries, history, retention, Textual TUI | [fleet-tui.md](fleet-tui.md) |
+| `service/` | `conductor service`: monitor configuration, reconciliation, supervisor state, lock, daemon loop and per-user service-manager registrations (`service/platforms/`) | [cli-and-runs.md](cli-and-runs.md) |
 | `web/` | Dashboard server, auth middleware, React frontend and built assets | [dashboard.md](dashboard.md) |
 | `registry/` | Workflow registries and their cache | [cli-and-runs.md](cli-and-runs.md) |
 | `telemetry/` | Optional OpenTelemetry tracing driven by events | [telemetry user doc](../telemetry.md) |
@@ -84,6 +85,12 @@ The bundled `conductor` skill and plugin manifest under `plugins/conductor/` are
   `src/conductor/templating.py`, `src/conductor/file_string.py` (stdlib only),
   `src/conductor/console.py` (stdlib plus rich) and `src/conductor/frontmatter.py` (stdlib plus
   ruamel.yaml).
+- `src/conductor/service/` reaches the CLI only through `src/conductor/service/adapter.py`,
+  which imports `conductor.cli.*`, `conductor.fleet.*` and `psutil` inside its methods. The
+  package `__init__`, `config.py`, `state.py`, `lock.py`, `supervisor.py` and `platforms/`
+  never import `conductor.cli`, so `src/conductor/cli/service.py` (loaded on every invocation)
+  can import them lazily inside its commands without cost or cycles. Pinned by
+  `tests/test_cli/test_service.py::test_service_cli_module_imports_nothing_heavy`.
 - Put a helper that more than one layer needs into a leaf module. NEVER make `engine/`,
   `executor/`, `providers/`, `gates/`, `web/` or `fleet/` import `conductor.cli` at module
   level. The existing verbose-logging bridges (for example in

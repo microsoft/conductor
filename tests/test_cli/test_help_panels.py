@@ -9,6 +9,7 @@ wrap on narrow CI terminals.
 from __future__ import annotations
 
 import click
+import pytest
 import typer
 from typer.testing import CliRunner
 
@@ -54,7 +55,7 @@ class TestHelpPanels:
     def test_noun_groups_listed(self) -> None:
         result = runner.invoke(app, ["--help"], env=_WIDE)
         assert result.exit_code == 0
-        for group in ("gate", "checkpoint", "registry", "fleet", "mcp"):
+        for group in ("gate", "checkpoint", "registry", "fleet", "mcp", "service"):
             assert group in result.output
 
     def test_commands_mapped_to_correct_panels(self) -> None:
@@ -73,6 +74,7 @@ class TestHelpPanels:
             "stop": "Run & Recover",
             "replay": "Run & Recover",
             "fleet": "Run & Recover",
+            "service": "Run & Recover",
             "validate": "Author & Inspect",
             "show": "Author & Inspect",
             "gate": "Interact",
@@ -108,6 +110,11 @@ class TestNounGroupBareInvocation:
         assert result.exit_code == 2
         assert "Usage" in result.output
 
+    def test_service_bare_invocation_shows_usage(self) -> None:
+        result = runner.invoke(app, ["service"], env=_WIDE)
+        assert result.exit_code == 2
+        assert "Usage" in result.output
+
     def test_mcp_bare_invocation_shows_usage(self) -> None:
         result = runner.invoke(app, ["mcp"], env=_WIDE)
         assert result.exit_code == 2
@@ -134,6 +141,21 @@ class TestNounGroupHelp:
         assert result.exit_code == 0
         assert "Expose Conductor workflows as MCP tools over stdio." in result.output
         assert "serve" in result.output
+
+    def test_service_group_help(self) -> None:
+        result = runner.invoke(app, ["service", "--help"], env=_WIDE)
+        assert result.exit_code == 0
+        assert "Keep monitor workflows running in the background" in result.output
+        for sub in ("install", "status", "validate", "stop", "start", "uninstall", "run"):
+            assert sub in result.output
+
+    @pytest.mark.parametrize(
+        "sub", ["install", "status", "validate", "stop", "start", "uninstall", "run"]
+    )
+    def test_service_subcommand_help(self, sub: str) -> None:
+        result = runner.invoke(app, ["service", sub, "--help"], env=_WIDE)
+        assert result.exit_code == 0, result.output
+        assert "Usage" in result.output
 
 
 class TestDeprecatedAliasesHidden:

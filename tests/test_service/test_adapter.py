@@ -1,0 +1,387 @@
+"""The CLI integration adapter: ownership, identity, launching and stopping."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
+
+import psutil
+import pytest
+
+from conductor.cli.pid import Liveness
+from conductor.exceptions import BackgroundLaunchUnconfirmedError
+from conductor.fleet.records import write_run_record
+from conductor.service import adapter as adapter_mod
+from conductor.service.adapter import (
+    CliServiceAdapter,
+    console_interpreter,
+    read_root_ownership,
+)
+from conductor.service.state import PendingLaunch
+from conductor.service.supervisor import (
+    DiscoveryError,
+    LiveRun,
+    Ownership,
+    PendingEvidence,
+    ProcessIdentity,
+)
+
+from .conftest import iso, load, make_record
+
+NOW = 1_800_000_000.0
+
+
+def _event(kind: str, data: dict[str, Any]) -> str:
+    return json.dumps({"type": kind, "timestamp": 1.0, "data": data})
+
+
+def _tags(monitor: str = "mon", spec: str = "abc") -> dict[str, str]:
+    return {
+        "conductor_service": "true",
+        "conductor_service_monitor": monitor,
+        "conductor_service_spec": spec,
+    }
+
+
+class TestRootOwnership:
+    def test_reads_tags_from_the_first_root_event_not_nested_ones(self, tmp_path: Path) -> None:
+        log = tmp_path / "run.events.jsonl"
+        log.write_text(
+            "\n".join(
+                [
+                    _event("agent_started", {"agent_name": "x"}),
+                    _event(
+                        "workflow_started",
+                        {"metadata": _tags("nested", "n"), "subworkflow_path": ["child"]},
+                    ),
+                    _event("workflow_started", {"metadata": _tags()}),
+                    _event("workflow_started", {"metadata": _tags("later", "l")}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        assert read_root_ownership(str(log)) == Ownership(True, "mon", "abc")
+
+    def test_untagged_run(self, tmp_path: Path) -> None:
+        log = tmp_path / "run.events.jsonl"
+        log.write_text(_event("workflow_started", {"metadata": {"k": "v"}}) + "\n")
+        assert read_root_ownership(str(log)) == Ownership(tagged=False)
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            "",
+            _event("agent_started", {}) + "\n",
+            '{"type": "workflow_started", "data": {"meta',
+        ],
+    )
+    def test_partial_logs_are_unknown(self, tmp_path: Path, content: str) -> None:
+        log = tmp_path / "run.events.jsonl"
+        log.write_text(content, encoding="utf-8")
+        assert read_root_ownership(str(log)) is None
+
+    def test_missing_log_is_unknown(self, tmp_path: Path) -> None:
+        assert read_root_ownership(str(tmp_path / "absent.jsonl")) is None
+        assert read_root_ownership("") is None
+
+    def test_tag_without_monitor_or_spec_is_unknown(self, tmp_path: Path) -> None:
+        log = tmp_path / "run.events.jsonl"
+        log.write_text(_event("workflow_started", {"metadata": {"conductor_service": "true"}}))
+        assert read_root_ownership(str(log)) is None
+
+    def test_confirmed_ownership_is_cached_but_unknown_is_not(self, tmp_path: Path) -> None:
+        log = tmp_path / "run.events.jsonl"
+        record = make_record("r1")
+        record = type(record)(**{**record.to_dict(), "event_log_path": str(log)})
+        adapter = CliServiceAdapter(interpreter="python")
+        assert adapter.ownership(record) is None
+        log.write_text(_event("workflow_started", {"metadata": _tags()}) + "\n")
+        assert adapter.ownership(record) == Ownership(True, "mon", "abc")
+        log.unlink()
+        assert adapter.ownership(record) == Ownership(True, "mon", "abc")
+
+
+class _FakeProc:
+    def __init__(self, created: float) -> None:
+        self.created = created
+
+    def create_time(self) -> float:
+        return self.created
+
+
+def _psutil(created: float | Exception, boot: float = NOW - 86400) -> Any:
+    def _process(pid: int) -> Any:
+        if isinstance(created, Exception):
+            raise created
+        return _FakeProc(created)
+
+    return patch.multiple(psutil, Process=_process, boot_time=lambda: boot)
+
+
+class TestIdentity:
+    def _identity(
+        self,
+        *,
+        liveness: Liveness = Liveness.ALIVE,
+        created: float | Exception = NOW - 1,
+        boot: float = NOW - 86400,
+        info: dict[str, Any] | None = None,
+        started: float = NOW,
+    ) -> ProcessIdentity | None:
+        record = make_record("r1", pid=4242, started_at=started)
+        with (
+            patch("conductor.cli.pid.process_liveness", return_value=liveness),
+            _psutil(created, boot),
+            patch.object(adapter_mod, "probe_dashboard", return_value=info),
+        ):
+            return CliServiceAdapter(interpreter="python").identity(record)
+
+    def test_dead_pid_is_gone(self) -> None:
+        assert self._identity(liveness=Liveness.DEAD) is None
+
+    def test_reused_pid_is_gone(self) -> None:
+        assert self._identity(created=NOW + 600) is None
+
+    def test_record_from_before_reboot_is_gone(self) -> None:
+        assert self._identity(boot=NOW + 100, created=NOW + 200) is None
+
+    def test_dashboard_confirming_pid_and_run_id(self) -> None:
+        assert self._identity(info={"pid": 4242, "run_id": "r1"}) is ProcessIdentity.CONFIRMED
+
+    @pytest.mark.parametrize(
+        "info",
+        [None, {"pid": 4242, "run_id": "other"}, {"pid": 9, "run_id": "r1"}, {"pid": 4242}],
+    )
+    def test_unanswered_or_mismatched_dashboard_is_not_death(
+        self, info: dict[str, Any] | None
+    ) -> None:
+        assert self._identity(info=info) is ProcessIdentity.ALIVE
+
+    def test_unverifiable_start_time_is_unknown(self) -> None:
+        assert self._identity(created=psutil.AccessDenied(4242)) is ProcessIdentity.UNKNOWN
+
+
+class TestDiscovery:
+    def test_corrupt_record_makes_discovery_fail(self) -> None:
+        from conductor.fleet.records import run_records_dir
+
+        (run_records_dir() / "deadbeef.json").write_text("{corrupt", encoding="utf-8")
+        with pytest.raises(DiscoveryError, match="malformed"):
+            CliServiceAdapter(interpreter="python").discover()
+
+    def test_classifies_live_records(self, tmp_path: Path) -> None:
+        log = tmp_path / "run.events.jsonl"
+        log.write_text(_event("workflow_started", {"metadata": _tags()}) + "\n")
+        record = make_record("abc12345", pid=os.getpid(), started_at=NOW)
+        record = type(record)(**{**record.to_dict(), "event_log_path": str(log)})
+        write_run_record(record)
+        adapter = CliServiceAdapter(interpreter="python")
+        with (
+            patch.object(adapter, "identity", return_value=ProcessIdentity.CONFIRMED),
+            patch.object(adapter, "_at_gate", return_value=True),
+        ):
+            inventory = adapter.discover()
+        assert [(r.run_id, r.ownership, r.at_gate) for r in inventory.runs] == [
+            ("abc12345", Ownership(True, "mon", "abc"), True)
+        ]
+
+
+class TestPendingEvidence:
+    def _pending(self, **kwargs: Any) -> PendingLaunch:
+        base = {"run_id": "p1", "port": 45001, "spec": "s", "created_at": NOW}
+        return PendingLaunch(**{**base, **kwargs})
+
+    def test_terminal_record_means_completed(self) -> None:
+        adapter = CliServiceAdapter(interpreter="python")
+        with patch.object(adapter, "terminal", return_value=object()):
+            assert adapter.check_pending(self._pending()).evidence is PendingEvidence.COMPLETED
+
+    def test_dashboard_answering_for_the_run_means_unrecorded(self) -> None:
+        adapter = CliServiceAdapter(interpreter="python")
+        with (
+            patch.object(adapter, "terminal", return_value=None),
+            patch.object(adapter_mod, "probe_dashboard", return_value={"run_id": "p1", "pid": 7}),
+        ):
+            check = adapter.check_pending(self._pending())
+        assert check.evidence is PendingEvidence.UNRECORDED
+        assert check.dashboard_pid == 7
+
+    def test_surviving_processes_keep_it_unknown(self) -> None:
+        adapter = CliServiceAdapter(interpreter="python")
+        with (
+            patch.object(adapter, "terminal", return_value=None),
+            patch.object(adapter_mod, "probe_dashboard", return_value=None),
+            patch.object(adapter, "_pending_processes", return_value=["PID 9"]),
+        ):
+            assert adapter.check_pending(self._pending()).evidence is PendingEvidence.UNKNOWN
+
+    def test_failed_scan_is_not_proof_of_absence(self) -> None:
+        adapter = CliServiceAdapter(interpreter="python")
+        with (
+            patch.object(adapter, "terminal", return_value=None),
+            patch.object(adapter_mod, "probe_dashboard", return_value=None),
+            patch.object(adapter, "_pending_processes", side_effect=psutil.Error("no")),
+        ):
+            assert adapter.check_pending(self._pending()).evidence is PendingEvidence.UNKNOWN
+
+    def test_no_evidence_at_all_means_absent(self) -> None:
+        adapter = CliServiceAdapter(interpreter="python")
+        with (
+            patch.object(adapter, "terminal", return_value=None),
+            patch.object(adapter_mod, "probe_dashboard", return_value=None),
+            patch.object(adapter, "_pending_processes", return_value=[]),
+        ):
+            assert adapter.check_pending(self._pending()).evidence is PendingEvidence.ABSENT
+
+    def test_process_scan_matches_the_pending_port_and_helpers(self) -> None:
+        procs = [
+            SimpleNamespace(
+                info={
+                    "pid": 10,
+                    "cmdline": ["py", "-m", "conductor", "run", "--web-port", "45001"],
+                    "create_time": NOW + 1,
+                }
+            ),
+            SimpleNamespace(
+                info={
+                    "pid": 11,
+                    "cmdline": ["py", "-P", "-m", "conductor.cli.bg_launcher"],
+                    "create_time": NOW + 1,
+                }
+            ),
+            SimpleNamespace(
+                info={
+                    "pid": 12,
+                    "cmdline": ["py", "-m", "conductor", "run", "--web-port", "45001"],
+                    "create_time": NOW - 100,
+                }
+            ),
+            SimpleNamespace(info={"pid": 13, "cmdline": ["vim"], "create_time": NOW + 1}),
+        ]
+        adapter = CliServiceAdapter(interpreter="python")
+        with patch.object(psutil, "process_iter", return_value=procs):
+            found = adapter._pending_processes(self._pending())
+        assert found == ["PID 10 (run on port 45001)", "PID 11 (launch helper)"]
+
+
+class TestLaunch:
+    def _monitor(self, tmp_path: Path, extra: str = ""):
+        return load(
+            tmp_path,
+            "monitors:\n  mon:\n    workflow: ./wf.yaml\n    inputs: {flag: 'true', n: 3}\n"
+            "    metadata: {team: core}\n    env: {SECRET_NAME: s3cr3t}\n    provider: copilot\n"
+            + extra,
+        ).monitors["mon"]
+
+    def test_forwards_a_typed_tagged_reparented_launch(self, tmp_path: Path) -> None:
+        monitor = self._monitor(tmp_path)
+        launch = SimpleNamespace(
+            url="http://127.0.0.1:45001", still_running=True, run_record_written=True
+        )
+        before = dict(os.environ)
+        with patch("conductor.cli.bg_runner.launch_background", return_value=launch) as mock:
+            outcome = CliServiceAdapter(interpreter="/py/python", windowless=False).launch(
+                monitor, "run0001", 45001
+            )
+        assert outcome.kind == "launched"
+        kwargs = mock.call_args.kwargs
+        assert kwargs["workflow_path"] == tmp_path / "wf.yaml"
+        assert kwargs["inputs"] == {"flag": "true", "n": 3}
+        assert kwargs["metadata"] == {
+            "team": "core",
+            "conductor_service": "true",
+            "conductor_service_monitor": "mon",
+            "conductor_service_spec": monitor.spec.spec_hash,
+        }
+        assert kwargs["run_id"] == "run0001" and kwargs["web_port"] == 45001
+        assert kwargs["reparent"] is True
+        assert kwargs["env_overrides"] == {"SECRET_NAME": "s3cr3t"}
+        assert kwargs["interpreter"] == "/py/python"
+        assert kwargs["cwd"] == tmp_path
+        assert kwargs["provider_override"] == "copilot"
+        assert kwargs["skip_gates"] is False
+        assert dict(os.environ) == before
+
+    def test_unconfirmed_launch_keeps_its_evidence(self, tmp_path: Path) -> None:
+        error = BackgroundLaunchUnconfirmedError(
+            run_id="run0001",
+            web_port=45001,
+            reason="survived",
+            log_pattern="x",
+            surviving_pids=(5, 6),
+            child_pid=7,
+            helper_pid=8,
+            helper_reaped=False,
+        )
+        with patch("conductor.cli.bg_runner.launch_background", side_effect=error):
+            outcome = CliServiceAdapter(interpreter="py").launch(
+                self._monitor(tmp_path), "run0001", 45001
+            )
+        assert outcome.kind == "unconfirmed"
+        assert outcome.candidate_pids == (5, 6, 7)
+        assert outcome.helper_pid == 8
+
+    def test_confirmed_failure(self, tmp_path: Path) -> None:
+        with patch(
+            "conductor.cli.bg_runner.launch_background", side_effect=RuntimeError("exited 2")
+        ):
+            outcome = CliServiceAdapter(interpreter="py").launch(self._monitor(tmp_path), "r", 1)
+        assert (outcome.kind, outcome.error) == ("failed", "exited 2")
+
+    def test_registry_resolution_failure_spawns_nothing(self, tmp_path: Path) -> None:
+        monitor = load(tmp_path, "monitors:\n  mon:\n    workflow: wf@nowhere\n").monitors["mon"]
+        with patch("conductor.cli.bg_runner.launch_background") as mock:
+            outcome = CliServiceAdapter(interpreter="py").launch(monitor, "r", 1)
+        assert outcome.kind == "failed"
+        mock.assert_not_called()
+
+    def test_registry_reference_is_resolved_at_launch(self, tmp_path: Path) -> None:
+        monitor = load(tmp_path, "monitors:\n  mon:\n    workflow: wf@team\n").monitors["mon"]
+        launch = SimpleNamespace(url="u", still_running=True, run_record_written=True)
+        with (
+            patch("conductor.registry.resolver.resolve_ref", return_value="ref") as resolve,
+            patch("conductor.registry.cache.resolve_and_fetch", return_value=Path("/c/wf.yaml")),
+            patch("conductor.cli.bg_runner.launch_background", return_value=launch) as mock,
+        ):
+            CliServiceAdapter(interpreter="py").launch(monitor, "r", 1)
+        resolve.assert_called_once_with("wf@team")
+        assert mock.call_args.kwargs["workflow_path"] == Path("/c/wf.yaml")
+
+
+class TestStop:
+    def test_delegates_to_the_strict_stop_ladder(self) -> None:
+        record = make_record("r1")
+        run = LiveRun(record, Ownership(True, "m", "s"), ProcessIdentity.CONFIRMED)
+        outcome = SimpleNamespace(stopped=[record], failed=[])
+        with patch("conductor.cli.app.stop_records", return_value=outcome) as mock:
+            results = CliServiceAdapter(interpreter="py").stop([run])
+        assert mock.call_args.kwargs == {"strict_identity": True}
+        assert [(r.run_id, r.stopped) for r in results] == [("r1", True)]
+
+    def test_reports_unconfirmed_stops(self) -> None:
+        record = make_record("r1")
+        run = LiveRun(record, Ownership(True, "m", "s"), ProcessIdentity.CONFIRMED)
+        outcome = SimpleNamespace(stopped=[], failed=[(record, "unconfirmed")])
+        with patch("conductor.cli.app.stop_records", return_value=outcome):
+            results = CliServiceAdapter(interpreter="py").stop([run])
+        assert [(r.run_id, r.stopped, r.outcome) for r in results] == [("r1", False, "unconfirmed")]
+
+
+class TestInterpreter:
+    def test_pythonw_maps_to_its_console_sibling(self, tmp_path: Path) -> None:
+        (tmp_path / "python.exe").write_text("")
+        assert console_interpreter(str(tmp_path / "pythonw.exe")) == str(tmp_path / "python.exe")
+
+    def test_other_interpreters_are_kept(self, tmp_path: Path) -> None:
+        assert console_interpreter("/usr/bin/python3") == "/usr/bin/python3"
+
+
+def test_iso_helper_round_trips() -> None:
+    from conductor.service.supervisor import parse_iso_epoch
+
+    assert parse_iso_epoch(iso(NOW)) == NOW

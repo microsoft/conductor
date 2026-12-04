@@ -138,6 +138,8 @@ from typing import TYPE_CHECKING, Any
 from conductor.run_id import is_valid_run_id, new_run_id
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     # Typing-only: both ``_finalize_background_launch`` and its helpers
     # import ``conductor.fleet.records`` lazily at runtime (matching the
     # existing lazy imports elsewhere in this module).
@@ -161,6 +163,9 @@ _RUN_RECORD_REPROBE_SECONDS = 1.0
 # ``"win32"`` from a Linux/macOS host.
 _CREATE_NEW_PROCESS_GROUP: int = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
 _CREATE_BREAKAWAY_FROM_JOB: int = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+# Console processes started from a windowless parent (``conductor service``
+# under ``pythonw.exe``) would otherwise each flash a new console window.
+_CREATE_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
 # Win32 ERROR_ACCESS_DENIED — the error code raised when CreateProcess is
 # called with ``CREATE_BREAKAWAY_FROM_JOB`` and the parent's job object has
@@ -542,6 +547,7 @@ def _spawn_detached_windows(
     stderr: Any,
     stdin: Any,
     cwd: Path | None = None,
+    windowless: bool = False,
 ) -> _WindowsDetachedProcess:
     """Windows ``_spawn_detached``: suspend, job-assign, then resume (issue #447).
 
@@ -569,6 +575,8 @@ def _spawn_detached_windows(
         stdin: ``subprocess.DEVNULL`` or an open file-like object.
         cwd: Working directory for the child, or ``None`` to inherit the
             parent's (issue #477).
+        windowless: Add ``CREATE_NO_WINDOW`` so a console child started from
+            a windowless parent never shows a console window.
 
     Returns:
         A :class:`_WindowsDetachedProcess` wrapping the running child,
@@ -591,6 +599,8 @@ def _spawn_detached_windows(
 
         cmd_line = subprocess.list2cmdline(cmd)
         creationflags = _CREATE_NEW_PROCESS_GROUP | _CREATE_BREAKAWAY_FROM_JOB | _CREATE_SUSPENDED
+        if windowless:
+            creationflags |= _CREATE_NO_WINDOW
         try:
             hp, ht, pid, _tid = _winapi.CreateProcess(
                 None, cmd_line, None, None, True, creationflags, env, current_directory, si
@@ -679,6 +689,7 @@ def _spawn_detached(
     stderr: Any = subprocess.DEVNULL,
     stdin: Any = subprocess.DEVNULL,
     cwd: Path | None = None,
+    windowless: bool = False,
 ) -> _DetachedChild:
     """Launch a fully-detached child process for ``--web-bg`` mode.
 
@@ -702,6 +713,7 @@ def _spawn_detached(
         stdin: Popen ``stdin`` argument; defaults to ``DEVNULL``.
         cwd: Working directory for the child, or ``None`` to inherit the
             parent's (issue #477 -- the Fleet Manager TUI's ``launch_dir``).
+        windowless: Windows only: suppress the child's console window.
 
     Returns:
         The running detached child -- a :class:`subprocess.Popen` on
@@ -713,6 +725,10 @@ def _spawn_detached(
             missing executable). Callers wrap this in a ``RuntimeError``.
     """
     if sys.platform == "win32":
+        if windowless:
+            return _spawn_detached_windows(
+                cmd, env, stdout=stdout, stderr=stderr, stdin=stdin, cwd=cwd, windowless=True
+            )
         return _spawn_detached_windows(cmd, env, stdout=stdout, stderr=stderr, stdin=stdin, cwd=cwd)
     return _spawn_detached_posix(cmd, env, stdout=stdout, stderr=stderr, stdin=stdin, cwd=cwd)
 
@@ -1021,6 +1037,41 @@ def _cleanup_record_after_termination(
     _remove_dead_child_record(run_id, candidate_pid)
 
 
+def _capture_log_pattern(run_id: str) -> str:
+    """Glob naming the captured stdout/stderr logs of the run ``run_id``."""
+    return str(Path(tempfile.gettempdir()) / "conductor" / f"conductor-*-{run_id}.bg.*.log")
+
+
+def _launch_failure(
+    message: str,
+    outcome: _TerminationOutcome,
+    *,
+    run_id: str,
+    web_port: int,
+    child_pid: int | None = None,
+) -> RuntimeError:
+    """Build the exception for a launch-gate failure that tried to terminate the child.
+
+    A confirmed termination is an ordinary failed launch (``RuntimeError``).
+    A survivor means the workflow may still be running, so the failure is a
+    :class:`~conductor.exceptions.BackgroundLaunchUnconfirmedError` carrying
+    the surviving pids; it is still a ``RuntimeError`` and keeps ``message``
+    as its reason, so existing callers and diagnostics are unchanged.
+    """
+    if outcome.confirmed:
+        return RuntimeError(message)
+    from conductor.exceptions import BackgroundLaunchUnconfirmedError
+
+    return BackgroundLaunchUnconfirmedError(
+        run_id=run_id,
+        web_port=web_port,
+        reason=message.rstrip(". "),
+        log_pattern=_capture_log_pattern(run_id),
+        surviving_pids=outcome.surviving_pids,
+        child_pid=child_pid,
+    )
+
+
 def _read_record_or_fail(
     run_id: str, proc: _DetachedChild, *, web_port: int, stderr_log: Path
 ) -> RunRecord | None:
@@ -1037,11 +1088,14 @@ def _read_record_or_fail(
         return read_run_record(run_id)
     except Exception as exc:
         outcome = _terminate_child(proc)
-        raise RuntimeError(
+        raise _launch_failure(
             f"Failed to read background process's run record "
             f"(run_id={run_id}): {exc}. {_termination_note(outcome, web_port=web_port)}"
             f"See child stderr log: "
-            f"{stderr_log}{_tail_log(stderr_log)}"
+            f"{stderr_log}{_tail_log(stderr_log)}",
+            outcome,
+            run_id=run_id,
+            web_port=web_port,
         ) from exc
 
 
@@ -1719,11 +1773,15 @@ def _finalize_background_launch(
         pid = _peek_confirmed_pid(run_id, proc, web_port, launched_at)
         outcome = _terminate_child(proc, confirmed_child_pid=pid)
         _cleanup_record_after_termination(run_id, outcome, pid)
-        raise RuntimeError(
+        raise _launch_failure(
             f"Dashboard did not start within {_DASHBOARD_WAIT_SECONDS:g} seconds "
             f"on port {web_port}. "
             f"{_termination_note(outcome, web_port=web_port)}"
-            f"See child stderr log: {stderr_log}{_tail_log(stderr_log)}"
+            f"See child stderr log: {stderr_log}{_tail_log(stderr_log)}",
+            outcome,
+            run_id=run_id,
+            web_port=web_port,
+            child_pid=pid,
         )
 
     # The child's own run record, not a parent-side PID write (D2): one
@@ -1788,11 +1846,14 @@ def _finalize_background_launch(
                 run_record_written = False
                 break
             outcome = _terminate_child(proc)
-            raise RuntimeError(
+            raise _launch_failure(
                 f"Background process did not report a run record within "
                 f"{_RUN_RECORD_WAIT_SECONDS:g} seconds "
                 f"(run_id={run_id}). {_termination_note(outcome, web_port=web_port)}"
-                f"See child stderr log: {stderr_log}{_tail_log(stderr_log)}"
+                f"See child stderr log: {stderr_log}{_tail_log(stderr_log)}",
+                outcome,
+                run_id=run_id,
+                web_port=web_port,
             )
         time.sleep(0.2)
 
@@ -1842,11 +1903,15 @@ def _finalize_background_launch(
         outcome = _terminate_child(proc, confirmed_child_pid=confirmed_child_pid)
         dead_pid = confirmed_child_pid if confirmed_child_pid is not None else proc.pid
         _cleanup_record_after_termination(run_id, outcome, dead_pid)
-        raise RuntimeError(
+        raise _launch_failure(
             "Background process exited before the workflow started "
             f"(code {retcode}). {_termination_note(outcome, web_port=web_port)}"
             f"See child stderr log: "
-            f"{stderr_log}{_tail_log(stderr_log)}"
+            f"{stderr_log}{_tail_log(stderr_log)}",
+            outcome,
+            run_id=run_id,
+            web_port=web_port,
+            child_pid=confirmed_child_pid,
         )
 
     # probe is StartProbe.PORT_CONFLICT, which _wait_for_workflow_start only
@@ -1863,11 +1928,31 @@ def _finalize_background_launch(
     # termination rung was tried keeps its run record: that record is
     # `conductor stop`'s only remaining handle on it.
     _cleanup_record_after_termination(run_id, outcome, confirmed_child_pid)
-    raise RuntimeError(
+    raise _launch_failure(
         f"Port {web_port} is already in use by another process (PID {foreign_pid}). "
         f"{_termination_note(outcome, web_port=web_port)}"
-        "Choose a different port with --web-port."
+        "Choose a different port with --web-port.",
+        outcome,
+        run_id=run_id,
+        web_port=web_port,
+        child_pid=confirmed_child_pid,
     )
+
+
+def merge_env_overrides(base: dict[str, str], overrides: Mapping[str, str] | None) -> None:
+    """Apply ``overrides`` to ``base`` in place, case-insensitively on Windows.
+
+    Windows environment names are case-insensitive, so an override must
+    replace an inherited variable spelled differently rather than add a
+    second, ambiguous entry.
+    """
+    if not overrides:
+        return
+    for key, value in overrides.items():
+        if sys.platform == "win32":
+            for existing in [k for k in base if k.upper() == key.upper()]:
+                del base[existing]
+        base[key] = value
 
 
 def _build_bg_env(
@@ -1875,12 +1960,17 @@ def _build_bg_env(
     web_port: int,
     stderr_log: Path,
     stdout_log: Path,
+    env_overrides: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Compose the child's environment with the bg-diagnostics env vars.
 
     The copy also forces ``PYTHONUTF8=1`` (overriding an inherited ``0``),
     so the Python child encodes its captured stdio as UTF-8 on every
     platform; an explicit ``PYTHONIOENCODING`` still applies.
+
+    ``env_overrides`` is merged into the copy *before* those authoritative
+    fields, so an override can never redirect the launcher handoff. The
+    parent's ``os.environ`` is never modified.
 
     Args:
         run_id: 8-hex-character run id shared with ``EventLogSubscriber`` so
@@ -1889,11 +1979,14 @@ def _build_bg_env(
         web_port: The TCP port the child should listen on.
         stderr_log: Path to the child's captured stderr log file.
         stdout_log: Path to the child's captured stdout log file.
+        env_overrides: Extra variables for this child only (``conductor
+            service`` monitors), or ``None``.
 
     Returns:
         The new environment dict for ``subprocess.Popen``.
     """
     env = os.environ.copy()
+    merge_env_overrides(env, env_overrides)
     # Captured stdio goes to log files, which Windows would otherwise encode
     # with the locale code page; force UTF-8 like other Python children.
     env["PYTHONUTF8"] = "1"
@@ -1929,6 +2022,9 @@ def _spawn_bg_child(
     forced_run_id: str | None = None,
     cwd: Path | None = None,
     reparent: bool = False,
+    env_overrides: Mapping[str, str] | None = None,
+    interpreter: str | None = None,
+    windowless: bool = False,
 ) -> BackgroundLaunch:
     """Open the bg log files, spawn the detached child, and finalize the launch.
 
@@ -1960,6 +2056,14 @@ def _spawn_bg_child(
             in a short-lived helper process (:mod:`conductor.cli.bg_launcher`)
             so the workflow ends up outside this process's ancestry. The
             run id is allocated here first and forced on the helper.
+        env_overrides: Extra environment variables for the workflow child
+            only (see :func:`_build_bg_env`); carried to the helper over its
+            private stdin, never through its own environment.
+        interpreter: Interpreter for the launch helper (``reparent=True``);
+            ``None`` means ``sys.executable``. The workflow's own interpreter
+            is ``cmd[0]``.
+        windowless: Windows only: start the helper and the workflow without
+            console windows.
 
     Returns:
         ``BackgroundLaunch`` describing the live launch.
@@ -1993,6 +2097,7 @@ def _spawn_bg_child(
             pid_workflow_ref=pid_workflow_ref,
             run_id=forced_run_id or new_run_id(),
             cwd=cwd,
+            **_service_launch_kwargs(env_overrides, interpreter, windowless),
         )
 
     try:
@@ -2015,12 +2120,16 @@ def _spawn_bg_child(
             # would let a record written between here and the gate's first
             # poll look stale when it shouldn't.
             launched_at = datetime.now(UTC)
+            spawn_extra: dict[str, Any] = {"windowless": True} if windowless else {}
             proc = _spawn_detached(
                 cmd,
-                _build_bg_env(run_id, web_port, stderr_path, stdout_path),
+                _build_bg_env(
+                    run_id, web_port, stderr_path, stdout_path, env_overrides=env_overrides
+                ),
                 stdout=stdout_handle,
                 stderr=stderr_handle,
                 cwd=cwd,
+                **spawn_extra,
             )
         except Exception as exc:
             raise RuntimeError(
@@ -2105,6 +2214,10 @@ def launch_background(
     cwd: Path | None = None,
     reparent: bool = False,
     oci_identity: OciWorkflowIdentity | None = None,
+    env_overrides: Mapping[str, str] | None = None,
+    interpreter: str | None = None,
+    run_id: str | None = None,
+    windowless: bool = False,
 ) -> BackgroundLaunch:
     """Fork a detached child process running the workflow with a web dashboard.
 
@@ -2138,17 +2251,33 @@ def launch_background(
             #668). Only long-lived launchers (``conductor mcp serve``) need
             this; ``start_new_session`` alone already survives a launcher
             that simply exits. See :mod:`conductor.cli.bg_launcher`.
+        oci_identity: The pinned OCI workflow identity to hand to the child.
+        env_overrides: Extra environment variables for the workflow child
+            only; the launcher's own environment is never modified, and the
+            launcher handoff variables always win.
+        interpreter: Absolute path of a console-capable Python to run the
+            child (and the launch helper) with; ``None`` means
+            ``sys.executable``. ``-P -m conductor`` is always used.
+        run_id: A preallocated, valid run id for this fresh run, so a caller
+            can journal it before spawning. ``None`` allocates one.
+        windowless: Windows only: start the helper and workflow without
+            console windows (used from a ``pythonw.exe`` supervisor).
 
     Returns:
         A ``BackgroundLaunch`` describing the launch (dashboard URL,
         captured stderr/stdout log paths, run id).
 
     Raises:
+        ValueError: If ``run_id`` is given and is not a valid run id.
         RuntimeError: If the child process fails to start or the server
             doesn't become reachable within the timeout.
-        BackgroundLaunchUnconfirmedError: With ``reparent=True``, if the
-            launch helper's result could not be confirmed.
+        BackgroundLaunchUnconfirmedError: If the launch's outcome could not
+            be confirmed: the launch helper's result (``reparent=True``), or a
+            failed launch whose child could not be confirmed terminated.
     """
+    if run_id is not None and not is_valid_run_id(run_id):
+        raise ValueError(f"Invalid preallocated run id: {run_id!r}")
+
     # Resolve port early so we know what URL to return
     if web_port == 0:
         web_port = _find_free_port()
@@ -2159,7 +2288,7 @@ def launch_background(
     # SDK event logging active so ``--log-file`` captures a real trace when
     # enabled (see issue #196).
     cmd: list[str] = [
-        sys.executable,
+        interpreter or sys.executable,
         "-P",
         "-m",
         "conductor",
@@ -2206,9 +2335,31 @@ def launch_background(
     if print_loaded_instructions:
         cmd.append("--print-loaded-instructions")
 
+    extra = _service_launch_kwargs(env_overrides, interpreter, windowless)
+    if run_id is not None:
+        extra["forced_run_id"] = run_id
     return _spawn_bg_child(
-        cmd=cmd, web_port=web_port, pid_workflow_ref=workflow_path, cwd=cwd, reparent=reparent
+        cmd=cmd,
+        web_port=web_port,
+        pid_workflow_ref=workflow_path,
+        cwd=cwd,
+        reparent=reparent,
+        **extra,
     )
+
+
+def _service_launch_kwargs(
+    env_overrides: Mapping[str, str] | None, interpreter: str | None, windowless: bool
+) -> dict[str, Any]:
+    """Only the non-default child-environment options, so default calls stay unchanged."""
+    extra: dict[str, Any] = {}
+    if env_overrides:
+        extra["env_overrides"] = dict(env_overrides)
+    if interpreter is not None:
+        extra["interpreter"] = interpreter
+    if windowless:
+        extra["windowless"] = True
+    return extra
 
 
 def _peek_resume_run_id(workflow_path: Path | None, checkpoint_path: Path | None) -> str | None:
@@ -2291,6 +2442,9 @@ def launch_background_resume(
     cwd: Path | None = None,
     reparent: bool = False,
     oci_identity: OciWorkflowIdentity | None = None,
+    env_overrides: Mapping[str, str] | None = None,
+    interpreter: str | None = None,
+    windowless: bool = False,
 ) -> BackgroundLaunch:
     """Fork a detached child process resuming the workflow with a web dashboard.
 
@@ -2326,6 +2480,15 @@ def launch_background_resume(
             #668). Only long-lived launchers (``conductor mcp serve``) need
             this; ``start_new_session`` alone already survives a launcher
             that simply exits. See :mod:`conductor.cli.bg_launcher`.
+        oci_identity: The pinned OCI workflow identity to hand to the child.
+        env_overrides: Extra environment variables for the workflow child
+            only (run/resume parity with :func:`launch_background`).
+        interpreter: Console-capable Python for the child and helper;
+            ``None`` means ``sys.executable``.
+        windowless: Windows only: no console windows for helper or child.
+
+    There is no ``run_id`` parameter: a resumed run's identity is owned by
+    its checkpoint (see :func:`_peek_resume_run_id`).
 
     Returns:
         A ``BackgroundLaunch`` describing the launch (dashboard URL,
@@ -2364,7 +2527,7 @@ def launch_background_resume(
     # SDK event logging active so ``--log-file`` captures a real trace when
     # enabled (see issue #196).
     cmd: list[str] = [
-        sys.executable,
+        interpreter or sys.executable,
         "-P",
         "-m",
         "conductor",
@@ -2440,6 +2603,7 @@ def launch_background_resume(
         forced_run_id=forced_run_id,
         cwd=cwd,
         reparent=reparent,
+        **_service_launch_kwargs(env_overrides, interpreter, windowless),
     )
 
 

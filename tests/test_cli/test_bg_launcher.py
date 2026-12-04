@@ -220,8 +220,8 @@ class TestRoundTrip:
             b"not json",
             b"[]",
             b'{"version": 99}',
-            b'{"version": 1, "cmd": [], "web_port": 1, "pid_workflow_ref": "a", "run_id": "b"}',
-            b'{"version": 1, "cmd": ["x"], "web_port": true, "pid_workflow_ref": "a",'
+            b'{"version": 2, "cmd": [], "web_port": 1, "pid_workflow_ref": "a", "run_id": "b"}',
+            b'{"version": 2, "cmd": ["x"], "web_port": true, "pid_workflow_ref": "a",'
             b' "run_id": "b", "cwd": null}',
             "caf\u00e9".encode(),
         ],
@@ -280,7 +280,7 @@ class TestInterpretResponse:
 
     def test_version_mismatch(self, tmp_path: Path) -> None:
         payload = json.loads(_success_bytes(_launch(tmp_path)))
-        payload["version"] = 2
+        payload["version"] = bg_launcher.PROTOCOL_VERSION + 1
         self._assert_unconfirmed(json.dumps(payload).encode(), 0)
 
     def test_mismatched_run_id(self, tmp_path: Path) -> None:
@@ -528,7 +528,7 @@ class TestLaunchViaFakeHelper:
             tmp_path,
             monkeypatch,
             """
-            respond({"version": 1, "ok": True, "launch": launch})
+            respond({"version": 2, "ok": True, "launch": launch})
             sys.stdout.close()
             time.sleep(1.5)
             (state / "exiting").write_text("1")
@@ -555,7 +555,7 @@ class TestLaunchViaFakeHelper:
             """
             sys.stderr.write("warning: parent shell forbids Windows job breakaway\\n")
             sys.stderr.flush()
-            respond({"version": 1, "ok": True, "launch": launch})
+            respond({"version": 2, "ok": True, "launch": launch})
             """,
         )
         _via_helper(tmp_path)
@@ -570,7 +570,7 @@ class TestLaunchViaFakeHelper:
             tmp_path,
             monkeypatch,
             """
-            respond({"version": 1, "ok": False, "error": "Dashboard did not start within 15s"})
+            respond({"version": 2, "ok": False, "error": "Dashboard did not start within 15s"})
             sys.exit(1)
             """,
         )
@@ -584,9 +584,9 @@ class TestLaunchViaFakeHelper:
         [
             "sys.exit(3)",
             "raise RuntimeError('crashed before responding')",
-            'sys.stdout.write(\'{"version": 1, "ok": tr\'); sys.exit(0)',
-            "respond({'version': 1, 'ok': True, 'launch': launch}); sys.exit(4)",
-            "launch['run_id'] = 'ffffffff'; respond({'version': 1, 'ok': True, 'launch': launch})",
+            'sys.stdout.write(\'{"version": 2, "ok": tr\'); sys.exit(0)',
+            "respond({'version': 2, 'ok': True, 'launch': launch}); sys.exit(4)",
+            "launch['run_id'] = 'ffffffff'; respond({'version': 2, 'ok': True, 'launch': launch})",
         ],
         ids=["exit-code", "crash", "truncated", "nonzero-after-success", "mismatched-id"],
     )
@@ -1187,7 +1187,7 @@ class TestHelperEnvironment:
             (state / "utf8-mode").write_text(str(sys.flags.utf8_mode), encoding="utf-8")
             sys.stderr.write("helper warning for naïve café ✓\\n")
             sys.stderr.flush()
-            respond({"version": 1, "ok": True, "launch": launch})
+            respond({"version": 2, "ok": True, "launch": launch})
             """,
         )
         _via_helper(tmp_path)
@@ -1331,3 +1331,164 @@ class TestRealHelper:
                     time.sleep(0.1)
                 if is_process_alive(workflow_pid):
                     terminate_process(workflow_pid, timeout=5.0)
+
+
+# ---------------------------------------------------------------------------
+# Issue #678: protocol v2 (child environment, windowless, structured unconfirmed)
+# ---------------------------------------------------------------------------
+
+
+class TestProtocolV2:
+    def test_env_and_windowless_round_trip_to_the_spawn(self, tmp_path: Path) -> None:
+        captured: dict[str, Any] = {}
+
+        def _fake_spawn(**kwargs: Any) -> BackgroundLaunch:
+            captured.update(kwargs)
+            return _launch(tmp_path)
+
+        request = bg_launcher.encode_request(
+            cmd=["x"],
+            web_port=_PORT,
+            pid_workflow_ref=Path("wf.yaml"),
+            run_id=_RUN_ID,
+            cwd=None,
+            env_overrides={"SECRET_NAME": "välue"},
+            windowless=True,
+        )
+        request.decode("ascii")
+        with patch.object(bg_runner, "_spawn_bg_child", side_effect=_fake_spawn):
+            exit_code, _ = bg_launcher.handle_request(request)
+        assert exit_code == 0
+        assert captured["env_overrides"] == {"SECRET_NAME": "välue"}
+        assert captured["windowless"] is True
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("env", {"A=B": "x"}),
+            ("env", {"": "x"}),
+            ("env", {"A": 1}),
+            ("env", ["A"]),
+            ("windowless", "yes"),
+        ],
+    )
+    def test_invalid_v2_fields_are_rejected(self, field: str, value: Any) -> None:
+        payload = json.loads(
+            bg_launcher.encode_request(
+                cmd=["x"], web_port=_PORT, pid_workflow_ref=Path("w"), run_id=_RUN_ID, cwd=None
+            )
+        )
+        payload[field] = value
+        with patch.object(bg_runner, "_spawn_bg_child") as mock_spawn:
+            exit_code, response = bg_launcher.handle_request(json.dumps(payload).encode())
+        mock_spawn.assert_not_called()
+        assert exit_code == 1 and json.loads(response)["ok"] is False
+
+    def test_surviving_child_round_trips_as_structured_unconfirmed(self) -> None:
+        error = BackgroundLaunchUnconfirmedError(
+            run_id=_RUN_ID,
+            web_port=_PORT,
+            reason="Dashboard did not start; WARNING: could not confirm termination of PID(s) 77",
+            log_pattern="x",
+            surviving_pids=(77,),
+            child_pid=77,
+        )
+        request = bg_launcher.encode_request(
+            cmd=["x"], web_port=_PORT, pid_workflow_ref=Path("w"), run_id=_RUN_ID, cwd=None
+        )
+        with patch.object(bg_runner, "_spawn_bg_child", side_effect=error):
+            exit_code, response = bg_launcher.handle_request(request)
+        assert exit_code == bg_launcher._EXIT_UNCONFIRMED
+        with pytest.raises(BackgroundLaunchUnconfirmedError) as excinfo:
+            bg_launcher.interpret_response(
+                response, exit_code, run_id=_RUN_ID, web_port=_PORT, helper_pid=555
+            )
+        got = excinfo.value
+        assert got.surviving_pids == (77,) and got.child_pid == 77
+        assert got.helper_pid == 555 and got.helper_reaped is True
+        assert "could not confirm termination" in got.reason
+
+    @pytest.mark.parametrize(
+        "unconfirmed",
+        [
+            {"run_id": "ffffffff", "web_port": _PORT, "reason": "r", "surviving_pids": []},
+            {"run_id": _RUN_ID, "web_port": _PORT, "reason": "r", "surviving_pids": [0]},
+            {"run_id": _RUN_ID, "web_port": _PORT, "reason": 1, "surviving_pids": []},
+            "nope",
+        ],
+    )
+    def test_malformed_unconfirmed_is_still_unconfirmed(self, unconfirmed: Any) -> None:
+        raw = json.dumps(
+            {"version": bg_launcher.PROTOCOL_VERSION, "ok": False, "unconfirmed": unconfirmed}
+        ).encode()
+        with pytest.raises(BackgroundLaunchUnconfirmedError) as excinfo:
+            bg_launcher.interpret_response(
+                raw, bg_launcher._EXIT_UNCONFIRMED, run_id=_RUN_ID, web_port=_PORT
+            )
+        assert excinfo.value.surviving_pids == ()
+
+    def test_helper_argv_uses_the_selected_interpreter(self) -> None:
+        assert bg_launcher.helper_argv("/opt/py/python.exe")[:2] == ["/opt/py/python.exe", "-P"]
+        assert bg_launcher.helper_argv()[0] == sys.executable
+
+
+class TestHelperSpawnOptions:
+    def _run(self, tmp_path: Path, **kwargs: Any) -> tuple[list[Any], dict[str, Any]]:
+        captured: dict[str, Any] = {}
+
+        class _FakeHelper:
+            pid = 4321
+            returncode = 0
+
+            def communicate(self, request: bytes, timeout: Any = None) -> tuple[bytes, bytes]:
+                captured["request"] = json.loads(request)
+                return _success_bytes(_launch(tmp_path)), b"conductor: WARNING: breakaway denied\n"
+
+        def _popen(args: list[Any], **popen_kwargs: Any) -> _FakeHelper:
+            captured["args"] = args
+            captured.update(popen_kwargs)
+            return _FakeHelper()
+
+        with patch.object(bg_launcher.subprocess, "Popen", side_effect=_popen):
+            bg_launcher.launch_via_helper(
+                cmd=["x"],
+                web_port=_PORT,
+                pid_workflow_ref=tmp_path / "wf.yaml",
+                run_id=_RUN_ID,
+                cwd=None,
+                **kwargs,
+            )
+        return captured["args"], captured
+
+    def test_default_inherits_stderr_and_adds_nothing(self, tmp_path: Path) -> None:
+        args, captured = self._run(tmp_path)
+        assert args[0] == sys.executable
+        assert captured["stderr"] is None
+        assert captured["creationflags"] == 0
+        assert captured["request"]["env"] == {} and captured["request"]["windowless"] is False
+        assert captured["env"].get("SERVICE_SECRET") is None
+
+    def test_windowless_launch_captures_and_logs_helper_stderr(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr(bg_launcher.sys, "platform", "win32")
+        with caplog.at_level("WARNING", logger="conductor.cli.bg_launcher"):
+            args, captured = self._run(
+                tmp_path,
+                interpreter="C:\\py\\python.exe",
+                windowless=True,
+                env_overrides={"SERVICE_SECRET": "s"},
+            )
+        assert args[0] == "C:\\py\\python.exe"
+        assert captured["stderr"] is subprocess.PIPE
+        assert captured["creationflags"] == bg_runner._CREATE_NO_WINDOW
+        assert captured["request"]["env"] == {"SERVICE_SECRET": "s"}
+        assert "SERVICE_SECRET" not in captured["env"]
+        assert "breakaway denied" in caplog.text
+
+    def test_pythonw_without_stderr_still_has_a_usable_stderr(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(bg_launcher.sys, "stderr", None)
+        _, captured = self._run(tmp_path)
+        assert captured["stderr"] is subprocess.PIPE

@@ -1,0 +1,667 @@
+"""Typer subcommand group for ``conductor service``.
+
+``conductor service`` keeps configured monitor workflows running in the
+background under a per-user supervisor (launchd, a systemd user unit, or a
+Task Scheduler logon task). See ``docs/service.md``.
+
+Every ``conductor.service`` module, ``psutil`` and the CLI integration
+adapter is imported inside the command bodies: ``conductor/cli/app.py``
+imports this module on every ``conductor`` invocation.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from typing import TYPE_CHECKING, Annotated, Any
+
+import typer
+from rich.table import Table
+from rich.text import Text
+
+from conductor.console import make_console, styled
+
+if TYPE_CHECKING:
+    from conductor.service.config import ServiceConfig
+    from conductor.service.platforms import ManagerStatus
+    from conductor.service.state import ServiceState
+    from conductor.service.supervisor import Inventory
+
+console = make_console(stderr=True)
+output_console = make_console()
+
+service_app = typer.Typer(
+    name="service",
+    help="Keep monitor workflows running in the background (per-user supervisor).",
+    no_args_is_help=True,
+)
+
+_LOCK_WAIT_SECONDS = 30.0
+_STALE_HEARTBEAT_FACTOR = 3.0
+
+
+def _fail(error: Exception) -> typer.Exit:
+    """Print ``error`` (and its suggestion) and return the exit to raise."""
+    from conductor.service.config import error_message
+
+    console.print(styled("[bold red]Error:[/bold red] {}", error_message(error)))
+    suggestion = getattr(error, "suggestion", None)
+    if suggestion:
+        console.print(styled("[dim]{}[/dim]", suggestion))
+    return typer.Exit(code=1)
+
+
+def _home() -> Path:
+    from conductor.service.config import conductor_home
+
+    return conductor_home()
+
+
+@service_app.command("install")
+def install(
+    force: Annotated[
+        bool,
+        typer.Option(
+            "--force",
+            help="Replace an existing registration that supervises a different Conductor home.",
+        ),
+    ] = False,
+) -> None:
+    """Register and start the per-user supervisor.
+
+    Creates an empty service.yaml in the Conductor home if none exists (an
+    existing file is never overwritten), validates it, then registers the
+    supervisor with this platform's per-user service manager and starts it.
+
+    \b
+    Examples:
+        conductor service install
+        CONDUCTOR_HOME=~/conductor-work conductor service install
+    """
+    from conductor.exceptions import ConductorError
+    from conductor.service.config import (
+        DEFAULT_CONFIG_TEMPLATE,
+        config_path,
+        load_config,
+        service_dir,
+    )
+    from conductor.service.platforms import build_install_spec, ensure_no_conflict, get_manager
+    from conductor.service.state import ensure_private_dir
+
+    home = _home()
+    cfg = config_path(home)
+    try:
+        ensure_private_dir(service_dir(home))
+        created = _create_config_if_missing(cfg, DEFAULT_CONFIG_TEMPLATE)
+        config = load_config(cfg)
+        manager = get_manager()
+        if not force:
+            ensure_no_conflict(manager.status(), home)
+        manager.install(build_install_spec(home, service_dir(home) / "logs"))
+    except (ConductorError, OSError) as exc:
+        raise _fail(exc) from None
+
+    if created:
+        console.print(styled("[green]Created[/green] {}", str(cfg)))
+    console.print(
+        styled(
+            "[green]Installed[/green] the Conductor service ({}) for {} ({} monitors).",
+            manager.name,
+            str(home),
+            len(config.monitors),
+        )
+    )
+    console.print(
+        styled(
+            "[dim]Edit {} to add monitors; check with `conductor service status`. "
+            "Stop supervision before upgrading Conductor, then reinstall.[/dim]",
+            str(cfg),
+        )
+    )
+
+
+def _create_config_if_missing(path: Path, template: str) -> bool:
+    """Create ``path`` from ``template`` unless it exists; never overwrite."""
+    import os
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(template)
+    return True
+
+
+@service_app.command("validate")
+def validate(
+    path: Annotated[
+        Path | None,
+        typer.Argument(help="Configuration file to check (default: the Conductor home's)."),
+    ] = None,
+) -> None:
+    """Check a service configuration without launching anything.
+
+    Offline: registry workflow references are not fetched and no workflow is
+    started.
+    """
+    from conductor.service.config import (
+        ServiceConfigError,
+        config_path,
+        config_warnings,
+        load_config,
+    )
+
+    target = path or config_path(_home())
+    try:
+        config = load_config(target)
+    except ServiceConfigError as exc:
+        raise _fail(exc) from None
+
+    table = Table(title=styled("Monitors in {}", str(target)))
+    for column in ("Monitor", "Enabled", "Workflow", "Working directory", "Restart", "Spec"):
+        table.add_column(column)
+    for monitor in config.monitors.values():
+        table.add_row(
+            monitor.name,
+            "yes" if monitor.enabled else "no",
+            monitor.spec.workflow,
+            monitor.spec.cwd,
+            monitor.restart.policy,
+            monitor.spec.spec_hash,
+        )
+    output_console.print(table)
+    for warning in config_warnings(config):
+        console.print(styled("[yellow]Warning:[/yellow] {}", warning))
+    console.print(styled("[green]Valid[/green] ({} monitors)", len(config.monitors)))
+
+
+@service_app.command("status")
+def status(
+    json_output: Annotated[
+        bool, typer.Option("--json", help="Print machine-readable JSON to stdout.")
+    ] = False,
+) -> None:
+    """Show the supervisor and every monitor (read-only; never prunes records).
+
+    Reports the service manager's state separately from the supervisor's
+    heartbeat, then each monitor's run, uptime, dashboard URL, failures,
+    backoff, pending launches and configuration errors.
+    """
+    payload = _collect_status(_home())
+    if json_output:
+        output_console.print_json(json.dumps(payload), ensure_ascii=True)
+        return
+    _render_status(payload)
+
+
+def _collect_status(home: Path) -> dict[str, Any]:
+    from conductor.service.config import (
+        ServiceConfigError,
+        config_path,
+        config_warnings,
+        error_message,
+        load_config,
+        service_dir,
+    )
+    from conductor.service.state import (
+        HEARTBEAT_FILE_NAME,
+        STATE_FILE_NAME,
+        ServiceState,
+        ServiceStateError,
+        StateStore,
+        read_heartbeat,
+    )
+
+    now = time.time()
+    payload: dict[str, Any] = {"home": str(home), "config_path": str(config_path(home))}
+    problems: list[str] = []
+
+    payload["manager"] = _manager_status(problems)
+
+    heartbeat: dict[str, Any] | None = None
+    try:
+        heartbeat = read_heartbeat(service_dir(home) / HEARTBEAT_FILE_NAME)
+    except ServiceStateError as exc:
+        problems.append(f"heartbeat unreadable: {exc}")
+    payload["supervisor"] = _heartbeat_summary(heartbeat, now)
+
+    config: ServiceConfig | None = None
+    try:
+        config = load_config(config_path(home))
+        payload["config_error"] = None
+        problems.extend(config_warnings(config))
+    except ServiceConfigError as exc:
+        payload["config_error"] = error_message(exc)
+    if heartbeat and heartbeat.get("config_error") and not payload["config_error"]:
+        payload["config_error"] = heartbeat.get("config_error")
+
+    state = ServiceState()
+    try:
+        state = StateStore(service_dir(home) / STATE_FILE_NAME).load()
+    except ServiceStateError as exc:
+        problems.append(f"state unreadable: {exc}")
+
+    inventory: Inventory | None = None
+    try:
+        from conductor.service.adapter import CliServiceAdapter
+
+        inventory = CliServiceAdapter().discover()
+        payload["discovery_error"] = None
+    except Exception as exc:  # noqa: BLE001 - status reports, never crashes
+        payload["discovery_error"] = str(exc)
+
+    payload["monitors"], payload["unknown_runs"] = _monitor_rows(config, state, inventory, now)
+    payload["problems"] = problems
+    return payload
+
+
+def _manager_status(problems: list[str]) -> dict[str, Any]:
+    from conductor.exceptions import ConductorError
+    from conductor.service.platforms import get_manager
+
+    try:
+        status: ManagerStatus = get_manager().status()
+    except ConductorError as exc:
+        problems.append(f"service manager: {exc}")
+        return {"manager": None, "installed": None, "enabled": None, "running": None}
+    return {
+        "manager": status.manager,
+        "installed": status.installed,
+        "enabled": status.enabled,
+        "running": status.running,
+        "definition": str(status.definition) if status.definition else None,
+        "registered_home": str(status.registered_home) if status.registered_home else None,
+        "detail": status.detail,
+    }
+
+
+def _heartbeat_summary(heartbeat: dict[str, Any] | None, now: float) -> dict[str, Any]:
+    if not heartbeat:
+        return {"heartbeat": "missing"}
+    updated = heartbeat.get("updated_at_epoch")
+    interval = heartbeat.get("heartbeat_interval") or 15.0
+    age = now - updated if isinstance(updated, int | float) else None
+    if heartbeat.get("stopping"):
+        freshness = "stopped"
+    elif age is None:
+        freshness = "unknown"
+    elif age <= interval * _STALE_HEARTBEAT_FACTOR:
+        freshness = "fresh"
+    else:
+        freshness = "stale"
+    report = heartbeat.get("last_report") or {}
+    return {
+        "heartbeat": freshness,
+        "age_seconds": None if age is None else round(age, 1),
+        "pid": heartbeat.get("pid"),
+        "started_at": heartbeat.get("started_at"),
+        "updated_at": heartbeat.get("updated_at"),
+        "last_action_at": heartbeat.get("last_action_at"),
+        "last_error": report.get("error"),
+    }
+
+
+def _monitor_rows(
+    config: ServiceConfig | None,
+    state: ServiceState,
+    inventory: Inventory | None,
+    now: float,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    from conductor.service.supervisor import (
+        Inventory,
+        attribute_runs,
+        describe_retry,
+        parse_iso_epoch,
+    )
+
+    owned, unknown = attribute_runs(inventory or Inventory(runs=[]), state)
+    names = list(config.monitors) if config else []
+    names += sorted((set(owned) | set(state.monitors)) - set(names))
+    rows: list[dict[str, Any]] = []
+    for name in names:
+        monitor = config.monitors.get(name) if config else None
+        ms = state.monitors.get(name)
+        runs = owned.get(name, [])
+        spec = monitor.spec.spec_hash if monitor else None
+        row: dict[str, Any] = {
+            "name": name,
+            "configured": monitor is not None,
+            "enabled": monitor.enabled if monitor else None,
+            "status": "unknown" if inventory is None else "not running",
+            "runs": [],
+            "failures": ms.failures if ms else 0,
+            "retry": describe_retry(ms, now) if ms else None,
+            "pending": None,
+            "last_error": ms.last_error if ms else None,
+            "last_exit": ms.last_exit if ms else None,
+        }
+        for run in sorted(runs, key=lambda r: r.run_id):
+            started = parse_iso_epoch(run.record.started_at)
+            row["runs"].append(
+                {
+                    "run_id": run.run_id,
+                    "pid": run.record.pid,
+                    "url": (f"http://127.0.0.1:{run.record.port}" if run.record.port else None),
+                    "uptime_seconds": None if started is None else round(now - started),
+                    "current_spec": spec is not None
+                    and run.ownership is not None
+                    and run.ownership.spec == spec,
+                    "identity": run.identity.value,
+                    "at_gate": run.at_gate,
+                }
+            )
+        if ms and ms.pending:
+            row["pending"] = {
+                "run_id": ms.pending.run_id,
+                "port": ms.pending.port,
+                "stage": ms.pending.stage,
+                "reason": ms.pending.reason,
+            }
+        if inventory is not None:
+            row["status"] = _monitor_status(row, monitor, ms, spec, runs)
+        rows.append(row)
+    unknown_ids = sorted(run.run_id or f"pid {run.record.pid}" for run in unknown)
+    return rows, unknown_ids
+
+
+def _monitor_status(
+    row: dict[str, Any], monitor: Any, ms: Any, spec: str | None, runs: list
+) -> str:
+    if row["pending"]:
+        return f"pending ({row['pending']['stage']})"
+    if runs:
+        if len(runs) > 1:
+            return f"running ({len(runs)} runs)"
+        return "running" if row["runs"][0]["current_spec"] else "running (outdated)"
+    if monitor is None:
+        return "removed"
+    if not monitor.enabled:
+        return "disabled"
+    if ms is not None and spec is not None and ms.completed_spec == spec:
+        return "completed"
+    if row["retry"]:
+        return "backoff"
+    return "not running"
+
+
+def _fmt_seconds(seconds: Any) -> str:
+    if not isinstance(seconds, int | float):
+        return "-"
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m{seconds % 60:02d}s"
+    return f"{seconds // 3600}h{(seconds % 3600) // 60:02d}m"
+
+
+def _render_status(payload: dict[str, Any]) -> None:
+    manager = payload["manager"]
+    supervisor = payload["supervisor"]
+    if manager.get("installed") is None:
+        manager_line = Text("unavailable")
+    elif not manager["installed"]:
+        manager_line = Text("not installed")
+    else:
+        enabled = {True: "enabled", False: "disabled", None: "enablement unknown"}
+        running = {True: "running", False: "not running", None: "running state unknown"}
+        manager_line = styled(
+            "{}: {}, {}",
+            manager["manager"],
+            enabled[manager["enabled"]],
+            running[manager["running"]],
+        )
+    output_console.print(styled("[bold]Service manager:[/bold] {}", manager_line))
+    heartbeat = supervisor["heartbeat"]
+    if heartbeat in ("missing", "unknown"):
+        output_console.print(styled("[bold]Supervisor:[/bold] no heartbeat ({})", heartbeat))
+    else:
+        output_console.print(
+            styled(
+                "[bold]Supervisor:[/bold] heartbeat {} ({} ago, PID {}); last action {}",
+                heartbeat,
+                _fmt_seconds(supervisor.get("age_seconds")),
+                supervisor.get("pid"),
+                supervisor.get("last_action_at") or "none",
+            )
+        )
+    output_console.print(styled("[bold]Configuration:[/bold] {}", payload["config_path"]))
+    if payload.get("config_error"):
+        output_console.print(
+            styled("[bold red]Configuration error:[/bold red] {}", payload["config_error"])
+        )
+    if supervisor.get("last_error"):
+        output_console.print(styled("[bold red]Last pass:[/bold red] {}", supervisor["last_error"]))
+    if payload.get("discovery_error"):
+        output_console.print(
+            styled("[bold red]Run discovery incomplete:[/bold red] {}", payload["discovery_error"])
+        )
+    for problem in payload.get("problems", []):
+        output_console.print(styled("[yellow]Warning:[/yellow] {}", problem))
+
+    table = Table()
+    for column in ("Monitor", "Status", "Run", "Uptime", "Dashboard", "Failures", "Note"):
+        table.add_column(column)
+    for row in payload["monitors"]:
+        run = row["runs"][0] if row["runs"] else {}
+        notes = []
+        if row["retry"]:
+            notes.append(row["retry"])
+        if row["pending"]:
+            notes.append(
+                f"run {row['pending']['run_id']} port {row['pending']['port']}: "
+                f"{row['pending']['reason'] or 'awaiting evidence'}"
+            )
+        if run.get("at_gate"):
+            notes.append("waiting at a human gate")
+        if row["last_error"]:
+            notes.append(row["last_error"])
+        table.add_row(
+            row["name"],
+            row["status"],
+            run.get("run_id") or "-",
+            _fmt_seconds(run.get("uptime_seconds")),
+            run.get("url") or "-",
+            str(row["failures"]),
+            "; ".join(notes) or "-",
+        )
+    if payload["monitors"]:
+        output_console.print(table)
+    else:
+        output_console.print(Text("No monitors configured."))
+    if payload["unknown_runs"]:
+        output_console.print(
+            styled(
+                "[yellow]Background runs with unknown ownership (block new launches):[/yellow] {}",
+                ", ".join(payload["unknown_runs"]),
+            )
+        )
+
+
+@service_app.command("stop")
+def stop() -> None:
+    """Stop and disable the supervisor; monitor runs keep running.
+
+    The stop persists across logins and reboots until `conductor service
+    start`. To stop the runs as well use `conductor service uninstall
+    --stop-runs`, or `conductor stop` for individual runs.
+    """
+    from conductor.exceptions import ConductorError
+    from conductor.service.platforms import get_manager
+
+    try:
+        get_manager().stop()
+    except ConductorError as exc:
+        raise _fail(exc) from None
+    console.print(
+        Text.from_markup(
+            "[green]Stopped[/green] the Conductor service. Monitor runs were left running."
+        )
+    )
+
+
+@service_app.command("start")
+def start() -> None:
+    """Enable and start the installed supervisor."""
+    from conductor.exceptions import ConductorError
+    from conductor.service.platforms import get_manager
+
+    try:
+        get_manager().start()
+    except ConductorError as exc:
+        raise _fail(exc) from None
+    console.print(Text.from_markup("[green]Started[/green] the Conductor service."))
+
+
+@service_app.command("uninstall")
+def uninstall(
+    stop_runs: Annotated[
+        bool,
+        typer.Option(
+            "--stop-runs",
+            help="Also stop every run the service launched (after the supervisor has exited).",
+        ),
+    ] = False,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "--force",
+            help="Remove a registration even if it supervises a different Conductor home.",
+        ),
+    ] = False,
+) -> None:
+    """Stop and remove the supervisor registration.
+
+    Monitor runs keep running unless --stop-runs is given. The configuration
+    file and the service's logs and state are kept.
+    """
+    from conductor.exceptions import ConductorError
+    from conductor.service.config import config_path, service_dir
+    from conductor.service.lock import LOCK_FILE_NAME, ServiceLock
+    from conductor.service.platforms import ensure_no_conflict, get_manager
+
+    home = _home()
+    try:
+        manager = get_manager()
+        current = manager.status()
+        if not force:
+            ensure_no_conflict(current, home)
+        if current.installed:
+            manager.uninstall()
+            console.print(Text.from_markup("[green]Removed[/green] the Conductor service."))
+        else:
+            console.print(Text.from_markup("[dim]The Conductor service was not installed.[/dim]"))
+    except ConductorError as exc:
+        raise _fail(exc) from None
+
+    lock = ServiceLock(service_dir(home) / LOCK_FILE_NAME)
+    try:
+        acquired = lock.acquire(timeout=_LOCK_WAIT_SECONDS)
+    except OSError as exc:
+        raise _fail(exc) from None
+    try:
+        if not acquired:
+            console.print(
+                Text.from_markup(
+                    "[bold red]Error:[/bold red] a supervisor is still running for this "
+                    "Conductor home, so no runs were stopped."
+                )
+            )
+            raise typer.Exit(code=1)
+        if stop_runs:
+            _stop_service_runs()
+    finally:
+        lock.release()
+    console.print(
+        styled("[dim]Kept {} and {}.[/dim]", str(config_path(home)), str(service_dir(home)))
+    )
+
+
+def _stop_service_runs() -> None:
+    from conductor.service.adapter import CliServiceAdapter
+    from conductor.service.supervisor import DiscoveryError, ProcessIdentity
+
+    adapter = CliServiceAdapter()
+    try:
+        inventory = adapter.discover()
+    except DiscoveryError as exc:
+        raise _fail(exc) from None
+    tagged = [r for r in inventory.runs if r.ownership is not None and r.ownership.tagged]
+    targets = [r for r in tagged if r.identity is ProcessIdentity.CONFIRMED]
+    refused = [r for r in tagged if r.identity is not ProcessIdentity.CONFIRMED]
+    results = adapter.stop(targets) if targets else []
+    failed = [r for r in results if not r.stopped]
+    for result in results:
+        if result.stopped:
+            console.print(styled("[green]Stopped[/green] run {}", result.run_id))
+        else:
+            console.print(
+                styled(
+                    "[bold red]Could not stop[/bold red] run {} ({})", result.run_id, result.outcome
+                )
+            )
+    for run in refused:
+        console.print(
+            styled(
+                "[bold red]Not stopped:[/bold red] run {} (PID {}) could not be identified; "
+                "use `conductor stop --run-id {}`.",
+                run.run_id,
+                run.record.pid,
+                run.run_id,
+            )
+        )
+    unknown = [r for r in inventory.runs if r.ownership is None and r.record.mode == "bg"]
+    for run in unknown:
+        console.print(
+            styled(
+                "[yellow]Warning:[/yellow] run {} has unknown ownership and was not stopped.",
+                run.run_id,
+            )
+        )
+    if not tagged:
+        console.print(Text.from_markup("[dim]No service runs were running.[/dim]"))
+    if failed or refused:
+        raise typer.Exit(code=1)
+
+
+@service_app.command("run")
+def run(
+    once: Annotated[
+        bool,
+        typer.Option("--once", help="Reconcile every monitor once, then exit."),
+    ] = False,
+) -> None:
+    """Run the supervisor in the foreground (what the service manager runs).
+
+    Takes the same lock as the installed supervisor, so it refuses to run
+    while that one is running. --once respects backoff and pending launches.
+    """
+    import logging
+
+    from conductor.service.daemon import EXIT_CONFIG, EXIT_LOCKED, configure_logging, run_service
+
+    home = _home()
+    try:
+        configure_logging(home, console_level=logging.INFO)
+    except OSError as exc:
+        raise _fail(exc) from None
+    code = run_service(home, once=once)
+    if code == EXIT_LOCKED:
+        console.print(
+            Text.from_markup(
+                "[bold red]Error:[/bold red] another supervisor is running for this Conductor "
+                "home. Use `conductor service stop` first."
+            )
+        )
+    elif code == EXIT_CONFIG:
+        console.print(
+            Text.from_markup(
+                "[bold red]Error:[/bold red] the service configuration is invalid; see "
+                "`conductor service validate`."
+            )
+        )
+    if code:
+        raise typer.Exit(code=code)

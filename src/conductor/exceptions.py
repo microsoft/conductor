@@ -857,6 +857,12 @@ class BackgroundLaunchUnconfirmedError(ConductorError, RuntimeError):
         web_port: The dashboard port allocated for the launch.
         reason: Why the handoff could not be confirmed.
         log_pattern: Glob naming the run's captured stdout/stderr logs.
+        surviving_pids: Process IDs the launcher tried to terminate but could
+            not confirm dead. Empty does not prove that nothing survived.
+        child_pid: The workflow process ID confirmed from the run record
+            before the launch failed, when one was confirmed.
+        helper_pid: The launch helper's process ID, when a helper was used.
+        helper_reaped: Whether that helper's exit and reaping were confirmed.
     """
 
     def __init__(
@@ -866,6 +872,10 @@ class BackgroundLaunchUnconfirmedError(ConductorError, RuntimeError):
         web_port: int,
         reason: str,
         log_pattern: str,
+        surviving_pids: tuple[int, ...] = (),
+        child_pid: int | None = None,
+        helper_pid: int | None = None,
+        helper_reaped: bool = False,
     ) -> None:
         """Initialize a BackgroundLaunchUnconfirmedError.
 
@@ -874,11 +884,19 @@ class BackgroundLaunchUnconfirmedError(ConductorError, RuntimeError):
             web_port: The dashboard port allocated for the launch.
             reason: Why the handoff could not be confirmed.
             log_pattern: Glob naming the run's captured stdout/stderr logs.
+            surviving_pids: Process IDs whose termination was not confirmed.
+            child_pid: The confirmed workflow process ID, if any.
+            helper_pid: The launch helper's process ID, if a helper was used.
+            helper_reaped: Whether the helper's exit and reaping were confirmed.
         """
         self.run_id = run_id
         self.web_port = web_port
         self.reason = reason
         self.log_pattern = log_pattern
+        self.surviving_pids = tuple(surviving_pids)
+        self.child_pid = child_pid
+        self.helper_pid = helper_pid
+        self.helper_reaped = helper_reaped
         message = (
             f"Could not confirm the background launch of run {run_id} "
             f"(port {web_port}): {reason}. The workflow may still be running."

@@ -1,0 +1,367 @@
+"""The service supervisor process: foreground loop, ``--once``, reload and shutdown.
+
+Started by the platform service manager as::
+
+    <python> -P -m conductor.service.daemon --home <absolute conductor home>
+
+``--home`` is explicit because a service manager starts the daemon with a
+minimal environment; ``CONDUCTOR_HOME`` is set from it once, at entry, before
+anything reads it. On Windows the interpreter is ``pythonw.exe``, which has
+no standard streams, so usable streams and file logging are set up before
+the CLI integration adapter is imported.
+
+Each iteration re-reads the configuration (an invalid or missing file keeps
+the last valid configuration and is reported), reconciles the monitors that
+are due, writes a heartbeat and sleeps until the next monitor or retry is
+due. A signal ends the loop between monitors. Shutting down never stops
+monitor runs: they keep running and the next supervisor adopts them.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import logging
+import logging.handlers
+import os
+import signal
+import sys
+import threading
+import time
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from conductor.service.config import ServiceConfig
+    from conductor.service.supervisor import ReconcileReport, ServiceAdapter
+
+logger = logging.getLogger("conductor.service")
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_CONFIG = 2
+EXIT_LOCKED = 3
+
+HEARTBEAT_INTERVAL_SECONDS = 15.0
+"""Longest sleep between iterations, so status and reloads stay current."""
+MIN_SLEEP_SECONDS = 0.5
+
+LOG_DIR_NAME = "logs"
+LOG_FILE_NAME = "supervisor.log"
+_LOG_MAX_BYTES = 1_000_000
+_LOG_BACKUPS = 3
+
+
+def _ensure_streams() -> None:
+    """Give a windowless interpreter usable ``sys.stdout``/``sys.stderr``."""
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+
+
+def configure_logging(home: Path, *, console_level: int | None) -> Path:
+    """Send service logs to a bounded rotating file (and optionally stderr).
+
+    Returns:
+        The log file path.
+    """
+    from conductor.service.config import service_dir
+    from conductor.service.state import ensure_private_dir
+
+    log_dir = service_dir(home) / LOG_DIR_NAME
+    ensure_private_dir(log_dir)
+    log_path = log_dir / LOG_FILE_NAME
+    root = logging.getLogger("conductor")
+    root.setLevel(logging.INFO)
+    for handler in [h for h in root.handlers if getattr(h, "_conductor_service", False)]:
+        root.removeHandler(handler)
+        handler.close()
+    fmt = logging.Formatter("%(asctime)s %(process)d %(levelname)s %(name)s: %(message)s")
+    file_handler = logging.handlers.RotatingFileHandler(
+        log_path, maxBytes=_LOG_MAX_BYTES, backupCount=_LOG_BACKUPS, encoding="utf-8"
+    )
+    file_handler.setFormatter(fmt)
+    file_handler._conductor_service = True  # type: ignore[attr-defined]
+    root.addHandler(file_handler)
+    if console_level is not None and sys.stderr is not None:
+        console = logging.StreamHandler(sys.stderr)
+        console.setLevel(console_level)
+        console.setFormatter(logging.Formatter("conductor service: %(levelname)s: %(message)s"))
+        console._conductor_service = True  # type: ignore[attr-defined]
+        root.addHandler(console)
+    return log_path
+
+
+def _iso(ts: float | None) -> str | None:
+    return None if ts is None else datetime.fromtimestamp(ts, UTC).isoformat()
+
+
+class _Daemon:
+    """One supervisor process's loop state."""
+
+    def __init__(
+        self,
+        home: Path,
+        *,
+        adapter: ServiceAdapter,
+        clock: Callable[[], float],
+        stop_event: threading.Event,
+    ) -> None:
+        from conductor.service.config import config_path, service_dir
+        from conductor.service.state import HEARTBEAT_FILE_NAME, STATE_FILE_NAME, StateStore
+        from conductor.service.supervisor import Supervisor
+
+        self.home = home
+        self.config_file = config_path(home)
+        self.heartbeat_path = service_dir(home) / HEARTBEAT_FILE_NAME
+        self.store = StateStore(service_dir(home) / STATE_FILE_NAME)
+        self.supervisor = Supervisor(adapter, self.store, clock=clock)
+        self.clock = clock
+        self.stop_event = stop_event
+        self.config: ServiceConfig | None = None
+        self.config_error: str | None = None
+        self.next_due: dict[str, float] = {}
+        self.started_at = clock()
+        self.last_action_at: float | None = None
+        self.last_report: ReconcileReport | None = None
+
+    def load_initial(self) -> bool:
+        from conductor.service.config import ServiceConfigError, error_message, load_config
+
+        try:
+            self.config = load_config(self.config_file)
+        except ServiceConfigError as exc:
+            self.config_error = error_message(exc)
+            logger.error("Not starting: %s", exc)
+            return False
+        return True
+
+    def reload(self) -> None:
+        """Adopt an edited configuration only if it is valid."""
+        from conductor.service.config import (
+            ServiceConfigError,
+            error_message,
+            parse_config,
+            read_config_text,
+        )
+
+        assert self.config is not None
+        try:
+            text = read_config_text(self.config_file)
+            import hashlib
+
+            if hashlib.sha256(text.encode("utf-8")).hexdigest() == self.config.digest:
+                if self.config_error:
+                    logger.info("Configuration error resolved")
+                self.config_error = None
+                return
+            config = parse_config(text, self.config_file)
+        except ServiceConfigError as exc:
+            if error_message(exc) != self.config_error:
+                logger.error("Keeping the last valid configuration: %s", error_message(exc))
+            self.config_error = error_message(exc)
+            return
+        added = set(config.monitors) - set(self.config.monitors)
+        changed = {
+            name
+            for name, monitor in config.monitors.items()
+            if name in self.config.monitors and self.config.monitors[name] != monitor
+        }
+        for name in added | changed:
+            self.next_due.pop(name, None)
+        self.config = config
+        self.config_error = None
+        logger.info("Reloaded configuration (%d monitors)", len(config.monitors))
+
+    def iterate(self) -> ReconcileReport:
+        from conductor.service.supervisor import report_to_dict
+
+        assert self.config is not None
+        now = self.clock()
+        due = {n for n in self.config.monitors if self.next_due.get(n, 0.0) <= now}
+        report = self.supervisor.reconcile(self.config, due=due, should_stop=self.stop_event.is_set)
+        for name in due:
+            self.next_due[name] = now + self.config.monitors[name].check_interval
+        self._wake_for_retries()
+        self.last_report = report
+        if report.acted:
+            self.last_action_at = now
+        if report.error:
+            logger.error("%s", report.error)
+        for name, mreport in report.monitors.items():
+            for action in mreport.actions:
+                logger.info("%s: %s", name, action)
+            for problem in mreport.problems:
+                logger.warning("%s: %s", name, problem)
+        logger.debug("Reconciled: %s", report_to_dict(report))
+        return report
+
+    def _wake_for_retries(self) -> None:
+        from conductor.service.state import ServiceStateError
+
+        try:
+            state = self.store.load()
+        except ServiceStateError:
+            return
+        assert self.config is not None
+        for name, ms in state.monitors.items():
+            if name in self.config.monitors and ms.retry_at is not None:
+                current = self.next_due.get(name, ms.retry_at)
+                self.next_due[name] = min(current, ms.retry_at)
+
+    def sleep_seconds(self) -> float:
+        now = self.clock()
+        wake = now + HEARTBEAT_INTERVAL_SECONDS
+        if self.next_due:
+            wake = min(wake, min(self.next_due.values()))
+        return max(MIN_SLEEP_SECONDS, wake - now)
+
+    def write_heartbeat(self, *, stopping: bool = False) -> None:
+        from conductor.service.state import write_heartbeat
+        from conductor.service.supervisor import report_to_dict
+
+        now = self.clock()
+        payload: dict[str, Any] = {
+            "pid": os.getpid(),
+            "home": str(self.home),
+            "config_path": str(self.config_file),
+            "started_at": _iso(self.started_at),
+            "updated_at": _iso(now),
+            "updated_at_epoch": now,
+            "heartbeat_interval": HEARTBEAT_INTERVAL_SECONDS,
+            "last_action_at": _iso(self.last_action_at),
+            "config_error": self.config_error,
+            "stopping": stopping,
+            "last_report": report_to_dict(self.last_report) if self.last_report else None,
+        }
+        try:
+            write_heartbeat(self.heartbeat_path, payload)
+        except (OSError, ValueError) as exc:
+            logger.warning("Could not write heartbeat %s: %s", self.heartbeat_path, exc)
+
+
+def run_service(
+    home: Path,
+    *,
+    once: bool = False,
+    adapter: ServiceAdapter | None = None,
+    clock: Callable[[], float] = time.time,
+    stop_event: threading.Event | None = None,
+    install_signal_handlers: bool = True,
+) -> int:
+    """Run the supervisor until stopped (or once).
+
+    Args:
+        home: Absolute Conductor home whose configuration and state to use.
+        once: Reconcile every monitor once, then exit.
+        adapter: Side-effect adapter; the real CLI adapter by default.
+        clock: Wall clock, injectable for tests.
+        stop_event: Set to end the loop; created when omitted.
+        install_signal_handlers: Route SIGTERM/SIGINT to ``stop_event``.
+
+    Returns:
+        :data:`EXIT_OK`, :data:`EXIT_CONFIG` for an invalid initial
+        configuration, :data:`EXIT_LOCKED` when another supervisor holds the
+        lock, or :data:`EXIT_ERROR` for a failed ``--once`` pass.
+    """
+    from conductor.service.config import service_dir
+    from conductor.service.lock import LOCK_FILE_NAME, ServiceLock
+    from conductor.service.state import ensure_private_dir
+
+    stop_event = stop_event or threading.Event()
+    try:
+        ensure_private_dir(service_dir(home))
+    except OSError as exc:
+        logger.error("Cannot create %s: %s", service_dir(home), exc)
+        return EXIT_ERROR
+    lock = ServiceLock(service_dir(home) / LOCK_FILE_NAME)
+    try:
+        if not lock.acquire():
+            logger.error("Another supervisor is already running for %s", home)
+            return EXIT_LOCKED
+    except OSError as exc:
+        logger.error("Cannot take the supervisor lock %s: %s", lock.path, exc)
+        return EXIT_ERROR
+
+    restore = _install_signals(stop_event) if install_signal_handlers else None
+    try:
+        if adapter is None:
+            from conductor.service.adapter import CliServiceAdapter
+
+            adapter = CliServiceAdapter(clock=clock)
+        daemon = _Daemon(home, adapter=adapter, clock=clock, stop_event=stop_event)
+        if not daemon.load_initial() or daemon.config is None:
+            daemon.write_heartbeat(stopping=True)
+            return EXIT_CONFIG
+        logger.info(
+            "Supervisor started (pid %d, %d monitors)", os.getpid(), len(daemon.config.monitors)
+        )
+        while True:
+            report = daemon.iterate()
+            # A one-shot pass leaves no supervisor behind, so say so.
+            daemon.write_heartbeat(stopping=once)
+            if once:
+                return EXIT_ERROR if report.error or _has_problems(report) else EXIT_OK
+            if stop_event.wait(daemon.sleep_seconds()):
+                break
+            daemon.reload()
+        logger.info("Supervisor stopping; monitor runs are left running")
+        daemon.write_heartbeat(stopping=True)
+        return EXIT_OK
+    finally:
+        if restore is not None:
+            restore()
+        lock.release()
+
+
+def _has_problems(report: ReconcileReport) -> bool:
+    return any(m.status == "error" for m in report.monitors.values())
+
+
+def _install_signals(stop_event: threading.Event) -> Callable[[], None] | None:
+    if threading.current_thread() is not threading.main_thread():
+        return None
+    names = ["SIGTERM", "SIGINT", "SIGHUP", "SIGBREAK"]
+    previous: dict[int, Any] = {}
+
+    def _handler(signum: int, _frame: Any) -> None:
+        logger.info("Received signal %d; finishing the current step", signum)
+        stop_event.set()
+
+    for name in names:
+        signum = getattr(signal, name, None)
+        if signum is None:
+            continue
+        with contextlib.suppress(OSError, ValueError):
+            previous[signum] = signal.signal(signum, _handler)
+
+    def restore() -> None:
+        for signum, handler in previous.items():
+            with contextlib.suppress(OSError, ValueError, TypeError):
+                signal.signal(signum, handler)
+
+    return restore
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Entry point for ``python -m conductor.service.daemon``."""
+    _ensure_streams()
+    parser = argparse.ArgumentParser(prog="conductor-service")
+    parser.add_argument("--home", required=True, help="Absolute Conductor home directory.")
+    parser.add_argument("--once", action="store_true", help="Reconcile once and exit.")
+    args = parser.parse_args(argv)
+    home = Path(os.path.abspath(Path(args.home).expanduser()))
+    os.environ["CONDUCTOR_HOME"] = str(home)
+    try:
+        configure_logging(home, console_level=logging.WARNING)
+    except OSError as exc:
+        print(f"conductor service: cannot open log file: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    return run_service(home, once=args.once)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

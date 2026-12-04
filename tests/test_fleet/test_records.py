@@ -1689,3 +1689,94 @@ class TestWindowsDeleteRetry:
         # Nothing quarantined or orphaned -- the record is left intact.
         assert filepath.exists()
         assert not list(run_records_dir().glob(".*.prune-*"))
+
+
+class TestStrictScan:
+    """``scan_run_records(strict=True)`` for ``conductor service`` (issue #678)."""
+
+    def test_reads_live_records_like_the_tolerant_scan(self, fleet_env: Path) -> None:
+        write_run_record(_make_record(run_id="live1"))
+        write_run_record(_make_record(run_id="dead1", pid=2**31 - 2))
+        _write_legacy_pid_file(os.getpid(), 9100, "/tmp/legacy.yaml", run_id="")
+        strict = records.scan_run_records(strict=True)
+        assert strict == records.scan_run_records()
+        assert {r.run_id for r in strict} == {"live1", ""}
+
+    @pytest.mark.parametrize(
+        ("content", "fragment"),
+        [
+            ("{not json", "malformed"),
+            ("[]", "not a JSON object"),
+            ('{"pid": true}', "invalid record"),
+            ('{"run_id": "zz", "pid": 1}', "not its filename"),
+        ],
+    )
+    def test_bad_evidence_is_raised_not_skipped(
+        self, fleet_env: Path, content: str, fragment: str
+    ) -> None:
+        write_run_record(_make_record(run_id="live1"))
+        bad = run_records_dir() / "bad1.json"
+        bad.write_text(content, encoding="utf-8")
+        with pytest.raises(records.RunRecordScanError) as excinfo:
+            records.scan_run_records(strict=True)
+        assert fragment in str(excinfo.value)
+        assert bad.exists()
+        # The default reader still tolerates it.
+        assert [r.run_id for r in records.scan_run_records()] == ["live1"]
+
+    def test_unreadable_record_is_raised(
+        self, fleet_env: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        write_run_record(_make_record(run_id="live1"))
+        real = Path.read_bytes
+
+        def _denied(self: Path) -> bytes:
+            if self.name == "live1.json":
+                raise PermissionError("denied")
+            return real(self)
+
+        monkeypatch.setattr(Path, "read_bytes", _denied)
+        with pytest.raises(records.RunRecordScanError, match="could not be read"):
+            records.scan_run_records(strict=True)
+
+    def test_enumeration_failure_is_raised(
+        self, fleet_env: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _fail(path: object) -> object:
+            raise PermissionError("cannot list")
+
+        monkeypatch.setattr(records.os, "scandir", _fail)
+        with pytest.raises(records.RunRecordScanError, match="could not be listed"):
+            records.scan_run_records(strict=True)
+
+    def test_record_vanishing_mid_scan_is_skipped(
+        self, fleet_env: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        write_run_record(_make_record(run_id="gone1"))
+        write_run_record(_make_record(run_id="live1"))
+        real = Path.read_bytes
+
+        def _vanish(self: Path) -> bytes:
+            if self.name == "gone1.json":
+                raise FileNotFoundError(self)
+            return real(self)
+
+        monkeypatch.setattr(Path, "read_bytes", _vanish)
+        assert [r.run_id for r in records.scan_run_records(strict=True)] == ["live1"]
+
+    def test_missing_legacy_directory_is_not_an_error(
+        self, fleet_env: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setattr("conductor.cli.pid.pid_dir", lambda: tmp_path / "absent")
+        assert records.scan_run_records(strict=True) == []
+
+    def test_strict_scan_never_prunes(self, fleet_env: Path) -> None:
+        write_run_record(_make_record(run_id="dead1", pid=2**31 - 2))
+        records.scan_run_records(strict=True)
+        assert (run_records_dir() / "dead1.json").exists()
+
+    def test_temporary_and_quarantine_files_are_ignored(self, fleet_env: Path) -> None:
+        (run_records_dir() / ".live1.abc.tmp").write_text("{")
+        (run_records_dir() / ".live1.json.prune-123").write_text("{")
+        (run_records_dir() / ".hidden.json").write_text("{")
+        assert records.scan_run_records(strict=True) == []

@@ -456,3 +456,61 @@ class TestGateResponseRendersServerPayloads:
             )
         assert result.exit_code == 1
         assert detail in captured.get()
+
+
+class TestServiceCommandsRenderRuntimeValues:
+    """``conductor service`` prints paths, errors and monitor state it does not control."""
+
+    @pytest.fixture(autouse=True)
+    def _wide_service_consoles(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        service_module = importlib.import_module("conductor.cli.service")
+        monkeypatch.setattr(service_module, "output_console", make_console(width=300))
+        monkeypatch.setattr(service_module, "console", make_console(stderr=True, width=300))
+        monkeypatch.setattr(
+            "conductor.service.platforms.get_manager",
+            lambda *a, **k: pytest.fail("no service manager in markup tests"),
+        )
+
+    @pytest.mark.parametrize("marker", [CRASHING, DELETED])
+    def test_validate_shows_bracketed_paths(self, tmp_path: Path, marker: str) -> None:
+        config = tmp_path / "service.yaml"
+        config.write_text(
+            f"monitors:\n  mon:\n    workflow: './{marker}/wf.yaml'\n", encoding="utf-8"
+        )
+        result = runner.invoke(app, ["service", "validate", str(config)])
+        assert result.exit_code == 0, result.output
+        assert marker in "".join(result.output.split())
+
+    @pytest.mark.parametrize("marker", [CRASHING, DELETED])
+    def test_validate_error_text_survives(self, tmp_path: Path, marker: str) -> None:
+        config = tmp_path / "service.yaml"
+        config.write_text(f"monitors:\n  mon:\n    workflow: x\n    '{marker}': 1\n")
+        result = runner.invoke(app, ["service", "validate", str(config)])
+        assert result.exit_code == 1
+        assert marker in "".join(result.output.split())
+
+    @pytest.mark.parametrize("marker", [CRASHING, DELETED])
+    def test_status_shows_bracketed_errors(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marker: str
+    ) -> None:
+        from conductor.service.config import conductor_home, config_path, service_dir
+        from conductor.service.state import MonitorState, ServiceState, StateStore
+        from conductor.service.supervisor import Inventory
+
+        monkeypatch.setattr(
+            "conductor.service.adapter.CliServiceAdapter.discover",
+            lambda self, known=(): Inventory(runs=[]),
+        )
+        monkeypatch.setattr(
+            "conductor.cli.service._manager_status",
+            lambda problems: {"manager": "m", "installed": False, "enabled": None, "running": None},
+        )
+        home = conductor_home()
+        home.mkdir(parents=True, exist_ok=True)
+        config_path(home).write_text("monitors:\n  mon:\n    workflow: ./wf.yaml\n")
+        StateStore(service_dir(home) / "state.json").save(
+            ServiceState(monitors={"mon": MonitorState(last_error=f"launch failed {marker}")})
+        )
+        result = runner.invoke(app, ["service", "status"])
+        assert result.exit_code == 0, result.output
+        assert f"launchfailed{marker}" in "".join(result.output.split())

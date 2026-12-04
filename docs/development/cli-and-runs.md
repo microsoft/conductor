@@ -24,7 +24,8 @@ depends on (`src/conductor/run_id.py`, `src/conductor/rundir.py`,
 
 - Hot-path verbs stay flat (`run`, `resume`, `validate`, `show`, `stop`, `status`, `replay`,
   `update`, `doctor`, `guide`); the long tail lives in noun sub-apps registered with
-  `app.add_typer(...)` (`registry`, `plugin`, `mcp`, `checkpoint`, `gate`, `bundle`, `fleet`).
+  `app.add_typer(...)` (`registry`, `plugin`, `mcp`, `checkpoint`, `gate`, `bundle`, `fleet`,
+  `service`).
   Group placement in root `--help` uses `rich_help_panel=`; panel order is the first-occurrence
   order of commands. Pinned by `tests/test_cli/test_help_panels.py`.
 - Sub-apps without a bare-invocation default use `no_args_is_help=True`. The ONE deliberate
@@ -277,6 +278,68 @@ Implementation parity:
     `tests/test_cli/test_bg_launcher.py` and
     `tests/test_mcp/test_serve_detach_integration.py`.
 
+### `conductor service` (background monitors, #678)
+
+- `src/conductor/cli/service.py` is presentation and registration; reconciliation lives in
+  `src/conductor/service/supervisor.py` behind the injectable `ServiceAdapter` protocol, and
+  every CLI, fleet and process call goes through `src/conductor/service/adapter.py`. User guide:
+  [service](../service.md).
+- **Discovery is strict.** The supervisor reads live records with
+  `src/conductor/fleet/records.py::scan_run_records(strict=True)` and terminal records with
+  `read_terminal_record(run_id, strict=True)`. Both are non-pruning and raise
+  `RunRecordScanError` for a directory that cannot be listed (enumeration uses `os.scandir`,
+  not `glob`, which hides `OSError`) or a record that is unreadable, corrupt or filed under
+  another id; a record vanishing mid-scan is skipped. An incomplete inventory changes nothing.
+  The default (`strict=False`) readers keep their tolerant behavior and callers.
+- **Ownership is the run's own tags.** Launches stamp string metadata
+  `conductor_service=true`, `conductor_service_monitor` and `conductor_service_spec` (hash of the
+  launch spec, excluding `enabled`, `check_interval` and `restart`). They are read from the first
+  root `workflow_started` event (events with a `subworkflow_path` are skipped). Missing or
+  partial tags are *unknown*, never *untagged*; an unknown background run blocks every launch.
+  Untagged runs are never stop targets.
+- **Identity is separate from liveness.** `CliServiceAdapter.identity` rejects pre-reboot
+  records and reused pids with `psutil` start times, and only a dashboard reporting both the
+  record's pid and run id is `CONFIRMED`. Automatic stops call
+  `src/conductor/cli/app.py::stop_records(..., strict_identity=True)`, which threads
+  `strict_identity` into `_stop_process` and `_confirm_identity(..., strict=True)`: both pid and
+  run id must match (a matching pid with another run id is `MISMATCHED`), identity is re-checked
+  before the polite signal and before forceful termination, `force` is ignored, and an unknown
+  identity is refused without any signal. Interactive `stop` and the Fleet TUI keep the default.
+  Pinned by `tests/test_cli/test_stop_ladder.py::TestStrictIdentityForAutomaticStops`.
+- **Launches are journaled.** The supervisor allocates the run id and port, persists a pending
+  intent to `$CONDUCTOR_HOME/service/state.json` *before* calling `launch_background(...,
+  reparent=True, run_id=..., env_overrides=..., interpreter=..., windowless=...)`, and refuses to
+  launch if that write fails. `BackgroundLaunchUnconfirmedError`, a surviving child, or
+  `run_record_written=False` keeps the intent pending; it is released only by a live record, a
+  terminal record, or positive absence of every process of the launch. A timeout alone never
+  permits another launch.
+- **Background launch options.** `launch_background` and `launch_background_resume` accept
+  `env_overrides` (merged into the child's environment copy *before* the five handoff variables
+  and `PYTHONUTF8`, case-insensitively on Windows, never into `os.environ`), `interpreter` (used
+  for `cmd[0]` and the helper; `-P -m conductor` is kept) and `windowless` (`CREATE_NO_WINDOW`
+  for the helper and workflow on Windows; the helper's stderr is then captured and logged).
+  Only `launch_background` takes a preallocated, validated `run_id`; a resume keeps its
+  checkpoint identity. The defaults forward nothing new, so existing callers are unchanged.
+  Pinned by `tests/test_cli/test_bg_runner.py::TestServiceLaunchOptions`.
+- **Surviving children are unconfirmed.** A launch-gate failure whose `_terminate_child`
+  outcome is not confirmed raises `BackgroundLaunchUnconfirmedError` (still a `RuntimeError`,
+  same message text in `reason`) carrying `surviving_pids` and `child_pid`. The helper protocol
+  (version 2) catches it *before* `RuntimeError` and answers with a structured `unconfirmed`
+  object (exit code 3), which the launcher re-raises with `helper_pid`/`helper_reaped`; it also
+  carries the request's `env` and `windowless` fields over the private stdin. Pinned by
+  `tests/test_cli/test_bg_runner.py::TestSurvivingChildIsUnconfirmed` and
+  `tests/test_cli/test_bg_launcher.py::TestProtocolV2`.
+- Registrations are per-user only (`src/conductor/service/platforms/`), persist `stop` through
+  the manager's disabled state, record only `PATH` on POSIX, pass the absolute home as `--home`,
+  and refuse to overwrite a registration for another home. Every OS command is mocked in the
+  default suite (`tests/test_service/conftest.py` fails any real one). Supervisor shutdown,
+  `stop` and `uninstall` never stop runs; only `uninstall --stop-runs`, after taking the
+  supervisor lock, does.
+- Regression tests: `tests/test_service/` (supervisor semantics with a fake adapter and clock,
+  configuration, state, lock, daemon loop, platform definitions, and the real-process
+  crash-and-adopt test in `tests/test_service/test_integration.py`) and
+  `tests/test_cli/test_service.py`.
+
 ### Run records, terminal records, and self-exclusion
 
 - Every run (foreground, `--web`, `--web-bg`, resumed) writes a `run_id`-keyed JSON
@@ -370,6 +433,9 @@ Implementation parity:
 
 ## Change checklist
 
+- [ ] Change to `conductor service` launch or stop behavior: keep the strict discovery, strict
+      identity and journaled-launch rules above, and keep every new background-launch option
+      opt-in.
 - [ ] New command: choose flat vs sub-app, set `rich_help_panel`, update
       `tests/test_cli/test_help_panels.py` and [CLI reference](../cli-reference.md).
 - [ ] New sub-app with heavy imports: import them inside the command body; extend the lazy-import

@@ -1087,7 +1087,110 @@ def find_event_log_for_run(run_id: str, started_at: str | None = None) -> Path |
     return scored[0][1]
 
 
-def scan_run_records() -> list[RunRecord]:
+class RunRecordScanError(Exception):
+    """A strict record read could not establish complete evidence.
+
+    Raised only by the opt-in ``strict=True`` readers. Their callers treat an
+    incomplete inventory as "unknown", never as "no runs", so every problem
+    found is collected rather than the first one alone.
+
+    Attributes:
+        problems: One human-readable description per unreadable, corrupt or
+            mis-filed record, or per directory that could not be listed.
+    """
+
+    def __init__(self, problems: list[str]) -> None:
+        self.problems = list(problems)
+        summary = "; ".join(self.problems[:5])
+        if len(self.problems) > 5:
+            summary += f"; and {len(self.problems) - 5} more"
+        super().__init__(f"Run record evidence is incomplete: {summary}")
+
+
+def _list_strict(directory: Path, suffix: str, *, missing_ok: bool) -> list[Path]:
+    """List ``*<suffix>`` files in ``directory``, raising on enumeration failure.
+
+    ``Path.glob`` swallows ``OSError`` from the directory listing and yields
+    nothing, which a strict reader must not mistake for "no records". Names
+    starting with ``.`` are this module's own temp and quarantine files.
+    """
+    try:
+        with os.scandir(directory) as entries:
+            names = [e.name for e in entries]
+    except FileNotFoundError:
+        if missing_ok:
+            return []
+        raise
+    return [
+        directory / name
+        for name in sorted(names)
+        if name.endswith(suffix) and not name.startswith(".")
+    ]
+
+
+def _load_record_file_strict(f: Path) -> RunRecord | None:
+    """Read one record file, raising ``ValueError`` for unreadable or corrupt content.
+
+    Returns ``None`` only when the file disappeared (a run removing its own
+    record on exit is the expected race, not missing evidence).
+    """
+    try:
+        raw = f.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ValueError(f"{f}: could not be read ({exc})") from exc
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise ValueError(f"{f}: malformed record ({type(exc).__name__})") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{f}: malformed record (not a JSON object)")
+    try:
+        return RunRecord.from_dict(data)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"{f}: invalid record ({exc})") from exc
+
+
+def _scan_run_records_strict() -> list[RunRecord]:
+    """Strict, non-pruning live scan; see :func:`scan_run_records`."""
+    problems: list[str] = []
+    results: list[RunRecord] = []
+    sources: list[tuple[Path, str, bool]] = []
+    try:
+        sources.append((run_records_dir(), ".json", True))
+    except OSError as exc:
+        raise RunRecordScanError([f"run records directory unavailable ({exc})"]) from exc
+    sources.append((cli_pid.pid_dir(), ".pid", False))
+
+    for directory, suffix, is_json in sources:
+        try:
+            files = _list_strict(directory, suffix, missing_ok=True)
+        except OSError as exc:
+            problems.append(f"{directory}: could not be listed ({exc})")
+            continue
+        for f in files:
+            try:
+                record = _load_record_file_strict(f)
+            except ValueError as exc:
+                problems.append(str(exc))
+                continue
+            if record is None:
+                continue
+            if is_json and record.run_id != f.stem:
+                problems.append(f"{f}: records run_id {record.run_id!r}, not its filename")
+                continue
+            if not is_json and record.port is None:
+                logger.warning("Skipping legacy PID file without a port: %s", f)
+                continue
+            if cli_pid.is_process_alive(record.pid):
+                results.append(record)
+    if problems:
+        raise RunRecordScanError(problems)
+    return results
+
+
+def scan_run_records(*, strict: bool = False) -> list[RunRecord]:
     """Read every run record **without modifying anything on disk**.
 
     :func:`read_run_records` is the maintenance path: it prunes stale and
@@ -1103,11 +1206,24 @@ def scan_run_records() -> list[RunRecord]:
     legacy-shaped files by skipping them: one bad file must not take down
     the listing of every other run.
 
+    ``strict=True`` (used by ``conductor service``, which must not read an
+    incomplete inventory as "nothing is running") keeps the same scope and
+    the same non-pruning contract, but raises :class:`RunRecordScanError`
+    for a directory that cannot be listed or a record that is unreadable,
+    corrupt, or filed under another run's id. A record that disappears
+    mid-scan is still skipped: that is a run removing its own record.
+
     Returns:
         List of :class:`RunRecord` for every run whose process is confirmed
         alive, in filename order, merging ``run_id``-keyed records with
         legacy port-keyed ``.pid`` files.
+
+    Raises:
+        RunRecordScanError: Only with ``strict=True``.
     """
+    if strict:
+        return _scan_run_records_strict()
+
     results: list[RunRecord] = []
 
     # Sorted rather than raw glob order: the listing is user-facing, and
@@ -1507,7 +1623,7 @@ def write_terminal_record(record: TerminalRunRecord) -> Path | None:
     return filepath
 
 
-def read_terminal_record(run_id: str) -> TerminalRunRecord | None:
+def read_terminal_record(run_id: str, *, strict: bool = False) -> TerminalRunRecord | None:
     """Return the single terminal record keyed by ``run_id``.
 
     A single-key lookup, mirroring :func:`read_run_record`: never scans the
@@ -1524,7 +1640,19 @@ def read_terminal_record(run_id: str) -> TerminalRunRecord | None:
         isn't a path-safe run id, the record is absent, it could not be
         parsed, or the parsed payload's own ``run_id`` field doesn't
         exactly equal the requested key.
+
+        With ``strict=True``, ``None`` means only "no such record": an
+        unreadable directory or file, corrupt content, or a payload claiming
+        another run's id raises :class:`RunRecordScanError` instead, so a
+        caller deciding whether a run completed can tell absence from
+        evidence it could not read. Still never deletes anything.
+
+    Raises:
+        RunRecordScanError: Only with ``strict=True``.
+        ValueError: With ``strict=True``, for an unsafe ``run_id``.
     """
+    if strict:
+        return _read_terminal_record_strict(run_id)
     if not is_valid_run_id(run_id):
         return None
     filepath = terminal_records_dir() / f"{run_id}.json"
@@ -1533,6 +1661,30 @@ def read_terminal_record(run_id: str) -> TerminalRunRecord | None:
         return None
     if record.run_id != run_id:
         return None
+    return record
+
+
+def _read_terminal_record_strict(run_id: str) -> TerminalRunRecord | None:
+    """Strict single-key terminal lookup; see :func:`read_terminal_record`."""
+    _validate_run_id(run_id)
+    try:
+        filepath = terminal_records_dir() / f"{run_id}.json"
+        raw = filepath.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise RunRecordScanError([f"terminal record for {run_id}: unreadable ({exc})"]) from exc
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("not a JSON object")
+        record = TerminalRunRecord.from_dict(data)
+    except (UnicodeDecodeError, ValueError, TypeError, RecursionError) as exc:
+        raise RunRecordScanError([f"{filepath}: corrupt terminal record ({exc})"]) from exc
+    if record.run_id != run_id:
+        raise RunRecordScanError(
+            [f"{filepath}: records run_id {record.run_id!r}, not its filename"]
+        )
     return record
 
 
