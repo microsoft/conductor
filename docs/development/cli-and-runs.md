@@ -294,9 +294,10 @@ Implementation parity:
 - **Ownership is the run's own tags.** Launches stamp string metadata
   `conductor_service=true`, `conductor_service_monitor` and `conductor_service_spec` (hash of the
   launch spec, excluding `enabled`, `check_interval` and `restart`). They are read from the first
-  root `workflow_started` event (events with a `subworkflow_path` are skipped). Missing or
-  partial tags are *unknown*, never *untagged*; an unknown background run blocks every launch.
-  Untagged runs are never stop targets.
+  root `workflow_started` event (events with a `subworkflow_path` are skipped). An ordinary
+  root event with no service tags is *untagged*. An unreadable log, missing root event or
+  incomplete declared service ownership is *unknown*; an unknown background run blocks
+  every launch. Untagged runs are never stop targets.
 - **Identity is separate from liveness.** `CliServiceAdapter.identity` rejects pre-reboot
   records and reused pids with `psutil` start times, and only a dashboard reporting both the
   record's pid and run id is `CONFIRMED`. Automatic stops call
@@ -335,6 +336,18 @@ Implementation parity:
   default suite (`tests/test_service/conftest.py` fails any real one). Supervisor shutdown,
   `stop` and `uninstall` never stop runs; only `uninstall --stop-runs`, after taking the
   supervisor lock, does.
+- **Reports are not readiness checks.** `status` exits successfully when it produces a report,
+  even for an unhealthy service; automation inspects its JSON. A successful `run --once`
+  means reconciliation completed, not that all monitors are ready. Reload and heartbeat
+  writes happen between passes, so a stale heartbeat can mean stopped, stalled or busy.
+- **Diagnostics can be sensitive.** Operational state does not directly persist `inputs` or
+  `env` mappings, but errors/reasons in state, heartbeat and logs may include sensitive
+  context. POSIX configuration and atomic state/heartbeat files use `0600`; directory
+  tightening to `0700` is best effort, and Windows relies on filesystem ACLs. See
+  [files and logs](../service.md#files-and-logs) before sharing diagnostics.
+- **Upgrades must finish before registration.** Stop supervision, wait for installer completion
+  (including the asynchronous `update --apply` installer on Windows), then reinstall the
+  service. Only surviving monitor runs are adopted; installer-terminated runs restart by policy.
 - Regression tests: `tests/test_service/` (supervisor semantics with a fake adapter and clock,
   configuration, state, lock, daemon loop, platform definitions, and the real-process
   crash-and-adopt test in `tests/test_service/test_integration.py`) and

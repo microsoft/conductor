@@ -7,13 +7,14 @@ Lives under ``$CONDUCTOR_HOME/service/``, separate from fleet run records:
 - ``heartbeat.json``: when the supervisor last looked, what it last did, and
   any configuration or discovery error, for ``conductor service status``.
 
-Only operational identifiers are stored (run ids, ports, pids, specification
-hashes), never inputs or environment values. Run ownership is always
-rediscovered from the runs' own metadata; this file only adds what the runs
-cannot say about themselves (backoff, completion, launches in flight).
+Input and environment mappings are not stored directly. Operational identifiers
+and free-form diagnostics are stored; diagnostics may contain sensitive values
+from launch failures. Run ownership is rediscovered from the runs' own metadata.
 
-Writes are atomic (same-directory temporary file, ``os.replace``) with
-owner-only permissions, retried briefly on a Windows sharing violation.
+Writes are atomic (same-directory temporary file, ``os.replace``), retried
+briefly on a Windows sharing violation. POSIX directories and files are
+owner-only; Windows access depends on inherited filesystem ACLs. Permission
+failures abort the write.
 A corrupt or unrecognized file is an error, never an empty state: an empty
 state would forget a pending launch and allow a duplicate.
 """
@@ -22,14 +23,16 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import sys
 import tempfile
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Literal
 
+from conductor.exceptions import ConductorError
 from conductor.run_id import is_valid_run_id
 
 STATE_VERSION = 1
@@ -42,7 +45,7 @@ _SHARING_VIOLATION_DELAY_SECONDS = 0.05
 PendingStage = Literal["intent", "unconfirmed", "unrecorded"]
 
 
-class ServiceStateError(Exception):
+class ServiceStateError(ConductorError):
     """The state file could not be read, parsed or written."""
 
 
@@ -92,7 +95,7 @@ class MonitorState:
             relaunched (``on-failure`` success, or any end under ``never``).
         pending: A launch whose outcome is unknown.
         last_error: The last launch or stop problem, for status.
-        last_exit: ``success``, ``failed`` or ``unknown`` for the last end.
+        last_exit: Terminal status, ``launch-failed`` or ``unknown`` for the last end.
         last_ended_at: Epoch seconds the last attempt was seen to end.
     """
 
@@ -128,7 +131,13 @@ def _number_or_none(value: Any, where: str) -> float | None:
         return None
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise ValueError(f"{where} must be a number or null")
-    return float(value)
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{where} must be finite") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{where} must be finite")
+    return number
 
 
 def _str_or_none(value: Any, where: str) -> str | None:
@@ -157,6 +166,8 @@ def _pending_from_dict(data: Any, where: str) -> PendingLaunch | None:
         return None
     if not isinstance(data, dict):
         raise ValueError(f"{where} must be an object or null")
+    if data.keys() - {f.name for f in fields(PendingLaunch)}:
+        raise ValueError(f"{where} contains unrecognized fields")
     run_id = _run_id_or_none(data.get("run_id"), f"{where}.run_id")
     if run_id is None:
         raise ValueError(f"{where}.run_id is required")
@@ -189,6 +200,8 @@ def _pending_from_dict(data: Any, where: str) -> PendingLaunch | None:
 def _monitor_from_dict(data: Any, where: str) -> MonitorState:
     if not isinstance(data, dict):
         raise ValueError(f"{where} must be an object")
+    if data.keys() - {f.name for f in fields(MonitorState)}:
+        raise ValueError(f"{where} contains unrecognized fields")
     failures = data.get("failures", 0)
     if isinstance(failures, bool) or not isinstance(failures, int) or failures < 0:
         raise ValueError(f"{where}.failures must be a non-negative integer")
@@ -210,12 +223,20 @@ def _monitor_from_dict(data: Any, where: str) -> MonitorState:
 
 
 def state_from_dict(data: Any) -> ServiceState:
-    """Parse a state document, raising ``ValueError`` for anything unrecognized."""
+    """Parse required integer ``version`` and ``monitors`` fields.
+
+    Monitor fields default to :class:`MonitorState` defaults. Pending launches
+    require run_id, port, spec and created_at; other fields use their defaults.
+    Unknown fields or invalid values raise ``ValueError``.
+    """
     if not isinstance(data, dict):
         raise ValueError("state must be a JSON object")
-    if data.get("version") != STATE_VERSION:
+    if data.keys() - {"version", "monitors"}:
+        raise ValueError("state contains unrecognized fields")
+    version = data.get("version")
+    if type(version) is not int or version != STATE_VERSION:
         raise ValueError(f"unsupported state version {data.get('version')!r}")
-    monitors = data.get("monitors", {})
+    monitors = data.get("monitors")
     if not isinstance(monitors, dict):
         raise ValueError("monitors must be an object")
     return ServiceState(
@@ -240,15 +261,17 @@ def _retry_sharing_violation(op: Any) -> None:
 
 
 def ensure_private_dir(directory: Path) -> None:
-    """Create ``directory`` (owner-only on POSIX) if it does not exist."""
-    directory.mkdir(parents=True, exist_ok=True)
+    """Ensure POSIX owner-only access, raising ``OSError`` if tightening fails.
+
+    Windows directories retain their inherited filesystem ACLs.
+    """
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     if sys.platform != "win32":
-        with contextlib.suppress(OSError):
-            os.chmod(directory, 0o700)
+        os.chmod(directory, 0o700)
 
 
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    """Atomically replace ``path`` with ``payload`` as owner-only JSON.
+    """Atomically replace ``path`` with JSON, owner-only on POSIX.
 
     Raises:
         OSError: When the directory, temporary file or replacement fails.

@@ -34,6 +34,7 @@ from datetime import datetime
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from conductor.exceptions import ConductorError
 from conductor.service.state import (
     MonitorState,
     PendingLaunch,
@@ -49,7 +50,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-class DiscoveryError(Exception):
+class DiscoveryError(ConductorError):
     """Run evidence could not be read completely; nothing may be changed."""
 
 
@@ -201,7 +202,10 @@ class ServiceAdapter(Protocol):
         ...
 
     def stop(self, runs: list[LiveRun]) -> list[StopResult]:
-        """Stop ``runs`` with strict identity checks."""
+        """Return one result per requested run, with strict identity checks.
+
+        ``stopped=True`` requires confirmed termination, not a sent signal.
+        """
         ...
 
 
@@ -303,6 +307,8 @@ class Supervisor:
     ) -> ReconcileReport:
         """Run one reconciliation pass.
 
+        The caller must hold the service's exclusive supervisor lock.
+
         Args:
             config: The current valid configuration.
             due: Monitors whose check interval has elapsed; ``None`` means all.
@@ -367,6 +373,7 @@ class Supervisor:
                 return report
             except Exception as exc:
                 logger.exception("Reconciling monitor %s failed", name)
+                mreport.status = "error"
                 mreport.problems.append(f"{type(exc).__name__}: {exc}")
                 ms.last_error = f"{type(exc).__name__}: {exc}"
             if monitor is None and _forgettable(ms, mreport):
@@ -403,15 +410,16 @@ class Supervisor:
     ) -> None:
         restart = monitor.restart if monitor is not None else None
 
-        if ms.pending is not None and not self._resolve_pending(
+        pending_unresolved = ms.pending is not None and not self._resolve_pending(
             ms, live_ids, restart, now, mreport
-        ):
-            mreport.status = "pending"
-        if mreport.status != "pending" and not self._count_last_attempt(
+        )
+        if not pending_unresolved and not self._count_last_attempt(
             ms, live_ids, restart, now, mreport
         ):
             mreport.status = "error"
             return
+        if ms.completed_spec != desired:
+            ms.completed_spec = None
         if desired is None:
             # Disabling or removing a monitor re-arms it for a later enable.
             ms.completed_spec = None
@@ -435,7 +443,7 @@ class Supervisor:
         if desired is None or monitor is None:
             mreport.status = "stopping" if blocked else "disabled"
             return
-        if ms.pending is not None or mreport.status == "pending":
+        if pending_unresolved:
             mreport.status = "pending"
             return
         if blocked:
@@ -449,11 +457,7 @@ class Supervisor:
             )
             return
 
-        if ms.spec != desired:
-            # A new specification gets a fresh start; old backoff and
-            # completion described a different launch.
-            ms.failures = 0
-            ms.retry_at = None
+        self._transition_spec(ms, desired)
         if ms.completed_spec == desired:
             mreport.status = "completed"
             return
@@ -473,25 +477,24 @@ class Supervisor:
         """Try to settle ``ms.pending``; return ``True`` when it was settled."""
         pending = ms.pending
         assert pending is not None
-        if pending.run_id in live_ids:
+        recorded = pending.run_id in live_ids
+        check = None if recorded else self.adapter.check_pending(pending)
+        if recorded or (
+            check is not None
+            and check.evidence in (PendingEvidence.COMPLETED, PendingEvidence.ABSENT)
+        ):
             ms.pending = None
             ms.last_run_id = pending.run_id
             ms.last_started_at = pending.created_at
-            ms.spec = pending.spec
+            self._transition_spec(ms, pending.spec)
+            ms.retry_at = None
+        if recorded:
             mreport.actions.append(f"adopted pending launch {pending.run_id}")
             return True
-        check = self.adapter.check_pending(pending)
+        assert check is not None
         if check.evidence is PendingEvidence.COMPLETED:
-            ms.pending = None
-            ms.last_run_id = pending.run_id
-            ms.last_started_at = pending.created_at
-            ms.spec = pending.spec
             return True
         if check.evidence is PendingEvidence.ABSENT:
-            ms.pending = None
-            ms.last_run_id = pending.run_id
-            ms.last_started_at = pending.created_at
-            ms.spec = pending.spec
             self._record_end(ms, restart, "unknown", pending.created_at, now)
             ms.last_counted_run_id = pending.run_id
             mreport.actions.append(f"released pending launch {pending.run_id}: {check.detail}")
@@ -558,12 +561,16 @@ class Supervisor:
     ) -> None:
         ms.last_exit = status
         ms.last_ended_at = ended_at
+        ms.retry_at = None
         if restart is None:
             return
         if restart.policy == "never" or (restart.policy == "on-failure" and status == "success"):
             ms.completed_spec = ms.spec
+            if status == "launch-failed":
+                ms.failures += 1
+            return
         ran_for = ended_at - started_at if started_at is not None else 0.0
-        if ran_for >= restart.healthy_after:
+        if status != "launch-failed" and ran_for >= restart.healthy_after:
             ms.failures = 0
             ms.retry_at = None
             return
@@ -625,10 +632,11 @@ class Supervisor:
         restart: RestartConfig | None,
         now: float,
     ) -> None:
+        self._transition_spec(ms, desired)
+        ms.retry_at = None
         if ms.last_run_id != keeper.run_id:
             ms.last_run_id = keeper.run_id
             ms.last_started_at = parse_iso_epoch(keeper.record.started_at) or now
-            ms.spec = desired
         if (
             restart is not None
             and ms.failures
@@ -637,6 +645,13 @@ class Supervisor:
         ):
             ms.failures = 0
             ms.retry_at = None
+
+    def _transition_spec(self, ms: MonitorState, spec: str | None) -> None:
+        if ms.spec != spec:
+            ms.completed_spec = None
+            ms.failures = 0
+            ms.retry_at = None
+            ms.spec = spec
 
     def _launch(
         self,
@@ -649,7 +664,8 @@ class Supervisor:
     ) -> None:
         run_id, port = self.adapter.allocate()
         ms.pending = PendingLaunch(run_id=run_id, port=port, spec=desired, created_at=now)
-        ms.spec = desired
+        self._transition_spec(ms, desired)
+        ms.retry_at = None
         self._persist(state)
 
         outcome = self.adapter.launch(monitor, run_id, port)
@@ -675,12 +691,7 @@ class Supervisor:
             ms.last_counted_run_id = run_id
             ms.last_started_at = now
             ms.last_error = outcome.error
-            ms.last_exit = "launch-failed"
-            ms.last_ended_at = now
-            ms.failures += 1
-            ms.retry_at = now + monitor.restart.backoff(ms.failures)
-            if monitor.restart.policy == "never":
-                ms.completed_spec = desired
+            self._record_end(ms, monitor.restart, "launch-failed", now, now)
             mreport.status = "backoff"
             mreport.problems.append(f"launch failed: {outcome.error}")
         else:

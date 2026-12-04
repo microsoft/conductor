@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import logging
 import os
 import sys
 import time
 from pathlib import Path
 
 LOCK_FILE_NAME = "supervisor.lock"
+logger = logging.getLogger(__name__)
 
 _CONTENTION_ERRNOS = frozenset({errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, errno.EDEADLK})
 
@@ -131,18 +133,23 @@ def _unlock(fd: int) -> None:
 
 def _record_owner(fd: int) -> None:
     """Write the holder's pid after the locked byte, for diagnostics only."""
-    with contextlib.suppress(OSError):
+    try:
         payload = f"{os.getpid()}\n".encode("ascii")
         os.lseek(fd, 1, os.SEEK_SET)
         os.write(fd, payload)
         os.ftruncate(fd, 1 + len(payload))
+    except OSError:
+        logger.warning("Could not write supervisor lock owner (fd %s)", fd, exc_info=True)
 
 
 def read_owner_pid(path: Path) -> int | None:
     """Return the pid last recorded in the lock file, if any (diagnostic only)."""
     try:
         raw = path.read_bytes()
+    except FileNotFoundError:
+        return None
     except OSError:
+        logger.warning("Could not read supervisor lock owner from %s", path, exc_info=True)
         return None
     text = raw[1:].decode("ascii", errors="ignore").strip()
     return int(text) if text.isdigit() else None

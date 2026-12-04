@@ -1702,6 +1702,28 @@ class TestStrictScan:
         assert strict == records.scan_run_records()
         assert {r.run_id for r in strict} == {"live1", ""}
 
+    def test_live_legacy_record_without_port_is_incomplete_evidence(self, fleet_env: Path) -> None:
+        legacy = cli_pid.pid_dir() / "unknown.pid"
+        legacy.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+        corrupt = run_records_dir() / "broken.json"
+        corrupt.write_text("{", encoding="utf-8")
+
+        with pytest.raises(records.RunRecordScanError) as excinfo:
+            records.scan_run_records(strict=True)
+
+        assert len(excinfo.value.problems) == 2
+        assert any("live legacy PID record has no port" in p for p in excinfo.value.problems)
+        assert any("malformed record" in p for p in excinfo.value.problems)
+        assert records.scan_run_records() == []
+        assert legacy.exists()
+        assert corrupt.exists()
+
+    def test_dead_legacy_record_without_port_is_skipped(self, fleet_env: Path) -> None:
+        legacy = cli_pid.pid_dir() / "dead.pid"
+        legacy.write_text(json.dumps({"pid": 2**31 - 2}), encoding="utf-8")
+        assert records.scan_run_records(strict=True) == []
+        assert legacy.exists()
+
     @pytest.mark.parametrize(
         ("content", "fragment"),
         [

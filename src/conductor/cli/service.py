@@ -12,6 +12,7 @@ imports this module on every ``conductor`` invocation.
 from __future__ import annotations
 
 import json
+import math
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
@@ -282,8 +283,24 @@ def _heartbeat_summary(heartbeat: dict[str, Any] | None, now: float) -> dict[str
     if not heartbeat:
         return {"heartbeat": "missing"}
     updated = heartbeat.get("updated_at_epoch")
-    interval = heartbeat.get("heartbeat_interval") or 15.0
-    age = now - updated if isinstance(updated, int | float) else None
+    interval = heartbeat.get("heartbeat_interval", 15.0)
+    report = heartbeat.get("last_report")
+    try:
+        valid_numbers = (
+            not isinstance(updated, bool)
+            and isinstance(updated, int | float)
+            and math.isfinite(updated)
+            and not isinstance(interval, bool)
+            and isinstance(interval, int | float)
+            and math.isfinite(interval)
+            and interval > 0
+        )
+    except OverflowError:
+        valid_numbers = False
+    if not valid_numbers or (report is not None and not isinstance(report, dict)):
+        return {"heartbeat": "unknown", "last_error": "malformed heartbeat fields"}
+    assert isinstance(updated, int | float)
+    age = now - updated
     if heartbeat.get("stopping"):
         freshness = "stopped"
     elif age is None:
@@ -292,7 +309,7 @@ def _heartbeat_summary(heartbeat: dict[str, Any] | None, now: float) -> dict[str
         freshness = "fresh"
     else:
         freshness = "stale"
-    report = heartbeat.get("last_report") or {}
+    report = report or {}
     return {
         "heartbeat": freshness,
         "age_seconds": None if age is None else round(age, 1),
@@ -554,7 +571,7 @@ def uninstall(
             console.print(Text.from_markup("[green]Removed[/green] the Conductor service."))
         else:
             console.print(Text.from_markup("[dim]The Conductor service was not installed.[/dim]"))
-    except ConductorError as exc:
+    except (ConductorError, OSError) as exc:
         raise _fail(exc) from None
 
     lock = ServiceLock(service_dir(home) / LOCK_FILE_NAME)
@@ -640,10 +657,12 @@ def run(
     while that one is running. --once respects backoff and pending launches.
     """
     import logging
+    import os
 
     from conductor.service.daemon import EXIT_CONFIG, EXIT_LOCKED, configure_logging, run_service
 
     home = _home()
+    os.environ["CONDUCTOR_HOME"] = str(home)
     try:
         configure_logging(home, console_level=logging.INFO)
     except OSError as exc:

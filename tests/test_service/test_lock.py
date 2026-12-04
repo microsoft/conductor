@@ -96,6 +96,33 @@ class TestProcessDeath:
 
 
 class TestErrorClassification:
+    def test_owner_write_failure_is_logged_without_losing_lock(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        write = os.write
+
+        def fail(fd: int, data: bytes) -> int:
+            if data == b"\0":
+                return write(fd, data)
+            raise OSError(errno.EIO, "owner write failed")
+
+        held = ServiceLock(tmp_path / "l.lock")
+        monkeypatch.setattr(lock_mod.os, "write", fail)
+        assert held.acquire()
+        assert "Could not write supervisor lock owner" in caplog.text
+        held.release()
+
+    def test_owner_read_failure_is_logged(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        def fail(path: Path) -> bytes:
+            raise PermissionError("owner read denied")
+
+        monkeypatch.setattr(Path, "read_bytes", fail)
+        path = tmp_path / "l.lock"
+        assert read_owner_pid(path) is None
+        assert str(path) in caplog.text and "owner read denied" in caplog.text
+
     def test_filesystem_error_is_not_contention(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

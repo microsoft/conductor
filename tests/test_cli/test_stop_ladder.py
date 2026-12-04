@@ -1028,6 +1028,10 @@ class TestStrictIdentityForAutomaticStops:
         term.assert_not_called()
 
     def test_identity_is_rechecked_before_forceful_termination(self) -> None:
+        import io
+
+        output = io.StringIO()
+        con = Console(file=output, width=200)
         with (
             patch("conductor.cli.pid.process_liveness", return_value=Liveness.ALIVE),
             patch("conductor.cli.pid.wait_for_exit", return_value=Liveness.ALIVE),
@@ -1039,10 +1043,12 @@ class TestStrictIdentityForAutomaticStops:
             patch("conductor.cli.app._signal_process") as sig,
             patch("conductor.cli.pid.terminate_process") as term,
         ):
-            result = _stop_process(_entry(), _quiet(), force=True, strict_identity=True)
+            result = _stop_process(_entry(), con, force=True, strict_identity=True)
         assert result["outcome"] == "unconfirmed"
         sig.assert_called_once()
         term.assert_not_called()
+        assert "no further signals will be sent" in output.getvalue()
+        assert "nothing was signalled" not in output.getvalue()
 
     def test_confirmed_strict_stop_completes(self) -> None:
         with (

@@ -18,12 +18,14 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
 from conductor.exceptions import ConductorError
+from conductor.filesystem import exists_strict, is_file_strict
 
 SERVICE_LABEL = "com.github.microsoft.conductor.service"
 """launchd label."""
@@ -84,6 +86,21 @@ def check(result: CommandResult, what: str) -> CommandResult:
             f"{result.returncode}" + (f": {detail}" if detail else "")
         )
     return result
+
+
+@contextmanager
+def definition_io(what: str, path: Path, *, suggestion: str | None = None) -> Iterator[None]:
+    """Report definition filesystem failures with operation and path context."""
+    try:
+        yield
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise ServiceManagerError(f"Could not {what} {path}: {exc}", suggestion=suggestion) from exc
+
+
+def definition_exists(path: Path) -> bool:
+    """Inspect a definition without treating permission failures as absence."""
+    with definition_io("inspect", path):
+        return exists_strict(path)
 
 
 @dataclass(frozen=True)
@@ -177,26 +194,30 @@ def daemon_interpreter(executable: str | None = None, platform: str | None = Non
     exe = Path(os.path.abspath(executable or sys.executable))
     if (platform or sys.platform) == "win32" and exe.name.lower() == "python.exe":
         candidate = exe.with_name("pythonw.exe")
-        if candidate.is_file():
-            return str(candidate)
+        with definition_io("inspect the windowless service interpreter", candidate):
+            if is_file_strict(candidate):
+                return str(candidate)
     return str(exe)
 
 
 def home_from_args(args: Sequence[str]) -> Path | None:
     """Extract ``--home`` from a registered daemon command line."""
     items = list(args)
+    if not all(isinstance(item, str) for item in items):
+        return None
     for index, item in enumerate(items):
         if item == "--home" and index + 1 < len(items):
-            return Path(items[index + 1])
+            return Path(items[index + 1]) if items[index + 1].strip() else None
         if item.startswith("--home="):
-            return Path(item.split("=", 1)[1])
+            value = item.split("=", 1)[1]
+            return Path(value) if value.strip() else None
     return None
 
 
 def same_home(a: Path | None, b: Path) -> bool:
     """Compare homes the way the filesystem would (case-insensitively on Windows)."""
     if a is None:
-        return True
+        return False
     left, right = os.path.normpath(str(a)), os.path.normpath(str(b))
     if sys.platform == "win32":
         return left.lower() == right.lower()
@@ -205,6 +226,14 @@ def same_home(a: Path | None, b: Path) -> bool:
 
 def ensure_no_conflict(status: ManagerStatus, home: Path) -> None:
     """Refuse to touch a registration that supervises a different home."""
+    if status.installed and status.registered_home is None:
+        raise ServiceManagerError(
+            "The installed Conductor service's home could not be determined.",
+            suggestion=(
+                "Inspect the installed service definition before changing it, or pass "
+                "--force to explicitly replace or manage this registration."
+            ),
+        )
     if status.installed and not same_home(status.registered_home, home):
         raise ServiceManagerError(
             f"The installed Conductor service supervises {status.registered_home}, not {home}.",

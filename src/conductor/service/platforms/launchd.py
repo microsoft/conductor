@@ -9,11 +9,13 @@ persistent across logins and reboots, which is what ``stop`` relies on.
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import plistlib
 import re
 from pathlib import Path
 from typing import Any
+from xml.parsers.expat import ExpatError
 
 from conductor.service.platforms import (
     RESTART_DELAY_SECONDS,
@@ -23,10 +25,13 @@ from conductor.service.platforms import (
     Runner,
     ServiceManagerError,
     check,
+    definition_exists,
+    definition_io,
     home_from_args,
 )
 
 _DISABLED_LINE = re.compile(r'^\s*"(?P<label>[^"]+)"\s*=>\s*(?P<value>\S+)\s*$')
+logger = logging.getLogger(__name__)
 
 
 def render_plist(spec: InstallSpec, label: str = SERVICE_LABEL) -> bytes:
@@ -90,7 +95,13 @@ class LaunchdManager:
                 data = plistlib.load(handle)
         except FileNotFoundError:
             return None
-        except (OSError, plistlib.InvalidFileException, ValueError) as exc:
+        except (
+            OSError,
+            plistlib.InvalidFileException,
+            ValueError,
+            UnicodeError,
+            ExpatError,
+        ) as exc:
             raise ServiceManagerError(f"Could not read {self.plist_path}: {exc}") from exc
         args = data.get("ProgramArguments") if isinstance(data, dict) else None
         return home_from_args(args) if isinstance(args, list) else None
@@ -98,29 +109,33 @@ class LaunchdManager:
     def _loaded(self) -> tuple[bool, bool | None]:
         result = self._launchctl("print", self.target)
         if result.returncode != 0:
-            return False, False
+            if result.returncode == 113:
+                return False, False
+            check(result, "inspect the loaded service")
         running = re.search(r"^\s*state = running\s*$", result.stdout, re.MULTILINE) is not None
         return True, running
 
     def _enabled(self) -> bool | None:
         result = self._launchctl("print-disabled", self.domain)
-        if result.returncode != 0:
-            return None
+        check(result, "inspect service enablement")
         for line in result.stdout.splitlines():
             match = _DISABLED_LINE.match(line)
             if match and match.group("label") == self.label:
-                return match.group("value") in ("enabled", "false")
+                value = match.group("value")
+                if value not in ("enabled", "disabled", "true", "false"):
+                    raise ServiceManagerError(f"Unknown launchd enablement state: {value!r}")
+                return value in ("enabled", "false")
         return True
 
     def status(self) -> ManagerStatus:
         """Report the LaunchAgent's registration and state."""
-        installed = self.plist_path.exists()
+        installed = definition_exists(self.plist_path)
         loaded, running = self._loaded()
         return ManagerStatus(
             manager=self.name,
-            installed=installed,
-            enabled=self._enabled() if installed else None,
-            running=running if installed or loaded else False,
+            installed=installed or loaded,
+            enabled=self._enabled() if installed or loaded else None,
+            running=running,
             definition=self.plist_path if installed else None,
             registered_home=self._registered_home() if installed else None,
             detail="loaded" if loaded else "not loaded",
@@ -129,14 +144,27 @@ class LaunchdManager:
     def install(self, spec: InstallSpec) -> None:
         """Write the plist, then enable and bootstrap it (``RunAtLoad`` starts it)."""
         loaded, _ = self._loaded()
-        if loaded:
-            check(self._launchctl("bootout", self.target), "unload the previous service")
-        self.agents_dir.mkdir(parents=True, exist_ok=True)
-        spec.log_dir.mkdir(parents=True, exist_ok=True)
         tmp = self.plist_path.with_suffix(".plist.tmp")
-        tmp.write_bytes(render_plist(spec, self.label))
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, self.plist_path)
+        try:
+            with definition_io("stage the replacement for", self.plist_path):
+                payload = render_plist(spec, self.label)
+                self.agents_dir.mkdir(parents=True, exist_ok=True)
+                spec.log_dir.mkdir(parents=True, exist_ok=True)
+                tmp.write_bytes(payload)
+                os.chmod(tmp, 0o644)
+            if loaded:
+                check(self._launchctl("bootout", self.target), "unload the previous service")
+            with definition_io(
+                "replace the definition (previous service may be unloaded) at",
+                self.plist_path,
+                suggestion="Restore access and rerun `conductor service install`.",
+            ):
+                os.replace(tmp, self.plist_path)
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Could not remove staged service definition %s: %s", tmp, exc)
         check(self._launchctl("enable", self.target), "enable the service")
         check(
             self._launchctl("bootstrap", self.domain, str(self.plist_path)),
@@ -145,7 +173,7 @@ class LaunchdManager:
 
     def start(self) -> None:
         """Clear the persistent disable, load if needed, and start."""
-        if not self.plist_path.exists():
+        if not definition_exists(self.plist_path):
             raise ServiceManagerError(
                 "The Conductor service is not installed.",
                 suggestion="Run `conductor service install`.",
@@ -169,6 +197,16 @@ class LaunchdManager:
     def uninstall(self) -> None:
         """Disable and unload, remove the plist, then clear the disable override."""
         self.stop()
-        with contextlib.suppress(FileNotFoundError):
+        with (
+            definition_io(
+                "remove the definition (service is disabled and unloaded) at",
+                self.plist_path,
+                suggestion="Restore access and rerun `conductor service uninstall`.",
+            ),
+            contextlib.suppress(FileNotFoundError),
+        ):
             self.plist_path.unlink()
-        self._launchctl("enable", self.target)
+        check(
+            self._launchctl("enable", self.target),
+            "clear the disable override (service definition has already been removed)",
+        )

@@ -132,7 +132,10 @@ def service_dir(home: Path) -> Path:
 
 
 def _positive_duration(value: Any) -> float:
-    seconds = duration.parse_duration(value)
+    try:
+        seconds = duration.parse_duration(value)
+    except OverflowError:
+        raise ValueError("duration must be positive and finite") from None
     if not math.isfinite(seconds) or seconds <= 0:
         raise ValueError(f"duration must be positive and finite, got {value!r}")
     return seconds
@@ -434,8 +437,12 @@ def _classify_workflow(ref: str, cwd: str) -> tuple[Literal["file", "registry", 
     try:
         if is_file_strict(candidate):
             return "file", os.path.normpath(str(candidate))
-    except OSError:
-        pass
+    except OSError as exc:
+        raise ValueError(
+            f"could not inspect local workflow candidate {candidate}: {exc}. "
+            "Restore filesystem access or specify the intended source explicitly "
+            "(a file path such as './flow' or a registry reference with '@source')."
+        ) from None
     return "registry", ref
 
 
@@ -519,7 +526,7 @@ def parse_config(text: str, path: Path) -> ServiceConfig:
 
     try:
         data = YAML(typ="safe", pure=True).load(text)
-    except YAMLError as exc:
+    except (YAMLError, ValueError, OverflowError) as exc:
         raise ServiceConfigError(f"Invalid service configuration {path}: {exc}") from None
     if data is None:
         raise ServiceConfigError(

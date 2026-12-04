@@ -27,6 +27,7 @@ CLI and fleet modules are imported inside functions: importing
 from __future__ import annotations
 
 import io
+import json
 import logging
 import os
 import sys
@@ -103,6 +104,9 @@ def read_root_ownership(event_log_path: str) -> Ownership | None:
         never "untagged".
     """
     if not event_log_path:
+        logger.warning(
+            "Could not read ownership from event log %r: no path recorded", event_log_path
+        )
         return None
     from conductor.fleet.summary import stream_event_log
 
@@ -115,9 +119,20 @@ def read_root_ownership(event_log_path: str) -> Ownership | None:
             data = event.get("data")
             if not isinstance(data, dict) or data.get("subworkflow_path"):
                 continue
-            return _ownership_from_metadata(data.get("metadata"))
-    except OSError:
+            ownership = _ownership_from_metadata(data.get("metadata"))
+            if ownership is None:
+                logger.warning(
+                    "Could not read ownership from event log %s: incomplete service tags",
+                    event_log_path,
+                )
+            return ownership
+    except OSError as exc:
+        logger.warning("Could not read ownership from event log %s: %s", event_log_path, exc)
         return None
+    logger.warning(
+        "Could not read ownership from event log %s: no readable root workflow_started event",
+        event_log_path,
+    )
     return None
 
 
@@ -258,12 +273,58 @@ class CliServiceAdapter:
         return ProcessIdentity.ALIVE if facts.consistent else ProcessIdentity.UNKNOWN
 
     def _at_gate(self, record: RunRecord) -> bool:
-        from conductor.fleet.summary import derive_run_summary
-
+        """Return whether any human gate is open or its evidence is incomplete."""
+        gates: set[tuple[tuple[str, ...], str, str | None]] = set()
+        root_seen = False
         try:
-            return derive_run_summary(record).status == "at-gate"
-        except Exception:  # noqa: BLE001 - a gate we cannot see is treated as a gate
-            logger.warning("Could not read gate state of run %s", record.run_id, exc_info=True)
+            with open(record.event_log_path, encoding="utf-8") as log:
+                for line_number, line in enumerate(log, 1):
+                    if not line.strip():
+                        continue
+                    event = json.loads(line)
+                    if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+                        raise ValueError(f"invalid event at line {line_number}")
+                    data = event.get("data")
+                    if not isinstance(data, dict):
+                        raise ValueError(f"invalid event data at line {line_number}")
+                    path = data.get("subworkflow_path", [])
+                    if not isinstance(path, list) or not all(isinstance(p, str) for p in path):
+                        raise ValueError(f"invalid context path at line {line_number}")
+                    context = tuple(path)
+                    kind = event["type"]
+                    if kind in {
+                        "workflow_started",
+                        "run_continued",
+                        "workflow_completed",
+                        "workflow_failed",
+                    }:
+                        if kind == "workflow_started" and not context:
+                            root_seen = True
+                        gates = {g for g in gates if g[0][: len(context)] != context}
+                    elif kind in {"gate_presented", "gate_resolved", "questions_completed"}:
+                        name = data.get("agent_name")
+                        prompt_id = data.get("prompt_id")
+                        if not isinstance(name, str) or not name:
+                            raise ValueError(f"invalid gate name at line {line_number}")
+                        if prompt_id is not None and not isinstance(prompt_id, str):
+                            raise ValueError(f"invalid prompt id at line {line_number}")
+                        key = (context, name, prompt_id)
+                        if kind == "gate_presented":
+                            gates.add(key)
+                        elif kind == "gate_resolved":
+                            gates.discard(key)
+                        else:
+                            gates = {g for g in gates if g[:2] != key[:2]}
+            if not root_seen:
+                raise ValueError("no root workflow_started event")
+            return bool(gates)
+        except Exception as exc:  # noqa: BLE001 - unreadable evidence must block automatic stops
+            logger.warning(
+                "Could not read gate state of run %s from %r: %s",
+                record.run_id,
+                record.event_log_path,
+                exc,
+            )
             return True
 
     # -- terminal and pending evidence ---------------------------------
@@ -343,12 +404,17 @@ class CliServiceAdapter:
             try:
                 pid = proc.info["pid"]
                 cmdline = proc.info.get("cmdline") or []
-                created = proc.info.get("create_time") or 0.0
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                created = proc.info.get("create_time")
+            except psutil.NoSuchProcess:
                 continue
-            if pid == me or created < floor or not cmdline:
+            except psutil.AccessDenied as exc:
+                found.append(f"process with inaccessible launch evidence ({exc})")
                 continue
-            if "conductor.cli.bg_launcher" in cmdline:
+            if pid == me or (created is not None and created < floor):
+                continue
+            if not cmdline:
+                found.append(f"PID {pid} (command line unavailable)")
+            elif "conductor.cli.bg_launcher" in cmdline:
                 found.append(f"PID {pid} (launch helper)")
             elif "conductor" in cmdline and _has_option(cmdline, "--web-port", port):
                 found.append(f"PID {pid} (run on port {port})")
@@ -423,12 +489,19 @@ class CliServiceAdapter:
 
         buffer = io.StringIO()
         con = make_console(file=buffer, width=200)
-        outcome = stop_records([r.record for r in runs], con, strict_identity=True)
+        results: list[StopResult] = []
+        for run in runs:
+            if self._at_gate(run.record):
+                reason = "human gate active or gate evidence unavailable"
+                logger.warning("Refusing automatic stop of run %s: %s", run.run_id, reason)
+                results.append(StopResult(run.run_id, False, reason))
+                continue
+            outcome = stop_records([run.record], con, strict_identity=True)
+            results += [StopResult(r.run_id, True, "stopped") for r in outcome.stopped]
+            results += [StopResult(r.run_id, False, why) for r, why in outcome.failed]
         text = buffer.getvalue().strip()
         if text:
             logger.info("Stop ladder: %s", text)
-        results = [StopResult(r.run_id, True, "stopped") for r in outcome.stopped]
-        results += [StopResult(r.run_id, False, why) for r, why in outcome.failed]
         return results
 
 

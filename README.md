@@ -93,7 +93,7 @@ $env:CONDUCTOR_INSTALL_EXTRAS = 'tui'; irm https://aka.ms/conductor/install.ps1 
 
 The install script handles file-lock safety (process detection, stale-file cleanup, and on Windows a rename-fallback when the venv directory can't be removed), retries with backoff, and verifies the installed version after install. If your shell ever gets into a bad state from a failed update, re-running the install script is always the right next step.
 
-If you use [`conductor service`](#background-monitors), run `conductor service stop` before upgrading and `conductor service install` afterwards: the installers stop running Conductor processes, and the registration points at the installed environment. Monitor runs keep running through the stop and are adopted again.
+If you use [`conductor service`](#background-monitors), run `conductor service stop` before upgrading. Wait for the installer to finish (including the asynchronous installer launched by `conductor update --apply` on Windows), then run `conductor service install` to refresh the registration. Stopping the service leaves monitor runs alive, but the installer may terminate them: only surviving runs are adopted; terminated runs restart according to policy.
 
 Conductor periodically checks GitHub for newer releases (cached for 24 hours under `~/.conductor/update-check.json`) and prints a one-line hint when one is available. To silence the hint permanently — for example when you manage upgrades through a package manager or company-mirrored install — set `CONDUCTOR_NO_UPDATE_CHECK=1` in your shell environment. The check is also skipped automatically for non-TTY invocations, `--silent` mode, the `update` subcommand, and `--help` / `--version`.
 

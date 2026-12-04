@@ -21,8 +21,8 @@ conductor service validate         # offline check of the file
 conductor service status           # supervisor + every monitor
 ```
 
-The supervisor picks up edits on its own within a few seconds. There is no
-need to restart it.
+The supervisor reloads edits between reconciliation passes; there is no need
+to restart it. A slow launch or stop can delay the next reload and heartbeat.
 
 ## Configuration reference
 
@@ -110,8 +110,9 @@ For each monitor:
   `conductor_service=true`, `conductor_service_monitor` and
   `conductor_service_spec` (a hash of the launch settings), in their first
   `workflow_started` event. That is how a restarted supervisor recognizes
-  its runs without any memory of launching them. Runs without these tags are
-  never stopped.
+  its runs without any memory of launching them. An ordinary root
+  `workflow_started` event with no service tags establishes an untagged run,
+  which is never stopped by the service.
 - **Exactly one.** It keeps one run whose tags match the current settings
   (the one it launched, else the oldest) and stops duplicates.
 - **Edits.** Changing `workflow`, `inputs`, `metadata`, `provider`,
@@ -126,8 +127,9 @@ For each monitor:
   mode: the run's dashboard must confirm both its run id and its process id,
   and is asked again before each signal. A run whose identity cannot be
   confirmed is left alone and reported.
-- **Unknown ownership.** While any background run's tags cannot be read yet
-  (for example, a run that has not reached `workflow_started`), the
+- **Unknown ownership.** An unreadable event log, a missing root
+  `workflow_started` event, or incomplete declared service ownership is
+  unknown, not untagged. While any background run has unknown ownership, the
   supervisor launches nothing, because that run might be one of its own.
 
 ### Restarts, backoff and completion
@@ -177,6 +179,15 @@ pending launches with the run id, port and reason so you can investigate with
 
 Exit codes for `run`: `0` success, `1` a pass that could not read its
 evidence, `2` invalid configuration, `3` another supervisor is running.
+For `run --once`, success means the reconciliation pass completed, not that
+every monitor is running or ready: backoff, pending launches or monitor-level
+problems can remain.
+
+`status` is a reporting command, not a health probe: exit `0` means the report
+was produced, even when it reports an unhealthy service. Automation should
+inspect `status --json`, including `manager`, `supervisor`, `config_error`,
+`discovery_error`, `problems`, `unknown_runs` and each monitor's status,
+pending launch and errors.
 
 ## Platforms
 
@@ -235,15 +246,19 @@ On macOS and Linux the service records only `PATH`, so credentials exported
 in your shell (for example `GITHUB_TOKEN`) are **not** visible to the
 supervisor or its runs. Prefer [execution environment secret
 bindings](configuration.md#secret-bindings) or provider login state. Values
-in a monitor's `env:` block are stored in plain text in `service.yaml`
-(created owner-readable only); they are not a secret store.
+in a monitor's `env:` block are stored in plain text in `service.yaml`; it
+is not a secret store. On POSIX, the generated configuration and atomic
+state/heartbeat files use mode `0600`; service directories are tightened to
+`0700`, and a failure raises an error. Existing configuration permissions are not rewritten.
+Windows protection depends on filesystem ACLs, not these POSIX modes;
+check the account and directory ACLs yourself.
 
 ## Files and logs
 
 | Path | Contents |
 | --- | --- |
 | `$CONDUCTOR_HOME/service.yaml` | Configuration (yours). |
-| `$CONDUCTOR_HOME/service/state.json` | Backoff, completion, last attempt and pending launches (run ids, ports and hashes only, never inputs or `env` values). |
+| `$CONDUCTOR_HOME/service/state.json` | Backoff, completion, last attempt and pending launches, including identifiers and diagnostic errors/reasons. |
 | `$CONDUCTOR_HOME/service/heartbeat.json` | When the supervisor last looked and what it last did. |
 | `$CONDUCTOR_HOME/service/supervisor.lock` | One supervisor per Conductor home. |
 | `$CONDUCTOR_HOME/service/logs/supervisor.log` | Rotating diagnostic log (about 4 MB at most). |
@@ -253,6 +268,12 @@ Each run keeps its usual capture logs and event log under
 `$TMPDIR/conductor/`; see
 [debugging background launches](cli-reference.md#debugging-background-launches).
 
+The service does not directly persist the `inputs` or `env` mappings in its
+operational state. This is not a guarantee that state, heartbeat or log files
+contain no sensitive data: diagnostic errors and launch reasons can include
+paths, values or other sensitive context. Review and redact these files
+before sharing them.
+
 ## Upgrading Conductor
 
 The service runs Conductor from the environment it was installed from, and
@@ -261,12 +282,18 @@ the installers stop running Conductor processes. Before upgrading:
 ```bash
 conductor service stop
 # upgrade (install script or `conductor update --apply`)
+# wait for the installer to finish before continuing
 conductor service install      # refresh the registration
 ```
 
-Monitor runs keep running through `stop`; the reinstalled supervisor adopts
-them. If the environment moved, reinstall so the registration points at the
-new interpreter.
+On Windows, `conductor update --apply` launches a separate installer: the
+command returning does not mean the upgrade has finished.
+Wait for installer completion before reinstalling the service.
+
+Monitor runs keep running through `stop`, but the installer may terminate
+them. The reinstalled supervisor adopts only surviving runs; terminated runs
+restart according to their restart policy. If the environment moved,
+reinstall so the registration points at the new interpreter.
 
 ## Recovery and troubleshooting
 
@@ -281,8 +308,10 @@ new interpreter.
 - **A run cannot be identified.** Its dashboard does not confirm the recorded
   run id and pid (the run is still starting, or the pid was reused). It is
   left alone; stop it manually if needed.
-- **The heartbeat is stale.** The supervisor is not running. Check the
-  service manager state in `status` and `$CONDUCTOR_HOME/service/logs/`.
+- **The heartbeat is stale.** The supervisor may be stopped, stalled, or busy
+  in a slow reconciliation pass (for example, launching or stopping a run).
+  Check the service manager state, heartbeat age and errors in `status`,
+  and `$CONDUCTOR_HOME/service/logs/`; staleness alone does not prove it exited.
 - **Invalid edit.** The supervisor keeps the last valid configuration and
   `status` shows the error. An invalid configuration at startup makes the
   supervisor exit; the service manager retries until it is fixed. Deleting

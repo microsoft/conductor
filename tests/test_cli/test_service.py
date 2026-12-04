@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -66,12 +68,20 @@ class FakeManager:
 
 
 @pytest.fixture(autouse=True)
-def _isolate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _isolate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    logger = logging.getLogger("conductor")
+    handlers, level = list(logger.handlers), logger.level
     monkeypatch.setenv("HOME", str(tmp_path / "user-home"))
     monkeypatch.setattr(
         "conductor.service.platforms.run_command",
         lambda args: pytest.fail(f"real service-manager command: {args}"),
     )
+    yield
+    for handler in list(logger.handlers):
+        if handler not in handlers and getattr(handler, "_conductor_service", False):
+            logger.removeHandler(handler)
+            handler.close()
+    logger.setLevel(level)
 
 
 @pytest.fixture
@@ -129,6 +139,16 @@ class TestInstall:
         assert result.exit_code == 0
         assert "install" in manager.calls
 
+    def test_unknown_registered_home_requires_explicit_force(self, manager: FakeManager) -> None:
+        manager.installed, manager.home = True, None
+        result = runner.invoke(app, ["service", "install"], env=_WIDE)
+        assert result.exit_code == 1
+        assert "home could not be determined" in result.output
+        assert "install" not in manager.calls
+        result = runner.invoke(app, ["service", "install", "--force"], env=_WIDE)
+        assert result.exit_code == 0, result.output
+        assert "install" in manager.calls
+
 
 class TestStopStart:
     def test_stop_and_start_use_the_manager(self, manager: FakeManager) -> None:
@@ -154,6 +174,16 @@ class TestStopStart:
 
 
 class TestUninstall:
+    def test_unknown_registered_home_requires_explicit_force(self, manager: FakeManager) -> None:
+        manager.installed, manager.home = True, None
+        result = runner.invoke(app, ["service", "uninstall"], env=_WIDE)
+        assert result.exit_code == 1
+        assert "home could not be determined" in result.output
+        assert "uninstall" not in manager.calls
+        result = runner.invoke(app, ["service", "uninstall", "--force"], env=_WIDE)
+        assert result.exit_code == 0, result.output
+        assert "uninstall" in manager.calls
+
     def test_uninstall_keeps_configuration_and_runs(
         self, manager: FakeManager, home: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -267,6 +297,33 @@ class TestValidate:
 
 
 class TestStatus:
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {"updated_at_epoch": True},
+            {"updated_at_epoch": float("nan")},
+            {"updated_at_epoch": 10**400},
+            {"heartbeat_interval": "15"},
+            {"heartbeat_interval": -1},
+            {"last_report": ["error"]},
+        ],
+    )
+    def test_malformed_heartbeat_is_reported(
+        self,
+        fields: dict[str, Any],
+        manager: FakeManager,
+        home: Path,
+        empty_inventory: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        heartbeat = {"updated_at_epoch": 1.0, "heartbeat_interval": 15.0, **fields}
+        monkeypatch.setattr("conductor.service.state.read_heartbeat", lambda path: heartbeat)
+        result = runner.invoke(app, ["service", "status", "--json"], env=_WIDE)
+        assert result.exit_code == 0, result.output
+        summary = json.loads(result.stdout)["supervisor"]
+        assert summary["heartbeat"] == "unknown"
+        assert "malformed" in summary["last_error"]
+
     def _state(self, home: Path, ms: MonitorState) -> None:
         StateStore(service_dir(home) / "state.json").save(ServiceState(monitors={"mon": ms}))
 
@@ -330,6 +387,44 @@ class TestStatus:
 
 
 class TestRun:
+    def test_relative_home_is_absolute_in_child_with_different_cwd(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_inventory: None
+    ) -> None:
+        import os
+        import subprocess
+        import sys
+        from types import SimpleNamespace
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("CONDUCTOR_HOME", "relative-home")
+        home = tmp_path / "relative-home"
+        home.mkdir()
+        work = tmp_path / "monitor-work"
+        work.mkdir()
+        config_path(home).write_text(
+            f"monitors:\n  mon:\n    workflow: ./wf.yaml\n    cwd: {work}\n"
+        )
+        observed: list[str] = []
+
+        def launch(**kwargs: Any) -> Any:
+            assert os.environ["CONDUCTOR_HOME"] == str(home)
+            child = subprocess.run(  # noqa: S603
+                [sys.executable, "-c", "import os; print(os.environ['CONDUCTOR_HOME'])"],
+                cwd=kwargs["cwd"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            observed.append(child.stdout.strip())
+            return SimpleNamespace(
+                url="http://localhost:1234", still_running=True, run_record_written=True
+            )
+
+        monkeypatch.setattr("conductor.cli.bg_runner.launch_background", launch)
+        result = runner.invoke(app, ["service", "run", "--once"], env=_WIDE)
+        assert result.exit_code == 0, result.output
+        assert observed == [str(home)]
+
     def test_once_reports_lock_contention(self, home: Path) -> None:
         home.mkdir(parents=True, exist_ok=True)
         config_path(home).write_text("monitors: {}\n")

@@ -89,6 +89,15 @@ class TestRootOwnership:
         assert read_root_ownership(str(tmp_path / "absent.jsonl")) is None
         assert read_root_ownership("") is None
 
+    def test_read_error_logs_the_path_and_reason(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        log = tmp_path / "run.events.jsonl"
+        with patch("builtins.open", side_effect=PermissionError("access denied")):
+            assert read_root_ownership(str(log)) is None
+        assert str(log) in caplog.text
+        assert "access denied" in caplog.text
+
     def test_tag_without_monitor_or_spec_is_unknown(self, tmp_path: Path) -> None:
         log = tmp_path / "run.events.jsonl"
         log.write_text(_event("workflow_started", {"metadata": {"conductor_service": "true"}}))
@@ -190,6 +199,171 @@ class TestDiscovery:
             ("abc12345", Ownership(True, "mon", "abc"), True)
         ]
 
+    def test_cached_ownership_does_not_hide_unreadable_gate_evidence(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        log = tmp_path / "run.events.jsonl"
+        log.write_text(_event("workflow_started", {"metadata": _tags()}) + "\n")
+        record = make_record("r1")
+        record = type(record)(**{**record.to_dict(), "event_log_path": str(log)})
+        adapter = CliServiceAdapter(interpreter="python")
+        assert adapter.ownership(record) == Ownership(True, "mon", "abc")
+        with (
+            patch("conductor.fleet.records.scan_run_records", return_value=[record]),
+            patch.object(adapter, "identity", return_value=ProcessIdentity.CONFIRMED),
+            patch("builtins.open", side_effect=PermissionError("access denied")),
+        ):
+            inventory = adapter.discover()
+        assert inventory.runs[0].at_gate is True
+        assert inventory.runs[0].ownership == Ownership(True, "mon", "abc")
+        assert str(log) in caplog.text
+        assert "access denied" in caplog.text
+
+
+class TestGateEvidence:
+    @pytest.mark.parametrize(
+        ("events", "at_gate"),
+        [
+            (
+                [
+                    ("gate_presented", {"agent_name": "review", "subworkflow_path": ["a"]}),
+                    ("gate_resolved", {"agent_name": "review"}),
+                ],
+                True,
+            ),
+            (
+                [
+                    ("gate_presented", {"agent_name": "review", "subworkflow_path": ["a"]}),
+                    ("gate_presented", {"agent_name": "review", "subworkflow_path": ["b"]}),
+                    ("gate_resolved", {"agent_name": "review", "subworkflow_path": ["a"]}),
+                ],
+                True,
+            ),
+            (
+                [
+                    (
+                        "gate_presented",
+                        {"agent_name": "review", "subworkflow_path": ["a", "child"]},
+                    ),
+                    ("workflow_started", {"subworkflow_path": ["b"]}),
+                    ("workflow_completed", {"subworkflow_path": ["b"]}),
+                ],
+                True,
+            ),
+            (
+                [
+                    ("gate_presented", {"agent_name": "review", "subworkflow_path": ["a"]}),
+                    ("gate_resolved", {"agent_name": "review", "subworkflow_path": ["a"]}),
+                ],
+                False,
+            ),
+            (
+                [
+                    ("gate_presented", {"agent_name": "review", "prompt_id": "first"}),
+                    ("gate_resolved", {"agent_name": "review", "prompt_id": "other"}),
+                ],
+                True,
+            ),
+            (
+                [
+                    ("gate_presented", {"agent_name": "review", "prompt_id": "first"}),
+                    ("questions_completed", {"agent_name": "review"}),
+                ],
+                False,
+            ),
+            (
+                [
+                    (
+                        "gate_presented",
+                        {
+                            "agent_name": "ask",
+                            "prompt_id": "question-1",
+                            "step_type": "questions",
+                            "subworkflow_path": ["a", "child"],
+                        },
+                    ),
+                    (
+                        "gate_resolved",
+                        {
+                            "agent_name": "ask",
+                            "selected_option": "__free_text__",
+                            "route": "",
+                            "additional_input": {"answer": "yes"},
+                            "prompt_id": "question-1",
+                            "step_type": "questions",
+                            "subworkflow_path": ["a", "child"],
+                        },
+                    ),
+                ],
+                False,
+            ),
+            (
+                [
+                    (
+                        "gate_presented",
+                        {
+                            "agent_name": "ask",
+                            "prompt_id": "question-1",
+                            "step_type": "questions",
+                            "subworkflow_path": ["a", "child"],
+                        },
+                    ),
+                    (
+                        "questions_completed",
+                        {
+                            "agent_name": "ask",
+                            "outcome": "completed",
+                            "answered_count": 1,
+                            "subworkflow_path": ["a", "child"],
+                        },
+                    ),
+                ],
+                False,
+            ),
+            (
+                [
+                    ("gate_presented", {"agent_name": "review", "subworkflow_path": ["a"]}),
+                    ("workflow_started", {}),
+                ],
+                False,
+            ),
+        ],
+    )
+    def test_tracks_gates_by_context(
+        self, tmp_path: Path, events: list[tuple[str, dict[str, Any]]], at_gate: bool
+    ) -> None:
+        log = tmp_path / "run.events.jsonl"
+        log.write_text(
+            _event("workflow_started", {})
+            + "\n"
+            + "\n".join(_event(kind, data) for kind, data in events)
+            + "\n"
+        )
+        record = make_record("r1")
+        record = type(record)(**{**record.to_dict(), "event_log_path": str(log)})
+        assert CliServiceAdapter(interpreter="python")._at_gate(record) is at_gate
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            b"",
+            b"\xff\n",
+            b'{"type": "gate_presented", "data": {"agent_name":',
+            b'{"type": "gate_presented", "data": {}}\n',
+            b'{"type": "workflow_started", "data": {"subworkflow_path": "child"}}\n',
+        ],
+    )
+    def test_incomplete_gate_evidence_blocks_stops(
+        self, tmp_path: Path, content: bytes, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        log = tmp_path / "run.events.jsonl"
+        log.write_bytes(content)
+        record = make_record("r1")
+        record = type(record)(**{**record.to_dict(), "event_log_path": str(log)})
+        assert CliServiceAdapter(interpreter="python")._at_gate(record) is True
+        assert str(log) in caplog.text
+        assert "Could not read gate state" in caplog.text
+
 
 class TestPendingEvidence:
     def _pending(self, **kwargs: Any) -> PendingLaunch:
@@ -267,6 +441,52 @@ class TestPendingEvidence:
         with patch.object(psutil, "process_iter", return_value=procs):
             found = adapter._pending_processes(self._pending())
         assert found == ["PID 10 (run on port 45001)", "PID 11 (launch helper)"]
+
+    @pytest.mark.parametrize(
+        ("cmdline", "created", "evidence"),
+        [
+            (None, NOW + 1, PendingEvidence.UNKNOWN),
+            ([], NOW + 1, PendingEvidence.UNKNOWN),
+            (None, None, PendingEvidence.UNKNOWN),
+            (
+                ["py", "-m", "conductor", "run", "--web-port", "45001"],
+                None,
+                PendingEvidence.UNKNOWN,
+            ),
+            (None, NOW - 100, PendingEvidence.ABSENT),
+            (["vim"], None, PendingEvidence.ABSENT),
+        ],
+    )
+    def test_real_classifier_requires_positive_process_exclusion(
+        self, cmdline: list[str] | None, created: float | None, evidence: PendingEvidence
+    ) -> None:
+        proc = SimpleNamespace(info={"pid": 10, "cmdline": cmdline, "create_time": created})
+        adapter = CliServiceAdapter(interpreter="python")
+        with (
+            patch.object(adapter, "terminal", return_value=None),
+            patch.object(adapter_mod, "probe_dashboard", return_value=None),
+            patch.object(psutil, "process_iter", return_value=[proc]),
+        ):
+            result = adapter.check_pending(self._pending())
+        assert result.evidence is evidence
+        if evidence is PendingEvidence.UNKNOWN:
+            assert "PID 10" in result.detail
+
+    def test_access_denied_process_keeps_pending_unknown(self) -> None:
+        class InaccessibleProcess:
+            @property
+            def info(self) -> Any:
+                raise psutil.AccessDenied(10)
+
+        adapter = CliServiceAdapter(interpreter="python")
+        with (
+            patch.object(adapter, "terminal", return_value=None),
+            patch.object(adapter_mod, "probe_dashboard", return_value=None),
+            patch.object(psutil, "process_iter", return_value=[InaccessibleProcess()]),
+        ):
+            result = adapter.check_pending(self._pending())
+        assert result.evidence is PendingEvidence.UNKNOWN
+        assert "inaccessible" in result.detail
 
 
 class TestLaunch:
@@ -358,7 +578,10 @@ class TestStop:
         record = make_record("r1")
         run = LiveRun(record, Ownership(True, "m", "s"), ProcessIdentity.CONFIRMED)
         outcome = SimpleNamespace(stopped=[record], failed=[])
-        with patch("conductor.cli.app.stop_records", return_value=outcome) as mock:
+        with (
+            patch("conductor.cli.app.stop_records", return_value=outcome) as mock,
+            patch.object(CliServiceAdapter, "_at_gate", return_value=False),
+        ):
             results = CliServiceAdapter(interpreter="py").stop([run])
         assert mock.call_args.kwargs == {"strict_identity": True}
         assert [(r.run_id, r.stopped) for r in results] == [("r1", True)]
@@ -367,9 +590,66 @@ class TestStop:
         record = make_record("r1")
         run = LiveRun(record, Ownership(True, "m", "s"), ProcessIdentity.CONFIRMED)
         outcome = SimpleNamespace(stopped=[], failed=[(record, "unconfirmed")])
-        with patch("conductor.cli.app.stop_records", return_value=outcome):
+        with (
+            patch("conductor.cli.app.stop_records", return_value=outcome),
+            patch.object(CliServiceAdapter, "_at_gate", return_value=False),
+        ):
             results = CliServiceAdapter(interpreter="py").stop([run])
         assert [(r.run_id, r.stopped, r.outcome) for r in results] == [("r1", False, "unconfirmed")]
+
+    @pytest.mark.parametrize("change", ["nested-gate", "unreadable"])
+    def test_rechecks_gate_evidence_before_stopping(self, tmp_path: Path, change: str) -> None:
+        log = tmp_path / "run.events.jsonl"
+        log.write_text(_event("workflow_started", {"metadata": _tags()}) + "\n")
+        record = make_record("r1")
+        record = type(record)(**{**record.to_dict(), "event_log_path": str(log)})
+        adapter = CliServiceAdapter(interpreter="python")
+        with (
+            patch("conductor.fleet.records.scan_run_records", return_value=[record]),
+            patch.object(adapter, "identity", return_value=ProcessIdentity.CONFIRMED),
+        ):
+            inventory = adapter.discover()
+        assert inventory.runs[0].at_gate is False
+        if change == "nested-gate":
+            with log.open("a") as stream:
+                stream.write(
+                    _event(
+                        "gate_presented",
+                        {"agent_name": "review", "subworkflow_path": ["child"]},
+                    )
+                    + "\n"
+                )
+        else:
+            log.unlink()
+        with patch("conductor.cli.app.stop_records") as stop:
+            results = adapter.stop(inventory.runs)
+        stop.assert_not_called()
+        assert [(result.run_id, result.stopped) for result in results] == [("r1", False)]
+        assert "gate" in results[0].outcome
+
+    def test_rechecks_each_run_after_the_previous_stop(self, tmp_path: Path) -> None:
+        runs = []
+        logs = []
+        for run_id in ["r1", "r2"]:
+            log = tmp_path / f"{run_id}.events.jsonl"
+            log.write_text(_event("workflow_started", {}) + "\n")
+            record = make_record(run_id)
+            record = type(record)(**{**record.to_dict(), "event_log_path": str(log)})
+            logs.append(log)
+            runs.append(LiveRun(record, Ownership(True, "m", "s"), ProcessIdentity.CONFIRMED))
+
+        def stop_first(records: list[Any], *args: Any, **kwargs: Any) -> Any:
+            with logs[1].open("a") as stream:
+                stream.write(_event("gate_presented", {"agent_name": "review"}) + "\n")
+            return SimpleNamespace(stopped=records, failed=[])
+
+        with patch("conductor.cli.app.stop_records", side_effect=stop_first) as stop:
+            results = CliServiceAdapter(interpreter="python").stop(runs)
+        stop.assert_called_once()
+        assert [(result.run_id, result.stopped) for result in results] == [
+            ("r1", True),
+            ("r2", False),
+        ]
 
 
 class TestInterpreter:

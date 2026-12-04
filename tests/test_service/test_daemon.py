@@ -11,6 +11,7 @@ from conductor.service import daemon as daemon_mod
 from conductor.service.config import config_path, service_dir
 from conductor.service.daemon import (
     EXIT_CONFIG,
+    EXIT_ERROR,
     EXIT_LOCKED,
     EXIT_OK,
     _Daemon,
@@ -18,6 +19,7 @@ from conductor.service.daemon import (
 )
 from conductor.service.lock import LOCK_FILE_NAME, ServiceLock
 from conductor.service.state import HEARTBEAT_FILE_NAME, read_heartbeat
+from conductor.service.supervisor import LaunchOutcome
 
 from .conftest import FakeAdapter, FakeClock
 
@@ -36,6 +38,51 @@ def _write(home: Path, text: str) -> None:
 
 
 class TestOnce:
+    def test_run_service_resolves_home_before_discovery(
+        self, home: Path, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import os
+
+        _write(home, VALID)
+        monkeypatch.chdir(home.parent)
+        monkeypatch.setenv("CONDUCTOR_HOME", "another-home")
+        adapter = FakeAdapter(clock=clock)
+        discover = adapter.discover
+        seen: list[str] = []
+
+        def _discover(known_run_ids=()):  # type: ignore[no-untyped-def]
+            seen.append(os.environ["CONDUCTOR_HOME"])
+            return discover(known_run_ids)
+
+        monkeypatch.setattr(adapter, "discover", _discover)
+        code = run_service(
+            Path(home.name),
+            once=True,
+            adapter=adapter,
+            clock=clock,
+            install_signal_handlers=False,
+        )
+        assert code == EXIT_OK
+        assert seen == [str(home.resolve())]
+
+    def test_adapter_exception_is_reported_as_an_error(
+        self, home: Path, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _write(home, VALID)
+        adapter = FakeAdapter(clock=clock)
+
+        def _allocate() -> tuple[str, int]:
+            raise RuntimeError("allocation failed")
+
+        monkeypatch.setattr(adapter, "allocate", _allocate)
+        code = run_service(
+            home, once=True, adapter=adapter, clock=clock, install_signal_handlers=False
+        )
+        assert code == EXIT_ERROR
+        heartbeat = read_heartbeat(service_dir(home) / HEARTBEAT_FILE_NAME)
+        assert heartbeat is not None
+        assert heartbeat["last_report"]["monitors"]["mon"]["status"] == "error"
+
     def test_reconciles_once_and_marks_the_heartbeat_stopped(
         self, home: Path, clock: FakeClock
     ) -> None:
@@ -148,8 +195,57 @@ class TestReload:
         assert adapter.stops == ["run0001"]
         assert len(adapter.launches) == 2
 
+    def test_removed_monitor_deadline_does_not_keep_the_daemon_awake(
+        self, home: Path, clock: FakeClock
+    ) -> None:
+        _write(home, VALID)
+        daemon = self._daemon(home, clock, FakeAdapter(clock=clock))
+        daemon.iterate()
+        clock.advance(31)
+        _write(home, "monitors: {}\n")
+        daemon.reload()
+        daemon.iterate()
+        assert daemon.next_due == {}
+        assert daemon.sleep_seconds() == daemon_mod.HEARTBEAT_INTERVAL_SECONDS
+
 
 class TestScheduling:
+    def test_successful_retry_restores_the_check_interval(
+        self, home: Path, clock: FakeClock
+    ) -> None:
+        _write(home, VALID)
+        adapter = FakeAdapter(clock=clock)
+        adapter.launch_outcomes.append(LaunchOutcome(kind="failed", error="boom"))
+        daemon = _Daemon(home, adapter=adapter, clock=clock, stop_event=threading.Event())
+        assert daemon.load_initial()
+        daemon.iterate()
+        retry_at = daemon.store.load().monitors["mon"].retry_at
+        assert retry_at is not None
+        clock.now = retry_at
+        daemon.iterate()
+        ms = daemon.store.load().monitors["mon"]
+        assert ms.retry_at is None and ms.failures == 1
+        assert daemon.next_due["mon"] == clock.now + 30
+        assert daemon.sleep_seconds() == daemon_mod.HEARTBEAT_INTERVAL_SECONDS
+
+    @pytest.mark.parametrize("policy", ["never", "on-failure"])
+    def test_quick_completion_does_not_schedule_retries(
+        self, home: Path, clock: FakeClock, policy: str
+    ) -> None:
+        _write(home, VALID + f"    restart: {{policy: {policy}}}\n")
+        adapter = FakeAdapter(clock=clock)
+        adapter.launch_outcomes.append(LaunchOutcome(kind="launched", still_running=False))
+        daemon = _Daemon(home, adapter=adapter, clock=clock, stop_event=threading.Event())
+        assert daemon.load_initial()
+        daemon.iterate()
+        adapter.end("run0001", "success", ended_at=clock.now)
+        clock.advance(30)
+        report = daemon.iterate()
+        assert report.monitors["mon"].status == "completed"
+        assert daemon.store.load().monitors["mon"].retry_at is None
+        assert daemon.next_due["mon"] == clock.now + 30
+        assert daemon.sleep_seconds() == daemon_mod.HEARTBEAT_INTERVAL_SECONDS
+
     def test_monitors_run_on_their_own_interval(self, home: Path, clock: FakeClock) -> None:
         _write(home, VALID)
         adapter = FakeAdapter(clock=clock)

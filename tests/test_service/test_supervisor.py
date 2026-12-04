@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from conductor.service.state import PendingLaunch, ServiceStateError, StateStore
+from conductor.service.state import MonitorState, PendingLaunch, ServiceStateError, StateStore
 from conductor.service.supervisor import (
     LaunchOutcome,
     Ownership,
@@ -87,6 +87,20 @@ class TestLaunchAndAdopt:
         _supervisor(adapter, store, clock).reconcile(config)
         assert adapter.launches == []
         assert store.load().monitors["mon"].last_run_id == "existing"
+
+    def test_adoption_clears_retry_without_forgiving_quick_failures(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _config(tmp_path)
+        spec = config.monitors["mon"].spec.spec_hash
+        state = store.load()
+        state.monitors["mon"] = MonitorState(spec=spec, failures=2, retry_at=clock.now - 1)
+        store.save(state)
+        adapter.add_run("existing", "mon", spec, started_at=clock.now)
+        _supervisor(adapter, store, clock).reconcile(config)
+        ms = store.load().monitors["mon"]
+        assert ms.retry_at is None
+        assert ms.failures == 2
 
     def test_restarted_supervisor_does_not_duplicate(
         self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
@@ -297,6 +311,15 @@ class TestBackoffAndAccounting:
         clock.advance(10)
         sup.reconcile(config)
         assert len(adapter.launches) == 2
+        ms = store.load().monitors["mon"]
+        assert ms.retry_at is None
+        assert ms.failures == 1
+        clock.advance(1)
+        adapter.end("run0002", "failed", ended_at=clock.now)
+        sup.reconcile(config)
+        ms = store.load().monitors["mon"]
+        assert ms.failures == 2
+        assert ms.retry_at == clock.now + 20
 
     def test_end_without_tombstone_counts_as_unknown(
         self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
@@ -341,8 +364,16 @@ class TestBackoffAndAccounting:
         adapter.launch_outcomes.append(LaunchOutcome(kind="failed", error="boom"))
         _supervisor(adapter, store, clock).reconcile(config)
         clock.advance(5)
-        _supervisor(FakeAdapter(clock=clock), store, clock).reconcile(config)
+        restarted_adapter = FakeAdapter(clock=clock)
+        report = _supervisor(restarted_adapter, store, clock).reconcile(config)
+        assert restarted_adapter.launches == []
+        assert report.monitors["mon"].status == "backoff"
         assert len(adapter.launches) == 1
+        retry_at = store.load().monitors["mon"].retry_at
+        assert retry_at is not None
+        clock.now = retry_at
+        _supervisor(restarted_adapter, store, clock).reconcile(config)
+        assert len(restarted_adapter.launches) == 1
 
     def test_live_record_takes_precedence_over_terminal_record(
         self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
@@ -404,6 +435,54 @@ class TestCompletion:
         sup.reconcile(_config(tmp_path, self.ON_FAILURE.replace("a/b", "q/r")))
         assert len(adapter.launches) == 2
 
+    @pytest.mark.parametrize("adopt", [False, True])
+    def test_restoring_completed_spec_after_another_spec_rearms_it(
+        self,
+        tmp_path: Path,
+        adapter: FakeAdapter,
+        store: StateStore,
+        clock: FakeClock,
+        adopt: bool,
+    ) -> None:
+        original = _config(tmp_path, self.ON_FAILURE)
+        edited = _config(tmp_path, self.ON_FAILURE.replace("a/b", "q/r"))
+        sup = _supervisor(adapter, store, clock)
+        sup.reconcile(original)
+        adapter.end("run0001", "success", ended_at=clock.now)
+        sup.reconcile(original)
+        if adopt:
+            adapter.add_run("existing", "mon", edited.monitors["mon"].spec.spec_hash)
+        assert sup.reconcile(edited).monitors["mon"].status == "running"
+        assert store.load().monitors["mon"].completed_spec is None
+        restored = sup.reconcile(original)
+        assert restored.monitors["mon"].status == "running"
+        assert store.load().monitors["mon"].spec == original.monitors["mon"].spec.spec_hash
+        assert len(adapter.launches) == (2 if adopt else 3)
+
+    @pytest.mark.parametrize("policy", ["never", "on-failure"])
+    def test_quick_completion_has_no_retry_deadline(
+        self,
+        tmp_path: Path,
+        adapter: FakeAdapter,
+        store: StateStore,
+        clock: FakeClock,
+        policy: str,
+    ) -> None:
+        text = CONFIG.replace("    inputs:", f"    restart: {{policy: {policy}}}\n    inputs:")
+        config = _config(tmp_path, text)
+        sup = _supervisor(adapter, store, clock)
+        sup.reconcile(config)
+        state = store.load()
+        state.monitors["mon"].failures = 2
+        state.monitors["mon"].retry_at = clock.now - 1
+        store.save(state)
+        adapter.end("run0001", "success", ended_at=clock.now)
+        report = sup.reconcile(config)
+        ms = store.load().monitors["mon"]
+        assert report.monitors["mon"].status == "completed"
+        assert ms.retry_at is None
+        assert ms.failures == 2
+
     def test_never_policy_does_not_relaunch(
         self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
     ) -> None:
@@ -450,11 +529,16 @@ class TestPendingLaunches:
         config = _config(tmp_path)
         spec = config.monitors["mon"].spec.spec_hash
         self._crash_after_intent(store, spec, clock)
+        state = store.load()
+        state.monitors["mon"].failures = 2
+        state.monitors["mon"].retry_at = clock.now - 1
+        store.save(state)
         # Its tags are not readable yet; the journal attributes it.
         adapter.add_run("crashed1", None, None, ownership=None)
         _supervisor(adapter, store, clock).reconcile(config)
         ms = store.load().monitors["mon"]
         assert ms.pending is None and ms.last_run_id == "crashed1"
+        assert ms.retry_at is None and ms.failures == 2
         assert adapter.launches == [] and adapter.stops == []
 
     def test_absent_pending_launch_is_released_and_counted(
@@ -597,6 +681,7 @@ class TestScheduling:
         adapter.launch = _launch  # type: ignore[method-assign]
         report = _supervisor(adapter, store, clock).reconcile(_config(tmp_path, text))
         assert report.monitors["mon"].problems
+        assert report.monitors["mon"].status == "error"
         assert [launch[0] for launch in adapter.launches] == ["two"]
 
 

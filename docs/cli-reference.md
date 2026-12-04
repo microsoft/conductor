@@ -1079,13 +1079,25 @@ Runs launched by the service are ordinary background runs: they appear in
 `conductor_service_spec`. Stopping one with `conductor stop` normally causes
 a restart; disable its monitor or stop the service to keep it stopped.
 
+`status` is a reporting command, not a health probe: it exits `0` when it
+produces a report, even if the service is unhealthy. Automation should inspect
+`--json` fields such as `manager`, `supervisor`, `config_error`,
+`discovery_error`, `problems`, `unknown_runs` and per-monitor status/errors.
+
 `run` exits `0` on success, `1` when a `--once` pass could not read its
 evidence, `2` for an invalid configuration and `3` when another supervisor
-holds the lock for the same Conductor home. The other commands exit `1` on
-any error.
+holds the lock for the same Conductor home. A successful `--once` means the
+reconciliation pass completed, not that every monitor is running or ready.
+The other commands exit `1` on command errors.
 
-Stop the service before upgrading Conductor and run `conductor service
-install` afterwards to refresh the registration.
+Edits reload between passes; a slow launch or stop can delay reloads and
+heartbeats. A stale heartbeat can mean a stopped, stalled or busy supervisor.
+
+Stop the service before upgrading Conductor, wait for the installer to finish
+(including the asynchronous installer launched by `conductor update --apply`
+on Windows), then run `conductor service install` to refresh the registration.
+Stopping the service leaves runs alive, but the installer may terminate them.
+Only surviving runs are adopted; terminated runs restart according to policy.
 
 ### Examples
 

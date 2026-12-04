@@ -170,7 +170,8 @@ class _Daemon:
             for name, monitor in config.monitors.items()
             if name in self.config.monitors and self.config.monitors[name] != monitor
         }
-        for name in added | changed:
+        removed = set(self.config.monitors) - set(config.monitors)
+        for name in added | changed | removed:
             self.next_due.pop(name, None)
         self.config = config
         self.config_error = None
@@ -271,6 +272,8 @@ def run_service(
     from conductor.service.lock import LOCK_FILE_NAME, ServiceLock
     from conductor.service.state import ensure_private_dir
 
+    home = home.resolve()
+    os.environ["CONDUCTOR_HOME"] = str(home)
     stop_event = stop_event or threading.Event()
     try:
         ensure_private_dir(service_dir(home))

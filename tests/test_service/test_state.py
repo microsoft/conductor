@@ -7,6 +7,7 @@ import os
 import stat
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -20,6 +21,9 @@ from conductor.service.state import (
     read_heartbeat,
     write_heartbeat,
 )
+from conductor.service.supervisor import ServiceAdapter, Supervisor
+
+from .conftest import load
 
 
 def _sample() -> ServiceState:
@@ -65,6 +69,11 @@ class TestStateStore:
         [
             "{not json",
             "[]",
+            json.dumps({"version": True, "monitors": {}}),
+            json.dumps({"version": 1.0, "monitors": {}}),
+            json.dumps({"version": 1}),
+            json.dumps({"version": 1, "monitors": {}, "unknown": 1}),
+            json.dumps({"version": 1, "monitors": {"m": {"unknown": 1}}}),
             json.dumps({"version": 99, "monitors": {}}),
             json.dumps({"version": 1, "monitors": {"m": {"failures": -1}}}),
             json.dumps({"version": 1, "monitors": {"m": {"last_run_id": "../x"}}}),
@@ -93,6 +102,51 @@ class TestStateStore:
         with pytest.raises(ServiceStateError):
             StateStore(path).load()
 
+    @pytest.mark.parametrize(
+        "timestamp",
+        ["retry_at", "last_started_at", "last_ended_at", "pending.created_at"],
+    )
+    @pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf"), 10**400])
+    def test_invalid_timestamp_blocks_reconciliation_before_adapter_calls(
+        self, tmp_path: Path, timestamp: str, value: float | int
+    ) -> None:
+        payload = _sample().to_dict()
+        monitor = payload["monitors"]["mon"]
+        if timestamp == "pending.created_at":
+            monitor["pending"]["created_at"] = value
+        else:
+            monitor[timestamp] = value
+        with pytest.raises(ValueError, match="must be finite"):
+            state_mod.state_from_dict(payload)
+
+        path = tmp_path / "state.json"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        store = StateStore(path)
+        with pytest.raises(ServiceStateError, match="must be finite"):
+            store.load()
+
+        adapter = Mock(spec=ServiceAdapter)
+        config = load(tmp_path, "monitors:\n  mon:\n    workflow: ./wf.yaml\n")
+        report = Supervisor(adapter, store).reconcile(config)
+        assert report.error is not None
+        assert "must be finite" in report.error
+        assert adapter.mock_calls == []
+        assert json.loads(path.read_text())["version"] == 1
+
+    def test_omitted_optional_monitor_and_pending_fields_use_defaults(self) -> None:
+        pending = {"run_id": "run1", "port": 1234, "spec": "abc", "created_at": 1}
+        parsed = state_mod.state_from_dict(
+            {"version": 1, "monitors": {"empty": {}, "launch": {"pending": pending}}}
+        )
+        assert parsed.monitors["empty"] == MonitorState()
+        assert parsed.monitors["launch"].pending == PendingLaunch(**pending)
+
+    def test_unknown_pending_fields_are_rejected(self) -> None:
+        payload = _sample().to_dict()
+        payload["monitors"]["mon"]["pending"]["unknown"] = True
+        with pytest.raises(ValueError, match="unrecognized fields"):
+            state_mod.state_from_dict(payload)
+
     def test_write_is_atomic_and_leaves_no_temp_files(self, tmp_path: Path) -> None:
         store = StateStore(tmp_path / "svc" / "state.json")
         store.save(_sample())
@@ -120,6 +174,22 @@ class TestStateStore:
         with pytest.raises(ServiceStateError, match="disk full"):
             store.save(ServiceState())
         monkeypatch.undo()
+        assert store.load() == _sample()
+        assert sorted(p.name for p in store.path.parent.iterdir()) == ["state.json"]
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+    def test_directory_permission_failure_surfaces_without_replacing_state(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = StateStore(tmp_path / "svc" / "state.json")
+        store.save(_sample())
+
+        def denied(path: object, mode: int) -> None:
+            raise PermissionError("cannot tighten directory permissions")
+
+        monkeypatch.setattr(state_mod.os, "chmod", denied)
+        with pytest.raises(ServiceStateError, match="cannot tighten directory permissions"):
+            store.save(ServiceState())
         assert store.load() == _sample()
         assert sorted(p.name for p in store.path.parent.iterdir()) == ["state.json"]
 

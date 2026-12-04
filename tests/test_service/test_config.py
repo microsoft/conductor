@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 
 import pytest
@@ -17,7 +18,7 @@ from conductor.service.config import (
     parse_config,
 )
 
-from .conftest import load
+from .conftest import FakeAdapter, FakeClock, load
 
 
 def _one(tmp_path: Path, body: str, defaults: str = ""):
@@ -119,6 +120,43 @@ class TestRejections:
         with pytest.raises(ServiceConfigError, match="does not exist"):
             load_config(tmp_path / "service.yaml")
 
+    @pytest.mark.parametrize(
+        "invalid",
+        [
+            pytest.param("inputs: {date: 2024-99-99}", id="invalid-date"),
+            pytest.param("inputs: {n: !!int not-an-integer}", id="invalid-explicit-int"),
+            pytest.param("check_interval: " + "9" * 400, id="overflowing-duration"),
+        ],
+    )
+    def test_invalid_scalar_reload_keeps_last_valid_configuration(
+        self, tmp_path: Path, clock: FakeClock, invalid: str
+    ) -> None:
+        from conductor.service.daemon import _Daemon
+
+        valid = "monitors:\n  mon:\n    workflow: ./wf.yaml\n"
+        path = tmp_path / "service.yaml"
+        path.write_text(valid, encoding="utf-8")
+        adapter = FakeAdapter(clock=clock)
+        daemon = _Daemon(tmp_path, adapter=adapter, clock=clock, stop_event=threading.Event())
+        assert daemon.load_initial()
+        before = daemon.config
+        daemon.iterate()
+        path.write_text(valid + f"    {invalid}\n", encoding="utf-8")
+
+        with pytest.raises(ServiceConfigError, match=str(path)):
+            load_config(path)
+        daemon.reload()
+
+        assert daemon.config is before
+        assert str(path) in (daemon.config_error or "")
+        daemon.iterate()
+        assert len(adapter.launches) == 1
+        assert adapter.stops == []
+
+        path.write_text(valid, encoding="utf-8")
+        daemon.reload()
+        assert daemon.config_error is None
+
 
 class TestTypedValues:
     def test_inputs_keep_json_types_and_strings_stay_strings(self, tmp_path: Path) -> None:
@@ -192,6 +230,27 @@ class TestPaths:
         (tmp_path / "flow").write_text("workflow: {}\n", encoding="utf-8")
         mon = _one(tmp_path, "    workflow: flow\n")
         assert (mon.spec.workflow_kind, mon.spec.workflow) == ("file", str(tmp_path / "flow"))
+
+    @pytest.mark.parametrize(
+        "failure", [PermissionError("access denied"), OSError("filesystem unavailable")]
+    )
+    def test_bare_name_inspection_failure_does_not_fall_back_to_registry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: OSError
+    ) -> None:
+        def fail_probe(path: Path) -> bool:
+            assert path == tmp_path / "flow"
+            raise failure
+
+        monkeypatch.setattr("conductor.filesystem.is_file_strict", fail_probe)
+        with pytest.raises(ServiceConfigError) as excinfo:
+            _one(tmp_path, "    workflow: flow\n")
+        message = str(excinfo.value)
+        assert str(tmp_path / "service.yaml") in message
+        assert "monitors.mon" in message
+        assert str(tmp_path / "flow") in message
+        assert str(failure) in message
+        assert "Restore filesystem access" in message
+        assert "intended source explicitly" in message
 
     def test_environment_path_is_resolved_against_cwd_and_names_are_kept(
         self, tmp_path: Path

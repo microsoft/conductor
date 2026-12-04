@@ -11,11 +11,12 @@ persists ``stop`` across logons.
 
 from __future__ import annotations
 
-import contextlib
 import getpass
+import logging
 import os
 import subprocess
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -27,11 +28,14 @@ from conductor.service.platforms import (
     Runner,
     ServiceManagerError,
     check,
+    definition_io,
     home_from_args,
 )
 
 TASK_NAMESPACE = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 _NS = {"t": TASK_NAMESPACE}
+logger = logging.getLogger(__name__)
+STOP_TIMEOUT_SECONDS = 30.0
 
 
 def current_user() -> str:
@@ -145,8 +149,8 @@ def parse_task_xml(text: str) -> tuple[bool | None, Path | None]:
     """Return ``(enabled, registered_home)`` from a task definition."""
     try:
         root = ET.fromstring(text.lstrip("\ufeff").split("?>", 1)[-1])
-    except ET.ParseError:
-        return None, None
+    except ET.ParseError as exc:
+        raise ServiceManagerError(f"Could not parse scheduled task XML: {exc}") from exc
     enabled_el = root.find("t:Settings/t:Enabled", _NS)
     enabled = None if enabled_el is None else (enabled_el.text or "").strip().lower() == "true"
     args_el = root.find("t:Actions/t:Exec/t:Arguments", _NS)
@@ -178,8 +182,57 @@ class TaskSchedulerManager:
     def _query_xml(self) -> str | None:
         result = self._schtasks("/Query", "/TN", self.task_name, "/XML", "ONE")
         if result.returncode != 0:
-            return None
+            detail = (result.stderr or result.stdout).strip().lower()
+            if result.returncode == 1 and (
+                "the system cannot find the file specified" in detail or "0x80070002" in detail
+            ):
+                return None
+            check(result, f"inspect scheduled task {self.task_name!r}")
         return result.stdout
+
+    def _running_instances(self) -> int:
+        task = self.task_name.replace("'", "''")
+        script = (
+            "$ErrorActionPreference = 'Stop'; "
+            "$scheduler = New-Object -ComObject 'Schedule.Service'; "
+            "$scheduler.Connect(); "
+            f"[int]$scheduler.GetFolder('\\').GetTask('{task}').GetInstances(0).Count"
+        )
+        result = check(
+            self.runner(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script]),
+            f"inspect running instances of scheduled task {self.task_name!r}",
+        )
+        count = result.stdout.strip()
+        if not count.isascii() or not count.isdecimal():
+            raise ServiceManagerError(
+                f"Could not establish scheduled task {self.task_name!r} running instances: "
+                f"{count!r}"
+            )
+        return int(count)
+
+    def _end_and_confirm(self) -> None:
+        result = self._schtasks("/End", "/TN", self.task_name)
+        deadline = time.monotonic() + STOP_TIMEOUT_SECONDS
+        while True:
+            try:
+                instances = self._running_instances()
+            except ServiceManagerError as exc:
+                if result.returncode:
+                    try:
+                        check(result, "end the scheduled task")
+                    except ServiceManagerError as end_error:
+                        raise ServiceManagerError(f"{end_error}; {exc}") from exc
+                raise
+            if instances == 0:
+                return
+            check(result, "end the scheduled task (supervisor may still be running)")
+            if time.monotonic() >= deadline:
+                raise ServiceManagerError(
+                    f"Scheduled task {self.task_name!r} did not stop within "
+                    f"{STOP_TIMEOUT_SECONDS:g}s; the supervisor may still be running. "
+                    "The registration has not been deleted or replaced."
+                )
+            time.sleep(0.1)
 
     def status(self) -> ManagerStatus:
         """Report the task's registration and enablement (running state is unknown)."""
@@ -193,7 +246,10 @@ class TaskSchedulerManager:
                 definition=None,
                 registered_home=None,
             )
-        enabled, home = parse_task_xml(xml_text)
+        try:
+            enabled, home = parse_task_xml(xml_text)
+        except ServiceManagerError as exc:
+            raise ServiceManagerError(f"Scheduled task {self.task_name!r}: {exc}") from exc
         return ManagerStatus(
             manager=self.name,
             installed=True,
@@ -206,18 +262,31 @@ class TaskSchedulerManager:
 
     def install(self, spec: InstallSpec) -> None:
         """Register (or replace) the task, then start it."""
-        spec.log_dir.mkdir(parents=True, exist_ok=True)
-        fd, name = tempfile.mkstemp(prefix="conductor-service-", suffix=".xml")
+        with definition_io("stage scheduled task XML in", spec.log_dir):
+            payload = render_task_xml(spec, self.user)
+            spec.log_dir.mkdir(parents=True, exist_ok=True)
+            fd, name = tempfile.mkstemp(
+                prefix="conductor-service-", suffix=".xml", dir=spec.log_dir
+            )
         try:
-            with os.fdopen(fd, "w", encoding="utf-16") as handle:
-                handle.write(render_task_xml(spec, self.user))
+            with (
+                definition_io("write staged scheduled task XML", Path(name)),
+                os.fdopen(fd, "w", encoding="utf-16") as handle,
+            ):
+                handle.write(payload)
+            if self._query_xml() is not None:
+                self.stop()
             check(
                 self._schtasks("/Create", "/TN", self.task_name, "/XML", name, "/F"),
                 "register the scheduled task",
             )
         finally:
-            with contextlib.suppress(OSError):
+            try:
                 os.unlink(name)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.warning("Could not remove staged scheduled task XML %s: %s", name, exc)
         check(self._schtasks("/Run", "/TN", self.task_name), "start the scheduled task")
 
     def start(self) -> None:
@@ -232,11 +301,14 @@ class TaskSchedulerManager:
 
     def stop(self) -> None:
         """Persistently disable the task and end the running supervisor."""
+        if self._query_xml() is None:
+            return
         check(self._schtasks("/Change", "/TN", self.task_name, "/DISABLE"), "disable the task")
-        # Not running is fine; the task is disabled either way.
-        self._schtasks("/End", "/TN", self.task_name)
+        self._end_and_confirm()
 
     def uninstall(self) -> None:
         """End and delete the task."""
-        self._schtasks("/End", "/TN", self.task_name)
+        if self._query_xml() is None:
+            return
+        self.stop()
         check(self._schtasks("/Delete", "/TN", self.task_name, "/F"), "delete the task")

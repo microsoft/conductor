@@ -3055,13 +3055,13 @@ def _refuse_strict(
     result: Callable[[str, str], dict],
     workflow: str,
 ) -> dict:
-    """Report a strict-identity refusal; nothing has been signalled."""
+    """Report an identity reconfirmation failure; send no further signals."""
     outcome = "mismatched" if identity is Identity.MISMATCHED else "unconfirmed"
     con.print(
         styled(
             "[bold red]Could not stop[/bold red] workflow [cyan]'{}'[/cyan] "
-            "(PID {}, port {}, run {}): its identity could not be confirmed as the "
-            "recorded run, so nothing was signalled.",
+            "(PID {}, port {}, run {}): its identity could not be reconfirmed as the "
+            "recorded run, so no further signals will be sent.",
             workflow,
             entry.pid,
             entry.port,

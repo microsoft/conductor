@@ -73,6 +73,7 @@ from typing import Any, Final, Literal, cast, get_args
 
 from conductor.billing import AggregateBilling
 from conductor.cli import pid as cli_pid
+from conductor.exceptions import ConductorError
 from conductor.run_id import RUN_ID_PATTERN_SOURCE
 from conductor.run_id import is_valid_run_id as is_valid_run_id
 
@@ -1087,7 +1088,7 @@ def find_event_log_for_run(run_id: str, started_at: str | None = None) -> Path |
     return scored[0][1]
 
 
-class RunRecordScanError(Exception):
+class RunRecordScanError(ConductorError):
     """A strict record read could not establish complete evidence.
 
     Raised only by the opt-in ``strict=True`` readers. Their callers treat an
@@ -1181,7 +1182,8 @@ def _scan_run_records_strict() -> list[RunRecord]:
                 problems.append(f"{f}: records run_id {record.run_id!r}, not its filename")
                 continue
             if not is_json and record.port is None:
-                logger.warning("Skipping legacy PID file without a port: %s", f)
+                if cli_pid.is_process_alive(record.pid):
+                    problems.append(f"{f}: live legacy PID record has no port")
                 continue
             if cli_pid.is_process_alive(record.pid):
                 results.append(record)
@@ -1210,8 +1212,9 @@ def scan_run_records(*, strict: bool = False) -> list[RunRecord]:
     incomplete inventory as "nothing is running") keeps the same scope and
     the same non-pruning contract, but raises :class:`RunRecordScanError`
     for a directory that cannot be listed or a record that is unreadable,
-    corrupt, or filed under another run's id. A record that disappears
-    mid-scan is still skipped: that is a run removing its own record.
+    corrupt, filed under another run's id, or a live legacy PID record without
+    a port. A record that disappears mid-scan is still skipped: that is a run
+    removing its own record.
 
     Returns:
         List of :class:`RunRecord` for every run whose process is confirmed
