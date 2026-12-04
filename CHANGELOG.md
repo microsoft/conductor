@@ -11,6 +11,37 @@ Pending changes are collected as fragment files in [`changelog.d/`](changelog.d/
 and compiled into this file at release time.
 
 <!-- towncrier release notes start -->
+## [0.1.49] - 2026-12-04
+
+### Added
+
+- **Run workflows from OCI bundles**: use a tag or manifest pin with `run`, `show`,
+  `validate`, and Fleet New run. Validation checks locally recorded content,
+  and background launch and checkpoint resume preserve the selected manifest pin
+  even when a tag moves. (#569)
+- Added `type: decision` steps, which ask a Copilot decision model boolean,
+  choice, or score questions about one shared context and store calibrated
+  answers to route on, without an agent session or parsing generated text. They
+  require a Copilot root provider (custom BYOK routing is refused); refusals and
+  operational failures such as a disabled `DECISIONS_API` runtime flag become
+  `ok: false` outputs that can route to a fallback step, and `for_each` batches
+  many contexts. See [Decision Steps](docs/workflow-syntax.md#decision-steps). (#682)
+- **Hide live runs in the Fleet TUI**: press `x` on the Runs screen to hide a
+  run from the table for the rest of the session, `.` to show hidden runs
+  (dimmed) and `x` again to unhide one. Hidden runs still count in the summary
+  totals, still trigger gate and failure notifications, and are still killed
+  by `K`. The Runs footer now shows only the most-used keys; `?` opens a
+  grouped list of every key. (#684)
+
+### Fixed
+
+- A sequential LLM agent that fails during dispatch, for example because its
+  prompt, system prompt or model template fails to render or its provider call
+  raises, now emits `agent_failed` before `workflow_failed`, so the dashboard
+  and event log no longer show it as still running. The error diagnostic is
+  preserved in both events. (#680)
+
+
 ## [0.1.48] - 2026-12-03
 
 ### Added
