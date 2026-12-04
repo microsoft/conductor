@@ -56,7 +56,7 @@ import shutil
 import subprocess
 import threading
 import webbrowser
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -268,7 +268,9 @@ def open_url(url: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def build_kill_confirmation_message(targets: list[RunRecord]) -> str:
+def build_kill_confirmation_message(
+    targets: list[RunRecord], hidden_run_ids: Collection[str] | None = None
+) -> str:
     """Build the kill-confirmation modal's message text for ``targets``.
 
     Per D1, the TUI confirms **always** before killing anything -- unlike
@@ -280,14 +282,33 @@ def build_kill_confirmation_message(targets: list[RunRecord]) -> str:
     per-run text ``conductor stop``'s own confirmation prompt shows (one
     policy, two presentations).
 
+    Hidden runs (issue #684) are called out rather than folded in silently:
+    ``K`` kills every live run, and a run the operator hid from the table is
+    exactly the one they would not think to look for in the list. Only
+    hidden IDs among ``targets`` count -- an ID remembered for a run that
+    is not live is not about to be killed. A single ``k`` on a hidden run
+    shown via ``.`` is annotated the same way.
+
     Args:
         targets: The runs about to be killed.
+        hidden_run_ids: IDs hidden on the Runs screen when the kill was
+            requested, or ``None`` when nothing is hidden.
 
     Returns:
         Plain-text message for the confirmation modal.
     """
-    names = ", ".join(Path(r.workflow_path or "unknown").stem for r in targets)
-    lines = [f"Kill {len(targets)} run(s): {names}?"]
+    hidden_ids = frozenset(hidden_run_ids or ())
+
+    def _is_hidden(record: RunRecord) -> bool:
+        return bool(record.run_id) and record.run_id in hidden_ids
+
+    names = ", ".join(
+        Path(r.workflow_path or "unknown").stem + (" (hidden)" if _is_hidden(r) else "")
+        for r in targets
+    )
+    hidden_count = sum(1 for r in targets if _is_hidden(r))
+    hidden_note = f" ({hidden_count} hidden)" if hidden_count else ""
+    lines = [f"Kill {len(targets)} run(s){hidden_note}: {names}?"]
 
     foreground = [r for r in targets if r.mode in {"fg", "fg-web"}]
     if foreground:
@@ -398,7 +419,9 @@ def _silent_console(buffer: io.StringIO) -> Console:
     return make_console(file=buffer, width=200)
 
 
-async def kill_runs(app: App, targets: list[RunRecord]) -> StopOutcome:
+async def kill_runs(
+    app: App, targets: list[RunRecord], *, hidden_run_ids: Collection[str] | None = None
+) -> StopOutcome:
     """Kill (stop) every run in ``targets``, always confirming first (D1, E8-T3).
 
     Confirms via :class:`ConfirmKillModal` -- awaited with
@@ -418,7 +441,10 @@ async def kill_runs(app: App, targets: list[RunRecord]) -> StopOutcome:
 
     Args:
         app: The running Textual app (used to push the confirmation modal).
-        targets: The run(s) to kill. An empty list is a no-op.
+        targets: The run(s) to kill. An empty list is a no-op. Exactly
+            these are stopped once confirmed -- never more.
+        hidden_run_ids: A snapshot of the IDs hidden on the Runs screen,
+            used only to annotate the confirmation (issue #684).
 
     Returns:
         A :class:`conductor.cli.app.StopOutcome`. ``declined=True`` means
@@ -427,7 +453,7 @@ async def kill_runs(app: App, targets: list[RunRecord]) -> StopOutcome:
     if not targets:
         return StopOutcome(declined=True, stopped=[])
 
-    message = build_kill_confirmation_message(targets)
+    message = build_kill_confirmation_message(targets, hidden_run_ids)
     confirmed = await app.push_screen_wait(ConfirmKillModal(message))
     if not confirmed:
         return StopOutcome(declined=True, stopped=[])
@@ -994,8 +1020,8 @@ class _DirectoryOnlyTree(DirectoryTree):
 
 
 class DirectoryPickerModal(ModalScreen[Path | None]):
-    """Pick a new launch directory -- the footer's ``d``/``ctrl+d`` action
-    (issue #477).
+    """Pick a new launch directory -- the Runs screen's ``d`` key (listed
+    under ``?``) or New Run's ``ctrl+d`` (issue #477).
 
     Modelled on :class:`ConfirmKillModal` and :class:`GateOptionsModal`: a
     centered, bordered dialog with a docked hint line and an ``escape``

@@ -1,5 +1,6 @@
 """Pilot tests for :class:`~conductor.fleet.tui.app.FleetApp`'s remote-session
-detection wiring (issue #462 review).
+detection wiring (issue #462 review), and its app-local hidden-run state
+(issue #684).
 
 The package-wide fixture in ``conftest.py`` sets ``CONDUCTOR_FLEET_NO_ANIM=1``
 for every test in this package, which makes ``anim.disabled_reason()`` return
@@ -12,9 +13,11 @@ actually exercised somewhere in CI.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
+from textual.widgets import DataTable
 
 from conductor.fleet.tui.app import FleetApp
 from conductor.fleet.tui.screens.splash import SplashScreen
@@ -92,3 +95,101 @@ class TestRemoteSessionDetectionWiring:
 
             assert isinstance(app.screen, SplashScreen)
             assert len(app._notifications) == 0
+
+
+class TestHiddenRunState:
+    """`FleetApp.hidden_run_ids` / `show_hidden` (issue #684): app-local,
+    process-lifetime visibility state with named mutation sites."""
+
+    def test_defaults(self) -> None:
+        app = FleetApp()
+        assert app.hidden_run_ids == set()
+        assert app.show_hidden is False
+
+    def test_instances_do_not_share_state(self) -> None:
+        first, second = FleetApp(), FleetApp()
+        assert first.hidden_run_ids is not second.hidden_run_ids
+        first.hide_run("run-a")
+        first.toggle_show_hidden()
+        assert second.hidden_run_ids == set()
+        assert second.show_hidden is False
+
+    def test_named_mutations(self) -> None:
+        app = FleetApp()
+        assert app.hide_run("run-a") is True
+        assert app.hide_run("run-a") is False
+        assert app.hidden_run_ids == {"run-a"}
+        assert app.unhide_run("run-b") is False
+        assert app.unhide_run("run-a") is True
+        assert app.hidden_run_ids == set()
+        assert app.toggle_show_hidden() is True
+        assert app.show_hidden is True
+        assert app.toggle_show_hidden() is False
+        assert app.show_hidden is False
+
+    def test_empty_ids_are_rejected(self) -> None:
+        app = FleetApp()
+        assert app.hide_run("") is False
+        assert app.hidden_run_ids == set()
+        app.hide_run("run-a")
+        assert app.unhide_run("") is False
+        assert app.hidden_run_ids == {"run-a"}
+
+    async def test_state_survives_navigation_and_resets_with_a_new_app(
+        self, fleet_env: Path, tmp_path: Path
+    ) -> None:
+        from conductor.fleet.records import RunRecord, write_run_record
+        from conductor.fleet.tui.screens.history import HistoryScreen
+        from conductor.fleet.tui.screens.keys import KeysScreen
+        from conductor.fleet.tui.screens.runs import RunsScreen
+
+        log = tmp_path / "run-a.events.jsonl"
+        log.write_text("")
+        write_run_record(
+            RunRecord(
+                run_id="run-a",
+                pid=os.getpid(),
+                workflow_path="/tmp/alpha.yaml",
+                workflow_name="alpha",
+                started_at="2026-01-01T00:00:00+00:00",
+                event_log_path=str(log),
+                port=8080,
+                mode="bg",
+                checkpoint_dir=None,
+            )
+        )
+
+        app = FleetApp()
+        async with app.run_test() as pilot:
+            await settle(pilot)
+            await pilot.press("x")
+            await pilot.press("full_stop")
+            await settle(pilot)
+            assert app.hidden_run_ids == {"run-a"}
+            assert app.show_hidden is True
+
+            await pilot.press("h")
+            await settle(pilot)
+            assert isinstance(app.screen, HistoryScreen)
+            await pilot.press("escape")
+            await settle(pilot)
+            await pilot.press("question_mark")
+            await pilot.pause()
+            assert isinstance(app.screen, KeysScreen)
+            await pilot.press("escape")
+            await settle(pilot)
+
+            screen = app.screen
+            assert isinstance(screen, RunsScreen)
+            assert app.hidden_run_ids == {"run-a"}
+            assert app.show_hidden is True
+            assert "hidden" in screen.query_one(DataTable).get_row("run-a")[0].plain
+
+        fresh = FleetApp()
+        async with fresh.run_test() as pilot:
+            await settle(pilot)
+            assert fresh.hidden_run_ids == set()
+            assert fresh.show_hidden is False
+            screen = fresh.screen
+            assert isinstance(screen, RunsScreen)
+            assert screen.query_one(DataTable).row_count == 1
