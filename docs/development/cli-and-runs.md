@@ -383,8 +383,10 @@ Implementation parity:
   [files and logs](../service.md#files-and-logs) before sharing diagnostics.
 - **The installers own the service across upgrades (#694), not the updater.** `install.sh` and
   `install.ps1` inspect the native registration (plist/unit parsed by a stdlib-only Python from
-  `uv python find --system`; task XML parsed in PowerShell) before any change, never running the
-  Conductor being replaced. Genuine absence is reported; a foreign home, an unparseable
+  `uv python find --system`; task XML parsed in PowerShell) before any change. Discovery and
+  native shutdown never run the Conductor being replaced; release installs separately make a
+  best-effort existing `conductor --version` check before discovery. Genuine absence is
+  reported; a foreign home, an unparseable
   definition or unknown enablement aborts before anything changes, and installer `--force` does
   not bypass it. Otherwise they snapshot the definition outside the tool environment, arm
   recovery, persistently disable and stop supervision with confirmation (before the process

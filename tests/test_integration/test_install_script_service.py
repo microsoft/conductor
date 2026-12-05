@@ -34,7 +34,7 @@ from conductor.service.platforms.launchd import render_plist
 from conductor.service.platforms.systemd import parse_exec_start, render_unit
 from conductor.service.platforms.windows import render_task_xml
 
-from ._service_fakes import write_env_python, write_fakes
+from ._service_fakes import write_env_python, write_fakes, write_windows_task_boundary
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 INSTALL_SH = REPO_ROOT / "install.sh"
@@ -72,6 +72,81 @@ STARTING = (
     "systemctl --user enable",
     "systemctl --user restart",
 )
+
+
+@pytest.mark.parametrize("enabled", [True, False], ids=["enabled", "disabled"])
+@pytest.mark.parametrize("failure", ["", "/Create", "/Run"], ids=["ok", "register", "start"])
+def test_windows_task_boundary_drives_the_real_manager(
+    tmp_path: Path, enabled: bool, failure: str
+) -> None:
+    hooks = tmp_path / "hooks"
+    write_windows_task_boundary(hooks)
+    state = tmp_path / "task-state"
+    state.mkdir()
+    home = tmp_path / "home"
+    interpreter = tmp_path / "pythonw.exe"
+    spec = InstallSpec(str(interpreter), home, None, home / "logs")
+    (state / "task.xml").write_text(render_task_xml(spec, "me"), encoding="utf-8")
+    (state / "instances").write_text("1", encoding="utf-8")
+    code = (
+        "from pathlib import Path; "
+        "from conductor.service.platforms import InstallSpec, run_command; "
+        "from conductor.service.platforms.windows import TaskSchedulerManager; "
+        f"spec = InstallSpec({str(interpreter)!r}, Path({str(home)!r}), None, "
+        f"Path({str(home / 'logs')!r})); "
+        f"TaskSchedulerManager(runner=run_command, user='me').install(spec, start={enabled!r})"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        env={
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join((str(hooks), str(REPO_ROOT / "src"))),
+            "FAKE_TASK_STATE": str(state),
+            "FAKE_TASK_FAIL": failure,
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    fails = bool(failure and (enabled or failure != "/Run"))
+    assert (proc.returncode != 0) == fails, proc.stdout + proc.stderr
+    ops = (state / "ops.log").read_text(encoding="utf-8").splitlines()
+    assert any(op.startswith("cli /Create ") for op in ops), ops
+    assert "cli instances" in ops, ops
+    if not enabled:
+        assert not any(op.startswith("cli /Run ") for op in ops), ops
+    if fails:
+        assert "Injected scheduler failure" in proc.stderr
+    else:
+        assert (state / "instances").read_text() == str(int(enabled))
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "subprocess.run(['schtasks', '/Delete'], check=True)",
+        "subprocess.run(['powershell.exe', '-Command', 'bad'])",
+        "subprocess.Popen(['schtasks', '/Query'])",
+    ],
+    ids=["unknown-scheduler-operation", "unknown-com-script", "unguarded-spawn"],
+)
+def test_windows_task_boundary_refuses_unknown_operations(tmp_path: Path, code: str) -> None:
+    hooks = tmp_path / "hooks"
+    write_windows_task_boundary(hooks)
+    state = tmp_path / "task-state"
+    state.mkdir()
+    proc = subprocess.run(
+        [sys.executable, "-c", "import subprocess; " + code],
+        env={**os.environ, "PYTHONPATH": str(hooks), "FAKE_TASK_STATE": str(state)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert not (state / "task.xml").exists()
+    assert not (state / "instances").exists()
 
 
 @dataclass
@@ -154,6 +229,7 @@ class World:
         self,
         *,
         enabled: bool = True,
+        running: bool | None = None,
         interpreter: Path | None = None,
         home: Path | None = None,
         path_env: str | None = "<fake>",
@@ -171,18 +247,20 @@ class World:
         self.definition.parent.mkdir(parents=True, exist_ok=True)
         payload = render_plist(spec) if self.kind == "launchd" else render_unit(spec).encode()
         self.definition.write_bytes(payload)
+        running = enabled if running is None else running
         if self.kind == "launchd":
             marker = self.state / "launchd"
             marker.mkdir(exist_ok=True)
-            if enabled:
+            if running:
                 (marker / "loaded").touch()
-            else:
+            if not enabled:
                 (marker / "disabled").touch()
         else:
             marker = self.state / "systemd"
             marker.mkdir(exist_ok=True)
             if enabled:
                 (marker / "enabled").touch()
+            if running:
                 (marker / "active").touch()
         return payload
 
@@ -312,14 +390,18 @@ class TestDiscovery:
         assert not any(op.startswith(MUTATING) for op in result.ops), result.ops
         assert result.has("uv tool install start")
 
-    def test_absence_needs_no_user_manager(self, tmp_path: Path) -> None:
+    def test_missing_definition_with_an_unreachable_manager_is_indeterminate(
+        self, tmp_path: Path
+    ) -> None:
         world = World(tmp_path, "systemd").setup()
 
         result = world.run(FAKE_NO_USER_MANAGER="1")
 
-        assert result.returncode == 0, result.out
-        assert "No Conductor service registration found" in result.out
-        assert not result.has("systemctl")
+        assert result.returncode == 1, result.out
+        assert "indeterminate" in result.out
+        assert result.has("systemctl --user show")
+        assert not result.has("uv tool install")
+        assert not any(op.startswith(MUTATING) for op in result.ops), result.ops
 
     def test_a_broken_existing_package_does_not_prevent_inspection(self, world: World) -> None:
         """The old environment is never executed: its interpreter can be gone."""
@@ -459,6 +541,25 @@ class TestDiscovery:
 
 @requires_sh
 class TestUpgrade:
+    @pytest.mark.parametrize(
+        ("enabled", "running"),
+        [(True, False), (False, True)],
+        ids=["enabled-idle", "disabled-live"],
+    )
+    def test_restart_intent_comes_from_enablement_not_liveness(
+        self, world: World, enabled: bool, running: bool
+    ) -> None:
+        world.seed(enabled=enabled, running=running)
+
+        result = world.run()
+
+        assert result.returncode == 0, result.out
+        assert world.enabled is enabled
+        assert world.running is enabled
+        refresh = result.ops[result.index("conductor service install")]
+        assert ("--no-start" in refresh) is not enabled
+        assert any(op.startswith(STARTING) for op in result.after("uv tool install end")) is enabled
+
     def test_an_enabled_service_is_stopped_upgraded_and_restarted(self, world: World) -> None:
         old = world.root / "old-env" / "bin" / "python"
         world.seed(interpreter=old)
@@ -599,7 +700,7 @@ class TestRecovery:
 
     def test_a_partial_stop_failure_restores_the_service(self, world: World) -> None:
         payload = world.seed()
-        token = "launchctl:bootout" if world.kind == "launchd" else "systemctl:disable!once"
+        token = "launchctl:bootout!once" if world.kind == "launchd" else "systemctl:disable!once"
 
         result = world.run(FAKE_FAIL=token)
 
@@ -607,6 +708,22 @@ class TestRecovery:
         assert "Could not confirm the Conductor service stopped" in result.out
         assert not result.has("uv tool install")
         _assert_recovered_once(result, world, payload)
+
+    @pytest.mark.parametrize("enabled", [True, False], ids=["enabled", "disabled"])
+    def test_an_accepted_stop_with_a_live_supervisor_never_starts_uv(
+        self, world: World, enabled: bool
+    ) -> None:
+        payload = world.seed(enabled=enabled, running=True)
+        if world.kind == "launchd":
+            result = world.run(FAKE_BOOTOUT_STUCK="1")
+        else:
+            result = world.run(FAKE_STOP_STUCK="1")
+
+        assert result.returncode == 1, result.out
+        assert "Could not confirm the Conductor service stopped" in result.out
+        assert not result.has("uv tool install")
+        assert world.definition.read_bytes() == payload
+        assert world.running
 
     def test_a_constraints_failure_restores_the_service(self, world: World) -> None:
         payload = world.seed()
@@ -674,12 +791,12 @@ class TestRecovery:
         assert "enabled=1" in (kept / "registration.txt").read_text()
 
     @pytest.mark.parametrize(
-        ("sig", "status"),
-        [(signal.SIGTERM, 143), (signal.SIGHUP, 129), (signal.SIGINT, 130)],
+        ("signal_name", "status"),
+        [("SIGTERM", 143), ("SIGHUP", 129), ("SIGINT", 130)],
         ids=["TERM", "HUP", "INT"],
     )
     def test_an_interrupt_waits_for_uv_and_recovers_once(
-        self, world: World, sig: signal.Signals, status: int
+        self, world: World, signal_name: str, status: int
     ) -> None:
         payload = world.seed()
         env = world.env(FAKE_UV_INSTALL="slow", FAKE_UV_DELAY="2")
@@ -696,7 +813,7 @@ class TestRecovery:
         while "uv tool install start" not in "\n".join(world.ops()):
             assert time.monotonic() < deadline, "uv never started"
             time.sleep(0.05)
-        proc.send_signal(sig)
+        proc.send_signal(getattr(signal, signal_name))
         out, _ = proc.communicate(timeout=60)
         result = Run(proc.returncode, out, world.ops())
 
@@ -1217,7 +1334,7 @@ class TestInstallPs1Service:
         assert not result.has("uv tool install")
         assert result.enabled == "true" and result.instances == 1
 
-    def test_an_unconfirmed_stop_restores_the_task(self, ps_world: PsWorld) -> None:
+    def test_an_unconfirmed_stop_keeps_the_task_disabled(self, ps_world: PsWorld) -> None:
         ps_world.seed_env()
         xml = ps_world.xml(ps_world.new_interpreter, ps_world.conductor_home, enabled=True)
 
@@ -1227,7 +1344,10 @@ class TestInstallPs1Service:
         assert "Could not stop the Conductor service" in result.out
         assert not result.has("uv tool install")
         assert result.out.count("Restoring the Conductor service registration") == 1
-        assert result.enabled == "true"
+        assert result.enabled == "false"
+        assert not result.has("schtasks /Change /TN Conductor Service /ENABLE")
+        assert not result.has("schtasks /Run")
+        assert ps_world.recovery_dirs()
 
     def test_a_failed_refresh_restores_the_saved_definition(self, ps_world: PsWorld) -> None:
         old = ps_world.seed_env(ps_world.root / "old-env")

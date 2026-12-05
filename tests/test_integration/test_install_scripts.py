@@ -201,9 +201,7 @@ def test_fresh_install(sandbox: Sandbox, wheels: WheelPair) -> None:
 
 
 @pytest.mark.skipif(IS_WINDOWS, reason="POSIX shell-profile isolation check")
-def test_install_does_not_touch_shell_profiles(
-    sandbox: Sandbox, wheels: WheelPair, tmp_path: Path
-) -> None:
+def test_install_does_not_touch_shell_profiles(sandbox: Sandbox, wheels: WheelPair) -> None:
     """The install script must not edit the user's shell profiles under test.
 
     Regression guard: ``install.sh`` once ran ``uv tool update-shell``
@@ -215,10 +213,7 @@ def test_install_does_not_touch_shell_profiles(
     ``CONDUCTOR_INSTALL_SKIP_PATH_UPDATE=1`` — set by default in
     :func:`run_install_script` — to skip that step.
     """
-    fake_home = tmp_path / "home"
-    fake_home.mkdir()
-
-    result = run_install_script(sandbox, source=wheels.new, extra_env={"HOME": str(fake_home)})
+    result = run_install_script(sandbox, source=wheels.new)
     _assert_install_ok(result, "0.0.2")
 
     assert "Skipping shell PATH update" in result.combined, (
@@ -226,7 +221,7 @@ def test_install_does_not_touch_shell_profiles(
     )
 
     profiles = (".zshenv", ".zshrc", ".zprofile", ".bashrc", ".bash_profile", ".profile")
-    touched = [name for name in profiles if (fake_home / name).exists()]
+    touched = [name for name in profiles if (sandbox.home / name).exists()]
     assert not touched, (
         f"install script modified shell profiles {touched} despite skip hook:\n{result.combined}"
     )
@@ -884,11 +879,7 @@ def test_an_older_target_without_no_start_keeps_the_stopped_registration(
     assert _service_state(sandbox) == (False, False)
 
 
-# install.ps1 cannot be pointed at a fake Task Scheduler from outside (the
-# new conductor.exe would reach the real one through System32), so this
-# loads the real script's functions, replaces only the Task Scheduler and
-# `service install` boundaries, and runs the real orchestration against a
-# real uv, real wheels and the lock-once uv shim.
+# Both native callers share scheduler state; only OS boundaries are substituted.
 _WINDOWS_SERVICE_HARNESS = r"""
 $ErrorActionPreference = 'Stop'
 $tokens = $null; $errors = $null
@@ -899,55 +890,54 @@ $ast.FindAll({ param($n)
     $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false) |
     ForEach-Object { Invoke-Expression $_.Extent.Text }
 
-$global:TaskXml = [System.IO.File]::ReadAllText('__XML__')
-$global:Instances = 1
-$global:Ops = New-Object System.Collections.Generic.List[string]
-function Set-FakeEnabled {
-    param([bool]$Enabled)
-    $global:TaskXml = $global:TaskXml -replace '<Enabled>(true|false)</Enabled>(\s*<Hidden>)',
-        ('<Enabled>' + $Enabled.ToString().ToLowerInvariant() + '</Enabled>$2')
+$env:USERPROFILE = '__HOME__'
+$script:RealNativeCapture = ${function:Invoke-NativeCapture}
+function Test-ServiceTaskMissing {
+    return -not (Test-Path -LiteralPath (Join-Path $env:FAKE_TASK_STATE 'task.xml'))
 }
-function Test-ServiceTaskMissing { return $false }
-function Get-ServiceTaskInstanceCount { return $global:Instances }
-function Invoke-Schtasks {
-    param([string[]]$Arguments)
-    $global:Ops.Add('schtasks ' + ($Arguments -join ' '))
-    switch ($Arguments[0]) {
-        '/Query'  { return @{ ExitCode = 0; Output = $global:TaskXml } }
-        '/Change' { Set-FakeEnabled ($Arguments[-1] -eq '/ENABLE') }
-        '/End'    { $global:Instances = 0 }
-        '/Run'    { $global:Instances = 1 }
-        '/Create' { $global:TaskXml = [System.IO.File]::ReadAllText($Arguments[4]) }
+function Get-ServiceTaskInstanceCount {
+    $r = & $script:RealNativeCapture -FilePath '__PYTHON__' `
+        -Arguments @('__BOUNDARY__', 'instances')
+    if ($r.ExitCode -ne 0) { throw "Fake COM failed: $($r.Output)" }
+    return [int]$r.Output
+}
+function Invoke-NativeCapture {
+    param([string]$FilePath, [string[]]$Arguments)
+    if ($FilePath -eq 'schtasks') {
+        return & $script:RealNativeCapture -FilePath '__PYTHON__' `
+            -Arguments (@('__BOUNDARY__') + $Arguments)
     }
-    return @{ ExitCode = 0; Output = 'SUCCESS' }
-}
-function Invoke-ServiceRefresh {
-    param([string]$Exe, [string]$ConductorHome, [switch]$NoStart)
-    $global:Ops.Add("refresh $Exe")
-    if ('__REFRESH_FAILS__' -eq 'True') { return 1 }
-    Set-FakeEnabled (-not $NoStart)
-    if (-not $NoStart) { $global:Instances = 1 }
-    return 0
+    $name = [System.IO.Path]::GetFileName($FilePath)
+    if ($name -in @('conductor.exe', 'python.exe', 'pythonw.exe')) {
+        $previous = $env:PYTHONPATH
+        $env:PYTHONPATH = '__HOOKS__'
+        try {
+            return & $script:RealNativeCapture -FilePath $FilePath -Arguments $Arguments
+        } finally { $env:PYTHONPATH = $previous }
+    }
+    throw "Unexpected native capture: $FilePath"
 }
 
 try {
     Invoke-ConductorInstall -Source '__WHEEL__' -SkipPathUpdate -Force
 } finally {
-    $enabledPattern = '<Enabled>(true|false)</Enabled>\s*<Hidden>'
-    $enabled = [regex]::Match($global:TaskXml, $enabledPattern).Groups[1].Value
-    Write-Host "RESULT enabled=$enabled instances=$($global:Instances)"
-    $global:Ops | ForEach-Object { Write-Host "OP $_" }
+    [xml]$task = Get-Content -LiteralPath (Join-Path $env:FAKE_TASK_STATE 'task.xml') -Raw
+    $instances = Get-ServiceTaskInstanceCount
+    Write-Host "RESULT enabled=$($task.Task.Settings.Enabled) instances=$instances"
 }
 """
 
 
 @pytest.mark.skipif(not IS_WINDOWS, reason="install.ps1 service lifecycle is Windows-specific")
-@pytest.mark.parametrize("refresh_fails", [False, True], ids=["refreshed", "refresh-fails"])
+@pytest.mark.parametrize("enabled", [True, False], ids=["enabled", "disabled"])
+@pytest.mark.parametrize("failure", ["", "/Create", "/Run"], ids=["refreshed", "register", "start"])
 def test_windows_service_refresh_with_rename_fallback(
-    sandbox: Sandbox, wheels: WheelPair, refresh_fails: bool
+    sandbox: Sandbox, wheels: WheelPair, enabled: bool, failure: str
 ) -> None:
     from conductor.service.platforms import InstallSpec
-    from conductor.service.platforms.windows import render_task_xml
+    from conductor.service.platforms.windows import parse_task_xml, render_task_xml
+
+    from ._service_fakes import write_windows_task_boundary
 
     seed_install(sandbox, wheels.old)
     interpreter = sandbox.tool_dir / "conductor-cli" / "Scripts" / "pythonw.exe"
@@ -957,17 +947,34 @@ def test_windows_service_refresh_with_rename_fallback(
         path_env=None,
         log_dir=sandbox.conductor_home / "service" / "logs",
     )
-    xml_file = sandbox.root / "task.xml"
-    xml_file.write_text(render_task_xml(spec, "DOMAIN\\me"), encoding="utf-8")
+    state = sandbox.root / "task-state"
+    state.mkdir()
+    xml_file = state / "task.xml"
+    payload = render_task_xml(spec, "DOMAIN\\me", enabled=enabled)
+    xml_file.write_text(payload, encoding="utf-8")
+    (state / "instances").write_text("1" if enabled else "0", encoding="utf-8")
+    hooks = sandbox.root / "task-hooks"
+    write_windows_task_boundary(hooks)
     harness = sandbox.root / "harness.ps1"
     harness.write_text(
         _WINDOWS_SERVICE_HARNESS.replace("__SCRIPT__", str(INSTALL_PS1).replace("'", "''"))
-        .replace("__XML__", str(xml_file).replace("'", "''"))
-        .replace("__WHEEL__", str(wheels.new).replace("'", "''"))
-        .replace("__REFRESH_FAILS__", str(refresh_fails)),
+        .replace("__HOME__", str(sandbox.home).replace("'", "''"))
+        .replace("__PYTHON__", sys.executable.replace("'", "''"))
+        .replace("__BOUNDARY__", str(hooks / "task_boundary.py").replace("'", "''"))
+        .replace("__HOOKS__", str(hooks).replace("'", "''"))
+        .replace("__WHEEL__", str(wheels.new).replace("'", "''")),
         encoding="utf-8",
     )
-    env = sandbox.env({**_install_uv_shim(sandbox), "CONDUCTOR_INSTALL_SKIP_PATH_UPDATE": "1"})
+    env = sandbox.env(
+        {
+            **_install_uv_shim(sandbox),
+            "CONDUCTOR_INSTALL_SKIP_PATH_UPDATE": "1",
+            "CONDUCTOR_NO_UPDATE_CHECK": "1",
+            "PYTHONUTF8": "1",
+            "FAKE_TASK_STATE": str(state),
+            "FAKE_TASK_FAIL": failure,
+        }
+    )
     proc = subprocess.run(
         [
             "powershell.exe",
@@ -988,16 +995,29 @@ def test_windows_service_refresh_with_rename_fallback(
 
     assert "Moved existing install to" in out, out
     asides = list(sandbox.tool_dir.glob("conductor-cli.old-*"))
-    assert "RESULT enabled=true instances=1" in out, out
-    if refresh_fails:
+    expected = f"RESULT enabled={str(enabled).lower()} instances={int(enabled)}"
+    assert expected in out, out
+    ops = (state / "ops.log").read_text(encoding="utf-8").splitlines()
+    assert any(op.startswith("cli interpreter ") for op in ops), ops
+    assert any(op.startswith("cli /Create ") for op in ops), ops
+    assert any(op.startswith("installer /Query ") for op in ops), ops
+    assert any(op.startswith("cli instances") for op in ops), ops
+    if not enabled:
+        assert not any(op.startswith("cli /Run ") for op in ops), ops
+    if failure and (enabled or failure != "/Run"):
         assert proc.returncode == 1, out
-        # The new install is in place, so the renamed-aside copy is kept,
-        # never deleted, and the old registration is resumed.
         assert asides, out
         assert "it was not moved back" in out
-        assert "Re-enabled and restarted the Conductor service" in out
+        assert parse_task_xml(xml_file.read_text(encoding="utf-8")) == (
+            enabled,
+            sandbox.conductor_home,
+        )
+        if enabled:
+            assert "Re-enabled and restarted the Conductor service" in out
     else:
         assert proc.returncode == 0, out
         assert not asides, out
-        assert "Restarted the Conductor service" in out
+        assert (
+            "Restarted the Conductor service" if enabled else "remains stopped and disabled"
+        ) in out
     assert get_installed_version(sandbox) == "0.0.2"

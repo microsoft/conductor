@@ -283,8 +283,10 @@ an upgrade:
 
 1. **Discover.** Before changing anything, the installer reads the native
    registration directly (the launchd plist, the systemd user unit, or the
-   Task Scheduler task XML) and its persistent enablement. It never runs the
-   Conductor being replaced, so a broken install can still be repaired. A
+   Task Scheduler task XML) and its persistent enablement. Registration
+   discovery and native shutdown do not run the Conductor being replaced,
+   so a broken install can still be repaired. Release installs separately
+   make a best-effort existing `conductor --version` check before discovery. A
    missing registration is reported and nothing more happens.
 2. **Refuse what it cannot safely handle.** A registration for a different
    Conductor home is not touched: rerun the installer with that
@@ -317,14 +319,20 @@ installer reports the problem instead of briefly starting the service.
 
 **Failures.** If anything fails after supervision was stopped (process-check
 refusal, constraints, `uv tool install`, verification, re-registration, or
-`Ctrl+C`/`SIGTERM`/`SIGHUP`), the installer waits for any running uv to finish,
-restores the saved definition when it changed, and resumes supervision only if
-it was enabled before *and* its environment can still import the daemon.
+`Ctrl+C`/`SIGTERM`/`SIGHUP`), the installer waits for any running uv to finish
+and confirms native shutdown before restoring or re-enabling the registration.
+It restores changed definitions (on Windows, the saved XML after an attempted
+refresh) and resumes supervision only if it was enabled before *and* its
+environment can import the daemon's startup dependencies, including configuration
+and YAML support. If shutdown cannot be confirmed, recovery stops and reports the
+unresolved running state.
 Restoring a registration does not roll back uv's environment: if the old
 environment was destroyed, the installer leaves the service disabled, says so,
 and keeps the snapshot (the saved definition and `registration.txt`) in a
 `conductor-service-recovery` temporary directory. Reinstall Conductor, then run
 `conductor service install` (or `--no-start`) with the same `CONDUCTOR_HOME`.
+Snapshots are retained whenever recovery is incomplete; successful recovery of
+a previously disabled registration removes its snapshot without starting it.
 The installer exits with the original failure status either way. On Windows,
 a renamed-aside install (the file-lock fallback) is moved back only when
 nothing was written in its place, and is otherwise kept and reported.

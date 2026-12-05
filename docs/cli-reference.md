@@ -1095,9 +1095,11 @@ heartbeats. A stale heartbeat can mean a stopped, stalled or busy supervisor.
 
 The install scripts (and `conductor update --apply`) stop the registered
 service before upgrading and re-register it with the new environment
-afterwards: a running service is restarted, a stopped one is refreshed with
-`install --no-start` and stays stopped, and a failed upgrade restores the
-saved registration. Run the installer with the service's `CONDUCTOR_HOME`;
+afterwards: a previously enabled registration is restarted even if inactive,
+while one disabled through `conductor service stop` is refreshed with
+`install --no-start` and stays disabled. A failed upgrade restores the
+saved registration after confirmed shutdown; snapshots are retained when
+recovery is incomplete. Run the installer with the service's `CONDUCTOR_HOME`;
 a registration for another home is refused, even with `--force`. On Windows,
 `update --apply` finishes asynchronously in its own window. Upgrades that
 bypass the installers need `conductor service stop`, the upgrade, then

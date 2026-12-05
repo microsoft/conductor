@@ -12,12 +12,11 @@ Tests using these fixtures are gated behind ``-m install_scripts`` (see
 never drives the install scripts' host-wide process-killing ``--auto-stop``
 path unless a test explicitly opts in.
 
-The installers also stop and re-register ``conductor service`` (issue
-#694). That registration is per *user*, not per ``UV_TOOL_DIR`` or
-``CONDUCTOR_HOME``, so every sandbox also gets its own ``HOME``/config
-directories and record-only ``launchctl``/``systemctl``/``schtasks`` shims
-first on ``PATH``: a test can never stop, disable or re-register the
-developer's real supervisor.
+Service registrations are per user, so sandboxes isolate ``HOME`` and config
+directories and prepend native-manager shims to ``PATH``. On Windows,
+``schtasks.cmd`` guards bare PowerShell calls only, not Python's executable
+resolution or COM. Windows service tests also inject fail-closed subprocess
+and COM boundaries into the real installed CLI.
 """
 
 from __future__ import annotations

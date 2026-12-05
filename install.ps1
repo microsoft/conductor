@@ -522,14 +522,18 @@ function Get-NewShellConductorVersion {
 }
 
 function Invoke-NativeCapture {
-    # Run a native command and return its exit code and combined output.
-    # Callers check ExitCode explicitly. Reads $global:LASTEXITCODE because a
-    # caller's local of the same (case-insensitive) name would shadow it.
-    # Stderr is merged without turning into a terminating NativeCommandError
-    # under Windows PowerShell 5.1.
+    # PS5.1 treats redirected native stderr as errors, even on successful exit.
     param([string]$FilePath, [string[]]$Arguments)
     $ErrorActionPreference = 'Continue'
-    $out = & $FilePath @Arguments 2>&1 | ForEach-Object { "$_" } | Out-String
+    $global:LASTEXITCODE = $null
+    try {
+        $out = & $FilePath @Arguments 2>&1 | ForEach-Object { "$_" } | Out-String
+    } catch {
+        return @{ ExitCode = -1; Output = "$($_.Exception.Message)" }
+    }
+    if ($null -eq $global:LASTEXITCODE) {
+        return @{ ExitCode = -1; Output = ("$out`nNo native exit status was reported.").Trim() }
+    }
     return @{ ExitCode = $global:LASTEXITCODE; Output = "$out".Trim() }
 }
 
@@ -568,6 +572,7 @@ function Reset-ServiceState {
         Stopped     = $false   # this run disabled supervision; recovery is armed
         Done        = $false   # re-registration succeeded; nothing to recover
         RecoveryRan = $false
+        RefreshAttempted = $false
     }
 }
 
@@ -619,8 +624,20 @@ function Test-ServiceTaskMissing {
 
 function Get-ServiceTaskInstanceCount {
     # Running instances of the task, from the Task Scheduler API.
+    param([switch]$IncludeUnregistered)
     $scheduler = New-Object -ComObject 'Schedule.Service'
     $scheduler.Connect()
+    if ($IncludeUnregistered) {
+        # Deleting a task does not stop its program; include hidden running instances.
+        $path = '\' + (Get-ServiceTaskName)
+        $count = 0
+        foreach ($instance in $scheduler.GetRunningTasks(1)) {
+            if ([string]::Equals($instance.Path, $path, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $count++
+            }
+        }
+        return $count
+    }
     return [int]$scheduler.GetFolder('\').GetTask((Get-ServiceTaskName)).GetInstances(0).Count
 }
 
@@ -849,7 +866,17 @@ function Stop-ServiceTask {
             }
             return $problem
         }
-        if ($count -eq 0) { return $null }
+        if ($count -eq 0) {
+            try {
+                $xml = Get-ServiceTaskXml
+                if (-not $xml) { return 'the disabled task is no longer registered' }
+                $definition = Read-ServiceTaskDefinition $xml
+                if ($definition.Enabled) { return 'the task is still enabled after /DISABLE' }
+            } catch {
+                return "could not confirm persistent disablement: $($_.Exception.Message)"
+            }
+            return $null
+        }
         if ($end.ExitCode -ne 0) {
             return "schtasks /End exited with $($end.ExitCode): $($end.Output) (the supervisor may still be running)"
         }
@@ -901,18 +928,17 @@ function Get-ServiceInterpreterFor {
 }
 
 function Test-ServiceEnvironment {
-    # True when the registered environment can still run the daemon. Guards
-    # every re-enable, so recovery never turns a broken environment into a
-    # restart loop. pythonw.exe does not report an exit code to the console,
-    # so the sibling python.exe is probed when present.
+    # Probe startup imports without running reconciliation or launching monitors.
     param([string]$Interpreter)
     if (-not $Interpreter -or -not (Test-Path -LiteralPath $Interpreter -PathType Leaf)) { return $false }
     $probe = $Interpreter
     if ([System.IO.Path]::GetFileName($Interpreter) -ieq 'pythonw.exe') {
         $console = Join-Path (Split-Path -Parent $Interpreter) 'python.exe'
-        if (Test-Path -LiteralPath $console -PathType Leaf) { $probe = $console }
+        if (-not (Test-Path -LiteralPath $console -PathType Leaf)) { return $false }
+        $probe = $console
     }
-    $r = Invoke-NativeCapture -FilePath $probe -Arguments @('-P', '-c', 'import conductor.service.daemon')
+    $code = "from pathlib import Path; import conductor.service.daemon, conductor.service.adapter, conductor.service.lock; from conductor.service.config import parse_config; parse_config('monitors: {}', Path('service.yaml'))"
+    $r = Invoke-NativeCapture -FilePath $probe -Arguments @('-P', '-c', $code)
     return ($r.ExitCode -eq 0)
 }
 
@@ -925,6 +951,7 @@ function Invoke-ServiceRefresh {
     $previous = $env:CONDUCTOR_HOME
     $env:CONDUCTOR_HOME = $ConductorHome
     try {
+        $script:Svc.RefreshAttempted = $true
         $r = Invoke-NativeCapture -FilePath $Exe -Arguments $arguments
         if ($r.Output) { $r.Output -split "`r?`n" | ForEach-Object { Write-Host "    $_" } }
         return $r.ExitCode
@@ -972,7 +999,8 @@ function Invoke-ServiceFinalize {
     if ($help.ExitCode -ne 0) {
         Write-Err "The installed Conductor has no 'conductor service install' command, so the Conductor service cannot be re-registered with it. Install a release with service support."
     }
-    $hasNoStart = $help.Output.Contains('--no-start')
+    $plainHelp = $help.Output -replace '\x1b\[[0-?]*[ -/]*[@-~]', ''
+    $hasNoStart = $plainHelp.Contains('--no-start')
     if ($script:Svc.Enabled) {
         Write-Info "Re-registering and restarting the Conductor service with $newInterpreter..."
         $code = Invoke-ServiceRefresh -Exe $exe -ConductorHome $script:Svc.Home
@@ -1036,34 +1064,49 @@ function Invoke-ServiceRecovery {
     Write-Warn "Restoring the Conductor service registration after the failed upgrade..."
     $ok = $true
     $current = $null
-    $registered = $false
+    $registered = $true
+    $disabledConfirmed = $false
     try {
         $xml = Get-ServiceTaskXml
         if ($xml) {
-            $registered = $true
             $current = Read-ServiceTaskDefinition $xml
+        } else {
+            $registered = $false
+            try {
+                $count = Get-ServiceTaskInstanceCount -IncludeUnregistered
+                if ($count -ne 0) { throw 'the removed task still has running instances' }
+                $disabledConfirmed = $true
+            } catch {
+                Write-Warn "Could not confirm the absent service stopped: $($_.Exception.Message). Not restoring or re-enabling it."
+                $ok = $false
+            }
         }
     } catch { $current = $null }
-    $changed = (-not $current) -or
+    $changed = $script:Svc.RefreshAttempted -or (-not $current) -or
         -not (Test-SameServicePath $current.Interpreter $script:Svc.Interpreter) -or
         -not (Test-SameServicePath $current.Home $script:Svc.Home)
-    if ($registered -and ($changed -or $current.Enabled)) {
-        # A partial re-registration may have enabled or started a new definition.
+    if ($registered) {
         $problem = Stop-ServiceTask
-        if ($problem) { Write-Warn "Could not confirm the partially re-registered service stopped: $problem" }
+        if ($problem) {
+            Write-Warn "Could not confirm the service stopped: $problem. Not restoring or re-enabling it."
+            $ok = $false
+        } else {
+            $disabledConfirmed = $true
+        }
     }
-    if ($changed) {
+    if ($ok -and $changed) {
         $problem = Restore-ServiceTaskDefinition
         if ($problem) {
             Write-Warn "Could not restore the saved task definition: $problem"
             $ok = $false
+            $disabledConfirmed = $false
         } else {
             Write-Ok "Restored the saved '$name' task definition"
         }
     }
     if ($ok -and $script:Svc.Enabled) {
         if (-not (Test-ServiceEnvironment $script:Svc.Interpreter)) {
-            Write-Warn "Not restarting the Conductor service: its environment ($($script:Svc.Interpreter)) is missing or cannot import conductor.service.daemon, and enabling it would start a restart loop."
+            Write-Warn "Not restarting the Conductor service: its environment ($($script:Svc.Interpreter)) is missing or cannot import its startup dependencies, and enabling it would start a restart loop."
             $ok = $false
         } else {
             $enable = Invoke-Schtasks @('/Change', '/TN', $name, '/ENABLE')
@@ -1072,6 +1115,9 @@ function Invoke-ServiceRecovery {
             if ($enable.ExitCode -ne 0 -or $run.ExitCode -ne 0) {
                 $failed = if ($enable.ExitCode -ne 0) { $enable } else { $run }
                 Write-Warn "Could not re-enable the Conductor service (exit code $($failed.ExitCode)): $($failed.Output)"
+                $problem = Stop-ServiceTask
+                $disabledConfirmed = -not $problem
+                if ($problem) { Write-Warn "Could not confirm compensating shutdown: $problem" }
                 $ok = $false
             } else {
                 Write-Ok "Re-enabled and restarted the Conductor service ($($script:Svc.Interpreter))"
@@ -1085,7 +1131,11 @@ function Invoke-ServiceRecovery {
         $script:Svc.Work = $null
         return $true
     }
-    Write-Warn "Service recovery could not complete; the Conductor service is left disabled."
+    if ($disabledConfirmed) {
+        Write-Warn "Service recovery could not complete; the Conductor service is left disabled and stopped."
+    } else {
+        Write-Warn "Service recovery could not complete; the Conductor service state is unknown and it may still be enabled or running."
+    }
     if ($script:Svc.Work) {
         Write-Warn "Recovery artifacts were kept in $($script:Svc.Work) (task.xml, registration.txt)."
     }

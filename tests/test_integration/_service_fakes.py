@@ -107,6 +107,11 @@ enabled, active = state / "enabled", state / "active"
 now = "--now" in rest
 if verb == "show-environment":
     print("PATH=/usr/bin")
+elif verb == "show":
+    definition = Path(os.environ["HOME"]) / ".config/systemd/user/conductor-service.service"
+    loaded = definition.exists() or enabled.exists() or active.exists()
+    print("LoadState=" + ("loaded" if loaded else "not-found"))
+    print("ActiveState=" + ("active" if active.exists() else "inactive"))
 elif verb == "is-enabled":
     if enabled.exists():
         print("enabled")
@@ -287,9 +292,7 @@ def write_fakes(bin_dir: Path, templates: Path) -> None:
     _write(templates / "python", ENV_PYTHON, python=False)
 
 
-# Windows: PowerShell resolves a bare `schtasks` through PATH/PATHEXT, so
-# this shim, first on PATH, answers for Task Scheduler in a sandbox: no task
-# is registered, and every change is refused.
+# This PATH shim guards bare PowerShell calls, not Python's native executable resolution.
 SCHTASKS_CMD = (
     "@echo off\r\n"
     'echo schtasks %*>> "%FAKE_STATE%\\ops.log"\r\n'
@@ -303,8 +306,11 @@ SCHTASKS_CMD = (
 
 
 def write_manager_fakes(bin_dir: Path) -> None:
-    """Write only the service-manager fakes (``launchctl``, ``systemctl``,
-    ``schtasks.cmd``), for sandboxes that run the real ``uv``."""
+    """Write manager shims for real-uv sandboxes.
+
+    ``schtasks.cmd`` guards bare PowerShell calls only; installed Python needs
+    explicit subprocess and COM boundaries to avoid the real Task Scheduler.
+    """
     bin_dir.mkdir(parents=True, exist_ok=True)
     _write(bin_dir / "launchctl", LAUNCHCTL)
     _write(bin_dir / "systemctl", SYSTEMCTL)
@@ -319,4 +325,117 @@ def write_env_python(env_dir: Path) -> Path:
     return target
 
 
-__all__ = ["write_env_python", "write_fakes", "write_manager_fakes"]
+WINDOWS_TASK_BOUNDARY = r"""
+import os
+import sys
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
+STATE = Path(os.environ["FAKE_TASK_STATE"])
+XML = STATE / "task.xml"
+NS = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+TASK = "Conductor Service"
+
+
+def log(line):
+    with (STATE / "ops.log").open("a", encoding="utf-8") as handle:
+        handle.write(line + "\n")
+
+
+def dispatch(args, origin):
+    log(origin + " " + " ".join(args))
+    if args == ["instances"]:
+        return 0, (STATE / "instances").read_text(), ""
+    verb = args[0] if args else ""
+    expected = {
+        "/Query": ["/Query", "/TN", TASK, "/XML", "ONE"],
+        "/Change": ["/Change", "/TN", TASK, args[-1] if args else ""],
+        "/End": ["/End", "/TN", TASK],
+        "/Run": ["/Run", "/TN", TASK],
+        "/Create": ["/Create", "/TN", TASK, "/XML", args[4] if len(args) > 4 else "", "/F"],
+    }
+    if args != expected.get(verb) or (
+        verb == "/Change" and args[-1] not in ("/ENABLE", "/DISABLE")
+    ):
+        return 64, "", "Unsupported scheduler operation"
+    failure = os.environ.get("FAKE_TASK_FAIL", "")
+    marker = STATE / "failed-once"
+    if origin == "cli" and failure == verb and not marker.exists():
+        marker.touch()
+        return 5, "", "Injected scheduler failure"
+    if verb == "/Query":
+        if not XML.exists():
+            return 1, "", "ERROR: The system cannot find the file specified."
+        return 0, XML.read_text(encoding="utf-8"), ""
+    if verb == "/Create":
+        XML.write_text(Path(args[4]).read_text(encoding="utf-16"), encoding="utf-8")
+    elif verb == "/Change":
+        root = ET.fromstring(XML.read_text(encoding="utf-8").split("?>", 1)[-1])
+        root.find("t:Settings/t:Enabled", NS).text = (
+            "true" if args[-1] == "/ENABLE" else "false"
+        )
+        ET.register_namespace("", NS["t"])
+        XML.write_text(ET.tostring(root, encoding="unicode"), encoding="utf-8")
+    elif verb in ("/End", "/Run"):
+        (STATE / "instances").write_text("0" if verb == "/End" else "1")
+    return 0, "SUCCESS", ""
+
+
+if __name__ == "__main__":
+    code, out, err = dispatch(sys.argv[1:], "installer")
+    print(out)
+    print(err, file=sys.stderr)
+    sys.exit(code)
+"""
+
+WINDOWS_SITECUSTOMIZE = r"""
+import subprocess
+import sys
+
+
+def refuse_spawn(*args, **kwargs):
+    raise RuntimeError("Unexpected process creation in installed CLI sandbox")
+
+
+subprocess.Popen = refuse_spawn
+from task_boundary import dispatch, log
+log("cli interpreter " + sys.prefix)
+
+
+def run(argv, *args, **kwargs):
+    command = argv[0].lower()
+    if command == "schtasks":
+        code, out, err = dispatch(list(argv[1:]), "cli")
+    elif (
+        command == "powershell.exe"
+        and list(argv[1:4]) == ["-NoProfile", "-NonInteractive", "-Command"]
+        and len(argv) == 5
+        and "New-Object -ComObject 'Schedule.Service'" in argv[4]
+        and "GetTask('Conductor Service').GetInstances(0).Count" in argv[4]
+    ):
+        code, out, err = dispatch(["instances"], "cli")
+    else:
+        raise RuntimeError("Unexpected subprocess in installed CLI: " + repr(argv))
+    result = subprocess.CompletedProcess(argv, code, out, err)
+    if kwargs.get("check"):
+        result.check_returncode()
+    return result
+
+
+subprocess.run = run
+"""
+
+
+def write_windows_task_boundary(directory: Path) -> None:
+    """Stage shared scheduler state access and fail-closed installed-CLI process hooks."""
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "task_boundary.py").write_text(WINDOWS_TASK_BOUNDARY, encoding="utf-8")
+    (directory / "sitecustomize.py").write_text(WINDOWS_SITECUSTOMIZE, encoding="utf-8")
+
+
+__all__ = [
+    "write_env_python",
+    "write_fakes",
+    "write_manager_fakes",
+    "write_windows_task_boundary",
+]

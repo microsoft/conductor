@@ -790,18 +790,28 @@ service_preflight() {
     if [ "$SVC_KIND" = "launchd" ]; then
         _loaded=$(service_launchd_loaded) || _loaded="unknown"
     fi
+    if [ "$_loaded" = "unknown" ]; then
+        service_refuse "launchctl could not report whether ${SERVICE_LABEL} is loaded"
+    fi
     if [ ! -e "$SVC_DEF" ] && [ ! -L "$SVC_DEF" ]; then
         if [ "$_loaded" = "1" ]; then
             service_refuse "launchd has ${SERVICE_LABEL} loaded but ${SVC_DEF} is missing, so the home it supervises is unknown"
+        fi
+        if [ "$SVC_KIND" = "systemd" ]; then
+            _native=$(systemctl --user show "$SERVICE_UNIT" --property=LoadState --property=ActiveState 2>/dev/null) \
+                || service_refuse "systemctl could not inspect the missing unit's native state"
+            _load=$(printf '%s\n' "$_native" | sed -n 's/^LoadState=//p')
+            _active=$(printf '%s\n' "$_native" | sed -n 's/^ActiveState=//p')
+            case "$_load:$_active" in
+                not-found:inactive|not-found:failed) ;;
+                *) service_refuse "systemd reports ${_load:-unknown}/${_active:-unknown} but ${SVC_DEF} is missing" ;;
+            esac
         fi
         info "No Conductor service registration found (${SVC_KIND}); nothing to stop."
         return 0
     fi
     if [ ! -f "$SVC_DEF" ] || [ ! -r "$SVC_DEF" ]; then
         service_refuse "${SVC_DEF} exists but could not be read"
-    fi
-    if [ "$_loaded" = "unknown" ]; then
-        service_refuse "launchctl could not report whether ${SERVICE_LABEL} is loaded"
     fi
     SVC_PY=$(service_python) \
         || service_refuse "no Python outside the Conductor environment was found to read ${SVC_DEF} ('uv python find --system' found none)"
@@ -869,7 +879,12 @@ service_disable_and_stop() {
             ;;
         *) return 1 ;;
     esac
-    service_confirm_stopped
+    service_confirm_stopped || return 1
+    case "$SVC_KIND" in
+        launchd) _enabled=$(service_launchd_enabled) || return 1 ;;
+        systemd) _enabled=$(service_systemd_enabled) || return 1 ;;
+    esac
+    [ "$_enabled" = "0" ]
 }
 
 # Snapshot the registration, arm recovery, then stop supervision.
@@ -903,7 +918,7 @@ service_stop_for_upgrade() {
 # re-enable, so recovery never turns a broken environment into a restart loop.
 service_env_usable() {
     [ -n "$1" ] && [ -x "$1" ] || return 1
-    "$1" -P -c 'import conductor.service.daemon' >/dev/null 2>&1
+    "$1" -P -c 'import conductor.service.daemon, conductor.service.adapter, conductor.service.lock; from conductor.service.config import parse_config; from pathlib import Path; parse_config("monitors: {}", Path("service.yaml"))' >/dev/null 2>&1
 }
 
 # Same file, tolerating a symlinked or differently spelled directory.
@@ -969,7 +984,7 @@ service_finalize() {
     _has_no_start=0
     if COLUMNS=200 "$_exe" service install --help >"$tmpdir/service-help.txt" 2>&1; then
         _has_service=1
-        if grep -q -e '--no-start' "$tmpdir/service-help.txt"; then
+        if "$SVC_PY" -I -S -c 'import re, sys; print(re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", open(sys.argv[1]).read()))' "$tmpdir/service-help.txt" | grep -q -e '--no-start'; then
             _has_no_start=1
         fi
     fi
@@ -1008,12 +1023,18 @@ service_recover() {
     printf '\n' >&2
     warn "Restoring the Conductor service registration after the failed upgrade…"
     _ok=1
-    if [ -z "$SVC_WORK" ] || [ ! -f "$SVC_WORK/definition" ]; then
+    _shutdown=1
+    if ! service_disable_and_stop; then
+        warn "Could not confirm shutdown; supervision may still be running. Not restoring or re-enabling the registration."
+        _ok=0
+        _shutdown=0
+    fi
+    if [ "$_shutdown" != "1" ]; then
+        :
+    elif [ -z "$SVC_WORK" ] || [ ! -f "$SVC_WORK/definition" ]; then
         warn "The saved service definition is missing."
         _ok=0
     elif ! cmp -s "$SVC_WORK/definition" "$SVC_DEF" 2>/dev/null; then
-        # A partial re-registration may have loaded the new definition.
-        service_disable_and_stop || warn "Could not confirm the partially re-registered service stopped."
         if cp -p "$SVC_WORK/definition" "$SVC_DEF.restore.$$" && mv -f "$SVC_DEF.restore.$$" "$SVC_DEF"; then
             success "Restored the saved service definition at ${SVC_DEF}"
             if [ "$SVC_KIND" = "systemd" ] && ! systemctl --user daemon-reload >/dev/null 2>&1; then
@@ -1028,7 +1049,7 @@ service_recover() {
     fi
     if [ "$_ok" = "1" ] && [ "$SVC_ENABLED" = "1" ]; then
         if ! service_env_usable "$SVC_INTERP"; then
-            warn "Not restarting the Conductor service: its environment (${SVC_INTERP}) is missing or cannot import conductor.service.daemon, and enabling it would start a restart loop."
+            warn "Not restarting the Conductor service: its environment (${SVC_INTERP}) is missing or cannot import its startup dependencies, and enabling it would start a restart loop."
             _ok=0
         else
             case "$SVC_KIND" in
@@ -1051,6 +1072,10 @@ service_recover() {
                 success "Re-enabled and restarted the Conductor service (${SVC_INTERP})"
             else
                 warn "Could not re-enable the Conductor service."
+                if ! service_disable_and_stop; then
+                    _shutdown=0
+                    warn "Compensating shutdown failed; persistent enablement or running state is unresolved."
+                fi
             fi
         fi
     elif [ "$_ok" = "1" ]; then
@@ -1061,7 +1086,11 @@ service_recover() {
         SVC_WORK=""
         return 0
     fi
-    warn "Service recovery could not complete; the Conductor service is left disabled."
+    if [ "$_shutdown" = "1" ]; then
+        warn "Service recovery could not complete; the Conductor service is left disabled."
+    else
+        warn "Service recovery could not complete; the Conductor service's enabled/running state is unresolved."
+    fi
     if [ -n "$SVC_WORK" ]; then
         warn "Recovery artifacts were kept in ${SVC_WORK} (definition, registration.txt)."
     fi
