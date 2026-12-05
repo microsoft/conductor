@@ -6,6 +6,9 @@
 #   2. Fetches the latest Conductor release from GitHub (or uses -Source override)
 #   3. Downloads and verifies the constraints file (SHA-256)
 #   4. Installs Conductor via uv tool install with pinned dependencies
+#   5. Stops a registered `conductor service` task before the upgrade and
+#      re-registers it with the new environment afterwards (restoring it if
+#      anything fails); see "conductor service across the upgrade"
 #
 # Private / mirrored package index:
 #   uv resolves Conductor's dependencies from https://pypi.org/simple by
@@ -36,7 +39,9 @@
 #       without prompting. Without this flag, the script prompts when a TTY is
 #       available, or aborts when running non-interactively.
 #   -Force                    OR   $env:CONDUCTOR_INSTALL_FORCE = '1'
-#       Skip the running-process check entirely.
+#       Skip the running-process check entirely. It does not skip the
+#       `conductor service` checks: a registration for another Conductor home,
+#       or one that cannot be read, still stops the upgrade.
 #   -SkipPathUpdate           OR   $env:CONDUCTOR_INSTALL_SKIP_PATH_UPDATE = '1'
 #       Skip the `uv tool update-shell` step so the install never edits the
 #       user's PATH registry / profiles. The install-script tests install into
@@ -66,10 +71,6 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$Repo      = 'microsoft/conductor'
-$GitHubApi = "https://api.github.com/repos/$Repo/releases/latest"
-$GitHubDL  = "https://github.com/$Repo/releases/download"
-
 # Env-var fallbacks so the script works under `irm | iex` (no real params)
 if (-not $Source   -and $env:CONDUCTOR_INSTALL_SOURCE)               { $Source   = $env:CONDUCTOR_INSTALL_SOURCE }
 if (-not $AutoStop -and $env:CONDUCTOR_INSTALL_AUTO_STOP -eq '1')    { $AutoStop = $true }
@@ -92,7 +93,7 @@ function Get-UvToolsDir {
     # Fall back to known defaults if the command fails (older uv versions).
     try {
         $out = & uv tool dir 2>$null
-        if ($LASTEXITCODE -eq 0 -and $out) {
+        if ($global:LASTEXITCODE -eq 0 -and $out) {
             $line = ($out | Where-Object { $_ -and $_.Trim() } | Select-Object -First 1).Trim()
             if ($line -and (Test-Path -LiteralPath $line)) { return $line }
         }
@@ -275,11 +276,17 @@ function Invoke-UvInstall {
     $argList = @('tool', 'install', '--force', (Format-ProcessArgument $InstallSource))
     if ($ConstraintsFile) { $argList += @('-c', (Format-ProcessArgument $ConstraintsFile)) }
 
+    # Not -Wait: the child is tracked so an interrupted run can wait for it
+    # before restoring the service, instead of racing a still-running uv.
     $proc = Start-Process -FilePath 'uv' `
         -ArgumentList $argList `
-        -NoNewWindow -Wait -PassThru `
+        -NoNewWindow -PassThru `
         -RedirectStandardOutput $stdoutFile `
         -RedirectStandardError  $stderrFile
+    $script:InstallChild = $proc
+    $null = $proc.Handle  # cache the handle so ExitCode survives exit
+    while (-not $proc.WaitForExit(250)) { }
+    $script:InstallChild = $null
 
     $stdout = if (Test-Path -LiteralPath $stdoutFile) { Get-Content -LiteralPath $stdoutFile -Raw } else { '' }
     $stderr = if (Test-Path -LiteralPath $stderrFile) { Get-Content -LiteralPath $stderrFile -Raw } else { '' }
@@ -484,372 +491,1038 @@ function Move-ConductorToolDirAside {
     }
 }
 
+function Get-FreshConductorExe {
+    # The freshly installed conductor.exe inside uv's tool directory, or
+    # $null. Resolved from the tool dir rather than PATH so a stale shim
+    # earlier on PATH is never mistaken for the install that just happened.
+    $tools = Get-UvToolsDir
+    if (-not $tools) { return $null }
+    foreach ($name in @('conductor-cli', 'conductor')) {
+        $exe = Join-Path (Join-Path (Join-Path $tools $name) 'Scripts') 'conductor.exe'
+        if (Test-Path -LiteralPath $exe -PathType Leaf) { return $exe }
+    }
+    return $null
+}
+
 function Get-NewShellConductorVersion {
-    # Run `conductor --version` in a *fresh* PowerShell so we don't pick up
-    # our parent's PATH cache. Returns the printed version string or $null.
-    $uvBin = Join-Path ([System.IO.Path]::GetDirectoryName((Get-Command uv).Source)) ''
+    # Run the freshly installed `conductor --version` without relying on our
+    # parent's PATH cache. Returns the printed version string or $null.
     try {
-        # Resolve the freshly installed conductor.exe via `uv tool list` /
-        # `where` rather than relying on PATH inheritance.
-        $exe = $null
-        try {
-            $exe = (& uv tool dir 2>$null | Select-Object -First 1).Trim()
-            if ($exe) { $exe = Join-Path $exe 'conductor-cli\Scripts\conductor.exe' }
-        } catch { }
-        if (-not $exe -or -not (Test-Path -LiteralPath $exe)) {
+        $exe = Get-FreshConductorExe
+        if (-not $exe) {
             $cmd = Get-Command conductor -ErrorAction SilentlyContinue
             if ($cmd) { $exe = $cmd.Source }
         }
         if (-not $exe -or -not (Test-Path -LiteralPath $exe)) { return $null }
 
-        $out = & $exe --version 2>&1 | Out-String
-        if ($LASTEXITCODE -eq 0 -and $out -match '(\d+\.\d+\.\d+[^\s]*)') { return $Matches[1] }
+        $r = Invoke-NativeCapture -FilePath $exe -Arguments @('--version')
+        if ($r.ExitCode -eq 0 -and $r.Output -match '(\d+\.\d+\.\d+[^\s]*)') { return $Matches[1] }
     } catch { }
     return $null
+}
+
+function Invoke-NativeCapture {
+    # Run a native command and return its exit code and combined output.
+    # Callers check ExitCode explicitly. Reads $global:LASTEXITCODE because a
+    # caller's local of the same (case-insensitive) name would shadow it.
+    # Stderr is merged without turning into a terminating NativeCommandError
+    # under Windows PowerShell 5.1.
+    param([string]$FilePath, [string[]]$Arguments)
+    $ErrorActionPreference = 'Continue'
+    $out = & $FilePath @Arguments 2>&1 | ForEach-Object { "$_" } | Out-String
+    return @{ ExitCode = $global:LASTEXITCODE; Output = "$out".Trim() }
+}
+
+# ---------------------------------------------------------------------------
+# `conductor service` across the upgrade (issue #694)
+# ---------------------------------------------------------------------------
+#
+# A registered supervisor is a logon task running `<tool-venv>\Scripts\
+# pythonw.exe -P -m conductor.service.daemon`. Replacing that venv underneath
+# it leaves Task Scheduler restarting a half-written environment, so the
+# installer owns the whole lifecycle: inspect the task before changing
+# anything, persistently disable and end it, upgrade, re-register it through
+# the new executable, and restore it natively if anything fails on the way.
+#
+# Nothing here runs the Conductor being replaced: a broken install must stay
+# repairable. The task XML is read with `schtasks /Query /XML` and parsed
+# here, never executed. The task name, home parsing and command-line rules
+# mirror src/conductor/service/platforms/windows.py, which is the contract.
+#
+# Persistent enablement is the restart-intent signal: `conductor service stop`
+# disables the task, so only a task that was enabled before the upgrade is
+# run again afterwards. Windows registrations capture no PATH.
+
+function Get-ServiceTaskName { return 'Conductor Service' }
+
+function Get-ServiceStopTimeoutSeconds { return 30 }
+
+function Reset-ServiceState {
+    $script:Svc = @{
+        Found       = $false   # a registration for this Conductor home exists
+        Enabled     = $false   # persistent enablement before the upgrade
+        Interpreter = $null
+        Home        = $null
+        Xml         = $null
+        Work        = $null    # recovery snapshot, outside the environment being replaced
+        Stopped     = $false   # this run disabled supervision; recovery is armed
+        Done        = $false   # re-registration succeeded; nothing to recover
+        RecoveryRan = $false
+    }
+}
+
+function Invoke-Schtasks {
+    # schtasks.exe with an explicit exit code; callers check it.
+    param([string[]]$Arguments)
+    return Invoke-NativeCapture -FilePath 'schtasks' -Arguments $Arguments
+}
+
+function Get-ServiceTaskXml {
+    # The registered task's XML from `schtasks /Query /XML` (the manager's own
+    # contract), or $null when no such task exists. Throws when it cannot
+    # tell: an unreadable registration is never mistaken for absence.
+    $previous = $null
+    try { $previous = [Console]::OutputEncoding; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
+    try {
+        $r = Invoke-Schtasks @('/Query', '/TN', (Get-ServiceTaskName), '/XML', 'ONE')
+    } finally {
+        if ($previous) { try { [Console]::OutputEncoding = $previous } catch { } }
+    }
+    if ($r.ExitCode -eq 0) { return $r.Output }
+    $detail = "$($r.Output)".ToLowerInvariant()
+    if ($r.ExitCode -eq 1 -and ($detail.Contains('the system cannot find the file specified') -or
+            $detail.Contains('0x80070002'))) {
+        return $null
+    }
+    # schtasks words "not found" in the user's language; ask the API instead.
+    if (Test-ServiceTaskMissing) { return $null }
+    throw "schtasks /Query exited with $($r.ExitCode): $($r.Output)"
+}
+
+function Test-ServiceTaskMissing {
+    # Locale-independent absence check through the Task Scheduler API:
+    # GetTask fails with 0x80070002 only when the task does not exist.
+    try {
+        $scheduler = New-Object -ComObject 'Schedule.Service'
+        $scheduler.Connect()
+        [void]$scheduler.GetFolder('\').GetTask((Get-ServiceTaskName))
+        return $false
+    } catch {
+        $ex = $_.Exception
+        while ($ex) {
+            if ($ex.HResult -eq -2147024894) { return $true }
+            $ex = $ex.InnerException
+        }
+        return $false
+    }
+}
+
+function Get-ServiceTaskInstanceCount {
+    # Running instances of the task, from the Task Scheduler API.
+    $scheduler = New-Object -ComObject 'Schedule.Service'
+    $scheduler.Connect()
+    return [int]$scheduler.GetFolder('\').GetTask((Get-ServiceTaskName)).GetInstances(0).Count
+}
+
+function Split-WindowsCommandLine {
+    # CommandLineToArgvW rules, matching split_windows_cmdline in
+    # conductor.service.platforms.windows (the inverse of list2cmdline).
+    param([string]$Arguments)
+    $result = New-Object System.Collections.Generic.List[string]
+    $current = New-Object System.Text.StringBuilder
+    $inQuotes = $false
+    $hasArg = $false
+    $n = $Arguments.Length
+    $i = 0
+    while ($i -lt $n) {
+        $ch = $Arguments[$i]
+        if ($ch -eq [char]92) {
+            $j = $i
+            while ($j -lt $n -and $Arguments[$j] -eq [char]92) { $j++ }
+            $count = $j - $i
+            if ($j -lt $n -and $Arguments[$j] -eq [char]34) {
+                [void]$current.Append([string][char]92 * (($count - ($count % 2)) / 2))
+                if ($count % 2) {
+                    [void]$current.Append([char]34)
+                    $j++
+                }
+            } else {
+                [void]$current.Append([string][char]92 * $count)
+            }
+            $i = $j
+            $hasArg = $true
+            continue
+        }
+        if ($ch -eq [char]34) {
+            $inQuotes = -not $inQuotes
+            $hasArg = $true
+        } elseif (($ch -eq [char]32 -or $ch -eq [char]9) -and -not $inQuotes) {
+            if ($hasArg) {
+                $result.Add($current.ToString())
+                [void]$current.Clear()
+                $hasArg = $false
+            }
+        } else {
+            [void]$current.Append($ch)
+            $hasArg = $true
+        }
+        $i++
+    }
+    if ($hasArg) { $result.Add($current.ToString()) }
+    return ,$result.ToArray()
+}
+
+function Get-HomeFromArgs {
+    # `--home <dir>` / `--home=<dir>` from a daemon command line, or $null.
+    param([string[]]$Items)
+    for ($k = 0; $k -lt $Items.Count; $k++) {
+        $item = $Items[$k]
+        if ($item -ceq '--home' -and ($k + 1) -lt $Items.Count) {
+            $value = $Items[$k + 1]
+            if ($value.Trim()) { return $value }
+            return $null
+        }
+        if ($item.StartsWith('--home=', [System.StringComparison]::Ordinal)) {
+            $value = $item.Substring(7)
+            if ($value.Trim()) { return $value }
+            return $null
+        }
+    }
+    return $null
+}
+
+function Read-ServiceTaskDefinition {
+    # @{ Enabled; Interpreter; Home } from a task Conductor registered.
+    # Throws for anything else: an ambiguous definition is never guessed at.
+    param([string]$Xml)
+    $text = $Xml.TrimStart([char]0xFEFF)
+    $marker = $text.IndexOf('?>')
+    if ($marker -ge 0) { $text = $text.Substring($marker + 2) }
+    $doc = New-Object System.Xml.XmlDocument
+    try {
+        $doc.LoadXml($text)
+    } catch {
+        throw "the task XML could not be parsed: $($_.Exception.Message)"
+    }
+    $ns = New-Object System.Xml.XmlNamespaceManager($doc.NameTable)
+    $ns.AddNamespace('t', 'http://schemas.microsoft.com/windows/2004/02/mit/task')
+    $enabledNode = $doc.SelectSingleNode('/t:Task/t:Settings/t:Enabled', $ns)
+    $commandNode = $doc.SelectSingleNode('/t:Task/t:Actions/t:Exec/t:Command', $ns)
+    $argsNode = $doc.SelectSingleNode('/t:Task/t:Actions/t:Exec/t:Arguments', $ns)
+    if (-not $enabledNode) { throw 'the task does not record whether it is enabled' }
+    switch ($enabledNode.InnerText.Trim().ToLowerInvariant()) {
+        'true'  { $enabled = $true }
+        'false' { $enabled = $false }
+        default { throw "unknown task enablement '$($enabledNode.InnerText)'" }
+    }
+    if (-not $commandNode -or -not $argsNode) { throw 'the task has no daemon command line' }
+    $interpreter = $commandNode.InnerText
+    [string[]]$argv = Split-WindowsCommandLine $argsNode.InnerText
+    if ($argv.Count -lt 3 -or $argv[0] -cne '-P' -or $argv[1] -cne '-m' -or
+        $argv[2] -cne 'conductor.service.daemon') {
+        throw 'the task does not run the Conductor service daemon'
+    }
+    if (-not $interpreter -or -not [System.IO.Path]::IsPathRooted($interpreter)) {
+        throw 'the task does not name an absolute interpreter'
+    }
+    $home_ = Get-HomeFromArgs $argv
+    if (-not $home_) { throw 'the Conductor home the task supervises could not be determined' }
+    return @{ Enabled = $enabled; Interpreter = $interpreter; Home = $home_ }
+}
+
+function Get-TargetConductorHome {
+    # The Conductor home this installer upgrades: $env:CONDUCTOR_HOME or
+    # ~\.conductor, expanded and absolute (conductor.service.config).
+    $userHome = $env:USERPROFILE
+    if (-not $userHome) { $userHome = [Environment]::GetFolderPath('UserProfile') }
+    $raw = $env:CONDUCTOR_HOME
+    if ($raw) {
+        if ($raw -eq '~' -or $raw.StartsWith('~\') -or $raw.StartsWith('~/')) {
+            $raw = $userHome + $raw.Substring(1)
+        }
+    } else {
+        $raw = Join-Path $userHome '.conductor'
+    }
+    if (-not [System.IO.Path]::IsPathRooted($raw)) {
+        # Relative to where Conductor itself would run: this shell's location.
+        $raw = Join-Path (Get-Location -PSProvider FileSystem).ProviderPath $raw
+    }
+    return [System.IO.Path]::GetFullPath($raw)
+}
+
+function Get-NormalizedServicePath {
+    param([string]$Path)
+    $full = [System.IO.Path]::GetFullPath($Path)
+    $root = [System.IO.Path]::GetPathRoot($full)
+    if ($full.Length -gt $root.Length) { $full = $full.TrimEnd('\', '/') }
+    return $full
+}
+
+function Test-SameServicePath {
+    # Paths compared the way the filesystem would (case-insensitively).
+    param([string]$A, [string]$B)
+    if (-not $A -or -not $B) { return $false }
+    try {
+        return [string]::Equals((Get-NormalizedServicePath $A), (Get-NormalizedServicePath $B),
+            [System.StringComparison]::OrdinalIgnoreCase)
+    } catch {
+        return $false
+    }
+}
+
+function Stop-ServiceIndeterminate {
+    param([string]$Reason)
+    Write-Host ""
+    Write-Warn "Could not safely determine the Conductor service registration: $Reason"
+    Write-Host "  Nothing has been stopped or changed. Inspect the '$(Get-ServiceTaskName)' scheduled"
+    Write-Host "  task, fix or remove it, then re-run the installer. -Force does not bypass this"
+    Write-Host "  check: upgrading underneath a running supervisor leaves it restarting a"
+    Write-Host "  half-replaced environment."
+    Write-Host ""
+    Write-Err "Aborted: the Conductor service registration is indeterminate."
+}
+
+function Stop-ServiceForeign {
+    param([string]$RegisteredHome, [string]$TargetHome)
+    Write-Host ""
+    Write-Warn "The Conductor service registered for this user supervises $RegisteredHome,"
+    Write-Warn "not the Conductor home this installer is upgrading ($TargetHome)."
+    Write-Host "  Its supervisor would keep running while its environment is rewritten, so"
+    Write-Host "  nothing has been stopped or changed. Re-run the installer with that home:"
+    Write-Host ""
+    Write-Host ("      `$env:CONDUCTOR_HOME = '{0}'" -f ($RegisteredHome -replace "'", "''")) -ForegroundColor Cyan
+    Write-Host '      irm https://aka.ms/conductor/install.ps1 | iex' -ForegroundColor Cyan
+    Write-Host ""
+    Write-Err "Aborted: the Conductor service belongs to another Conductor home (-Force does not bypass this)."
+}
+
+function Invoke-ServicePreflight {
+    # Discover the registration and decide whether this upgrade may proceed.
+    # Runs before anything is changed, and regardless of -Force.
+    try {
+        $xml = Get-ServiceTaskXml
+    } catch {
+        Stop-ServiceIndeterminate "Task Scheduler could not report the '$(Get-ServiceTaskName)' task: $($_.Exception.Message)"
+    }
+    if (-not $xml) {
+        Write-Info "No Conductor service registration found (Task Scheduler); nothing to stop."
+        return
+    }
+    try {
+        $definition = Read-ServiceTaskDefinition $xml
+    } catch {
+        Stop-ServiceIndeterminate "$($_.Exception.Message)"
+    }
+    $target = Get-TargetConductorHome
+    if (-not (Test-SameServicePath $definition.Home $target)) {
+        Stop-ServiceForeign $definition.Home $target
+    }
+    $script:Svc.Found = $true
+    $script:Svc.Enabled = $definition.Enabled
+    $script:Svc.Interpreter = $definition.Interpreter
+    $script:Svc.Home = $definition.Home
+    $script:Svc.Xml = $xml
+    if ($definition.Enabled) {
+        Write-Info "Found the Conductor service (Task Scheduler, enabled) for $($definition.Home)"
+    } else {
+        Write-Info "Found the Conductor service (Task Scheduler, stopped and disabled) for $($definition.Home)"
+    }
+}
+
+function Stop-ServiceTask {
+    # Persistently disable the task, end it, and confirm no instance is
+    # running. Returns $null on success, otherwise what went wrong.
+    $name = Get-ServiceTaskName
+    $change = Invoke-Schtasks @('/Change', '/TN', $name, '/DISABLE')
+    if ($change.ExitCode -ne 0) {
+        return "schtasks /Change /DISABLE exited with $($change.ExitCode): $($change.Output)"
+    }
+    $end = Invoke-Schtasks @('/End', '/TN', $name)
+    $deadline = (Get-Date).AddSeconds((Get-ServiceStopTimeoutSeconds))
+    while ($true) {
+        try {
+            $count = Get-ServiceTaskInstanceCount
+        } catch {
+            $problem = "could not establish running instances: $($_.Exception.Message)"
+            if ($end.ExitCode -ne 0) {
+                $problem = "schtasks /End exited with $($end.ExitCode): $($end.Output); $problem"
+            }
+            return $problem
+        }
+        if ($count -eq 0) { return $null }
+        if ($end.ExitCode -ne 0) {
+            return "schtasks /End exited with $($end.ExitCode): $($end.Output) (the supervisor may still be running)"
+        }
+        if ((Get-Date) -ge $deadline) {
+            return "it did not stop within $(Get-ServiceStopTimeoutSeconds)s (the supervisor may still be running)"
+        }
+        Start-Sleep -Milliseconds 200
+    }
+}
+
+function Stop-ServiceForUpgrade {
+    # Snapshot the registration, arm recovery, then stop supervision.
+    if (-not $script:Svc.Found) { return }
+    $work = Join-Path ([System.IO.Path]::GetTempPath()) ("conductor-service-recovery-{0}" -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
+    try {
+        New-Item -ItemType Directory -Path $work -Force | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $work 'task.xml'), $script:Svc.Xml, [System.Text.Encoding]::Unicode)
+        $lines = @(
+            "manager=Task Scheduler",
+            "task=$(Get-ServiceTaskName)",
+            "enabled=$($script:Svc.Enabled)",
+            "interpreter=$($script:Svc.Interpreter)",
+            "home=$($script:Svc.Home)"
+        )
+        [System.IO.File]::WriteAllLines((Join-Path $work 'registration.txt'), [string[]]$lines)
+    } catch {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Err "Could not snapshot the Conductor service registration; nothing has been stopped. $($_.Exception.Message)"
+    }
+    $script:Svc.Work = $work
+    # Armed before the first change, so a failure from here on restores it.
+    $script:Svc.Stopped = $true
+    Write-Info "Stopping the Conductor service for the upgrade..."
+    $problem = Stop-ServiceTask
+    if ($problem) {
+        Write-Err "Could not stop the Conductor service: $problem. Not upgrading underneath it."
+    }
+    Write-Ok "Stopped and disabled the Conductor service (monitor runs were left running)"
+}
+
+function Get-ServiceInterpreterFor {
+    # The interpreter `conductor service install` registers for an
+    # environment: its windowless pythonw.exe when present.
+    param([string]$EnvDir)
+    $scripts = Join-Path $EnvDir 'Scripts'
+    $windowless = Join-Path $scripts 'pythonw.exe'
+    if (Test-Path -LiteralPath $windowless -PathType Leaf) { return $windowless }
+    return (Join-Path $scripts 'python.exe')
+}
+
+function Test-ServiceEnvironment {
+    # True when the registered environment can still run the daemon. Guards
+    # every re-enable, so recovery never turns a broken environment into a
+    # restart loop. pythonw.exe does not report an exit code to the console,
+    # so the sibling python.exe is probed when present.
+    param([string]$Interpreter)
+    if (-not $Interpreter -or -not (Test-Path -LiteralPath $Interpreter -PathType Leaf)) { return $false }
+    $probe = $Interpreter
+    if ([System.IO.Path]::GetFileName($Interpreter) -ieq 'pythonw.exe') {
+        $console = Join-Path (Split-Path -Parent $Interpreter) 'python.exe'
+        if (Test-Path -LiteralPath $console -PathType Leaf) { $probe = $console }
+    }
+    $r = Invoke-NativeCapture -FilePath $probe -Arguments @('-P', '-c', 'import conductor.service.daemon')
+    return ($r.ExitCode -eq 0)
+}
+
+function Invoke-ServiceRefresh {
+    # `conductor service install [--no-start]` from the new executable,
+    # against the registration's Conductor home. Returns the exit code.
+    param([string]$Exe, [string]$ConductorHome, [switch]$NoStart)
+    $arguments = @('service', 'install')
+    if ($NoStart) { $arguments += '--no-start' }
+    $previous = $env:CONDUCTOR_HOME
+    $env:CONDUCTOR_HOME = $ConductorHome
+    try {
+        $r = Invoke-NativeCapture -FilePath $Exe -Arguments $arguments
+        if ($r.Output) { $r.Output -split "`r?`n" | ForEach-Object { Write-Host "    $_" } }
+        return $r.ExitCode
+    } finally {
+        $env:CONDUCTOR_HOME = $previous
+    }
+}
+
+function Get-ServiceRefreshProblem {
+    # Confirm through Task Scheduler that the registration now runs
+    # $Interpreter with enablement $Enabled. Returns $null or the problem.
+    param([string]$Interpreter, [bool]$Enabled)
+    try {
+        $xml = Get-ServiceTaskXml
+        if (-not $xml) { return 'the task is no longer registered' }
+        $definition = Read-ServiceTaskDefinition $xml
+    } catch {
+        return "$($_.Exception.Message)"
+    }
+    if (-not (Test-SameServicePath $definition.Home $script:Svc.Home)) {
+        return "the task supervises $($definition.Home), not $($script:Svc.Home)"
+    }
+    if (-not (Test-SameServicePath $definition.Interpreter $Interpreter)) {
+        return "the task runs $($definition.Interpreter), not $Interpreter"
+    }
+    if ($definition.Enabled -ne $Enabled) {
+        return "the task's enablement is $($definition.Enabled), expected $Enabled"
+    }
+    return $null
+}
+
+function Invoke-ServiceFinalize {
+    # Re-register the service through the verified new executable.
+    if (-not $script:Svc.Stopped) { return }
+    $exe = Get-FreshConductorExe
+    if (-not $exe) {
+        Write-Err "Could not find the newly installed conductor.exe in uv's tool directory; the Conductor service cannot be re-registered."
+    }
+    $version = Invoke-NativeCapture -FilePath $exe -Arguments @('--version')
+    if ($version.ExitCode -ne 0) {
+        Write-Err "The newly installed $exe does not run ('conductor --version' exited with $($version.ExitCode)); the Conductor service cannot be re-registered."
+    }
+    $newInterpreter = Get-ServiceInterpreterFor (Split-Path -Parent (Split-Path -Parent $exe))
+    $help = Invoke-NativeCapture -FilePath $exe -Arguments @('service', 'install', '--help')
+    if ($help.ExitCode -ne 0) {
+        Write-Err "The installed Conductor has no 'conductor service install' command, so the Conductor service cannot be re-registered with it. Install a release with service support."
+    }
+    $hasNoStart = $help.Output.Contains('--no-start')
+    if ($script:Svc.Enabled) {
+        Write-Info "Re-registering and restarting the Conductor service with $newInterpreter..."
+        $code = Invoke-ServiceRefresh -Exe $exe -ConductorHome $script:Svc.Home
+        if ($code -ne 0) {
+            Write-Err "'conductor service install' exited with $code; the Conductor service could not be re-registered."
+        }
+        $problem = Get-ServiceRefreshProblem -Interpreter $newInterpreter -Enabled $true
+        if ($problem) { Write-Err "Could not confirm the re-registered Conductor service: $problem." }
+        Write-Ok "Restarted the Conductor service with the upgraded environment"
+    } elseif ($hasNoStart) {
+        Write-Info "Refreshing the stopped Conductor service registration with $newInterpreter (it stays disabled)..."
+        $code = Invoke-ServiceRefresh -Exe $exe -ConductorHome $script:Svc.Home -NoStart
+        if ($code -ne 0) {
+            Write-Err "'conductor service install --no-start' exited with $code; the Conductor service registration could not be refreshed."
+        }
+        $problem = Get-ServiceRefreshProblem -Interpreter $newInterpreter -Enabled $false
+        if ($problem) { Write-Err "Could not confirm the refreshed Conductor service registration: $problem." }
+        Write-Ok "Refreshed the Conductor service registration; it remains stopped and disabled"
+    } elseif (Test-SameServicePath $script:Svc.Interpreter $newInterpreter) {
+        Write-Ok "The stopped Conductor service already runs $newInterpreter; no interpreter refresh is needed and it remains disabled and unchanged"
+    } else {
+        Write-Err "The installed Conductor lacks 'conductor service install --no-start', and the stopped service still points at $($script:Svc.Interpreter), not $newInterpreter. It was left disabled rather than started. Upgrade to a release with --no-start and re-run the installer, or run 'conductor service install' to re-register and start it."
+    }
+    $script:Svc.Done = $true
+    Remove-Item -LiteralPath $script:Svc.Work -Recurse -Force -ErrorAction SilentlyContinue
+    $script:Svc.Work = $null
+}
+
+function Restore-ServiceTaskDefinition {
+    # Re-register the saved task XML, disabled; enabling is a separate,
+    # guarded step. Returns $null on success, otherwise what went wrong.
+    $snapshot = Join-Path $script:Svc.Work 'task.xml'
+    if (-not (Test-Path -LiteralPath $snapshot -PathType Leaf)) { return 'the saved task definition is missing' }
+    try {
+        $text = [System.IO.File]::ReadAllText($snapshot)
+        $marker = $text.IndexOf('?>')
+        $body = if ($marker -ge 0) { $text.Substring($marker + 2) } else { $text }
+        $doc = New-Object System.Xml.XmlDocument
+        $doc.LoadXml($body.TrimStart([char]0xFEFF))
+        $ns = New-Object System.Xml.XmlNamespaceManager($doc.NameTable)
+        $ns.AddNamespace('t', 'http://schemas.microsoft.com/windows/2004/02/mit/task')
+        $doc.SelectSingleNode('/t:Task/t:Settings/t:Enabled', $ns).InnerText = 'false'
+        $restore = Join-Path $script:Svc.Work 'task-restore.xml'
+        [System.IO.File]::WriteAllText($restore, '<?xml version="1.0" encoding="UTF-16"?>' + "`r`n" + $doc.DocumentElement.OuterXml, [System.Text.Encoding]::Unicode)
+    } catch {
+        return "the saved task definition could not be prepared: $($_.Exception.Message)"
+    }
+    $r = Invoke-Schtasks @('/Create', '/TN', (Get-ServiceTaskName), '/XML', $restore, '/F')
+    if ($r.ExitCode -ne 0) { return "schtasks /Create exited with $($r.ExitCode): $($r.Output)" }
+    return $null
+}
+
+function Invoke-ServiceRecovery {
+    # Put the saved definition back and resume only previously enabled
+    # supervision, using native Task Scheduler operations. Runs at most once.
+    # Returns $false when recovery could not complete.
+    if (-not $script:Svc -or -not $script:Svc.Stopped -or $script:Svc.Done -or $script:Svc.RecoveryRan) { return $true }
+    $script:Svc.RecoveryRan = $true
+    $name = Get-ServiceTaskName
+    Write-Host ""
+    Write-Warn "Restoring the Conductor service registration after the failed upgrade..."
+    $ok = $true
+    $current = $null
+    $registered = $false
+    try {
+        $xml = Get-ServiceTaskXml
+        if ($xml) {
+            $registered = $true
+            $current = Read-ServiceTaskDefinition $xml
+        }
+    } catch { $current = $null }
+    $changed = (-not $current) -or
+        -not (Test-SameServicePath $current.Interpreter $script:Svc.Interpreter) -or
+        -not (Test-SameServicePath $current.Home $script:Svc.Home)
+    if ($registered -and ($changed -or $current.Enabled)) {
+        # A partial re-registration may have enabled or started a new definition.
+        $problem = Stop-ServiceTask
+        if ($problem) { Write-Warn "Could not confirm the partially re-registered service stopped: $problem" }
+    }
+    if ($changed) {
+        $problem = Restore-ServiceTaskDefinition
+        if ($problem) {
+            Write-Warn "Could not restore the saved task definition: $problem"
+            $ok = $false
+        } else {
+            Write-Ok "Restored the saved '$name' task definition"
+        }
+    }
+    if ($ok -and $script:Svc.Enabled) {
+        if (-not (Test-ServiceEnvironment $script:Svc.Interpreter)) {
+            Write-Warn "Not restarting the Conductor service: its environment ($($script:Svc.Interpreter)) is missing or cannot import conductor.service.daemon, and enabling it would start a restart loop."
+            $ok = $false
+        } else {
+            $enable = Invoke-Schtasks @('/Change', '/TN', $name, '/ENABLE')
+            $run = $null
+            if ($enable.ExitCode -eq 0) { $run = Invoke-Schtasks @('/Run', '/TN', $name) }
+            if ($enable.ExitCode -ne 0 -or $run.ExitCode -ne 0) {
+                $failed = if ($enable.ExitCode -ne 0) { $enable } else { $run }
+                Write-Warn "Could not re-enable the Conductor service (exit code $($failed.ExitCode)): $($failed.Output)"
+                $ok = $false
+            } else {
+                Write-Ok "Re-enabled and restarted the Conductor service ($($script:Svc.Interpreter))"
+            }
+        }
+    } elseif ($ok) {
+        Write-Info "The Conductor service was stopped before the upgrade and remains disabled."
+    }
+    if ($ok) {
+        Remove-Item -LiteralPath $script:Svc.Work -Recurse -Force -ErrorAction SilentlyContinue
+        $script:Svc.Work = $null
+        return $true
+    }
+    Write-Warn "Service recovery could not complete; the Conductor service is left disabled."
+    if ($script:Svc.Work) {
+        Write-Warn "Recovery artifacts were kept in $($script:Svc.Work) (task.xml, registration.txt)."
+    }
+    Write-Host "  Once Conductor runs again (re-run this installer if needed), restore it with:"
+    Write-Host ""
+    Write-Host ("      `$env:CONDUCTOR_HOME = '{0}'" -f ($script:Svc.Home -replace "'", "''")) -ForegroundColor Cyan
+    if ($script:Svc.Enabled) {
+        Write-Host '      conductor service install' -ForegroundColor Cyan
+    } else {
+        Write-Host '      conductor service install --no-start' -ForegroundColor Cyan
+    }
+    Write-Host ""
+    return $false
+}
+
+function Restore-RenamedToolDir {
+    # Move a renamed-aside install back, but only when nothing has been
+    # written in its place; otherwise keep it and say where it is. It may be
+    # the only recoverable installation.
+    param([string]$RenamedAside)
+    if (-not $RenamedAside -or -not (Test-Path -LiteralPath $RenamedAside)) { return }
+    $original = $RenamedAside -replace '\.old-\d+$', ''
+    if ($original -eq $RenamedAside) { return }
+    if (Test-Path -LiteralPath $original) {
+        Write-Warn "The previous install was kept at $RenamedAside; it was not moved back because $original now holds a partial install."
+        Write-Info "Re-run the installer, or replace $original with it once nothing has it open."
+        return
+    }
+    try {
+        Move-Item -LiteralPath $RenamedAside -Destination $original -ErrorAction Stop
+        Write-Ok "Moved the previous install back to $original"
+    } catch {
+        Write-Warn "Could not move the previous install back from ${RenamedAside}: $($_.Exception.Message)"
+        Write-Info "Move it back to $original manually once nothing has it open."
+    }
+}
+
+function Wait-InstallChild {
+    # Never restore the service while `uv tool install` is still rewriting
+    # the environment underneath it.
+    $child = $script:InstallChild
+    if ($child) {
+        try {
+            if (-not $child.HasExited) {
+                Write-Info "Waiting for the interrupted uv install (PID $($child.Id)) to exit..."
+                $child.WaitForExit()
+            }
+        } catch { }
+        $script:InstallChild = $null
+    }
 }
 
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
-Write-Host "`nConductor Installer`n" -ForegroundColor White
+function Invoke-ConductorInstall {
+    # The whole installer. A function (rather than top-level script) so the
+    # same code serves `-File`, `irm | iex`, and hermetic tests that load the
+    # helpers and replace only the native boundaries.
+    param(
+        [string]$Source,
+        [switch]$AutoStop,
+        [switch]$Force,
+        [switch]$SkipPathUpdate,
+        [string]$Extras,
+        [switch]$NoPreserveExtras
+    )
 
-# --- uv ---
-$uvCmd = Get-Command uv -ErrorAction SilentlyContinue
-if (-not $uvCmd) {
-    Write-Info "uv not found -- installing..."
-    irm https://astral.sh/uv/install.ps1 | iex
-    $env:Path = [System.Environment]::GetEnvironmentVariable('Path', 'User') + ';' +
-                [System.Environment]::GetEnvironmentVariable('Path', 'Machine')
+    $Repo      = 'microsoft/conductor'
+    $GitHubApi = "https://api.github.com/repos/$Repo/releases/latest"
+    $GitHubDL  = "https://github.com/$Repo/releases/download"
+
+    Reset-ServiceState
+    $script:InstallChild = $null
+
+    Write-Host "`nConductor Installer`n" -ForegroundColor White
+
+    # --- uv ---
     $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
     if (-not $uvCmd) {
-        Write-Err "uv installation succeeded but 'uv' is not on PATH. Please restart your terminal and retry."
-    }
-    Write-Ok "uv installed"
-} else {
-    Write-Ok "uv found at $($uvCmd.Source)"
-}
-
-# --- Determine install source ---
-$installSource   = $null  # what we pass to `uv tool install`
-$displayVersion  = $null  # for messages
-$skipConstraints = $false
-$tagName         = $null
-
-if ($Source) {
-    $installSource   = $Source
-    $displayVersion  = "(local source)"
-    $skipConstraints = $true
-    Write-Info "Using local source override: $Source"
-} else {
-    Write-Info "Fetching latest release..."
-    $headers = @{ Accept = 'application/vnd.github+json' }
-    $release = Invoke-RestMethod -Uri $GitHubApi -Headers $headers
-    $tagName = $release.tag_name
-    if (-not $tagName) {
-        Write-Err "Could not determine latest release tag from GitHub API."
-    }
-    Write-Ok "Latest release: $tagName"
-    $installSource  = "git+https://github.com/$Repo.git@$tagName"
-    $displayVersion = $tagName
-}
-
-# --- Extras: carry the existing install's extras forward, plus any requested ---
-#
-# $receiptNow is what is installed; $existingExtras is what we choose to carry.
-# They differ under -NoPreserveExtras, and the up-to-date check below has to
-# compare against the former -- comparing against the latter made the opt-out
-# a no-op, since the switch zeroes it and both sides then match.
-Test-ExtrasKnown $Extras
-$rawExtras = Get-ReceiptExtras
-$receiptReadable = $null -ne $rawExtras
-$receiptNow = Merge-Extras $rawExtras ''
-if (-not $receiptReadable) {
-    # Warn and continue rather than aborting: a broken receipt is exactly the
-    # state a reinstall is meant to repair, so refusing would remove the
-    # remedy. Proceeding silently is how [tui]/[aca] disappear unnoticed.
-    Write-Warn "Could not read the existing install's uv receipt; extras cannot be preserved."
-    Write-Warn "Re-run with -Extras <a,b> to reinstate any you had."
-}
-$existingExtras = ''
-if (-not $NoPreserveExtras) { $existingExtras = $receiptNow }
-$resolvedExtras = Merge-Extras $existingExtras $Extras
-if ($resolvedExtras) {
-    Write-Info "Including extras: $resolvedExtras"
-    $installSource = Add-ExtrasToSource $installSource $resolvedExtras
-} elseif ($receiptNow) {
-    Write-Info "Dropping extras: $receiptNow"
-}
-
-# --- Check existing installation (only meaningful for the GitHub-release path) ---
-if (-not $Source) {
-    $existingConductor = Get-Command conductor -ErrorAction SilentlyContinue
-    if ($existingConductor) {
-        $currentVersion = $null
-        try {
-            $versionOutput = (conductor --version 2>&1) | Out-String
-            if ($versionOutput -match '(\d+\.\d+\.\d+[^\s]*)') { $currentVersion = $Matches[1] }
-        } catch { }
-        if ($currentVersion) {
-            $latestVersion = $tagName -replace '^v', ''
-            # An already-current version is only a no-op when the extras on
-            # disk already match what this run would install: `-Extras tui`
-            # (or -NoPreserveExtras) still has work to do, and reporting "up
-            # to date" would silently skip it.
-            if ($currentVersion -eq $latestVersion -and
-                $resolvedExtras -eq $receiptNow -and $receiptReadable) {
-                Write-Ok "Conductor v$currentVersion is already installed and up to date."
-                Write-Host ""
-                Write-Host "  Run 'conductor --help' to get started."
-                Write-Host ""
-                return
-            }
-            Write-Info "Upgrading Conductor: v$currentVersion -> $tagName"
+        Write-Info "uv not found -- installing..."
+        irm https://astral.sh/uv/install.ps1 | iex
+        $env:Path = [System.Environment]::GetEnvironmentVariable('Path', 'User') + ';' +
+                    [System.Environment]::GetEnvironmentVariable('Path', 'Machine')
+        $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
+        if (-not $uvCmd) {
+            Write-Err "uv installation succeeded but 'uv' is not on PATH. Please restart your terminal and retry."
         }
-    }
-}
-
-# --- Safety: detect other running conductor processes ---
-if (-not $Force) {
-    $running = Get-RunningConductorProcesses
-    if ($running.Count -gt 0) {
-        Write-Warn "Other Conductor processes are running:"
-        foreach ($r in $running) {
-            $pathOrName = if ($r.Path) { $r.Path } else { $r.Name }
-            Write-Host ("    * PID {0}: {1}" -f $r.ProcessId, $pathOrName)
-        }
-        Write-Host ""
-        Write-Host "  These can hold file locks that cause the upgrade to fail."
-        Write-Host "  Stop them (e.g. 'conductor stop --all' for background dashboards),"
-        Write-Host "  re-run with -AutoStop to stop them automatically,"
-        Write-Host "  or re-run with -Force to skip this check entirely."
-        Write-Host ""
-
-        $shouldStop = $false
-        if ($AutoStop) {
-            $shouldStop = $true
-        } elseif ([Console]::IsInputRedirected -or -not $Host.UI.RawUI) {
-            # No TTY (irm | iex from a script, CI pipe, etc.) -- refuse to guess.
-            Write-Err "Aborted (other Conductor processes running; re-run with -AutoStop to stop them, or -Force to skip the check)."
-        } else {
-            $resp = Read-Host "  Stop them now and continue? [y/N]"
-            if ($resp -match '^(y|yes)$') {
-                $shouldStop = $true
-            } else {
-                Write-Err "Aborted."
-            }
-        }
-
-        if ($shouldStop) {
-            foreach ($r in $running) {
-                try {
-                    Stop-Process -Id $r.ProcessId -Force -ErrorAction Stop
-                    Write-Ok "Stopped PID $($r.ProcessId)"
-                } catch {
-                    Write-Warn "Could not stop PID $($r.ProcessId): $($_.Exception.Message)"
-                }
-            }
-            Start-Sleep -Seconds 1
-        }
-    }
-}
-
-# --- Pre-clean stale *.old files in the existing install ---
-$existingTool = Get-ConductorToolDir
-if ($existingTool) {
-    $scriptsDir = Join-Path $existingTool 'Scripts'
-    Remove-StaleOldFiles -ScriptsDir $scriptsDir
-}
-
-# --- Working temp dir for logs and constraints ---
-$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) "conductor-install-$([guid]::NewGuid().ToString('N').Substring(0,8))"
-New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
-
-$constraintsFile = $null
-$renamedAside    = $null
-$installed       = $false
-$lastExitCode    = $null
-$lastStdout      = $null
-$lastStderr      = $null
-
-try {
-    # --- Constraints (skipped for -Source overrides) ---
-    if (-not $skipConstraints -and $tagName) {
-        Write-Info "Downloading constraints..."
-        $constraintsUrl  = "$GitHubDL/$tagName/constraints.txt"
-        $checksumUrl     = "$GitHubDL/$tagName/constraints.txt.sha256"
-        $constraintsFile = Join-Path $tmpDir 'constraints.txt'
-        $checksumFile    = Join-Path $tmpDir 'constraints.txt.sha256'
-        try {
-            Invoke-WebRequest -Uri $constraintsUrl -OutFile $constraintsFile -UseBasicParsing
-            Invoke-WebRequest -Uri $checksumUrl    -OutFile $checksumFile    -UseBasicParsing
-
-            Write-Info "Verifying checksum..."
-            $expectedHash = (Get-Content $checksumFile -Raw).Trim().Split(' ')[0]
-            $actualHash = (Get-FileHash -Path $constraintsFile -Algorithm SHA256).Hash.ToLower()
-            if ($actualHash -ne $expectedHash) {
-                Write-Err "Checksum verification failed for constraints.txt (expected $expectedHash, got $actualHash)"
-            }
-            Write-Ok "Checksum verified"
-        } catch {
-            Write-Warn "Could not download/verify constraints; installing without."
-            $constraintsFile = $null
-        }
-    }
-
-    # --- Install with retries + rename-fallback ---
-    $delays = @(2, 5, 10)
-    Write-Info "Installing Conductor $displayVersion..."
-    Write-IndexOverrideInfo
-    $networkBlocked = $false
-    $gitHostFailure = $false
-    $lockFallbackTried = $false
-    for ($attempt = 1; $attempt -le ($delays.Count + 1); $attempt++) {
-        if ($attempt -gt 1) {
-            $sleep = $delays[[Math]::Min($attempt - 2, $delays.Count - 1)]
-            Write-Info "Retrying install (attempt $attempt) after ${sleep}s..."
-            Start-Sleep -Seconds $sleep
-        }
-
-        $r = Invoke-UvInstall -InstallSource $installSource -ConstraintsFile $constraintsFile -LogDir $tmpDir
-        $lastExitCode = $r.ExitCode
-        $lastStdout   = $r.Stdout
-        $lastStderr   = $r.Stderr
-        if ($lastExitCode -eq 0) {
-            $installed = $true
-            # uv reports an extra it does not recognise as a warning and still
-            # exits 0, and this output is only shown on failure -- so without
-            # this the run ends in a green checkmark having installed nothing
-            # the user asked for.
-            foreach ($line in (($lastStdout + $lastStderr) -split "`r?`n")) {
-                if ($line -match 'does not have an extra named') { Write-Warn $line.Trim() }
-            }
-            break
-        }
-
-        $attemptOutput = $lastStderr + $lastStdout
-
-        # If we hit a directory-lock error and we haven't already tried the
-        # fallback, rename the tool dir aside before the next retry. The guard
-        # tracks the *attempt*, not its result: Move-ConductorToolDirAside
-        # returns $null when there is no existing tool dir (a fresh install),
-        # so guarding on $renamedAside would keep this branch firing every
-        # iteration and starve the classifier below.
-        if (-not $lockFallbackTried -and (Test-LockError -Output $attemptOutput)) {
-            $lockFallbackTried = $true
-            Write-Warn "Install blocked by a file lock; renaming the existing tool dir aside and retrying..."
-            $renamedAside = Move-ConductorToolDirAside
-            if ($renamedAside) {
-                Write-Ok "Moved existing install to $renamedAside"
-                # Sweep again in case there's a parallel APPDATA copy
-                $existingTool2 = Get-ConductorToolDir
-                if ($existingTool2) {
-                    Remove-StaleOldFiles -ScriptsDir (Join-Path $existingTool2 'Scripts')
-                }
-            } else {
-                Write-Warn "No existing tool dir to rename; the lock is elsewhere. Retrying anyway."
-            }
-            continue
-        }
-
-        # A definitively blocked index does not heal on a retry -- uv has
-        # already exhausted its own retries by this point. Backing off three
-        # more times just delays the only message that helps, so stop and
-        # explain instead. Connection-level failures are deliberately
-        # excluded: a VPN blip really can heal, and cutting the schedule
-        # short for one would trade a working install for a faster wrong
-        # answer. A git failure is excluded too, since uv does not retry git
-        # fetches internally, so a retry there is genuinely useful.
-        if (Test-DefinitiveIndexBlock -Output $attemptOutput) {
-            $networkBlocked = $true
-            break
-        }
-        # Not conclusive yet -- remember what this attempt looked like so the
-        # post-loop classification can explain whatever the run finally
-        # failed on.
-        $networkBlocked = Test-NetworkBlockError -Output $attemptOutput
-        $gitHostFailure = Test-GitHostFailure -Output $attemptOutput
-    }
-
-    if (-not $installed) {
-        Write-Host ""
-        Write-Host "  -- uv tool install output (exit code $lastExitCode) --" -ForegroundColor Yellow
-        $combined = (@($lastStdout, $lastStderr) | Where-Object { $_ } | Out-String).Trim()
-        if ($combined) {
-            $combined -split "`r?`n" | ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray }
-        } else {
-            Write-Host "  (no output captured)" -ForegroundColor DarkGray
-        }
-
-        # Printed before any early exit below, so a user whose install was
-        # renamed aside is always told where it went.
-        if ($renamedAside) {
-            Write-Host ""
-            Write-Info "The previous install was moved to: $renamedAside"
-            Write-Info "You can delete it manually once nothing has it open."
-        }
-
-        if ($networkBlocked) {
-            Write-IndexGuidance
-            Write-Err "uv tool install failed: could not reach the package index"
-        }
-
-        if ($gitHostFailure) {
-            Write-GitHostGuidance
-            Write-Err "uv tool install failed: could not reach github.com"
-        }
-
-        Write-Host ""
-        Write-Info "Install failed."
-        Write-Info "If the error mentions 'Access is denied' or 'failed to remove directory':"
-        Write-Info "  * Stop any running Conductor processes (try Task Manager or 'Get-Process conductor')"
-        Write-Info "  * Windows Defender may be scanning the install directory. Try an exclusion:"
-        Write-Info "      Add-MpPreference -ExclusionPath `"`$env:LOCALAPPDATA\uv`""
-        Write-Host ""
-        Write-Err "uv tool install failed"
-    }
-
-    Write-Ok "Conductor $displayVersion installed"
-
-    # --- Update PATH for new shells ---
-    if ($SkipPathUpdate) {
-        Write-Info "Skipping shell PATH update (CONDUCTOR_INSTALL_SKIP_PATH_UPDATE=1)."
+        Write-Ok "uv installed"
     } else {
-        Write-Info "Ensuring conductor is on PATH for new shells..."
-        try {
-            & uv tool update-shell 2>&1 | Out-Null
-            if ($LASTEXITCODE -eq 0) {
-                Write-Ok "PATH updated (restart your terminal to pick up the change)"
+        Write-Ok "uv found at $($uvCmd.Source)"
+    }
+
+    # --- Determine install source ---
+    $installSource   = $null  # what we pass to `uv tool install`
+    $displayVersion  = $null  # for messages
+    $skipConstraints = $false
+    $tagName         = $null
+
+    if ($Source) {
+        $installSource   = $Source
+        $displayVersion  = "(local source)"
+        $skipConstraints = $true
+        Write-Info "Using local source override: $Source"
+    } else {
+        Write-Info "Fetching latest release..."
+        $headers = @{ Accept = 'application/vnd.github+json' }
+        $release = Invoke-RestMethod -Uri $GitHubApi -Headers $headers
+        $tagName = $release.tag_name
+        if (-not $tagName) {
+            Write-Err "Could not determine latest release tag from GitHub API."
+        }
+        Write-Ok "Latest release: $tagName"
+        $installSource  = "git+https://github.com/$Repo.git@$tagName"
+        $displayVersion = $tagName
+    }
+
+    # --- Extras: carry the existing install's extras forward, plus any requested ---
+    #
+    # $receiptNow is what is installed; $existingExtras is what we choose to carry.
+    # They differ under -NoPreserveExtras, and the up-to-date check below has to
+    # compare against the former -- comparing against the latter made the opt-out
+    # a no-op, since the switch zeroes it and both sides then match.
+    Test-ExtrasKnown $Extras
+    $rawExtras = Get-ReceiptExtras
+    $receiptReadable = $null -ne $rawExtras
+    $receiptNow = Merge-Extras $rawExtras ''
+    if (-not $receiptReadable) {
+        # Warn and continue rather than aborting: a broken receipt is exactly the
+        # state a reinstall is meant to repair, so refusing would remove the
+        # remedy. Proceeding silently is how [tui]/[aca] disappear unnoticed.
+        Write-Warn "Could not read the existing install's uv receipt; extras cannot be preserved."
+        Write-Warn "Re-run with -Extras <a,b> to reinstate any you had."
+    }
+    $existingExtras = ''
+    if (-not $NoPreserveExtras) { $existingExtras = $receiptNow }
+    $resolvedExtras = Merge-Extras $existingExtras $Extras
+    if ($resolvedExtras) {
+        Write-Info "Including extras: $resolvedExtras"
+        $installSource = Add-ExtrasToSource $installSource $resolvedExtras
+    } elseif ($receiptNow) {
+        Write-Info "Dropping extras: $receiptNow"
+    }
+
+    # --- Check existing installation (only meaningful for the GitHub-release path) ---
+    if (-not $Source) {
+        $existingConductor = Get-Command conductor -ErrorAction SilentlyContinue
+        if ($existingConductor) {
+            $currentVersion = $null
+            try {
+                $versionOutput = (conductor --version 2>&1) | Out-String
+                if ($versionOutput -match '(\d+\.\d+\.\d+[^\s]*)') { $currentVersion = $Matches[1] }
+            } catch { }
+            if ($currentVersion) {
+                $latestVersion = $tagName -replace '^v', ''
+                # An already-current version is only a no-op when the extras on
+                # disk already match what this run would install: `-Extras tui`
+                # (or -NoPreserveExtras) still has work to do, and reporting "up
+                # to date" would silently skip it.
+                if ($currentVersion -eq $latestVersion -and
+                    $resolvedExtras -eq $receiptNow -and $receiptReadable) {
+                    Write-Ok "Conductor v$currentVersion is already installed and up to date."
+                    Write-Host ""
+                    Write-Host "  Run 'conductor --help' to get started."
+                    Write-Host ""
+                    return
+                }
+                Write-Info "Upgrading Conductor: v$currentVersion -> $tagName"
+            }
+        }
+    }
+
+    # --- Working temp dir for logs and constraints ---
+    # Created before supervision is stopped, and everything from the service
+    # shutdown onward runs inside the guarded block below, so every failure --
+    # including Write-Err's exit and Ctrl+C -- reaches the same recovery path.
+    $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) "conductor-install-$([guid]::NewGuid().ToString('N').Substring(0,8))"
+    New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+
+    $constraintsFile = $null
+    $renamedAside    = $null
+    $installed       = $false
+    $completed       = $false
+    $uvExitCode      = $null
+    $lastStdout      = $null
+    $lastStderr      = $null
+
+    try {
+        # --- conductor service: inspect, then stop supervision (even under -Force) ---
+        Invoke-ServicePreflight
+        Stop-ServiceForUpgrade
+
+        # --- Safety: detect other running conductor processes ---
+        if (-not $Force) {
+            $running = Get-RunningConductorProcesses
+            if ($running.Count -gt 0) {
+                Write-Warn "Other Conductor processes are running:"
+                foreach ($r in $running) {
+                    $pathOrName = if ($r.Path) { $r.Path } else { $r.Name }
+                    Write-Host ("    * PID {0}: {1}" -f $r.ProcessId, $pathOrName)
+                }
+                Write-Host ""
+                Write-Host "  These can hold file locks that cause the upgrade to fail."
+                Write-Host "  Stop them (e.g. 'conductor stop --all' for background dashboards),"
+                Write-Host "  re-run with -AutoStop to stop them automatically,"
+                Write-Host "  or re-run with -Force to skip this check entirely."
+                Write-Host ""
+
+                $shouldStop = $false
+                if ($AutoStop) {
+                    $shouldStop = $true
+                } elseif ([Console]::IsInputRedirected -or -not $Host.UI.RawUI) {
+                    # No TTY (irm | iex from a script, CI pipe, etc.) -- refuse to guess.
+                    Write-Err "Aborted (other Conductor processes running; re-run with -AutoStop to stop them, or -Force to skip the check)."
+                } else {
+                    $resp = Read-Host "  Stop them now and continue? [y/N]"
+                    if ($resp -match '^(y|yes)$') {
+                        $shouldStop = $true
+                    } else {
+                        Write-Err "Aborted."
+                    }
+                }
+
+                if ($shouldStop) {
+                    foreach ($r in $running) {
+                        try {
+                            Stop-Process -Id $r.ProcessId -Force -ErrorAction Stop
+                            Write-Ok "Stopped PID $($r.ProcessId)"
+                        } catch {
+                            Write-Warn "Could not stop PID $($r.ProcessId): $($_.Exception.Message)"
+                        }
+                    }
+                    Start-Sleep -Seconds 1
+                }
+            }
+        }
+
+        # --- Pre-clean stale *.old files in the existing install ---
+        $existingTool = Get-ConductorToolDir
+        if ($existingTool) {
+            $scriptsDir = Join-Path $existingTool 'Scripts'
+            Remove-StaleOldFiles -ScriptsDir $scriptsDir
+        }
+
+        # --- Constraints (skipped for -Source overrides) ---
+        if (-not $skipConstraints -and $tagName) {
+            Write-Info "Downloading constraints..."
+            $constraintsUrl  = "$GitHubDL/$tagName/constraints.txt"
+            $checksumUrl     = "$GitHubDL/$tagName/constraints.txt.sha256"
+            $constraintsFile = Join-Path $tmpDir 'constraints.txt'
+            $checksumFile    = Join-Path $tmpDir 'constraints.txt.sha256'
+            try {
+                Invoke-WebRequest -Uri $constraintsUrl -OutFile $constraintsFile -UseBasicParsing
+                Invoke-WebRequest -Uri $checksumUrl    -OutFile $checksumFile    -UseBasicParsing
+
+                Write-Info "Verifying checksum..."
+                $expectedHash = (Get-Content $checksumFile -Raw).Trim().Split(' ')[0]
+                $actualHash = (Get-FileHash -Path $constraintsFile -Algorithm SHA256).Hash.ToLower()
+                if ($actualHash -ne $expectedHash) {
+                    Write-Err "Checksum verification failed for constraints.txt (expected $expectedHash, got $actualHash)"
+                }
+                Write-Ok "Checksum verified"
+            } catch {
+                Write-Warn "Could not download/verify constraints; installing without."
+                $constraintsFile = $null
+            }
+        }
+
+        # --- Install with retries + rename-fallback ---
+        $delays = @(2, 5, 10)
+        Write-Info "Installing Conductor $displayVersion..."
+        Write-IndexOverrideInfo
+        $networkBlocked = $false
+        $gitHostFailure = $false
+        $lockFallbackTried = $false
+        for ($attempt = 1; $attempt -le ($delays.Count + 1); $attempt++) {
+            if ($attempt -gt 1) {
+                $sleep = $delays[[Math]::Min($attempt - 2, $delays.Count - 1)]
+                Write-Info "Retrying install (attempt $attempt) after ${sleep}s..."
+                Start-Sleep -Seconds $sleep
+            }
+
+            $r = Invoke-UvInstall -InstallSource $installSource -ConstraintsFile $constraintsFile -LogDir $tmpDir
+            $uvExitCode   = $r.ExitCode
+            $lastStdout   = $r.Stdout
+            $lastStderr   = $r.Stderr
+            if ($uvExitCode -eq 0) {
+                $installed = $true
+                # uv reports an extra it does not recognise as a warning and still
+                # exits 0, and this output is only shown on failure -- so without
+                # this the run ends in a green checkmark having installed nothing
+                # the user asked for.
+                foreach ($line in (($lastStdout + $lastStderr) -split "`r?`n")) {
+                    if ($line -match 'does not have an extra named') { Write-Warn $line.Trim() }
+                }
+                break
+            }
+
+            $attemptOutput = $lastStderr + $lastStdout
+
+            # If we hit a directory-lock error and we haven't already tried the
+            # fallback, rename the tool dir aside before the next retry. The guard
+            # tracks the *attempt*, not its result: Move-ConductorToolDirAside
+            # returns $null when there is no existing tool dir (a fresh install),
+            # so guarding on $renamedAside would keep this branch firing every
+            # iteration and starve the classifier below.
+            if (-not $lockFallbackTried -and (Test-LockError -Output $attemptOutput)) {
+                $lockFallbackTried = $true
+                Write-Warn "Install blocked by a file lock; renaming the existing tool dir aside and retrying..."
+                $renamedAside = Move-ConductorToolDirAside
+                if ($renamedAside) {
+                    Write-Ok "Moved existing install to $renamedAside"
+                    # Sweep again in case there's a parallel APPDATA copy
+                    $existingTool2 = Get-ConductorToolDir
+                    if ($existingTool2) {
+                        Remove-StaleOldFiles -ScriptsDir (Join-Path $existingTool2 'Scripts')
+                    }
+                } else {
+                    Write-Warn "No existing tool dir to rename; the lock is elsewhere. Retrying anyway."
+                }
+                continue
+            }
+
+            # A definitively blocked index does not heal on a retry -- uv has
+            # already exhausted its own retries by this point. Backing off three
+            # more times just delays the only message that helps, so stop and
+            # explain instead. Connection-level failures are deliberately
+            # excluded: a VPN blip really can heal, and cutting the schedule
+            # short for one would trade a working install for a faster wrong
+            # answer. A git failure is excluded too, since uv does not retry git
+            # fetches internally, so a retry there is genuinely useful.
+            if (Test-DefinitiveIndexBlock -Output $attemptOutput) {
+                $networkBlocked = $true
+                break
+            }
+            # Not conclusive yet -- remember what this attempt looked like so the
+            # post-loop classification can explain whatever the run finally
+            # failed on.
+            $networkBlocked = Test-NetworkBlockError -Output $attemptOutput
+            $gitHostFailure = Test-GitHostFailure -Output $attemptOutput
+        }
+
+        if (-not $installed) {
+            Write-Host ""
+            Write-Host "  -- uv tool install output (exit code $uvExitCode) --" -ForegroundColor Yellow
+            $combined = (@($lastStdout, $lastStderr) | Where-Object { $_ } | Out-String).Trim()
+            if ($combined) {
+                $combined -split "`r?`n" | ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray }
             } else {
+                Write-Host "  (no output captured)" -ForegroundColor DarkGray
+            }
+
+            # Printed before any early exit below, so a user whose install was
+            # renamed aside is always told where it went. It is not deleted: the
+            # cleanup below moves it back when nothing was written in its place.
+            if ($renamedAside) {
+                Write-Host ""
+                Write-Info "The previous install was moved to: $renamedAside"
+            }
+
+            if ($networkBlocked) {
+                Write-IndexGuidance
+                Write-Err "uv tool install failed: could not reach the package index"
+            }
+
+            if ($gitHostFailure) {
+                Write-GitHostGuidance
+                Write-Err "uv tool install failed: could not reach github.com"
+            }
+
+            Write-Host ""
+            Write-Info "Install failed."
+            Write-Info "If the error mentions 'Access is denied' or 'failed to remove directory':"
+            Write-Info "  * Stop any running Conductor processes (try Task Manager or 'Get-Process conductor')"
+            Write-Info "  * Windows Defender may be scanning the install directory. Try an exclusion:"
+            Write-Info "      Add-MpPreference -ExclusionPath `"`$env:LOCALAPPDATA\uv`""
+            Write-Host ""
+            Write-Err "uv tool install failed"
+        }
+
+        Write-Ok "Conductor $displayVersion installed"
+
+        # --- Update PATH for new shells ---
+        if ($SkipPathUpdate) {
+            Write-Info "Skipping shell PATH update (CONDUCTOR_INSTALL_SKIP_PATH_UPDATE=1)."
+        } else {
+            Write-Info "Ensuring conductor is on PATH for new shells..."
+            try {
+                & uv tool update-shell 2>&1 | Out-Null
+                if ($global:LASTEXITCODE -eq 0) {
+                    Write-Ok "PATH updated (restart your terminal to pick up the change)"
+                } else {
+                    Write-Warn "Could not update user PATH automatically. Run 'uv tool update-shell' manually."
+                }
+            } catch {
                 Write-Warn "Could not update user PATH automatically. Run 'uv tool update-shell' manually."
             }
-        } catch {
-            Write-Warn "Could not update user PATH automatically. Run 'uv tool update-shell' manually."
         }
-    }
 
-    # --- Verify ---
-    $verified = Get-NewShellConductorVersion
-    if ($verified) {
-        Write-Ok "Verified: conductor $verified responds correctly"
-    } else {
-        Write-Warn "Could not run conductor --version after install (PATH may need a fresh shell)."
-    }
-
-    # --- Best-effort cleanup of the renamed-aside dir ---
-    if ($renamedAside -and (Test-Path -LiteralPath $renamedAside)) {
-        try {
-            Remove-Item -LiteralPath $renamedAside -Recurse -Force -ErrorAction Stop
-            Write-Ok "Cleaned up old install dir"
-        } catch {
-            Write-Warn "Old install dir kept at $renamedAside (delete manually once unlocked)."
+        # --- Verify ---
+        $verified = Get-NewShellConductorVersion
+        if ($verified) {
+            Write-Ok "Verified: conductor $verified responds correctly"
+        } else {
+            Write-Warn "Could not run conductor --version after install (PATH may need a fresh shell)."
         }
-    }
 
-    Write-Host ""
-    Write-Host "  Run 'conductor --help' to get started."
-    Write-Host "  Run 'conductor update' to check for future updates."
-    Write-Host ""
-} finally {
-    Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+        # --- conductor service: re-register through the new environment ---
+        Invoke-ServiceFinalize
+
+        # --- Best-effort cleanup of the renamed-aside dir ---
+        # Only now: until the service is re-registered it may be the only
+        # recoverable installation.
+        if ($renamedAside -and (Test-Path -LiteralPath $renamedAside)) {
+            try {
+                Remove-Item -LiteralPath $renamedAside -Recurse -Force -ErrorAction Stop
+                Write-Ok "Cleaned up old install dir"
+            } catch {
+                Write-Warn "Old install dir kept at $renamedAside (delete manually once unlocked)."
+            }
+        }
+
+        Write-Host ""
+        Write-Host "  Run 'conductor --help' to get started."
+        Write-Host "  Run 'conductor update' to check for future updates."
+        Write-Host ""
+        $completed = $true
+    } finally {
+        if (-not $completed) {
+            Wait-InstallChild
+            Restore-RenamedToolDir $renamedAside
+            [void](Invoke-ServiceRecovery)
+        }
+        Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+    }
 }
+
+Invoke-ConductorInstall -Source $Source -AutoStop:$AutoStop -Force:$Force `
+    -SkipPathUpdate:$SkipPathUpdate -Extras $Extras -NoPreserveExtras:$NoPreserveExtras

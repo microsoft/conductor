@@ -68,16 +68,28 @@ def install(
             help="Replace an existing registration that supervises a different Conductor home.",
         ),
     ] = False,
+    no_start: Annotated[
+        bool,
+        typer.Option(
+            "--no-start",
+            help=(
+                "Register (or refresh) the supervisor persistently disabled and stopped, "
+                "without starting it even briefly. Start it later with `conductor service start`."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Register and start the per-user supervisor.
 
     Creates an empty service.yaml in the Conductor home if none exists (an
     existing file is never overwritten), validates it, then registers the
     supervisor with this platform's per-user service manager and starts it.
+    With --no-start the registration is written disabled and nothing starts.
 
     \b
     Examples:
         conductor service install
+        conductor service install --no-start
         CONDUCTOR_HOME=~/conductor-work conductor service install
     """
     from conductor.exceptions import ConductorError
@@ -99,24 +111,36 @@ def install(
         manager = get_manager()
         if not force:
             ensure_no_conflict(manager.status(), home)
-        manager.install(build_install_spec(home, service_dir(home) / "logs"))
+        manager.install(build_install_spec(home, service_dir(home) / "logs"), start=not no_start)
     except (ConductorError, OSError) as exc:
         raise _fail(exc) from None
 
     if created:
         console.print(styled("[green]Created[/green] {}", str(cfg)))
-    console.print(
-        styled(
-            "[green]Installed[/green] the Conductor service ({}) for {} ({} monitors).",
-            manager.name,
-            str(home),
-            len(config.monitors),
+    if no_start:
+        console.print(
+            styled(
+                "[green]Registered[/green] the Conductor service ({}) for {} ({} monitors); "
+                "it is disabled and was not started. Start it with `conductor service start`.",
+                manager.name,
+                str(home),
+                len(config.monitors),
+            )
         )
-    )
+    else:
+        console.print(
+            styled(
+                "[green]Installed[/green] and started the Conductor service ({}) for {} "
+                "({} monitors).",
+                manager.name,
+                str(home),
+                len(config.monitors),
+            )
+        )
     console.print(
         styled(
             "[dim]Edit {} to add monitors; check with `conductor service status`. "
-            "Stop supervision before upgrading Conductor, then reinstall.[/dim]",
+            "The install script refreshes this registration when it upgrades Conductor.[/dim]",
             str(cfg),
         )
     )

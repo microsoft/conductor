@@ -662,6 +662,20 @@ class TestExtrasDecisionEndToEnd:
             encoding="utf-8",
         )
         fake_uv.chmod(0o755)
+        # The installer inspects the per-user service manager before
+        # upgrading. Fakes that report "nothing registered" keep this
+        # hermetic: /bin/launchctl would otherwise reach the developer's
+        # real launchd domain, which HOME isolation alone does not cover.
+        for manager, absent in (("launchctl", 113), ("systemctl", 1)):
+            fake = bin_dir / manager
+            fake.write_text(
+                "#!/bin/sh\n"
+                f'if [ "$1" = "print" ]; then exit {absent}; fi\n'
+                'echo "unexpected service-manager call: $*" >&2\n'
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o755)
 
         script_args = ["--force", "--skip-path-update", *args]
         if installed_version is None:

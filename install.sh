@@ -7,6 +7,9 @@
 #   2. Fetches the latest Conductor release from GitHub (or uses --source override)
 #   3. Downloads and verifies the constraints file (SHA-256)
 #   4. Installs Conductor via uv tool install with pinned dependencies
+#   5. Stops a registered `conductor service` supervisor before the upgrade
+#      and re-registers it with the new environment afterwards (restoring
+#      it if anything fails); see "conductor service across the upgrade"
 #
 # Private / mirrored package index:
 #   uv resolves Conductor's dependencies from https://pypi.org/simple by
@@ -28,7 +31,9 @@
 #       without prompting. Without this flag, the script prompts when a TTY
 #       is available, or aborts when running non-interactively.
 #   --force                   OR   $CONDUCTOR_INSTALL_FORCE=1
-#       Skip the running-process check entirely.
+#       Skip the running-process check entirely. It does not skip the
+#       `conductor service` checks: a registration for another Conductor home,
+#       or one that cannot be read, still stops the upgrade.
 #   --skip-path-update        OR   $CONDUCTOR_INSTALL_SKIP_PATH_UPDATE=1
 #       Skip the `uv tool update-shell` step so the install never edits the
 #       user's shell profiles (.zshenv/.bashrc/…). The install-script tests
@@ -360,18 +365,29 @@ uv_tools_dir() {
     uv tool dir 2>/dev/null | head -n1 || true
 }
 
+# Path to the freshly installed conductor entrypoint inside uv's tool
+# directory, or non-zero when there is none. Resolved from `uv tool dir`
+# rather than PATH so a stale shim earlier on PATH is never mistaken for the
+# install that just happened.
+fresh_conductor_exe() {
+    tools_dir=$(uv_tools_dir)
+    [ -n "$tools_dir" ] || return 1
+    # uv tool venvs put the entrypoint at <tool_dir>/<pkg>/bin/<exe> on POSIX
+    for candidate in "$tools_dir/conductor-cli/bin/conductor" "$tools_dir/conductor/bin/conductor"; do
+        if [ -x "$candidate" ]; then
+            printf '%s' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # Run `conductor --version` from the freshly installed location and return the
 # version string (or empty on failure).
 verify_install() {
-    tools_dir=$(uv_tools_dir)
-    if [ -n "$tools_dir" ]; then
-        # uv tool venvs put the entrypoint at <tool_dir>/<pkg>/bin/<exe> on POSIX
-        for candidate in "$tools_dir/conductor-cli/bin/conductor" "$tools_dir/conductor/bin/conductor"; do
-            if [ -x "$candidate" ]; then
-                "$candidate" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^ ]*' | head -1
-                return
-            fi
-        done
+    if candidate=$(fresh_conductor_exe); then
+        "$candidate" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^ ]*' | head -1
+        return
     fi
     if need_cmd conductor; then
         conductor --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^ ]*' | head -1
@@ -487,6 +503,593 @@ apply_extras() {
 }
 
 # ---------------------------------------------------------------------------
+# `conductor service` across the upgrade (issue #694)
+# ---------------------------------------------------------------------------
+#
+# A registered supervisor runs `<tool-venv>/bin/python -P -m
+# conductor.service.daemon`. Replacing that venv underneath it leaves the
+# service manager restarting a half-written environment, so the installer owns
+# the whole lifecycle: inspect the native registration before changing
+# anything, persistently disable and stop it, upgrade, re-register it through
+# the new executable, and restore it natively if anything fails on the way.
+#
+# Nothing here runs the Conductor being replaced: a broken install must stay
+# repairable. Definitions are parsed (never executed or eval'd) by a
+# short-lived, stdlib-only Python found by uv outside the tool environment.
+# Labels, paths, home parsing and escaping mirror
+# src/conductor/service/platforms/, which is the contract.
+#
+# Persistent enablement is the restart-intent signal: `conductor service stop`
+# disables the registration, so only a registration that was enabled before
+# the upgrade is started again afterwards.
+
+SERVICE_LABEL="com.github.microsoft.conductor.service"
+SERVICE_UNIT="conductor-service.service"
+SERVICE_STOP_TIMEOUT=30
+
+SVC_KIND=""         # launchd | systemd | empty when this platform has no supported manager
+SVC_FOUND=0         # a registration for this Conductor home exists
+SVC_ENABLED=""      # 1 | 0, persistent enablement before the upgrade
+SVC_DEF=""          # native definition path
+SVC_INTERP=""       # interpreter the registration runs
+SVC_HOME=""         # Conductor home the registration supervises
+SVC_HAS_PATH=0      # the definition captured a PATH
+SVC_PATH_ENV=""     # ...and this is it
+SVC_PY=""           # stdlib-only parser interpreter
+SVC_WORK=""         # recovery snapshot, outside the environment being replaced
+SVC_STOPPED=0       # this run disabled supervision; recovery is armed
+SVC_DONE=0          # re-registration succeeded; nothing to recover
+SVC_RECOVERY_RAN=0
+CLEANUP_RAN=0
+tmpdir=""
+
+# Single-quote a value for display in a copy-pasteable command.
+sh_quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+# The supported per-user manager on this platform, or empty.
+service_kind() {
+    case "$(uname -s 2>/dev/null || true)" in
+        Darwin) printf 'launchd' ;;
+        Linux)  printf 'systemd' ;;
+        *)      printf '' ;;
+    esac
+}
+
+# Where LaunchdManager / SystemdManager write the definition.
+service_definition_path() {
+    case "$SVC_KIND" in
+        launchd) printf '%s/Library/LaunchAgents/%s.plist' "$HOME" "$SERVICE_LABEL" ;;
+        systemd) printf '%s/systemd/user/%s' "${XDG_CONFIG_HOME:-$HOME/.config}" "$SERVICE_UNIT" ;;
+    esac
+}
+
+service_launchd_domain() {
+    printf 'gui/%s' "$(id -u)"
+}
+
+service_launchd_target() {
+    printf '%s/%s' "$(service_launchd_domain)" "$SERVICE_LABEL"
+}
+
+# Prints 1 when launchd has the job loaded, 0 when it does not; non-zero when
+# launchctl could not say.
+service_launchd_loaded() {
+    launchctl print "$(service_launchd_target)" >/dev/null 2>&1 && _rc=0 || _rc=$?
+    case "$_rc" in
+        0)   printf '1' ;;
+        113) printf '0' ;;
+        *)   return 1 ;;
+    esac
+}
+
+# Prints 1 (enabled) or 0 (disabled) from the persistent override database;
+# non-zero when the state is unknown. Mirrors LaunchdManager._enabled.
+service_launchd_enabled() {
+    _out=$(launchctl print-disabled "$(service_launchd_domain)" 2>/dev/null) || return 1
+    _line=$(printf '%s\n' "$_out" | grep -F "\"$SERVICE_LABEL\"" | head -n1 || true)
+    if [ -z "$_line" ]; then
+        printf '1'
+        return 0
+    fi
+    _value=$(printf '%s\n' "$_line" \
+        | sed -n 's/^[[:space:]]*"[^"]*"[[:space:]]*=>[[:space:]]*\([^[:space:]]*\)[[:space:]]*$/\1/p')
+    case "$_value" in
+        enabled|false) printf '1' ;;
+        disabled|true) printf '0' ;;
+        *) return 1 ;;
+    esac
+}
+
+# Prints 1 (enabled) or 0 (disabled); non-zero when systemd could not say
+# (for example, no user manager). Mirrors SystemdManager.status.
+service_systemd_enabled() {
+    _out=$(systemctl --user is-enabled "$SERVICE_UNIT" 2>/dev/null) && _rc=0 || _rc=$?
+    _state=$(printf '%s\n' "$_out" | head -n1 | tr -d '[:space:]')
+    case "$_state" in
+        enabled|enabled-runtime|linked|linked-runtime) _value=1 ;;
+        disabled|static|indirect|masked|masked-runtime|generated|transient|alias|not-found) _value=0 ;;
+        *) return 1 ;;
+    esac
+    if [ "$_state" = "not-found" ]; then
+        case "$_rc" in 1|4) ;; *) return 1 ;; esac
+    else
+        case "$_rc" in 0|1) ;; *) return 1 ;; esac
+    fi
+    printf '%s' "$_value"
+}
+
+# Prints 1 while the unit may still be running, 0 once it has stopped.
+service_systemd_active() {
+    _out=$(systemctl --user is-active "$SERVICE_UNIT" 2>/dev/null) || true
+    _state=$(printf '%s\n' "$_out" | head -n1 | tr -d '[:space:]')
+    case "$_state" in
+        active|activating|reloading|deactivating|refreshing) printf '1' ;;
+        inactive|failed|unknown) printf '0' ;;
+        *) return 1 ;;
+    esac
+}
+
+# A system Python outside any virtual environment, used only to parse the
+# definition with the standard library.
+service_python() {
+    _py=$(uv python find --system --no-project --no-python-downloads 2>/dev/null | head -n1) || _py=""
+    if [ -z "$_py" ]; then
+        # Older uv releases lack some of those flags; `find` never downloads.
+        _py=$(uv python find --system 2>/dev/null | head -n1) || _py=""
+    fi
+    [ -n "$_py" ] && [ -x "$_py" ] || return 1
+    printf '%s' "$_py"
+}
+
+service_write_parser() {
+    cat > "$1" <<'PYEOF'
+"""Read a Conductor service definition without executing it (install.sh)."""
+import os
+import sys
+
+
+def fail(message):
+    sys.stderr.write(message + "\n")
+    sys.exit(3)
+
+
+def home_from_args(items):
+    for index, item in enumerate(items):
+        if item == "--home" and index + 1 < len(items):
+            value = items[index + 1]
+            return value if value.strip() else None
+        if item.startswith("--home="):
+            value = item.split("=", 1)[1]
+            return value if value.strip() else None
+    return None
+
+
+def parse_launchd(path):
+    import plistlib
+
+    try:
+        with open(path, "rb") as handle:
+            data = plistlib.load(handle)
+    except Exception as exc:
+        fail("could not parse %s: %s" % (path, exc))
+    if not isinstance(data, dict):
+        fail("%s is not a property-list dictionary" % path)
+    path_env = None
+    env = data.get("EnvironmentVariables")
+    if env is not None:
+        if not isinstance(env, dict):
+            fail("%s has malformed EnvironmentVariables" % path)
+        path_env = env.get("PATH")
+        if path_env is not None and not isinstance(path_env, str):
+            fail("%s has a malformed PATH" % path)
+    return data.get("ProgramArguments"), path_env
+
+
+def parse_systemd(path):
+    import shlex
+
+    try:
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+    except Exception as exc:
+        fail("could not read %s: %s" % (path, exc))
+    args = None
+    path_env = None
+    for line in text.splitlines():
+        try:
+            if args is None and line.startswith("ExecStart="):
+                parts = shlex.split(line[len("ExecStart="):], posix=True)
+                args = [p.replace("%%", "%").replace("$$", "$") for p in parts]
+            elif line.startswith("Environment="):
+                for item in shlex.split(line[len("Environment="):], posix=True):
+                    if item.startswith("PATH="):
+                        path_env = item[len("PATH="):].replace("%%", "%")
+        except ValueError as exc:
+            fail("could not parse %s: %s" % (path, exc))
+    return args, path_env
+
+
+def main():
+    kind, definition, out = sys.argv[1:4]
+    if kind == "launchd":
+        args, path_env = parse_launchd(definition)
+    else:
+        args, path_env = parse_systemd(definition)
+    if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+        fail("%s has no readable daemon command line" % definition)
+    if len(args) < 4 or args[1:4] != ["-P", "-m", "conductor.service.daemon"]:
+        fail("%s does not run the Conductor service daemon" % definition)
+    if not os.path.isabs(args[0]):
+        fail("%s does not name an absolute interpreter" % definition)
+    home = home_from_args(args)
+    if home is None:
+        fail("the Conductor home supervised by %s could not be determined" % definition)
+    raw = os.environ.get("CONDUCTOR_HOME")
+    base = os.path.expanduser(raw) if raw else os.path.join(os.path.expanduser("~"), ".conductor")
+    target = os.path.abspath(base)
+    match = os.path.normpath(home) == os.path.normpath(target)
+
+    def write(name, value):
+        with open(os.path.join(out, name), "wb") as handle:
+            handle.write(os.fsencode(value))
+
+    write("interpreter", args[0])
+    write("home", home)
+    write("target", target)
+    write("match", "1" if match else "0")
+    if path_env is not None:
+        write("path", path_env)
+
+
+main()
+PYEOF
+}
+
+# Parse definition $1 into one file per field under directory $2.
+service_parse_definition() {
+    mkdir -p "$2"
+    rm -f "$2/interpreter" "$2/home" "$2/target" "$2/match" "$2/path"
+    service_write_parser "$tmpdir/service-parse.py"
+    "$SVC_PY" -I -S "$tmpdir/service-parse.py" "$SVC_KIND" "$1" "$2"
+}
+
+service_refuse() {
+    printf '\n' >&2
+    warn "Could not safely determine the Conductor service registration: $1"
+    printf '  Nothing has been stopped or changed. Inspect the registration (%s),\n' "$SVC_DEF" >&2
+    printf '  fix or remove it, then re-run the installer. --force does not bypass this\n' >&2
+    printf '  check: upgrading underneath a running supervisor leaves it restarting a\n' >&2
+    printf '  half-replaced environment.\n\n' >&2
+    error "Aborted: the Conductor service registration is indeterminate."
+}
+
+service_refuse_foreign() {
+    printf '\n' >&2
+    warn "The Conductor service registered for this user supervises $1,"
+    warn "not the Conductor home this installer is upgrading ($2)."
+    printf '  Its supervisor would keep running while its environment is rewritten, so\n' >&2
+    printf '  nothing has been stopped or changed. Re-run the installer with that home:\n\n' >&2
+    printf '      export CONDUCTOR_HOME=%s\n' "$(sh_quote "$1")" >&2
+    printf '      curl -sSfL https://aka.ms/conductor/install.sh | sh\n\n' >&2
+    error "Aborted: the Conductor service belongs to another Conductor home (--force does not bypass this)."
+}
+
+# Discover the registration and decide whether this upgrade may proceed.
+# Runs before anything is changed, and regardless of --force.
+service_preflight() {
+    SVC_KIND=$(service_kind)
+    [ -n "$SVC_KIND" ] || return 0
+    SVC_DEF=$(service_definition_path)
+    _defdir=$(dirname "$SVC_DEF")
+    if [ -d "$_defdir" ] && { [ ! -x "$_defdir" ] || [ ! -r "$_defdir" ]; }; then
+        service_refuse "$_defdir could not be inspected (permission denied)"
+    fi
+    _loaded=0
+    if [ "$SVC_KIND" = "launchd" ]; then
+        _loaded=$(service_launchd_loaded) || _loaded="unknown"
+    fi
+    if [ ! -e "$SVC_DEF" ] && [ ! -L "$SVC_DEF" ]; then
+        if [ "$_loaded" = "1" ]; then
+            service_refuse "launchd has ${SERVICE_LABEL} loaded but ${SVC_DEF} is missing, so the home it supervises is unknown"
+        fi
+        info "No Conductor service registration found (${SVC_KIND}); nothing to stop."
+        return 0
+    fi
+    if [ ! -f "$SVC_DEF" ] || [ ! -r "$SVC_DEF" ]; then
+        service_refuse "${SVC_DEF} exists but could not be read"
+    fi
+    if [ "$_loaded" = "unknown" ]; then
+        service_refuse "launchctl could not report whether ${SERVICE_LABEL} is loaded"
+    fi
+    SVC_PY=$(service_python) \
+        || service_refuse "no Python outside the Conductor environment was found to read ${SVC_DEF} ('uv python find --system' found none)"
+    _meta="$tmpdir/service-registration"
+    if ! service_parse_definition "$SVC_DEF" "$_meta" 2>"$tmpdir/service-parse.err"; then
+        service_refuse "$(cat "$tmpdir/service-parse.err" 2>/dev/null || true)"
+    fi
+    SVC_INTERP=$(cat "$_meta/interpreter")
+    SVC_HOME=$(cat "$_meta/home")
+    if [ -f "$_meta/path" ]; then
+        SVC_HAS_PATH=1
+        SVC_PATH_ENV=$(cat "$_meta/path")
+    fi
+    if [ "$(cat "$_meta/match")" != "1" ]; then
+        service_refuse_foreign "$SVC_HOME" "$(cat "$_meta/target")"
+    fi
+    case "$SVC_KIND" in
+        launchd)
+            SVC_ENABLED=$(service_launchd_enabled) \
+                || service_refuse "launchctl did not report whether ${SERVICE_LABEL} is enabled"
+            ;;
+        systemd)
+            SVC_ENABLED=$(service_systemd_enabled) \
+                || service_refuse "systemctl --user could not report whether ${SERVICE_UNIT} is enabled (is the user manager running?)"
+            ;;
+    esac
+    SVC_FOUND=1
+    if [ "$SVC_ENABLED" = "1" ]; then
+        info "Found the Conductor service (${SVC_KIND}, enabled) for ${SVC_HOME}"
+    else
+        info "Found the Conductor service (${SVC_KIND}, stopped and disabled) for ${SVC_HOME}"
+    fi
+}
+
+# Wait until the manager reports the supervisor gone.
+service_confirm_stopped() {
+    _waited=0
+    while :; do
+        case "$SVC_KIND" in
+            launchd) _state=$(service_launchd_loaded) || return 1 ;;
+            systemd) _state=$(service_systemd_active) || return 1 ;;
+            *) return 1 ;;
+        esac
+        [ "$_state" = "0" ] && return 0
+        [ "$_waited" -ge "$SERVICE_STOP_TIMEOUT" ] && return 1
+        sleep 1
+        _waited=$((_waited + 1))
+    done
+}
+
+# Persistently disable and stop supervision, ignoring failures; used by both
+# the pre-upgrade stop and recovery. Returns non-zero unless confirmed stopped.
+service_disable_and_stop() {
+    : > "$tmpdir/service-stop.log"
+    case "$SVC_KIND" in
+        launchd)
+            launchctl disable "$(service_launchd_target)" >>"$tmpdir/service-stop.log" 2>&1 || return 1
+            _loaded=$(service_launchd_loaded) || return 1
+            if [ "$_loaded" = "1" ]; then
+                launchctl bootout "$(service_launchd_target)" >>"$tmpdir/service-stop.log" 2>&1 || true
+            fi
+            ;;
+        systemd)
+            systemctl --user disable --now "$SERVICE_UNIT" >>"$tmpdir/service-stop.log" 2>&1 || return 1
+            ;;
+        *) return 1 ;;
+    esac
+    service_confirm_stopped
+}
+
+# Snapshot the registration, arm recovery, then stop supervision.
+service_stop_for_upgrade() {
+    [ "$SVC_FOUND" = "1" ] || return 0
+    SVC_WORK=$(mktemp -d "${TMPDIR:-/tmp}/conductor-service-recovery.XXXXXX") \
+        || error "Could not create a directory for the service recovery snapshot; nothing has been stopped."
+    if ! cp -p "$SVC_DEF" "$SVC_WORK/definition"; then
+        rm -rf "$SVC_WORK"
+        SVC_WORK=""
+        error "Could not snapshot ${SVC_DEF}; nothing has been stopped."
+    fi
+    {
+        printf 'manager=%s\n' "$SVC_KIND"
+        printf 'definition=%s\n' "$SVC_DEF"
+        printf 'enabled=%s\n' "$SVC_ENABLED"
+        printf 'interpreter=%s\n' "$SVC_INTERP"
+        printf 'home=%s\n' "$SVC_HOME"
+    } > "$SVC_WORK/registration.txt"
+    # Armed before the first change, so a failure from here on restores it.
+    SVC_STOPPED=1
+    info "Stopping the Conductor service for the upgrade…"
+    if ! service_disable_and_stop; then
+        sed 's/^/  /' "$tmpdir/service-stop.log" >&2 2>/dev/null || true
+        error "Could not confirm the Conductor service stopped within ${SERVICE_STOP_TIMEOUT}s; not upgrading underneath it."
+    fi
+    success "Stopped and disabled the Conductor service (monitor runs were left running)"
+}
+
+# True when the registered environment can still run the daemon. Guards every
+# re-enable, so recovery never turns a broken environment into a restart loop.
+service_env_usable() {
+    [ -n "$1" ] && [ -x "$1" ] || return 1
+    "$1" -P -c 'import conductor.service.daemon' >/dev/null 2>&1
+}
+
+# Same file, tolerating a symlinked or differently spelled directory.
+service_same_interpreter() {
+    [ "$1" = "$2" ] && return 0
+    [ "$(basename "$1")" = "$(basename "$2")" ] || return 1
+    _a=$(cd -P "$(dirname "$1")" 2>/dev/null && pwd) || return 1
+    _b=$(cd -P "$(dirname "$2")" 2>/dev/null && pwd) || return 1
+    [ "$_a" = "$_b" ]
+}
+
+# Run the new executable's `service install` against the registration's home,
+# with the PATH the registration captured (or none, if it captured none).
+service_run_refresh() {
+    _exe="$1"
+    shift
+    if [ "$SVC_HAS_PATH" = "1" ]; then
+        CONDUCTOR_HOME="$SVC_HOME" PATH="$SVC_PATH_ENV" "$_exe" service install "$@"
+    else
+        (
+            unset PATH
+            CONDUCTOR_HOME="$SVC_HOME" "$_exe" service install "$@"
+        )
+    fi
+}
+
+# Confirm natively that the registration now runs interpreter $1 with
+# persistent enablement $2.
+service_verify_refreshed() {
+    _meta="$tmpdir/service-refreshed"
+    if ! service_parse_definition "$SVC_DEF" "$_meta" 2>"$tmpdir/service-parse.err"; then
+        warn "$(cat "$tmpdir/service-parse.err" 2>/dev/null || true)"
+        return 1
+    fi
+    if [ "$(cat "$_meta/match")" != "1" ]; then
+        warn "The refreshed registration supervises $(cat "$_meta/home"), not ${SVC_HOME}."
+        return 1
+    fi
+    _interp=$(cat "$_meta/interpreter")
+    if ! service_same_interpreter "$_interp" "$1"; then
+        warn "The refreshed registration runs ${_interp}, not ${1}."
+        return 1
+    fi
+    case "$SVC_KIND" in
+        launchd) _enabled=$(service_launchd_enabled) || _enabled="unknown" ;;
+        systemd) _enabled=$(service_systemd_enabled) || _enabled="unknown" ;;
+    esac
+    if [ "$_enabled" != "$2" ]; then
+        warn "The refreshed registration's enablement is ${_enabled}, expected $([ "$2" = 1 ] && echo enabled || echo disabled)."
+        return 1
+    fi
+}
+
+# Re-register the service through the verified new executable.
+service_finalize() {
+    [ "$SVC_STOPPED" = "1" ] || return 0
+    _exe=$(fresh_conductor_exe) \
+        || error "Could not find the newly installed conductor under '$(uv_tools_dir)'; the Conductor service cannot be re-registered."
+    "$_exe" --version >/dev/null 2>&1 \
+        || error "The newly installed ${_exe} does not run ('conductor --version' failed); the Conductor service cannot be re-registered."
+    _new_interp="$(dirname "$(dirname "$_exe")")/bin/python"
+    _has_service=0
+    _has_no_start=0
+    if COLUMNS=200 "$_exe" service install --help >"$tmpdir/service-help.txt" 2>&1; then
+        _has_service=1
+        if grep -q -e '--no-start' "$tmpdir/service-help.txt"; then
+            _has_no_start=1
+        fi
+    fi
+    if [ "$_has_service" != "1" ]; then
+        error "The installed Conductor has no 'conductor service install' command, so the Conductor service cannot be re-registered with it. Install a release with service support."
+    fi
+    if [ "$SVC_ENABLED" = "1" ]; then
+        info "Re-registering and restarting the Conductor service with ${_new_interp}…"
+        service_run_refresh "$_exe" \
+            || error "'conductor service install' failed; the Conductor service could not be re-registered."
+        service_verify_refreshed "$_new_interp" 1 \
+            || error "Could not confirm the re-registered Conductor service."
+        success "Restarted the Conductor service with the upgraded environment"
+    elif [ "$_has_no_start" = "1" ]; then
+        info "Refreshing the stopped Conductor service registration with ${_new_interp} (it stays disabled)…"
+        service_run_refresh "$_exe" --no-start \
+            || error "'conductor service install --no-start' failed; the Conductor service registration could not be refreshed."
+        service_verify_refreshed "$_new_interp" 0 \
+            || error "Could not confirm the refreshed Conductor service registration."
+        success "Refreshed the Conductor service registration; it remains stopped and disabled"
+    elif service_same_interpreter "$SVC_INTERP" "$_new_interp"; then
+        success "The stopped Conductor service already runs ${_new_interp}; no interpreter refresh is needed and it remains disabled and unchanged"
+    else
+        error "The installed Conductor lacks 'conductor service install --no-start', and the stopped service still points at ${SVC_INTERP}, not ${_new_interp}. It was left disabled rather than started. Upgrade to a release with --no-start and re-run the installer, or run 'conductor service install' to re-register and start it."
+    fi
+    SVC_DONE=1
+    rm -rf "$SVC_WORK"
+    SVC_WORK=""
+}
+
+# Put the saved definition back and resume only previously enabled
+# supervision, using native manager operations. Runs at most once.
+service_recover() {
+    [ "$SVC_STOPPED" = "1" ] && [ "$SVC_DONE" != "1" ] && [ "$SVC_RECOVERY_RAN" != "1" ] || return 0
+    SVC_RECOVERY_RAN=1
+    printf '\n' >&2
+    warn "Restoring the Conductor service registration after the failed upgrade…"
+    _ok=1
+    if [ -z "$SVC_WORK" ] || [ ! -f "$SVC_WORK/definition" ]; then
+        warn "The saved service definition is missing."
+        _ok=0
+    elif ! cmp -s "$SVC_WORK/definition" "$SVC_DEF" 2>/dev/null; then
+        # A partial re-registration may have loaded the new definition.
+        service_disable_and_stop || warn "Could not confirm the partially re-registered service stopped."
+        if cp -p "$SVC_WORK/definition" "$SVC_DEF.restore.$$" && mv -f "$SVC_DEF.restore.$$" "$SVC_DEF"; then
+            success "Restored the saved service definition at ${SVC_DEF}"
+            if [ "$SVC_KIND" = "systemd" ] && ! systemctl --user daemon-reload >/dev/null 2>&1; then
+                warn "Could not reload the systemd user manager."
+                _ok=0
+            fi
+        else
+            rm -f "$SVC_DEF.restore.$$"
+            warn "Could not restore ${SVC_DEF}."
+            _ok=0
+        fi
+    fi
+    if [ "$_ok" = "1" ] && [ "$SVC_ENABLED" = "1" ]; then
+        if ! service_env_usable "$SVC_INTERP"; then
+            warn "Not restarting the Conductor service: its environment (${SVC_INTERP}) is missing or cannot import conductor.service.daemon, and enabling it would start a restart loop."
+            _ok=0
+        else
+            case "$SVC_KIND" in
+                launchd)
+                    if launchctl enable "$(service_launchd_target)" >/dev/null 2>&1; then
+                        _loaded=$(service_launchd_loaded) || _loaded="unknown"
+                        if [ "$_loaded" != "1" ] \
+                            && ! launchctl bootstrap "$(service_launchd_domain)" "$SVC_DEF" >/dev/null 2>&1; then
+                            _ok=0
+                        fi
+                    else
+                        _ok=0
+                    fi
+                    ;;
+                systemd)
+                    systemctl --user enable --now "$SERVICE_UNIT" >/dev/null 2>&1 || _ok=0
+                    ;;
+            esac
+            if [ "$_ok" = "1" ]; then
+                success "Re-enabled and restarted the Conductor service (${SVC_INTERP})"
+            else
+                warn "Could not re-enable the Conductor service."
+            fi
+        fi
+    elif [ "$_ok" = "1" ]; then
+        info "The Conductor service was stopped before the upgrade and remains disabled."
+    fi
+    if [ "$_ok" = "1" ]; then
+        rm -rf "$SVC_WORK"
+        SVC_WORK=""
+        return 0
+    fi
+    warn "Service recovery could not complete; the Conductor service is left disabled."
+    if [ -n "$SVC_WORK" ]; then
+        warn "Recovery artifacts were kept in ${SVC_WORK} (definition, registration.txt)."
+    fi
+    printf '  Once Conductor runs again (re-run this installer if needed), restore it with:\n\n' >&2
+    if [ "$SVC_ENABLED" = "1" ]; then
+        printf '      CONDUCTOR_HOME=%s conductor service install\n\n' "$(sh_quote "$SVC_HOME")" >&2
+    else
+        printf '      CONDUCTOR_HOME=%s conductor service install --no-start\n\n' "$(sh_quote "$SVC_HOME")" >&2
+    fi
+    return 1
+}
+
+# The one exit path: recover the service if this run stopped it and did not
+# finish, then remove the temp dir. Idempotent across EXIT and the signal
+# traps. A trap only runs once the shell's foreground child has exited, so
+# recovery never races a still-running `uv tool install`.
+installer_cleanup() {
+    [ "$CLEANUP_RAN" = "1" ] && return 0
+    CLEANUP_RAN=1
+    set +e
+    service_recover
+    if [ -n "$tmpdir" ]; then
+        rm -rf "$tmpdir"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -582,6 +1185,20 @@ main() {
         fi
     fi
 
+    # --- Working temp dir + the single cleanup/recovery path ---
+    # Created before supervision is stopped so the recovery path always has
+    # somewhere to work. The EXIT trap re-exits with the original status, so
+    # a failure is never masked by recovery's own outcome.
+    tmpdir=$(mktemp -d)
+    trap '_installer_status=$?; installer_cleanup; exit "$_installer_status"' EXIT
+    trap 'installer_cleanup; exit 129' HUP
+    trap 'installer_cleanup; exit 130' INT
+    trap 'installer_cleanup; exit 143' TERM
+
+    # --- conductor service: inspect, then stop supervision (even under --force) ---
+    service_preflight
+    service_stop_for_upgrade
+
     # --- Safety: detect other running conductor processes ---
     if [ "$FORCE_FLAG" != "1" ]; then
         running=$(find_running_conductor || true)
@@ -623,10 +1240,6 @@ main() {
             fi
         fi
     fi
-
-    # --- Working temp dir ---
-    tmpdir=$(mktemp -d)
-    trap 'rm -rf "$tmpdir"' EXIT
 
     constraints_file=""
 
@@ -702,6 +1315,9 @@ main() {
     else
         warn "Could not run conductor --version after install (PATH may need a fresh shell)."
     fi
+
+    # --- conductor service: re-register through the new environment ---
+    service_finalize
 
     printf '\n  Run \033[1mconductor --help\033[0m to get started.\n'
     printf '  Run \033[1mconductor update\033[0m to check for future updates.\n\n'

@@ -1093,16 +1093,23 @@ The other commands exit `1` on command errors.
 Edits reload between passes; a slow launch or stop can delay reloads and
 heartbeats. A stale heartbeat can mean a stopped, stalled or busy supervisor.
 
-Stop the service before upgrading Conductor, wait for the installer to finish
-(including the asynchronous installer launched by `conductor update --apply`
-on Windows), then run `conductor service install` to refresh the registration.
-Stopping the service leaves runs alive, but the installer may terminate them.
-Only surviving runs are adopted; terminated runs restart according to policy.
+The install scripts (and `conductor update --apply`) stop the registered
+service before upgrading and re-register it with the new environment
+afterwards: a running service is restarted, a stopped one is refreshed with
+`install --no-start` and stays stopped, and a failed upgrade restores the
+saved registration. Run the installer with the service's `CONDUCTOR_HOME`;
+a registration for another home is refused, even with `--force`. On Windows,
+`update --apply` finishes asynchronously in its own window. Upgrades that
+bypass the installers need `conductor service stop`, the upgrade, then
+`conductor service install`. Stopping the service leaves runs alive, but the
+installer may terminate them. Only surviving runs are adopted; terminated runs
+restart according to policy. See [docs/service.md](service.md#upgrading-conductor).
 
 ### Examples
 
 ```bash
 conductor service install
+conductor service install --no-start
 conductor service status
 conductor service validate ~/.conductor/service.yaml
 conductor service stop

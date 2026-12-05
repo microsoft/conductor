@@ -7,6 +7,7 @@ import re
 import subprocess
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -157,6 +158,50 @@ class TestLaunchd:
         manager = self._manager(tmp_path, runner)
         manager.install(_spec(tmp_path))
         assert runner.calls[1][:2] == ["launchctl", "bootout"]
+
+    def test_disabled_install_replaces_a_loaded_job_without_starting_it(
+        self, tmp_path: Path
+    ) -> None:
+        runner = FakeRunner({("launchctl", "print"): (0, "state = running\n")})
+        manager = self._manager(tmp_path, runner)
+        manager.plist_path.parent.mkdir(parents=True)
+        manager.plist_path.write_bytes(render_plist(_spec(tmp_path)))
+        spec = replace(_spec(tmp_path), interpreter=str(tmp_path / "new" / "bin" / "python"))
+
+        manager.install(spec, start=False)
+
+        target = "gui/501/com.github.microsoft.conductor.service"
+        assert runner.calls == [
+            ["launchctl", "print", target],
+            ["launchctl", "disable", target],
+            ["launchctl", "bootout", target],
+        ]
+        assert plistlib.loads(manager.plist_path.read_bytes())["ProgramArguments"] == spec.argv()
+
+    def test_disabled_install_of_an_unloaded_job_only_persists_the_disable(
+        self, tmp_path: Path
+    ) -> None:
+        runner = FakeRunner({("launchctl", "print"): (113, "")})
+        manager = self._manager(tmp_path, runner)
+
+        manager.install(_spec(tmp_path), start=False)
+
+        assert [c[1] for c in runner.calls] == ["print", "disable"]
+        assert manager.plist_path.exists()
+
+    def test_disabled_install_staging_failure_changes_nothing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        runner = FakeRunner({("launchctl", "print"): (0, "state = running\n")})
+        manager = self._manager(tmp_path, runner)
+
+        def fail_write(*args: object) -> None:
+            raise PermissionError("cannot stage replacement")
+
+        monkeypatch.setattr(Path, "write_bytes", fail_write)
+        with pytest.raises(ServiceManagerError, match="cannot stage replacement"):
+            manager.install(_spec(tmp_path), start=False)
+        assert [c[1] for c in runner.calls] == ["print"]
 
     def test_stop_persists_disable_before_unloading(self, tmp_path: Path) -> None:
         runner = FakeRunner({("launchctl", "print"): (0, "\tstate = running\n")})
@@ -328,6 +373,30 @@ class TestSystemd:
             ["restart", "conductor-service.service"],
         ]
 
+    def test_disabled_install_reloads_without_enabling_or_starting(self, tmp_path: Path) -> None:
+        runner = FakeRunner()
+        manager = self._manager(tmp_path, runner)
+        manager.unit_dir.mkdir(parents=True)
+        manager.unit_path.write_text(render_unit(_spec(tmp_path)))
+        spec = replace(_spec(tmp_path), interpreter=str(tmp_path / "new" / "bin" / "python"))
+
+        manager.install(spec, start=False)
+
+        assert [c[2:] for c in runner.calls] == [
+            ["show-environment"],
+            ["daemon-reload"],
+            ["disable", "--now", "conductor-service.service"],
+        ]
+        unit = manager.unit_path.read_text()
+        assert parse_exec_start(unit) == spec.argv()
+        assert "KillMode=process" in unit
+
+    def test_disabled_install_still_requires_the_user_manager(self, tmp_path: Path) -> None:
+        runner = FakeRunner({("systemctl", "--user", "show-environment"): (1, "no bus")})
+        with pytest.raises(ServiceManagerError, match="user manager"):
+            self._manager(tmp_path, runner).install(_spec(tmp_path), start=False)
+        assert not (tmp_path / "units").exists()
+
     def test_missing_user_manager_is_explained(self, tmp_path: Path) -> None:
         runner = FakeRunner(
             {("systemctl", "--user", "show-environment"): (1, "Failed to connect to bus")}
@@ -451,6 +520,40 @@ class TestTaskScheduler:
         enabled, home = parse_task_xml(render_task_xml(spec, "me"))
         assert enabled is True
         assert home == spec.home
+
+    def test_disabled_definition_is_persisted_disabled(self, tmp_path: Path) -> None:
+        spec = _spec(tmp_path, home="C:\\Users\\me\\.conductor dir")
+        enabled, home = parse_task_xml(render_task_xml(spec, "me", enabled=False))
+        assert enabled is False
+        assert home == spec.home
+        assert parse_task_xml(render_task_xml(spec, "me"))[0] is True
+
+    def test_disabled_install_ends_the_task_and_never_runs_it(self, tmp_path: Path) -> None:
+        created: list[str] = []
+
+        class CapturingRunner(FakeRunner):
+            def __call__(self, args: Sequence[str]) -> CommandResult:
+                if args[:2] == ["schtasks", "/Create"]:
+                    created.append(Path(args[5]).read_text(encoding="utf-16"))
+                return super().__call__(args)
+
+        runner = CapturingRunner(
+            {("schtasks", "/Query"): (0, render_task_xml(_spec(tmp_path), "me"))}
+        )
+        spec = replace(_spec(tmp_path), interpreter=str(tmp_path / "new" / "pythonw.exe"))
+
+        TaskSchedulerManager(runner=runner, user="me").install(spec, start=False)
+
+        verbs = [(c[1], c[-1]) for c in runner.calls if c[0] == "schtasks" and c[1] != "/Query"]
+        assert verbs == [
+            ("/Change", "/DISABLE"),
+            ("/End", "Conductor Service"),
+            ("/Create", "/F"),
+        ]
+        [xml] = created
+        enabled, _ = parse_task_xml(xml)
+        assert enabled is False
+        assert spec.interpreter in xml
 
     def test_cmdline_split_matches_list2cmdline(self) -> None:
         args = ["-P", "--home", "C:\\a b\\", 'q"uote', "", "x\\\\y"]

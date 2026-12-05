@@ -169,7 +169,7 @@ pending launches with the run id, port and reason so you can investigate with
 
 | Command | What it does |
 | --- | --- |
-| `conductor service install [--force]` | Creates `service.yaml` from a template if it does not exist (never overwrites), validates it, registers the per-user supervisor and starts it. Refuses to replace a registration that supervises a different Conductor home unless `--force`. |
+| `conductor service install [--force] [--no-start]` | Creates `service.yaml` from a template if it does not exist (never overwrites), validates it, registers the per-user supervisor and starts it. Refuses to replace a registration that supervises a different Conductor home unless `--force`. `--no-start` writes (or refreshes) the registration persistently disabled and stopped without starting it, even briefly; start it later with `conductor service start`. |
 | `conductor service status [--json]` | Read-only: the service manager's state, the supervisor's heartbeat freshness, configuration errors, and per monitor the run, uptime, dashboard URL, failures, backoff and pending launches. Never prunes records. |
 | `conductor service validate [PATH]` | Offline check of the configuration. |
 | `conductor service stop` | Stops the supervisor and disables it persistently (across logins and reboots). Monitor runs keep running. |
@@ -276,24 +276,76 @@ before sharing them.
 
 ## Upgrading Conductor
 
-The service runs Conductor from the environment it was installed from, and
-the installers stop running Conductor processes. Before upgrading:
+The service runs Conductor from the environment it was installed from, so
+the supported installers (`install.sh`, `install.ps1`, and
+`conductor update --apply`, which runs them) manage the registration across
+an upgrade:
+
+1. **Discover.** Before changing anything, the installer reads the native
+   registration directly (the launchd plist, the systemd user unit, or the
+   Task Scheduler task XML) and its persistent enablement. It never runs the
+   Conductor being replaced, so a broken install can still be repaired. A
+   missing registration is reported and nothing more happens.
+2. **Refuse what it cannot safely handle.** A registration for a different
+   Conductor home is not touched: rerun the installer with that
+   `CONDUCTOR_HOME`. A registration it cannot read, parse, or whose
+   enablement is unknown (for example, no systemd user manager) also stops
+   the upgrade before anything changes. Installer `--force`/`-Force` skips
+   only the running-process check, never these.
+3. **Stop.** It snapshots the definition outside the environment being
+   replaced, persistently disables the registration, stops the supervisor and
+   waits until the manager confirms it has stopped. This happens even with
+   `--force`. Monitor runs are not stopped by this step; the existing
+   process check (prompt, `--auto-stop`, or `--force`) still applies to them.
+4. **Upgrade**, then **re-register** through the newly installed `conductor`,
+   resolved from uv's tool directory: an enabled service with
+   `conductor service install` (which starts it), a stopped one with
+   `conductor service install --no-start` (which never starts it). On macOS
+   and Linux the refresh runs with the `PATH` the registration captured, so
+   that is preserved; Windows registrations capture no `PATH`. The result is
+   checked against the registered interpreter and enablement.
+
+Persistent enablement is the restart signal: `conductor service stop` disables
+the registration on every platform, so a service you stopped stays stopped.
+
+**Older targets.** A newer installer can install an older release (or a
+`--source`) whose `service install` lacks `--no-start`. A stopped service whose
+registration already points at the new environment's interpreter (the usual
+case: uv reuses the same tool path) is left disabled and unchanged. If the
+interpreter moved, or the target has no `conductor service` at all, the
+installer reports the problem instead of briefly starting the service.
+
+**Failures.** If anything fails after supervision was stopped (process-check
+refusal, constraints, `uv tool install`, verification, re-registration, or
+`Ctrl+C`/`SIGTERM`/`SIGHUP`), the installer waits for any running uv to finish,
+restores the saved definition when it changed, and resumes supervision only if
+it was enabled before *and* its environment can still import the daemon.
+Restoring a registration does not roll back uv's environment: if the old
+environment was destroyed, the installer leaves the service disabled, says so,
+and keeps the snapshot (the saved definition and `registration.txt`) in a
+`conductor-service-recovery` temporary directory. Reinstall Conductor, then run
+`conductor service install` (or `--no-start`) with the same `CONDUCTOR_HOME`.
+The installer exits with the original failure status either way. On Windows,
+a renamed-aside install (the file-lock fallback) is moved back only when
+nothing was written in its place, and is otherwise kept and reported.
+
+On Windows, `conductor update --apply` launches a separate installer: the
+command returning does not mean the upgrade, or the service refresh, has
+finished. Watch the installer window.
+
+**Manual upgrades.** Upgrades that bypass the installers (`uv tool install`,
+`pip`, a package manager) and installers killed outright (`SIGKILL`, power
+loss, closing the Windows console) cannot manage the service. In those cases:
 
 ```bash
 conductor service stop
-# upgrade (install script or `conductor update --apply`)
-# wait for the installer to finish before continuing
-conductor service install      # refresh the registration
+# upgrade, and wait for it to finish
+conductor service install      # or `install --no-start` to keep it stopped
 ```
 
-On Windows, `conductor update --apply` launches a separate installer: the
-command returning does not mean the upgrade has finished.
-Wait for installer completion before reinstalling the service.
-
 Monitor runs keep running through `stop`, but the installer may terminate
-them. The reinstalled supervisor adopts only surviving runs; terminated runs
-restart according to their restart policy. If the environment moved,
-reinstall so the registration points at the new interpreter.
+them. The re-registered supervisor adopts only surviving runs; terminated runs
+restart according to their restart policy, and backoff is not reset.
 
 ## Recovery and troubleshooting
 
@@ -335,6 +387,22 @@ check on a disposable user account:
 8. `uninstall` leaves runs running; `uninstall --stop-runs` stops them.
 9. On Windows, confirm no console window flashes and that ending the task
    does not end established monitor runs.
+10. Upgrade with the install script while the service is enabled: it is
+    stopped before uv runs and restarted afterwards. Confirm the registered
+    interpreter (plist `ProgramArguments`, unit `ExecStart`, task action) is
+    the new environment's and that the manager reports it enabled.
+11. `stop`, then upgrade: the registration is refreshed but stays disabled
+    and nothing starts, not even briefly; the stop survives a log out.
+12. Inject an installation failure (for example, an unreachable index): the
+    saved definition is restored and an enabled service runs again; a stopped
+    one stays stopped.
+13. Interrupt the installer during `uv tool install` (`Ctrl+C`): it waits for
+    uv, restores the registration once, and exits non-zero.
+14. On Windows, run `conductor update --apply` and wait for the installer
+    window to finish before checking the task's action and enablement.
+15. Register the service for a custom `CONDUCTOR_HOME`, then run the installer
+    without it: the upgrade is refused before anything is stopped, naming that
+    home.
 
 ## See also
 

@@ -38,6 +38,7 @@ class FakeManager:
         self.enabled: bool | None = None
         self.home: Path | None = None
         self.spec: InstallSpec | None = None
+        self.started: bool | None = None
 
     def status(self) -> ManagerStatus:
         self.calls.append("status")
@@ -50,9 +51,10 @@ class FakeManager:
             registered_home=self.home,
         )
 
-    def install(self, spec: InstallSpec) -> None:
+    def install(self, spec: InstallSpec, *, start: bool = True) -> None:
         self.calls.append("install")
-        self.installed, self.enabled, self.home, self.spec = True, True, spec.home, spec
+        self.installed, self.enabled, self.home, self.spec = True, start, spec.home, spec
+        self.started = start
 
     def start(self) -> None:
         self.calls.append("start")
@@ -148,6 +150,61 @@ class TestInstall:
         result = runner.invoke(app, ["service", "install", "--force"], env=_WIDE)
         assert result.exit_code == 0, result.output
         assert "install" in manager.calls
+
+    def test_default_install_starts_and_says_so(self, manager: FakeManager) -> None:
+        result = runner.invoke(app, ["service", "install"], env=_WIDE)
+        assert result.exit_code == 0, result.output
+        assert manager.started is True
+        text = " ".join(result.output.split())
+        assert "Installed and started" in text
+        assert "install script refreshes this registration" in text
+        assert "Stop supervision before upgrading" not in text
+
+    def test_no_start_registers_disabled_without_starting(
+        self, manager: FakeManager, home: Path
+    ) -> None:
+        home.mkdir(parents=True, exist_ok=True)
+        config_path(home).write_text("monitors: {}\n# mine\n")
+        result = runner.invoke(app, ["service", "install", "--no-start"], env=_WIDE)
+        assert result.exit_code == 0, result.output
+        assert manager.calls == ["status", "install"]
+        assert manager.started is False and manager.enabled is False
+        assert manager.spec is not None and manager.spec.home == home
+        assert config_path(home).read_text() == "monitors: {}\n# mine\n"
+        text = " ".join(result.output.split())
+        assert "Registered" in text
+        assert "disabled and was not started" in text
+        assert "Installed and started" not in text
+
+    def test_no_start_keeps_conflict_and_validation_protection(
+        self, manager: FakeManager, home: Path, tmp_path: Path
+    ) -> None:
+        manager.installed, manager.home = True, tmp_path / "other-home"
+        result = runner.invoke(app, ["service", "install", "--no-start"], env=_WIDE)
+        assert result.exit_code == 1
+        assert "supervises" in result.output
+        assert "install" not in manager.calls
+
+        manager.installed, manager.home = False, None
+        home.mkdir(parents=True, exist_ok=True)
+        config_path(home).write_text("monitors:\n  a:\n    bogus: 1\n")
+        result = runner.invoke(app, ["service", "install", "--no-start"], env=_WIDE)
+        assert result.exit_code == 1
+        assert "install" not in manager.calls
+
+    def test_install_output_is_markup_safe(
+        self, manager: FakeManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        odd = tmp_path / "[bold]home[/bold]"
+        monkeypatch.setenv("CONDUCTOR_HOME", str(odd))
+        result = runner.invoke(app, ["service", "install", "--no-start"], env=_WIDE)
+        assert result.exit_code == 0, result.output
+        assert "[bold]home[/bold]" in "".join(result.output.split())
+
+    def test_no_start_is_documented_in_help(self) -> None:
+        result = runner.invoke(app, ["service", "install", "--help"], env=_WIDE)
+        assert result.exit_code == 0
+        assert "--no-start" in result.output
 
 
 class TestStopStart:

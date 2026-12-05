@@ -205,8 +205,12 @@ class SystemdManager:
             detail=detail,
         )
 
-    def install(self, spec: InstallSpec) -> None:
-        """Write the unit, reload the user manager, then enable and start it."""
+    def install(self, spec: InstallSpec, *, start: bool = True) -> None:
+        """Write the unit, reload the user manager, then enable and start it.
+
+        With ``start=False`` the reloaded unit is persistently disabled and
+        stopped instead of enabled and restarted.
+        """
         self._require_user_manager()
         tmp = self.unit_path.with_suffix(".service.tmp")
         try:
@@ -221,6 +225,9 @@ class SystemdManager:
             except OSError as exc:
                 logger.warning("Could not remove staged service definition %s: %s", tmp, exc)
         check(self._ctl("daemon-reload"), "reload the systemd user manager")
+        if not start:
+            check(self._ctl("disable", "--now", self.unit), "disable the service")
+            return
         check(self._ctl("enable", self.unit), "enable the service")
         check(self._ctl("restart", self.unit), "start the service")
 
