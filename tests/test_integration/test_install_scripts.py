@@ -999,7 +999,7 @@ def test_windows_service_refresh_with_rename_fallback(
     assert expected in out, out
     ops = (state / "ops.log").read_text(encoding="utf-8").splitlines()
     assert any(op.startswith("cli interpreter ") for op in ops), ops
-    assert any(op.startswith("cli /Create ") for op in ops), ops
+    assert any(op.startswith("cli /Create ") for op in ops), out + "\n" + "\n".join(ops)
     assert any(op.startswith("installer /Query ") for op in ops), ops
     assert any(op.startswith("cli instances") for op in ops), ops
     if not enabled:

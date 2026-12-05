@@ -394,11 +394,12 @@ import subprocess
 import sys
 
 
-def refuse_spawn(*args, **kwargs):
-    raise RuntimeError("Unexpected process creation in installed CLI sandbox")
+class RefuseSpawn(subprocess.Popen):
+    def __new__(cls, *args, **kwargs):
+        raise RuntimeError("Unexpected process creation in installed CLI sandbox")
 
 
-subprocess.Popen = refuse_spawn
+subprocess.Popen = RefuseSpawn
 from task_boundary import dispatch, log
 log("cli interpreter " + sys.prefix)
 

@@ -174,6 +174,35 @@ def test_windows_task_boundary_keeps_successful_native_output_clean(
     assert proc.stdout.strip() == (xml if query else "1")
 
 
+def test_windows_task_boundary_allows_stdlib_popen_subclasses(tmp_path: Path) -> None:
+    hooks = tmp_path / "hooks"
+    write_windows_task_boundary(hooks)
+    state = tmp_path / "task-state"
+    state.mkdir()
+    code = (
+        "import subprocess\n"
+        "class Child(subprocess.Popen):\n"
+        "    pass\n"
+        "try:\n"
+        "    Child(['unexpected'])\n"
+        "except RuntimeError as exc:\n"
+        "    assert 'Unexpected process creation' in str(exc)\n"
+        "else:\n"
+        "    raise AssertionError('process creation was not blocked')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, "PYTHONPATH": str(hooks), "FAKE_TASK_STATE": str(state)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not (state / "task.xml").exists()
+    assert not (state / "instances").exists()
+
+
 @dataclass
 class Run:
     returncode: int
