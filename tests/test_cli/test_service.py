@@ -200,7 +200,7 @@ class TestInstall:
         monkeypatch.setenv("CONDUCTOR_HOME", str(odd))
         result = runner.invoke(app, ["service", "install", "--no-start"], env=_WIDE)
         assert result.exit_code == 0, result.output
-        assert "[bold]home[/bold]" in "".join(result.output.split())
+        assert "".join(str(odd).split()) in "".join(result.output.split())
 
     def test_no_start_is_documented_in_help(self) -> None:
         result = runner.invoke(app, ["service", "install", "--help"], env=_WIDE)
