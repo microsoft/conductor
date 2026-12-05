@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -204,7 +205,7 @@ class TestInstall:
     def test_no_start_is_documented_in_help(self) -> None:
         result = runner.invoke(app, ["service", "install", "--help"], env=_WIDE)
         assert result.exit_code == 0
-        assert "--no-start" in result.output
+        assert "--no-start" in re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", result.output)
 
 
 class TestStopStart:

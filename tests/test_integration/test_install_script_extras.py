@@ -633,6 +633,7 @@ class TestExtrasDecisionEndToEnd:
         receipt: str | None,
         *args: str,
         installed_version: str | None = None,
+        system: str | None = None,
     ) -> tuple[str, str]:
         """Run the installer; return (output, the spec passed to ``uv``).
 
@@ -650,6 +651,10 @@ class TestExtrasDecisionEndToEnd:
 
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
+        if system is not None:
+            uname = bin_dir / "uname"
+            uname.write_text(f"#!/bin/sh\nprintf '%s\\n' '{system}'\n", encoding="utf-8")
+            uname.chmod(0o755)
         argv_log = tmp_path / "uv-argv.txt"
         fake_uv = bin_dir / "uv"
         fake_uv.write_text(
@@ -668,10 +673,19 @@ class TestExtrasDecisionEndToEnd:
         # real launchd domain, which HOME isolation alone does not cover.
         for manager, absent in (("launchctl", 113), ("systemctl", 1)):
             fake = bin_dir / manager
+            native_absence = (
+                'if [ "$*" = "--user show conductor-service.service '
+                '--property=LoadState --property=ActiveState" ]; then\n'
+                "  printf 'LoadState=not-found\\nActiveState=inactive\\n'; exit 0\n"
+                "fi\n"
+                if manager == "systemctl"
+                else ""
+            )
             fake.write_text(
                 "#!/bin/sh\n"
                 f'if [ "$1" = "print" ]; then exit {absent}; fi\n'
-                'echo "unexpected service-manager call: $*" >&2\n'
+                + native_absence
+                + 'echo "unexpected service-manager call: $*" >&2\n'
                 "exit 1\n",
                 encoding="utf-8",
             )
@@ -716,6 +730,12 @@ class TestExtrasDecisionEndToEnd:
         out, spec = self.run_installer(tmp_path, RECEIPT_TUI)
 
         assert "Including extras: tui" in out
+        assert spec.startswith("conductor-cli[tui] @ ")
+
+    def test_native_unit_absence_allows_a_linux_upgrade(self, tmp_path: Path) -> None:
+        out, spec = self.run_installer(tmp_path, RECEIPT_TUI, system="Linux")
+
+        assert "No Conductor service registration found (systemd)" in out
         assert spec.startswith("conductor-cli[tui] @ ")
 
     def test_requested_extras_are_added_to_the_recorded_ones(self, tmp_path: Path) -> None:
