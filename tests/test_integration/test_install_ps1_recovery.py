@@ -156,15 +156,28 @@ def test_actual_colored_help_respects_disabled_registration_capability(
         "CONDUCTOR_NO_UPDATE_CHECK": "1",
         "GITHUB_ACTIONS": "true",
         "FORCE_COLOR": "1",
+        "PYTHONUTF8": "1",
         "TMPDIR": str(world.root),
         "TMP": str(world.root),
         "TEMP": str(world.root),
     }
     env.pop("NO_COLOR", None)
+    # Windows legacy-console rendering suppresses ANSI even with FORCE_COLOR.
+    colored_cli = (
+        "from rich.console import Console\n"
+        "original = Console.__init__\n"
+        "def ansi_console(self, *args, **kwargs):\n"
+        "    kwargs.update(force_terminal=True, color_system='truecolor', legacy_windows=False)\n"
+        "    original(self, *args, **kwargs)\n"
+        "Console.__init__ = ansi_console\n"
+        "import runpy\n"
+        "runpy.run_module('conductor', run_name='__main__')\n"
+    )
     help_result = subprocess.run(
-        [sys.executable, "-m", "conductor", "service", "install", "--help"],
+        [sys.executable, "-c", colored_cli, "service", "install", "--help"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=30,
         env=env,
     )
