@@ -819,6 +819,96 @@ class TestRunUpdateApply:
         assert "install.sh" in argv[2]
         assert env.get("CONDUCTOR_INSTALL_AUTO_STOP") == "1"
 
+    # Issue #694: the install scripts stop and re-register `conductor
+    # service`, so the updater must hand them the user's Conductor home and
+    # installer options intact -- and never touch the service itself.
+
+    _INSTALLER_ENV = {
+        "CONDUCTOR_HOME": "/srv/conductor home",
+        "CONDUCTOR_INSTALL_FORCE": "1",
+        "CONDUCTOR_INSTALL_EXTRAS": "tui",
+        "CONDUCTOR_INSTALL_NO_PRESERVE_EXTRAS": "1",
+        "UV_DEFAULT_INDEX": "internal=https://mirror.example/simple/",
+    }
+
+    @pytest.fixture()
+    def no_service_mutation(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def refuse(*args: object, **kwargs: object) -> None:
+            raise AssertionError("the updater must not manage the service itself")
+
+        monkeypatch.setattr("conductor.service.platforms.get_manager", refuse)
+        monkeypatch.setattr("conductor.service.platforms.run_command", refuse)
+
+    def test_posix_handoff_preserves_home_and_installer_options(
+        self, cache_dir: Path, monkeypatch: pytest.MonkeyPatch, no_service_mutation: None
+    ) -> None:
+        from conductor.cli.update import _spawn_installer_and_exit
+
+        for key, value in self._INSTALLER_ENV.items():
+            monkeypatch.setenv(key, value)
+        c, _buf = _make_console()
+        with (
+            patch("conductor.cli.update.sys.platform", "linux"),
+            patch("os.execvpe") as mock_exec,
+        ):
+            _spawn_installer_and_exit(c)
+        _program, _argv, env = mock_exec.call_args.args
+        for key, value in self._INSTALLER_ENV.items():
+            assert env.get(key) == value
+
+    def test_both_windows_spawn_attempts_preserve_home_and_installer_options(
+        self, cache_dir: Path, monkeypatch: pytest.MonkeyPatch, no_service_mutation: None
+    ) -> None:
+        from conductor.cli.update import _spawn_installer_and_exit
+
+        for key, value in self._INSTALLER_ENV.items():
+            monkeypatch.setenv(key, value)
+        c, _buf = _make_console()
+        with (
+            patch("conductor.cli.update.sys.platform", "win32"),
+            patch(
+                "subprocess.Popen", side_effect=[OSError(5, "Access is denied"), MagicMock()]
+            ) as mock_popen,
+            pytest.raises(SystemExit),
+        ):
+            _spawn_installer_and_exit(c)
+        assert mock_popen.call_count == 2
+        for call in mock_popen.call_args_list:
+            env = call.kwargs["env"]
+            for key, value in self._INSTALLER_ENV.items():
+                assert env.get(key) == value
+
+    @pytest.mark.parametrize("platform", ["win32", "linux"])
+    def test_spawn_failure_never_touches_the_service(
+        self, cache_dir: Path, platform: str, no_service_mutation: None
+    ) -> None:
+        from conductor.cli.update import _spawn_installer_and_exit
+
+        c, _buf = _make_console()
+        with (
+            patch("conductor.cli.update.sys.platform", platform),
+            patch("subprocess.Popen", side_effect=OSError(5, "Access is denied")),
+            patch("os.execvpe", side_effect=OSError(2, "No such file")),
+            pytest.raises(SystemExit) as excinfo,
+        ):
+            _spawn_installer_and_exit(c)
+        assert excinfo.value.code == 1
+
+    def test_update_force_stays_a_no_op_for_the_installer(
+        self, newer_release: None, monkeypatch: pytest.MonkeyPatch, no_service_mutation: None
+    ) -> None:
+        """`update --force` is accepted for backward compatibility only; it must
+        not become the installer's process-check bypass."""
+        monkeypatch.delenv("CONDUCTOR_INSTALL_FORCE", raising=False)
+        c, _buf = _make_console()
+        with (
+            patch("conductor.cli.update.sys.platform", "linux"),
+            patch("os.execvpe") as mock_exec,
+        ):
+            run_update(c, force=True, apply=True)
+        _program, _argv, env = mock_exec.call_args.args
+        assert "CONDUCTOR_INSTALL_FORCE" not in env
+
 
 # ===================================================================
 # E3-T3: CLI-level tests

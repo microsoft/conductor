@@ -347,7 +347,10 @@ def _spawn_installer_and_exit(console: Console) -> None:
 
     The installer is invoked with ``CONDUCTOR_INSTALL_AUTO_STOP=1`` so any
     leftover conductor processes (including the brief race window during
-    our exit) are reaped without blocking on a prompt.
+    our exit) are reaped without blocking on a prompt. The rest of this
+    environment (``CONDUCTOR_HOME``, ``CONDUCTOR_INSTALL_*``) is passed
+    through unchanged: the installer, not this process, stops and
+    re-registers ``conductor service`` for that home.
 
     This function does not return; it raises ``SystemExit`` (Windows) or
     replaces the process (POSIX).

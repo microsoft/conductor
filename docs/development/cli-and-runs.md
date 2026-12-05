@@ -381,13 +381,35 @@ Implementation parity:
   context. POSIX configuration and atomic state/heartbeat files use `0600`; directory
   tightening to `0700` is best effort, and Windows relies on filesystem ACLs. See
   [files and logs](../service.md#files-and-logs) before sharing diagnostics.
-- **Upgrades must finish before registration.** Stop supervision, wait for installer completion
-  (including the asynchronous `update --apply` installer on Windows), then reinstall the
-  service. Only surviving monitor runs are adopted; installer-terminated runs restart by policy.
+- **The installers own the service across upgrades (#694), not the updater.** `install.sh` and
+  `install.ps1` inspect the native registration (plist/unit parsed by a stdlib-only Python from
+  `uv python find --system`; task XML parsed in PowerShell) before any change. Discovery and
+  native shutdown never run the Conductor being replaced; release installs separately make a
+  best-effort existing `conductor --version` check before discovery. Genuine absence is
+  reported; a foreign home, an unparseable
+  definition or unknown enablement aborts before anything changes, and installer `--force` does
+  not bypass it. Otherwise they snapshot the definition outside the tool environment, arm
+  recovery, persistently disable and stop supervision with confirmation (before the process
+  check and uv), upgrade, then re-register through the new executable resolved from
+  `uv tool dir`: `service install` for enabled registrations, `service install --no-start` for
+  disabled ones, with the captured POSIX `PATH`. Persistent enablement is the restart signal.
+  Older targets without `--no-start` (capability-checked via `--help`) keep a disabled
+  registration unchanged only when its interpreter already matches; otherwise they fail
+  without starting it. Every failure (including HUP/INT/TERM and Ctrl+C) restores the saved
+  definition once, waits for a running uv, re-enables only previously enabled supervision whose
+  environment imports `conductor.service.daemon`, retains artifacts when it cannot, and keeps
+  the original exit status. `install.ps1` moves a renamed-aside tool dir back only when the
+  original path is free and deletes it only after finalization. `ServiceManager.install(start=
+  False)` means persistently disabled and stopped, never a transient start. Only surviving
+  monitor runs are adopted; installer-terminated runs restart by policy.
 - Regression tests: `tests/test_service/` (supervisor semantics with a fake adapter and clock,
   configuration, state, lock, daemon loop, platform definitions, and the real-process
   crash-and-adopt test in `tests/test_service/test_integration.py`) and
-  `tests/test_cli/test_service.py`.
+  `tests/test_cli/test_service.py`. Installer lifecycle: the real `install.sh` and
+  `install.ps1` functions against recording fake managers in
+  `tests/test_integration/test_install_script_service.py` (sandbox isolation in
+  `install_scripts_helpers.py`, pinned by `test_run_install_script_command.py`), with opt-in
+  real-wheel coverage in `tests/test_integration/test_install_scripts.py`.
 
 ### Run records, terminal records, and self-exclusion
 

@@ -156,8 +156,12 @@ class ServiceManager(Protocol):
         """Report registration, enablement and running state."""
         ...
 
-    def install(self, spec: InstallSpec) -> None:
-        """Write the definition, enable it and start it."""
+    def install(self, spec: InstallSpec, *, start: bool = True) -> None:
+        """Write the definition, enable it and start it.
+
+        With ``start=False`` the registration is left persistently disabled
+        and stopped instead: nothing is started, not even transiently.
+        """
         ...
 
     def start(self) -> None:

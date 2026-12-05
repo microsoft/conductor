@@ -141,8 +141,12 @@ class LaunchdManager:
             detail="loaded" if loaded else "not loaded",
         )
 
-    def install(self, spec: InstallSpec) -> None:
-        """Write the plist, then enable and bootstrap it (``RunAtLoad`` starts it)."""
+    def install(self, spec: InstallSpec, *, start: bool = True) -> None:
+        """Write the plist, then enable and bootstrap it (``RunAtLoad`` starts it).
+
+        With ``start=False`` the job is persistently disabled and unloaded
+        instead, and the new plist is written without loading it.
+        """
         loaded, _ = self._loaded()
         tmp = self.plist_path.with_suffix(".plist.tmp")
         try:
@@ -152,6 +156,8 @@ class LaunchdManager:
                 spec.log_dir.mkdir(parents=True, exist_ok=True)
                 tmp.write_bytes(payload)
                 os.chmod(tmp, 0o644)
+            if not start:
+                check(self._launchctl("disable", self.target), "disable the service")
             if loaded:
                 check(self._launchctl("bootout", self.target), "unload the previous service")
             with definition_io(
@@ -165,6 +171,8 @@ class LaunchdManager:
                 tmp.unlink(missing_ok=True)
             except OSError as exc:
                 logger.warning("Could not remove staged service definition %s: %s", tmp, exc)
+        if not start:
+            return
         check(self._launchctl("enable", self.target), "enable the service")
         check(
             self._launchctl("bootstrap", self.domain, str(self.plist_path)),
