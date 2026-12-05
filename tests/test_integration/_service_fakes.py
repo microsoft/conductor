@@ -384,7 +384,8 @@ def dispatch(args, origin):
 if __name__ == "__main__":
     code, out, err = dispatch(sys.argv[1:], "installer")
     print(out)
-    print(err, file=sys.stderr)
+    if err:
+        print(err, file=sys.stderr)
     sys.exit(code)
 """
 

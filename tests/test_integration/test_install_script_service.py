@@ -149,6 +149,31 @@ def test_windows_task_boundary_refuses_unknown_operations(tmp_path: Path, code: 
     assert not (state / "instances").exists()
 
 
+@pytest.mark.parametrize("query", [False, True], ids=["instances", "xml"])
+def test_windows_task_boundary_keeps_successful_native_output_clean(
+    tmp_path: Path, query: bool
+) -> None:
+    hooks = tmp_path / "hooks"
+    write_windows_task_boundary(hooks)
+    state = tmp_path / "task-state"
+    state.mkdir()
+    xml = '<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task" />'
+    (state / "task.xml").write_text(xml, encoding="utf-8")
+    (state / "instances").write_text("1", encoding="utf-8")
+    args = ["/Query", "/TN", "Conductor Service", "/XML", "ONE"] if query else ["instances"]
+    proc = subprocess.run(
+        [sys.executable, str(hooks / "task_boundary.py"), *args],
+        env={**os.environ, "FAKE_TASK_STATE": str(state)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0
+    assert proc.stderr == ""
+    assert proc.stdout.strip() == (xml if query else "1")
+
+
 @dataclass
 class Run:
     returncode: int
