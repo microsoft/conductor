@@ -201,9 +201,7 @@ def test_fresh_install(sandbox: Sandbox, wheels: WheelPair) -> None:
 
 
 @pytest.mark.skipif(IS_WINDOWS, reason="POSIX shell-profile isolation check")
-def test_install_does_not_touch_shell_profiles(
-    sandbox: Sandbox, wheels: WheelPair, tmp_path: Path
-) -> None:
+def test_install_does_not_touch_shell_profiles(sandbox: Sandbox, wheels: WheelPair) -> None:
     """The install script must not edit the user's shell profiles under test.
 
     Regression guard: ``install.sh`` once ran ``uv tool update-shell``
@@ -215,10 +213,7 @@ def test_install_does_not_touch_shell_profiles(
     ``CONDUCTOR_INSTALL_SKIP_PATH_UPDATE=1`` — set by default in
     :func:`run_install_script` — to skip that step.
     """
-    fake_home = tmp_path / "home"
-    fake_home.mkdir()
-
-    result = run_install_script(sandbox, source=wheels.new, extra_env={"HOME": str(fake_home)})
+    result = run_install_script(sandbox, source=wheels.new)
     _assert_install_ok(result, "0.0.2")
 
     assert "Skipping shell PATH update" in result.combined, (
@@ -226,7 +221,7 @@ def test_install_does_not_touch_shell_profiles(
     )
 
     profiles = (".zshenv", ".zshrc", ".zprofile", ".bashrc", ".bash_profile", ".profile")
-    touched = [name for name in profiles if (fake_home / name).exists()]
+    touched = [name for name in profiles if (sandbox.home / name).exists()]
     assert not touched, (
         f"install script modified shell profiles {touched} despite skip hook:\n{result.combined}"
     )
@@ -713,3 +708,316 @@ def test_iex_pipeline_test_actually_catches_bom_regression() -> None:
         "no longer protecting against the issue #175 regression. "
         f"\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     )
+
+
+# ---------------------------------------------------------------------------
+# conductor service across a real wheel upgrade (issue #694)
+# ---------------------------------------------------------------------------
+#
+# The sandbox's record-only launchctl/systemctl shims stand in for the user's
+# service manager (see install_scripts_helpers). `force=True` skips only the
+# host-wide process check, which would otherwise trip on unrelated Conductor
+# processes; it does not bypass any service-lifecycle step. The installed wheel's real
+# `conductor service install` writes the definition under the sandbox HOME and
+# reaches the shims through the PATH the registration captured.
+
+_SERVICE_KIND = "launchd" if sys.platform == "darwin" else "systemd"
+_LABEL = "com.github.microsoft.conductor.service"
+
+
+def _service_definition(sandbox: Sandbox) -> Path:
+    if _SERVICE_KIND == "launchd":
+        return sandbox.home / "Library" / "LaunchAgents" / f"{_LABEL}.plist"
+    return sandbox.home / ".config" / "systemd" / "user" / "conductor-service.service"
+
+
+def _seed_service(sandbox: Sandbox, *, enabled: bool) -> bytes:
+    """Register the sandbox's tool environment as `conductor service install` would."""
+    from conductor.service.platforms import InstallSpec
+    from conductor.service.platforms.launchd import render_plist
+    from conductor.service.platforms.systemd import render_unit
+
+    spec = InstallSpec(
+        interpreter=str(sandbox.python_exe),
+        home=sandbox.conductor_home,
+        path_env=f"{sandbox.service_bin}:/usr/bin:/bin",
+        log_dir=sandbox.conductor_home / "service" / "logs",
+    )
+    definition = _service_definition(sandbox)
+    definition.parent.mkdir(parents=True, exist_ok=True)
+    payload = render_plist(spec) if _SERVICE_KIND == "launchd" else render_unit(spec).encode()
+    definition.write_bytes(payload)
+    state = sandbox.service_state / _SERVICE_KIND
+    state.mkdir(parents=True, exist_ok=True)
+    if _SERVICE_KIND == "launchd":
+        (state / ("loaded" if enabled else "disabled")).touch()
+    elif enabled:
+        (state / "enabled").touch()
+        (state / "active").touch()
+    return payload
+
+
+def _service_state(sandbox: Sandbox) -> tuple[bool, bool]:
+    """(persistently enabled, running) as the shims see it."""
+    state = sandbox.service_state / _SERVICE_KIND
+    if _SERVICE_KIND == "launchd":
+        return not (state / "disabled").exists(), (state / "loaded").exists()
+    return (state / "enabled").exists(), (state / "active").exists()
+
+
+def _registered_interpreter(sandbox: Sandbox) -> str:
+    import plistlib
+
+    from conductor.service.platforms.systemd import parse_exec_start
+
+    definition = _service_definition(sandbox)
+    if _SERVICE_KIND == "launchd":
+        return plistlib.loads(definition.read_bytes())["ProgramArguments"][0]
+    argv = parse_exec_start(definition.read_text(encoding="utf-8"))
+    assert argv
+    return argv[0]
+
+
+def _stop_op() -> str:
+    return "launchctl disable" if _SERVICE_KIND == "launchd" else "systemctl --user disable --now"
+
+
+_STARTING = (
+    "launchctl enable",
+    "launchctl bootstrap",
+    "launchctl kickstart",
+    "systemctl --user enable",
+    "systemctl --user restart",
+)
+
+
+@pytest.fixture(scope="session")
+def wheel_without_no_start(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A 0.0.3 wheel whose `service install` predates `--no-start`."""
+    from .install_scripts_helpers import build_versioned_wheel
+
+    def drop_no_start(tree: Path) -> None:
+        cli = tree / "src" / "conductor" / "cli" / "service.py"
+        text = cli.read_text(encoding="utf-8")
+        assert "--no-start" in text
+        cli.write_text(text.replace("--no-start", "--legacy-test-flag"), encoding="utf-8")
+
+    return build_versioned_wheel(
+        "0.0.3",
+        tmp_path_factory.mktemp("wheels-legacy"),
+        tmp_path_factory.mktemp("wheel-build-legacy"),
+        patch=drop_no_start,
+    )
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="launchd/systemd lifecycle; Windows is covered below")
+def test_upgrade_restarts_an_enabled_service_with_the_new_environment(
+    sandbox: Sandbox, wheels: WheelPair
+) -> None:
+    seed_install(sandbox, wheels.old)
+    _seed_service(sandbox, enabled=True)
+
+    result = run_install_script(sandbox, source=wheels.new, force=True)
+
+    _assert_install_ok(result, "0.0.2")
+    assert get_installed_version(sandbox) == "0.0.2"
+    ops = sandbox.service_ops()
+    stop = next(i for i, op in enumerate(ops) if op.startswith(_stop_op()))
+    assert any(op.startswith(_STARTING) for op in ops[stop + 1 :]), ops
+    assert _service_state(sandbox) == (True, True)
+    assert _registered_interpreter(sandbox) == str(sandbox.python_exe)
+    assert "Restarted the Conductor service" in result.combined
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="launchd/systemd lifecycle; Windows is covered below")
+def test_failed_upgrade_restores_the_enabled_service(sandbox: Sandbox, wheels: WheelPair) -> None:
+    seed_install(sandbox, wheels.old)
+    payload = _seed_service(sandbox, enabled=True)
+
+    result = run_install_script(
+        sandbox,
+        source=wheels.new,
+        force=True,
+        extra_env=_install_uv_shim(sandbox, "network-always"),
+    )
+
+    assert result.returncode != 0, result.combined
+    assert "Re-enabled and restarted the Conductor service" in result.combined
+    assert _service_definition(sandbox).read_bytes() == payload
+    assert _service_state(sandbox) == (True, True)
+    assert get_installed_version(sandbox) == "0.0.1"
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="launchd/systemd lifecycle; Windows is covered below")
+def test_upgrade_keeps_a_stopped_service_stopped(sandbox: Sandbox, wheels: WheelPair) -> None:
+    seed_install(sandbox, wheels.old)
+    _seed_service(sandbox, enabled=False)
+
+    result = run_install_script(sandbox, source=wheels.new, force=True)
+
+    _assert_install_ok(result, "0.0.2")
+    ops = sandbox.service_ops()
+    stop = next(i for i, op in enumerate(ops) if op.startswith(_stop_op()))
+    assert not any(op.startswith(_STARTING) for op in ops[stop + 1 :]), ops
+    assert _service_state(sandbox) == (False, False)
+    assert _registered_interpreter(sandbox) == str(sandbox.python_exe)
+    assert "remains stopped and disabled" in result.combined
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="launchd/systemd lifecycle; Windows is covered below")
+def test_an_older_target_without_no_start_keeps_the_stopped_registration(
+    sandbox: Sandbox, wheels: WheelPair, wheel_without_no_start: Path
+) -> None:
+    seed_install(sandbox, wheels.old)
+    payload = _seed_service(sandbox, enabled=False)
+
+    result = run_install_script(sandbox, source=wheel_without_no_start, force=True)
+
+    _assert_install_ok(result, "0.0.3")
+    assert "no interpreter refresh is needed" in result.combined
+    assert _service_definition(sandbox).read_bytes() == payload
+    assert _service_state(sandbox) == (False, False)
+
+
+# Both native callers share scheduler state; only OS boundaries are substituted.
+_WINDOWS_SERVICE_HARNESS = r"""
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile(
+    '__SCRIPT__', [ref]$tokens, [ref]$errors)
+if ($errors.Count -gt 0) { Write-Error ($errors | Out-String); exit 1 }
+$ast.FindAll({ param($n)
+    $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false) |
+    ForEach-Object { Invoke-Expression $_.Extent.Text }
+
+$env:USERPROFILE = '__HOME__'
+$script:RealNativeCapture = ${function:Invoke-NativeCapture}
+function Test-ServiceTaskMissing {
+    return -not (Test-Path -LiteralPath (Join-Path $env:FAKE_TASK_STATE 'task.xml'))
+}
+function Get-ServiceTaskInstanceCount {
+    $r = & $script:RealNativeCapture -FilePath '__PYTHON__' `
+        -Arguments @('__BOUNDARY__', 'instances')
+    if ($r.ExitCode -ne 0) { throw "Fake COM failed: $($r.Output)" }
+    return [int]$r.Output
+}
+function Invoke-NativeCapture {
+    param([string]$FilePath, [string[]]$Arguments)
+    if ($FilePath -eq 'schtasks') {
+        return & $script:RealNativeCapture -FilePath '__PYTHON__' `
+            -Arguments (@('__BOUNDARY__') + $Arguments)
+    }
+    $name = [System.IO.Path]::GetFileName($FilePath)
+    if ($name -in @('conductor.exe', 'python.exe', 'pythonw.exe')) {
+        $previous = $env:PYTHONPATH
+        $env:PYTHONPATH = '__HOOKS__'
+        try {
+            return & $script:RealNativeCapture -FilePath $FilePath -Arguments $Arguments
+        } finally { $env:PYTHONPATH = $previous }
+    }
+    throw "Unexpected native capture: $FilePath"
+}
+
+try {
+    Invoke-ConductorInstall -Source '__WHEEL__' -SkipPathUpdate -Force
+} finally {
+    [xml]$task = Get-Content -LiteralPath (Join-Path $env:FAKE_TASK_STATE 'task.xml') -Raw
+    $instances = Get-ServiceTaskInstanceCount
+    Write-Host "RESULT enabled=$($task.Task.Settings.Enabled) instances=$instances"
+}
+"""
+
+
+@pytest.mark.skipif(not IS_WINDOWS, reason="install.ps1 service lifecycle is Windows-specific")
+@pytest.mark.parametrize("enabled", [True, False], ids=["enabled", "disabled"])
+@pytest.mark.parametrize("failure", ["", "/Create", "/Run"], ids=["refreshed", "register", "start"])
+def test_windows_service_refresh_with_rename_fallback(
+    sandbox: Sandbox, wheels: WheelPair, enabled: bool, failure: str
+) -> None:
+    from conductor.service.platforms import InstallSpec
+    from conductor.service.platforms.windows import parse_task_xml, render_task_xml
+
+    from ._service_fakes import write_windows_task_boundary
+
+    seed_install(sandbox, wheels.old)
+    interpreter = sandbox.tool_dir / "conductor-cli" / "Scripts" / "pythonw.exe"
+    spec = InstallSpec(
+        interpreter=str(interpreter),
+        home=sandbox.conductor_home,
+        path_env=None,
+        log_dir=sandbox.conductor_home / "service" / "logs",
+    )
+    state = sandbox.root / "task-state"
+    state.mkdir()
+    xml_file = state / "task.xml"
+    payload = render_task_xml(spec, "DOMAIN\\me", enabled=enabled)
+    xml_file.write_text(payload, encoding="utf-8")
+    (state / "instances").write_text("1" if enabled else "0", encoding="utf-8")
+    hooks = sandbox.root / "task-hooks"
+    write_windows_task_boundary(hooks)
+    harness = sandbox.root / "harness.ps1"
+    harness.write_text(
+        _WINDOWS_SERVICE_HARNESS.replace("__SCRIPT__", str(INSTALL_PS1).replace("'", "''"))
+        .replace("__HOME__", str(sandbox.home).replace("'", "''"))
+        .replace("__PYTHON__", sys.executable.replace("'", "''"))
+        .replace("__BOUNDARY__", str(hooks / "task_boundary.py").replace("'", "''"))
+        .replace("__HOOKS__", str(hooks).replace("'", "''"))
+        .replace("__WHEEL__", str(wheels.new).replace("'", "''")),
+        encoding="utf-8",
+    )
+    env = sandbox.env(
+        {
+            **_install_uv_shim(sandbox),
+            "CONDUCTOR_INSTALL_SKIP_PATH_UPDATE": "1",
+            "CONDUCTOR_NO_UPDATE_CHECK": "1",
+            "PYTHONUTF8": "1",
+            "FAKE_TASK_STATE": str(state),
+            "FAKE_TASK_FAIL": failure,
+        }
+    )
+    proc = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(harness),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+    out = proc.stdout + proc.stderr
+
+    assert "Moved existing install to" in out, out
+    asides = list(sandbox.tool_dir.glob("conductor-cli.old-*"))
+    expected = f"RESULT enabled={str(enabled).lower()} instances={int(enabled)}"
+    assert expected in out, out
+    ops = (state / "ops.log").read_text(encoding="utf-8").splitlines()
+    assert any(op.startswith("cli interpreter ") for op in ops), ops
+    assert any(op.startswith("cli /Create ") for op in ops), out + "\n" + "\n".join(ops)
+    assert any(op.startswith("installer /Query ") for op in ops), ops
+    assert any(op.startswith("cli instances") for op in ops), ops
+    if not enabled:
+        assert not any(op.startswith("cli /Run ") for op in ops), ops
+    if failure and (enabled or failure != "/Run"):
+        assert proc.returncode == 1, out
+        assert asides, out
+        assert "it was not moved back" in out
+        assert parse_task_xml(xml_file.read_text(encoding="utf-8")) == (
+            enabled,
+            sandbox.conductor_home,
+        )
+        if enabled:
+            assert "Re-enabled and restarted the Conductor service" in out
+    else:
+        assert proc.returncode == 0, out
+        assert not asides, out
+        assert (
+            "Restarted the Conductor service" if enabled else "remains stopped and disabled"
+        ) in out
+    assert get_installed_version(sandbox) == "0.0.2"

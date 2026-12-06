@@ -52,8 +52,11 @@ def _sub(parent: ET.Element, tag: str, text: str | None = None) -> ET.Element:
     return child
 
 
-def render_task_xml(spec: InstallSpec, user: str) -> str:
-    """Render the Task Scheduler definition for ``spec``."""
+def render_task_xml(spec: InstallSpec, user: str, *, enabled: bool = True) -> str:
+    """Render the Task Scheduler definition for ``spec``.
+
+    ``enabled=False`` registers the task disabled (``Settings/Enabled``).
+    """
     ET.register_namespace("", TASK_NAMESPACE)
     task = ET.Element(f"{{{TASK_NAMESPACE}}}Task", {"version": "1.2"})
     info = _sub(task, "RegistrationInfo")
@@ -82,7 +85,7 @@ def render_task_xml(spec: InstallSpec, user: str) -> str:
     _sub(idle, "StopOnIdleEnd", "false")
     _sub(idle, "RestartOnIdle", "false")
     _sub(settings, "AllowStartOnDemand", "true")
-    _sub(settings, "Enabled", "true")
+    _sub(settings, "Enabled", "true" if enabled else "false")
     _sub(settings, "Hidden", "false")
     _sub(settings, "RunOnlyIfIdle", "false")
     _sub(settings, "WakeToRun", "false")
@@ -260,10 +263,13 @@ class TaskSchedulerManager:
             detail=f"task {self.task_name!r}",
         )
 
-    def install(self, spec: InstallSpec) -> None:
-        """Register (or replace) the task, then start it."""
+    def install(self, spec: InstallSpec, *, start: bool = True) -> None:
+        """Register (or replace) the task, then start it.
+
+        With ``start=False`` the task is registered disabled and not run.
+        """
         with definition_io("stage scheduled task XML in", spec.log_dir):
-            payload = render_task_xml(spec, self.user)
+            payload = render_task_xml(spec, self.user, enabled=start)
             spec.log_dir.mkdir(parents=True, exist_ok=True)
             fd, name = tempfile.mkstemp(
                 prefix="conductor-service-", suffix=".xml", dir=spec.log_dir
@@ -287,7 +293,8 @@ class TaskSchedulerManager:
                 pass
             except OSError as exc:
                 logger.warning("Could not remove staged scheduled task XML %s: %s", name, exc)
-        check(self._schtasks("/Run", "/TN", self.task_name), "start the scheduled task")
+        if start:
+            check(self._schtasks("/Run", "/TN", self.task_name), "start the scheduled task")
 
     def start(self) -> None:
         """Persistently enable and run the task."""
