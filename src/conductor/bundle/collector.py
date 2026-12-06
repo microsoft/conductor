@@ -43,7 +43,14 @@ from conductor.bundle.model import (
     RegistryProvenance,
     compute_bundle_digest,
 )
-from conductor.bundle.oci import OciBinding, OciBindings, OciFormatError, projected_relative_path
+from conductor.bundle.oci import (
+    OciBinding,
+    OciBindings,
+    OciChild,
+    OciChildren,
+    OciFormatError,
+    projected_relative_path,
+)
 from conductor.config.environment import ResolvedEnvironment
 from conductor.config.loader import IncludedFilesGraph, load_config_with_graph, resolve_env_vars
 from conductor.config.schema import (
@@ -145,6 +152,7 @@ class CollectedBundle:
     agent_paths: tuple[tuple[str, str], ...]
     agent_dependencies: tuple[CollectedAgentDependencies, ...] = ()
     oci_bindings: OciBindings = ()
+    oci_children: OciChildren = ()
 
 
 @dataclass(frozen=True)
@@ -211,6 +219,7 @@ class _Collector:
             tuple[str, str, str, Literal["copilot", "claude"] | None], OciBinding
         ] = {}
         self.workflow_edges: list[tuple[_WorkflowNode, str, Path]] = []
+        self.oci_child_edges: set[tuple[Path, str]] = set()
         self.oci_workflow_paths: set[Path] = set()
         self.marketplace_sources: dict[int, dict[str, ResolvedSource]] = {}
         self.oci_mcp_manifests: set[Path] = set()
@@ -325,6 +334,12 @@ class _Collector:
             ),
             agent_dependencies=tuple(self.agent_dependencies),
             oci_bindings=tuple(self.oci_bindings.values()),
+            oci_children=tuple(
+                OciChild(owner=owner, ref=ref)
+                for owner, ref in sorted(
+                    {(self._local_logical_path(path)[0], ref) for path, ref in self.oci_child_edges}
+                )
+            ),
         )
 
     def _bind(self, binding: OciBinding) -> None:
@@ -362,6 +377,9 @@ class _Collector:
         names: tuple[str, ...],
     ) -> None:
         for step in self._workflow_steps(node.config):
+            if node.portable and step.workflow.startswith("oci://"):
+                self.oci_child_edges.add((node.graph[0].path, step.workflow))
+                continue
             if depth >= MAX_SUBWORKFLOW_DEPTH:
                 raise BundleError(
                     f"Sub-workflow depth cap ({MAX_SUBWORKFLOW_DEPTH}) exceeded at "
@@ -405,8 +423,6 @@ class _Collector:
     def _resolve_subworkflow(
         self, reference: str, base_dir: Path, *, portable: bool = False
     ) -> tuple[Path, ResolvedRef]:
-        if portable and reference.startswith("oci://"):
-            raise OciFormatError("OCI bundles cannot contain nested OCI workflow references")
         if portable and "@" in reference and not reference.startswith(("./", "../", "/")):
             try:
                 resolved = resolve_ref(reference)
