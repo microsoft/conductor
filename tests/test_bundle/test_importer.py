@@ -69,6 +69,19 @@ def _config(
     return parse_oci_config(encode_oci_config(manifest))
 
 
+@pytest.mark.parametrize("owner", ["tree/project/missing.yaml", "tree/project/asset.txt"])
+def test_import_rejects_children_with_foreign_owner(tmp_path: Path, owner: str) -> None:
+    # Requirement: an absent owner or non-workflow owner rejects import before CAS publication.
+    manifest = _config(_file("tree/project/asset.txt")).manifest
+    config, _ = prepare_oci_config(
+        manifest, children=(oci.OciChild(owner=owner, ref="oci://example.org/run:Live"),)
+    )
+    layer = _layer(tmp_path / "layer.gz", config)
+    with pytest.raises(BundleImportError, match="declared file|Wrong owner kind"):
+        import_bundle(layer, config)
+    assert not bundle_store_base().exists()
+
+
 def _layer(path: Path, config: OciConfig, *, fault: str = "") -> Path:
     tar_bytes = io.BytesIO()
     with tarfile.open(fileobj=tar_bytes, mode="w", format=tarfile.PAX_FORMAT) as tar:

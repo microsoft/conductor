@@ -108,6 +108,7 @@ def record_receipt(
         bundle_digest=config.bundle_digest,
         entrypoint=config.entrypoint,
         bindings=config.bindings,
+        **({"children": config.children} if config.children else {}),
     )
     raw = receipt_bytes(receipt)
     try:
@@ -157,7 +158,9 @@ def resolve_receipt(reference: OciReference) -> OciReceipt:
     except OSError as exc:
         raise OciReceiptError(f"Cannot read local OCI receipt for {reference}: {exc}") from exc
 
-    manifest = verify_bundle(receipt.bundle_digest, bindings=receipt.bindings)
+    manifest = verify_bundle(
+        receipt.bundle_digest, bindings=receipt.bindings, children=receipt.children
+    )
     if receipt.entrypoint != _root_entrypoint(manifest):
         raise OciReceiptError("OCI receipt entrypoint does not match the verified bundle")
     return receipt

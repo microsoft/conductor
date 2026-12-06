@@ -83,6 +83,27 @@ def bundle_manifest() -> BundleManifest:
     )
 
 
+@pytest.mark.parametrize(
+    "fault", ["empty", "null", "duplicate", "unsorted", "interpolation", "implicit", "extra"]
+)
+def test_config_rejects_malformed_children(bundle_manifest: BundleManifest, fault: str) -> None:
+    # Requirement: the wire accepts only a nonempty, ordered set of literal child edges.
+    payload = json.loads(oci.encode_oci_config(bundle_manifest))
+    low = {"owner": ROOT, "ref": "oci://example.org/run:Alpha"}
+    high = {"owner": ROOT, "ref": "oci://example.org/run:Zulu"}
+    payload["children"] = {
+        "empty": [],
+        "null": None,
+        "duplicate": [low, low],
+        "unsorted": [high, low],
+        "interpolation": [{**low, "ref": "oci://example.org/run:${VERSION:-Live}"}],
+        "implicit": [{**low, "ref": "oci://example.org/run"}],
+        "extra": [{**low, "step": "not-a-key"}],
+    }[fault]
+    with pytest.raises(oci.OciFormatError):
+        oci.parse_oci_config(json.dumps(payload).encode())
+
+
 def test_config_round_trip(bundle_manifest: BundleManifest) -> None:
     # A collector-style root symlink cannot displace the regular entrypoint.
     config = oci.parse_oci_config(oci.encode_oci_config(bundle_manifest))
