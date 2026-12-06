@@ -12,7 +12,7 @@ import pytest
 
 from conductor.exceptions import ConfigurationError
 from conductor.execution.docker_paths import map_agent_paths
-from conductor.execution.types import AgentSpec, BundleRef
+from conductor.execution.types import AgentSpec, BundleRef, BundleSourcePaths
 
 
 def _bundle(tmp_path: Path, *, skill: Path | None = None) -> BundleRef:
@@ -92,3 +92,40 @@ def test_container_cwd_precedes_host_path_parsing(
     assert map_agent_paths(
         replace(_spec(), working_dir=authored), bundle
     ).working_dir_candidates == ("/workspace/generated",)
+
+
+@pytest.mark.parametrize(
+    ("cwd", "expected"), [(None, "/workspace/main"), ("./generated", "/workspace/main/generated")]
+)
+def test_composition_uses_root_cwd_and_source_specific_skills(
+    tmp_path: Path, cwd: str | None, expected: str
+) -> None:
+    # Requirement: a shared cwd base does not merge skills from distinct OCI manifests.
+    skill = tmp_path / "SkillReview"
+    working = tmp_path / "checkout"
+    one, two, third = (f"oci/{digit * 64}" for digit in "123")
+    logical = "tree/skills/review/SKILL.md"
+    paths = BundleSourcePaths(
+        str(tmp_path),
+        "main",
+        ((str(working), "main"),),
+        ((str(skill), "skills/review"),),
+        {logical: "sha256:" + "4" * 64},
+        {"review": logical},
+        {},
+    )
+    bundle = replace(
+        _bundle(tmp_path),
+        sources={one: paths, two: paths, third: replace(paths, skills_topology={})},
+    )
+    spec = replace(_spec(), working_dir=cwd, skill_directories=(str(skill),))
+    for prefix in (one, two):
+        mapped = map_agent_paths(replace(spec, workspace_prefix=prefix), bundle)
+        assert mapped.working_dir_candidates == (expected,)
+        assert mapped.spec.skill_directories == (f"/workspace/{prefix}/skills/review",)
+    with pytest.raises(ConfigurationError, match="staged bundle topology"):
+        map_agent_paths(replace(spec, workspace_prefix=third), bundle)
+    with pytest.raises(ConfigurationError, match="escapes the staged bundle"):
+        map_agent_paths(
+            replace(spec, workspace_prefix=one, working_dir="/workspace/../outside"), bundle
+        )
