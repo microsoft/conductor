@@ -318,9 +318,17 @@ def oci_bundle_ref(files: OciWorkflowFiles) -> BundleRef:
 
 
 def packed_workflows(
-    root: WorkflowConfig, path: Path, files: OciWorkflowFiles
+    root: WorkflowConfig,
+    path: Path,
+    files: OciWorkflowFiles,
+    *,
+    effective_provider: ProviderName | None = None,
 ) -> Iterator[tuple[WorkflowConfig, Path, OciWorkflowFiles]]:
     """Walk declared children; explicit external registry nodes stay external."""
+    if files.source.composition is not None:
+        return _composed_workflows(
+            root, path, files, effective_provider or root.workflow.runtime.provider.name
+        )
     visited: set[Path] = set()
 
     def walk(
@@ -343,6 +351,94 @@ def packed_workflows(
                 )
 
     return walk(root, path, files, 0)
+
+
+def _composed_workflows(
+    root: WorkflowConfig, path: Path, files: OciWorkflowFiles, effective_provider: ProviderName
+) -> Iterator[tuple[WorkflowConfig, Path, OciWorkflowFiles]]:
+    from conductor.providers.capabilities import plugin_flavor_for
+
+    active: set[tuple[str, str]] = set()
+    completed: dict[tuple[str, str], int] = {}
+    configs: dict[tuple[str, str], tuple[WorkflowConfig, tuple[bool, frozenset[int]]]] = {}
+    declared_owners: set[tuple[str, str]] = set()
+
+    def load(
+        source: OciWorkflowFiles, owner: Path
+    ) -> tuple[WorkflowConfig, tuple[bool, frozenset[int]]]:
+        key = source.source.identity.pinned_ref, source.owner(owner)
+        if key not in configs:
+            loader = ConfigLoader(oci_files=source)
+            configs[key] = loader.load(owner), loader.nonliteral_provider_selectors
+        return configs[key]
+
+    def walk(
+        source: OciWorkflowFiles, owner: Path, depth: int
+    ) -> Iterator[tuple[WorkflowConfig, Path, OciWorkflowFiles]]:
+        pin, logical = key = source.source.identity.pinned_ref, source.owner(owner)
+        if key in active:
+            raise BundleError(f"Circular OCI sub-workflow reference at {pin} ({logical}).")
+        previous = completed.get(key)
+        if previous is not None and previous >= depth:
+            return
+        active.add(key)
+        authored, (_, dynamic_steps) = load(source, owner)
+        config = root if depth == 0 else authored
+        steps = _workflow_steps(config)
+        declared = {edge.ref for edge in source.source.children if edge.owner == logical}
+        actual = {step.workflow for step in steps if step.workflow.startswith("oci://")}
+        if declared != actual:
+            raise BundleError(
+                f"OCI child declarations disagree with {pin} ({logical}): "
+                f"missing {sorted(actual - declared)!r}, unused {sorted(declared - actual)!r}."
+            )
+        if previous is None:
+            declared_owners.update((pin, edge.owner) for edge in source.source.children)
+            if depth and config.workflow.workspace is not None:
+                raise ConfigurationError("Sub-workflow cannot override root workspace policy.")
+            entrypoint, (dynamic_default, _) = load(source, source.entrypoint)
+            default = entrypoint.workflow.runtime.provider.name
+            runtime = config.workflow.runtime
+            for index, step in enumerate((*config.agents, *(g.agent for g in config.for_each))):
+                if not isinstance(step, AgentDef) or not (
+                    (runtime.plugins if step.plugins is None else step.plugins)
+                    or (runtime.skills if step.skills is None else step.skills)
+                ):
+                    continue
+                if index in dynamic_steps or (step.provider is None and dynamic_default):
+                    raise ConfigurationError(
+                        f"OCI dependency provider for {step.name!r} in {logical} "
+                        "must be authored as a literal.",
+                        suggestion="Use a literal provider selector.",
+                    )
+                if plugin_flavor_for(step.provider or default) != plugin_flavor_for(
+                    step.provider or effective_provider
+                ):
+                    raise ConfigurationError(
+                        f"OCI provider override changes the dependency flavor for {step.name!r} "
+                        f"in {logical}."
+                    )
+            yield config, owner, source
+        for step in steps:
+            if depth >= MAX_SUBWORKFLOW_DEPTH:
+                raise BundleError(
+                    f"OCI sub-workflow depth limit ({MAX_SUBWORKFLOW_DEPTH}) exceeded "
+                    f"at {step.name!r} in {logical}."
+                )
+            if step.max_depth is not None and depth >= step.max_depth:
+                raise BundleError(
+                    f"OCI sub-workflow {step.name!r} max_depth ({step.max_depth}) exceeded "
+                    f"in {logical}."
+                )
+            child = source.child(owner, step.workflow)
+            if child is not None:
+                yield from walk(child.files, child.path, depth + 1)
+        active.remove(key)
+        completed[key] = depth
+
+    yield from walk(files, path, 0)
+    if unused := declared_owners - completed.keys():
+        raise BundleError(f"Unreachable OCI child declaration owners: {sorted(unused)!r}.")
 
 
 def oci_local_dependencies(
