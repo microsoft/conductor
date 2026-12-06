@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass, replace
+import re
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Final
 
 from conductor.bundle.errors import BundleError
 from conductor.bundle.importer import oci_store_path
 from conductor.bundle.oci import (
+    _SHA256,
     OciFormatError,
     _root_entrypoint,
     parse_oci_reference,
@@ -34,7 +36,14 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from conductor.bundle.model import BundleManifest
-    from conductor.bundle.oci import OciBindings, OciConfig, OciReceipt, OciReference, _BindingKind
+    from conductor.bundle.oci import (
+        OciBindings,
+        OciChild,
+        OciConfig,
+        OciReceipt,
+        OciReference,
+        _BindingKind,
+    )
     from conductor.bundle.oci_remote import AuthBackend, VerifiedManifest
     from conductor.plugins.manifest import PluginFlavor, PluginManifest
     from conductor.skills.registry import ResolvedSkill
@@ -52,6 +61,45 @@ class OciWorkflowIdentity:
     pinned_ref: str
     bundle_digest: str
     entrypoint: str
+    composition_digest: str | None = None
+
+    def to_dict(self) -> dict[str, str]:
+        data = {
+            "authored_ref": self.authored_ref,
+            "pinned_ref": self.pinned_ref,
+            "bundle_digest": self.bundle_digest,
+            "entrypoint": self.entrypoint,
+        }
+        if self.composition_digest is not None:
+            data["composition_digest"] = self.composition_digest
+        return data
+
+    @classmethod
+    def from_dict(cls, data: object) -> OciWorkflowIdentity:
+        """Parse the original four fields or their composition-aware extension."""
+        match data:
+            case {
+                "authored_ref": str(authored),
+                "pinned_ref": str(pin),
+                "bundle_digest": str(digest),
+                "entrypoint": str(entrypoint),
+                **extra,
+            } if all((authored, pin, digest, entrypoint)):
+                match extra:
+                    case {} if not extra:
+                        return cls(authored, pin, digest, entrypoint)
+                    case {"composition_digest": str(snapshot)} if len(extra) == 1 and re.fullmatch(
+                        _SHA256, snapshot
+                    ):
+                        return cls(authored, pin, digest, entrypoint, snapshot)
+        raise OciFormatError("Invalid OCI workflow identity")
+
+
+@dataclass(frozen=True, slots=True)
+class _VerifiedComposition:
+    snapshot: OciSnapshot
+    receipts: dict[OciReference, OciReceipt]
+    manifests: dict[str, BundleManifest]
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +109,17 @@ class OciWorkflowSource:
     identity: OciWorkflowIdentity
     store_path: Path
     bindings: OciBindings
+    children: tuple[OciChild, ...] = ()
+    composition: _VerifiedComposition | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class OciChildResolution:
+    """The selected file, its source bindings and its workspace namespace."""
+
+    path: Path
+    files: OciWorkflowFiles
+    workspace_prefix: str
 
 
 class OciWorkflowFiles:
@@ -72,7 +131,19 @@ class OciWorkflowFiles:
         if source.store_path != oci_store_path(source.identity.bundle_digest):
             raise OciFormatError("OCI source path does not match the recorded bundle digest")
         self.source = source
-        manifest = verify_bundle(source.identity.bundle_digest, bindings=source.bindings)
+        pin = parse_oci_reference(source.identity.pinned_ref) if source.composition else None
+        if source.composition is not None and pin is not None:
+            manifest = source.composition.manifests[pin.selector]
+            self.workspace_prefix = (
+                ""
+                if str(pin) == source.composition.snapshot.root
+                else f"oci/{pin.selector.removeprefix('sha256:')}"
+            )
+        else:
+            manifest = verify_bundle(
+                source.identity.bundle_digest, bindings=source.bindings, children=source.children
+            )
+            self.workspace_prefix = ""
         if source.identity.entrypoint != _root_entrypoint(manifest):
             raise BundleError("OCI source entrypoint does not match the verified bundle.")
         self.declared = OciDeclaredFiles(source.store_path, manifest)
@@ -81,6 +152,11 @@ class OciWorkflowFiles:
     @property
     def entrypoint(self) -> Path:
         return self.source.store_path / self.source.identity.entrypoint
+
+    def require_execution_supported(self) -> None:
+        # Cross-artifact execution requires the isolated workspace projection.
+        if self.source.children or self.source.composition is not None:
+            raise BundleError("OCI composition execution requires workspace projection support.")
 
     def owner(self, physical: Path) -> str:
         """Get the logical owner for a file already opened in this source."""
@@ -117,10 +193,23 @@ class OciWorkflowFiles:
     def external_child(reference: str) -> bool:
         return "@" in reference and not reference.startswith(("./", "../", "/", "oci://"))
 
-    def child(self, workflow_path: Path, reference: str) -> Path | None:
+    def child(self, workflow_path: Path, reference: str) -> OciChildResolution | None:
         """None is an explicit registry reference, never a failed file lookup."""
         if reference.startswith("oci://"):
-            raise BundleError(f"Nested OCI workflow references are unsupported: {reference!r}")
+            owner = self.owner(workflow_path)
+            graph = self.source.composition
+            if graph is None or not any(
+                edge.owner == owner and edge.ref == reference for edge in self.source.children
+            ):
+                raise BundleError(f"No verified OCI child {reference!r} from {owner}")
+            exact = graph.snapshot.resolutions.get(str(parse_oci_reference(reference)))
+            if exact is None or (receipt := graph.receipts.get(parse_oci_reference(exact))) is None:
+                raise BundleError(
+                    f"No OCI snapshot resolution for child {reference!r} from {owner}"
+                )
+            source = _source(reference, receipt, oci_store_path(receipt.bundle_digest))
+            files = OciWorkflowFiles(replace(source, composition=graph))
+            return OciChildResolution(files.entrypoint, files, files.workspace_prefix)
         if self.external_child(reference):
             return None
         owner = self.owner(workflow_path)
@@ -138,7 +227,7 @@ class OciWorkflowFiles:
         bound = bool(self.targets("workflow", owner, reference))
         if not bound and (workflow_path.parent / reference).resolve() != path:
             raise BundleError(f"Cannot preserve OCI workflow route for {reference!r} from {owner}")
-        return path
+        return OciChildResolution(path, self, self.workspace_prefix)
 
     def plugin_reader(
         self, owner: str, flavor: PluginFlavor | None
@@ -214,14 +303,42 @@ class OciWorkflowFiles:
         ]
 
 
-def pull_oci_bundle(reference: OciReference, *, auth: AuthBackend) -> tuple[OciReceipt, Path]:
+def pull_oci_bundle(
+    reference: OciReference, *, auth: AuthBackend, defer_composition_pointer: bool = False
+) -> tuple[OciReceipt, Path]:
     """Transfer and import once, returning the receipt from that exact operation."""
     from conductor.bundle.importer import import_bundle
     from conductor.bundle.oci_remote import OciRemote
 
-    with OciRemote(reference, auth).pull() as pulled:
+    remote = OciRemote(reference, auth)
+    damaged_receipt: OciReceiptError | None = None
+    if defer_composition_pointer and not reference.is_digest:
+        verified = remote.resolve()
+        try:
+            cached = read_receipt(verified.pin)
+        except OciReceiptMissing:
+            cached = None
+        except OciReceiptError as exc:
+            damaged_receipt = exc
+            cached = None
+        if cached is not None and cached.children:
+            verify_receipt(cached)
+            return cached, oci_store_path(cached.bundle_digest)
+        transfer = remote.pull(verified)
+    else:
+        transfer = remote.pull()
+    with transfer as pulled:
+        if defer_composition_pointer and pulled.config.children:
+            if damaged_receipt is not None:
+                raise damaged_receipt
+            _refuse_missing_ready_root(reference, pulled.manifest_digest)
         path = import_bundle(pulled.layer_path, pulled.config)
-    receipt = record_receipt(reference, pulled.manifest_digest, pulled.config, auth=auth)
+    receipt_ref = (
+        replace(reference, selector=pulled.manifest_digest)
+        if defer_composition_pointer and pulled.config.children
+        else reference
+    )
+    receipt = record_receipt(receipt_ref, pulled.manifest_digest, pulled.config, auth=auth)
     return receipt, path
 
 
@@ -229,7 +346,7 @@ def _source(authored_ref: str, receipt: OciReceipt, path: Path) -> OciWorkflowSo
     identity = OciWorkflowIdentity(
         authored_ref, receipt.ref, receipt.bundle_digest, receipt.entrypoint
     )
-    return OciWorkflowSource(identity, path, receipt.bindings)
+    return OciWorkflowSource(identity, path, receipt.bindings, receipt.children)
 
 
 def resolve_oci_source(
@@ -237,16 +354,95 @@ def resolve_oci_source(
 ) -> OciWorkflowSource:
     """Open locally, or acquire a fresh tag or a digest with no local receipt."""
     reference = parse_oci_reference(authored_ref)
-    if offline or reference.is_digest:
+    if offline:
+        ready = read_ready(reference)
+        if ready is not None and ready.snapshot_digest is not None:
+            pin = replace(reference, selector=ready.manifest_digest)
+            graph = _read_composition(pin, ready.snapshot_digest)
+            receipt = graph.receipts[pin]
+            source = _source(authored_ref, receipt, oci_store_path(receipt.bundle_digest))
+            return _with_composition(source, ready.snapshot_digest, graph)
+        receipt = resolve_receipt(reference)
+        if receipt.children:
+            raise _not_ready(reference)
+        return _source(authored_ref, receipt, oci_store_path(receipt.bundle_digest))
+    if reference.is_digest:
         try:
             receipt = resolve_receipt(reference)
         except OciReceiptMissing:
-            if offline:
-                raise
+            # Only an absent receipt permits an online fallback for a pin.
+            receipt, path = pull_oci_bundle(reference, auth=auth, defer_composition_pointer=True)
+            return _source(authored_ref, receipt, path)
         else:
             return _source(authored_ref, receipt, oci_store_path(receipt.bundle_digest))
-    receipt, path = pull_oci_bundle(reference, auth=auth)
+    receipt, path = pull_oci_bundle(reference, auth=auth, defer_composition_pointer=True)
     return _source(authored_ref, receipt, path)
+
+
+def _refuse_missing_ready_root(reference: OciReference, manifest_digest: str) -> None:
+    ready = read_ready(reference)
+    if (
+        ready is not None
+        and ready.manifest_digest == manifest_digest
+        and ready.snapshot_digest is not None
+    ):
+        raise OciReceiptError("Ready OCI composition is missing its exact root receipt")
+
+
+def prepare_oci_source(
+    source: OciWorkflowSource,
+    *,
+    request: str,
+    acquire: bool = True,
+    auth: AuthBackend = "token",
+) -> OciWorkflowSource:
+    """Finish preparing an examined root, without resolving its selector again."""
+    if not source.children:
+        return source
+    reference = parse_oci_reference(request)
+    pin = parse_oci_reference(source.identity.pinned_ref)
+    if replace(reference, selector=pin.selector) != pin or (
+        reference.is_digest and reference != pin
+    ):
+        raise OciReceiptError("Requested OCI composition selector does not match the examined pin")
+    ready = read_ready(reference)
+    if ready is not None and ready.manifest_digest == pin.selector:
+        if ready.snapshot_digest is None:
+            raise OciReceiptError("OCI readiness is missing the composition snapshot")
+        graph = _read_composition(pin, ready.snapshot_digest)
+        return _with_composition(source, ready.snapshot_digest, graph)
+    if not acquire:
+        raise _not_ready(reference)
+    _, digest, graph = _acquire_composition(reference, auth=auth, source=source)
+    if digest is None or graph is None:
+        raise OciReceiptError("Examined OCI root is missing its declared children")
+    return _with_composition(source, digest, graph)
+
+
+def _with_composition(
+    source: OciWorkflowSource, digest: str, graph: _VerifiedComposition
+) -> OciWorkflowSource:
+    if not _matches_source(source, graph.receipts[parse_oci_reference(graph.snapshot.root)]):
+        raise OciReceiptError("Examined OCI root does not match the verified composition")
+    return replace(
+        source, identity=replace(source.identity, composition_digest=digest), composition=graph
+    )
+
+
+def _matches_source(source: OciWorkflowSource, receipt: OciReceipt) -> bool:
+    return (
+        source.identity.pinned_ref,
+        source.identity.bundle_digest,
+        source.identity.entrypoint,
+        source.bindings,
+        source.children,
+    ) == (
+        receipt.ref,
+        receipt.bundle_digest,
+        receipt.entrypoint,
+        receipt.bindings,
+        receipt.children,
+    )
 
 
 def restore_oci_source(identity: OciWorkflowIdentity) -> OciWorkflowSource:
@@ -259,14 +455,20 @@ def restore_oci_source(identity: OciWorkflowIdentity) -> OciWorkflowSource:
         authored.is_digest and authored.selector != pin.selector
     ):
         raise OciReceiptError("Recorded OCI source and pin do not match")
-    receipt = resolve_receipt(pin)
+    snapshot = identity.composition_digest
+    graph = _read_composition(pin, snapshot) if snapshot is not None else None
+    receipt = graph.receipts[pin] if graph is not None else resolve_receipt(pin)
     if (receipt.ref, receipt.bundle_digest, receipt.entrypoint) != (
         identity.pinned_ref,
         identity.bundle_digest,
         identity.entrypoint,
     ):
         raise OciReceiptError("Recorded OCI identity does not match the verified local receipt")
-    return OciWorkflowSource(identity, oci_store_path(receipt.bundle_digest), receipt.bindings)
+    if receipt.children and graph is None:
+        raise OciReceiptError("Recorded OCI identity is missing its composition snapshot")
+    return OciWorkflowSource(
+        identity, oci_store_path(receipt.bundle_digest), receipt.bindings, receipt.children, graph
+    )
 
 
 class _CompositionWalk:
@@ -282,9 +484,11 @@ class _CompositionWalk:
         self.root = root
         self.auth: AuthBackend | None = auth
         self.snapshot = snapshot
+        self.examined_source: OciWorkflowSource | None = None
         self.active: set[OciReference] = set()
         self.completed: dict[OciReference, tuple[OciReceipt, int]] = {}
         self.verified: dict[str, tuple[OciReceipt, int]] = {}
+        self.manifests: dict[str, BundleManifest] = {}
         self.pins: dict[OciReference, OciReference] = {}
         self.resolutions: dict[str, str] = {}
         self.payload_bytes = 0
@@ -323,10 +527,12 @@ class _CompositionWalk:
 
     def _load(self, pin: OciReference, verified: VerifiedManifest | None) -> OciReceipt:
         previous = self.verified.get(pin.selector)
+        examined = self.examined_source
+        is_examined_root = examined is not None and examined.identity.pinned_ref == str(pin)
         try:
             receipt = read_receipt(pin)
         except OciReceiptMissing:
-            if self.auth is None:
+            if self.auth is None or is_examined_root:
                 raise
             if pin.authority != self.root.authority:
                 raise _prime_required(pin) from None
@@ -349,7 +555,10 @@ class _CompositionWalk:
             with OciRemote(pin, self.auth).pull(verified, check_config=check_config) as pulled:
                 import_bundle(pulled.layer_path, pulled.config)
             receipt = record_receipt(pin, pin.selector, pulled.config, auth=self.auth)
+            self.manifests[pin.selector] = pulled.config.manifest
         else:
+            if is_examined_root and examined is not None and not _matches_source(examined, receipt):
+                raise OciReceiptError("Examined OCI root does not match the verified composition")
             if previous is not None:
                 first, size = previous
                 if (
@@ -360,7 +569,9 @@ class _CompositionWalk:
                 ) != (first.bundle_digest, first.entrypoint, first.bindings, first.children):
                     raise OciReceiptError(f"Inconsistent OCI receipts for manifest {pin.selector}")
             else:
-                size = _regular_payload(verify_receipt(receipt))
+                manifest = verify_receipt(receipt)
+                self.manifests[pin.selector] = manifest
+                size = _regular_payload(manifest)
             self._account(size)
         self.verified.setdefault(pin.selector, (receipt, size))
         return receipt
@@ -412,7 +623,18 @@ def acquire_oci_composition(
     reference: OciReference, *, auth: AuthBackend
 ) -> tuple[OciReceipt, str | None]:
     """Acquire the graph and publish readiness for this selector alone."""
+    receipt, digest, _ = _acquire_composition(reference, auth=auth)
+    return receipt, digest
+
+
+def _acquire_composition(
+    reference: OciReference, *, auth: AuthBackend, source: OciWorkflowSource | None = None
+) -> tuple[OciReceipt, str | None, _VerifiedComposition | None]:
     walk = _CompositionWalk(reference, auth=auth)
+    if source is not None:
+        pin = parse_oci_reference(source.identity.pinned_ref)
+        walk.pins[reference] = pin
+        walk.examined_source = source
     pin, verified = walk.resolve(reference)
     receipt, _ = walk.visit(pin, 0, verified)
     snapshot = (
@@ -420,7 +642,16 @@ def acquire_oci_composition(
         if walk.resolutions
         else None
     )
-    return receipt, publish_ready(reference, pin, snapshot)
+    graph = _finish_composition(walk, snapshot) if snapshot is not None else None
+    return receipt, publish_ready(reference, pin, snapshot), graph
+
+
+def _not_ready(reference: OciReference) -> OciReceiptError:
+    ref = f'"{reference}"' if reference.authority.startswith("[") else str(reference)
+    return OciReceiptError(
+        f"No ready OCI composition for {reference}. "
+        f"Run conductor bundle pull {ref} without --offline."
+    )
 
 
 def open_oci_composition(reference: OciReference) -> tuple[OciReceipt, str | None]:
@@ -429,21 +660,27 @@ def open_oci_composition(reference: OciReference) -> tuple[OciReceipt, str | Non
     if ready is None or ready.snapshot_digest is None:
         receipt = resolve_receipt(reference)
         if receipt.children:
-            ref = f'"{reference}"' if reference.authority.startswith("[") else str(reference)
-            raise OciReceiptError(
-                f"No ready OCI composition for {reference}. "
-                f"Run conductor bundle pull {ref} without --offline."
-            )
+            raise _not_ready(reference)
         return receipt, None
 
     digest = ready.snapshot_digest
     pin = replace(reference, selector=ready.manifest_digest)
+    return _read_composition(pin, digest).receipts[pin], digest
+
+
+def _read_composition(pin: OciReference, digest: str) -> _VerifiedComposition:
     snapshot = read_snapshot(digest)
     if snapshot.root != str(pin):
-        raise OciReceiptError("OCI composition snapshot root does not match readiness")
-    walk = _CompositionWalk(reference, snapshot=snapshot)
-    walk.pins[reference] = pin
-    receipt, _ = walk.visit(pin, 0)
+        raise OciReceiptError("OCI composition snapshot root does not match the selected pin")
+    walk = _CompositionWalk(pin, snapshot=snapshot)
+    walk.pins[pin] = pin
+    walk.visit(pin, 0)
+    return _finish_composition(walk, snapshot)
+
+
+def _finish_composition(walk: _CompositionWalk, snapshot: OciSnapshot) -> _VerifiedComposition:
     if walk.resolutions != snapshot.resolutions:
         raise OciReceiptError("OCI snapshot resolutions do not exactly cover the graph")
-    return receipt, digest
+    return _VerifiedComposition(
+        snapshot, {pin: row[0] for pin, row in walk.completed.items()}, walk.manifests
+    )

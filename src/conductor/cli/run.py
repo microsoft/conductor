@@ -2807,6 +2807,9 @@ async def run_workflow_async(
                     )
                 )
 
+        if oci_files is not None:
+            oci_files.require_execution_supported()
+
         # Start JSONL event log subscriber (always-on structured diagnostics)
         from conductor.engine.event_log import EventLogSubscriber
 
@@ -3750,6 +3753,7 @@ async def resume_workflow_async(
             _, entry = oci_files.declared.file(identity.entrypoint)
             if entry.digest != cp.workflow_hash:
                 raise CheckpointError("OCI checkpoint workflow hash does not match the entrypoint.")
+            oci_files.require_execution_supported()
         else:
             if workflow_selector is not None and workflow_selector.startswith("oci://"):
                 raise CheckpointError("Workflow selector does not match the legacy checkpoint.")

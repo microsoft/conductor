@@ -13,7 +13,7 @@ import logging
 import os
 import tempfile
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -483,16 +483,10 @@ def _load_oci_identity(data: dict[str, Any]) -> OciWorkflowIdentity | None:
 
     from conductor.bundle.oci_source import OciWorkflowIdentity
 
-    match data["workflow_source"]:
-        case {
-            "authored_ref": str(authored),
-            "pinned_ref": str(pinned),
-            "bundle_digest": str(digest),
-            "entrypoint": str(entrypoint),
-        } if all((authored, pinned, digest, entrypoint)):
-            identity = OciWorkflowIdentity(authored, pinned, digest, entrypoint)
-        case _:
-            raise CheckpointError("Corrupt OCI checkpoint workflow_source.")
+    try:
+        identity = OciWorkflowIdentity.from_dict(data["workflow_source"])
+    except ValueError as exc:
+        raise CheckpointError("Corrupt OCI checkpoint workflow_source.") from exc
 
     if not isinstance(contract, dict) or contract.get("bundle_digest") != identity.bundle_digest:
         raise CheckpointError("Corrupt OCI checkpoint resume_contract.")
@@ -730,7 +724,7 @@ class CheckpointManager:
                 "version": CheckpointManager.CHECKPOINT_VERSION,
                 "working_dir_base": base,
                 **(
-                    {"workflow_source": asdict(workflow_source)}
+                    {"workflow_source": workflow_source.to_dict()}
                     if workflow_source is not None
                     else {"workflow_path": str(workflow_path.resolve())}
                 ),

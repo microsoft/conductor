@@ -54,19 +54,57 @@ import pytest
 from conductor.cli import bg_runner
 
 
-@pytest.mark.parametrize("damage", ["none", "missing", "malformed", "mismatch"])
+@pytest.mark.parametrize(
+    "damage", ["none", "composed", "missing", "malformed", "mismatch", "null-digest", "extra-field"]
+)
 def test_oci_worker_uses_the_handoff_or_fails_before_execution(
     damage: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Requirement: the detached CLI opens A locally, never the moved tag or a bad handoff.
+    # Requirement: the detached CLI reopens A and its exact snapshot offline after the tag moves.
+    from dataclasses import replace
+
     from typer.testing import CliRunner
 
+    from conductor.bundle.oci import OciChild, parse_oci_reference, prepare_oci_config
+    from conductor.bundle.oci_receipts import record_receipt
+    from conductor.bundle.oci_source import acquire_oci_composition, resolve_oci_source
     from conductor.cli.app import app
     from conductor.config.loader import ConfigLoader
-    from tests.oci_handoff_fixture import publish_artifact
+    from tests.oci_handoff_fixture import ENTRY, TAG, publish_artifact
+    from tests.test_bundle.test_oci_source import artifact, digest
 
-    a = publish_artifact("selected-a").select()
-    publish_artifact("moved-b", questions=False).select()
+    tag = parse_oci_reference(TAG)
+    snapshot = None
+    child_pin = None
+    if damage == "composed":
+        child = publish_artifact("selected-child", questions=False).pulled
+        child_pin = replace(tag, repository="fleet/child", selector=child.manifest_digest)
+        record_receipt(child_pin, child.manifest_digest, child.config)
+        root = artifact(
+            ENTRY,
+            {
+                ENTRY: (
+                    "workflow: {name: selected-a, entry_point: step}\n"
+                    f"agents: [{{name: step, type: workflow, workflow: '{child_pin}'}}]\n"
+                ).encode()
+            },
+            (),
+            {},
+        )
+        config, raw = prepare_oci_config(
+            root.config.manifest, children=(OciChild(owner=ENTRY, ref=str(child_pin)),)
+        )
+        pin = replace(tag, selector=digest(raw))
+        record_receipt(pin, pin.selector, config)
+        with patch("conductor.bundle.oci_remote.OciRemote", side_effect=AssertionError("network")):
+            _, snapshot = acquire_oci_composition(pin, auth="token")
+        assert snapshot is not None
+        a = resolve_oci_source(str(pin), offline=True)
+        a = replace(a, identity=replace(a.identity, authored_ref=TAG))
+    else:
+        a = publish_artifact("selected-a").select()
+    moved = publish_artifact("moved-b", questions=False).select()
+    assert moved.identity.pinned_ref != a.identity.pinned_ref
 
     with patch.object(bg_runner, "_spawn_bg_child") as spawn:
         bg_runner.launch_background(
@@ -78,6 +116,11 @@ def test_oci_worker_uses_the_handoff_or_fails_before_execution(
     args = spawn.call_args.kwargs["cmd"][4:]
     assert str(a.store_path) not in " ".join(args)
     index = args.index("--oci-handoff")
+    wire = json.loads(args[index + 1])
+    if snapshot is not None:
+        assert wire["composition_digest"] == snapshot
+    else:
+        assert "composition_digest" not in wire
     if damage == "missing":
         del args[index : index + 2]
     elif damage == "malformed":
@@ -85,6 +128,10 @@ def test_oci_worker_uses_the_handoff_or_fails_before_execution(
     elif damage == "mismatch":
         wire = json.loads(args[index + 1])
         wire["entrypoint"] = "tree/app/forged.yaml"
+        args[index + 1] = json.dumps(wire)
+    elif damage in {"null-digest", "extra-field"}:
+        wire = json.loads(args[index + 1])
+        wire["composition_digest" if damage == "null-digest" else "unexpected"] = None
         args[index + 1] = json.dumps(wire)
 
     monkeypatch.setenv("CONDUCTOR_WEB_BG", "1")
@@ -94,12 +141,20 @@ def test_oci_worker_uses_the_handoff_or_fails_before_execution(
         patch("conductor.cli.run.run_workflow_async", return_value={}) as execute,
     ):
         result = CliRunner().invoke(app, args)
-    if damage == "none":
+    if damage in {"none", "composed"}:
         assert result.exit_code == 0, result.output
         path = execute.call_args.args[0]
         files = execute.call_args.kwargs["oci_files"]
         assert files.source.identity == a.identity
-        assert ConfigLoader(oci_files=files).load(path).workflow.name == "selected-a"
+        config = ConfigLoader(oci_files=files).load(path)
+        assert config.workflow.name == "selected-a"
+        if child_pin is not None:
+            selected = files.child(path, str(child_pin))
+            assert selected is not None
+            assert (
+                ConfigLoader(oci_files=selected.files).load(selected.path).workflow.name
+                == "selected-child"
+            )
     else:
         assert result.exit_code == 1, result.output
         assert "identity" in result.output

@@ -799,7 +799,7 @@ def run(
             except (OciFormatError, OSError) as exc:
                 raise ConductorError(str(exc)) from exc
         else:
-            oci_files = _open_oci_workflow(workflow)
+            oci_files = _open_oci_workflow(workflow, inspect=dry_run)
         workflow_path = (
             oci_files.entrypoint
             if oci_files is not None
@@ -856,6 +856,17 @@ def run(
     cli_metadata: dict[str, str] = {}
     if raw_metadata:
         cli_metadata.update(parse_metadata_flags(raw_metadata))
+
+    if oci_files is not None and identity is None:
+        from conductor.bundle.oci_source import OciWorkflowFiles, prepare_oci_source
+
+        try:
+            source = prepare_oci_source(oci_files.source, request=workflow)
+            if source is not oci_files.source:
+                oci_files = OciWorkflowFiles(source)
+        except (ConductorError, ValueError, OSError) as exc:
+            print_error(exc)
+            raise typer.Exit(code=1) from None
 
     # Resolve log file path
     resolved_log_file: Path | None = None
@@ -1005,8 +1016,6 @@ def _parse_oci_handoff(
     if encoded is None and (workflow is None or not workflow.startswith("oci://")):
         return None
 
-    import json
-
     from conductor.cli.run import _matches_launcher_port
 
     # This check precedes the async entry point that consumes the launcher state.
@@ -1019,37 +1028,33 @@ def _parse_oci_handoff(
     if encoded is None:
         raise ConductorError("Missing OCI background workflow identity.")
 
+    from conductor.bundle.oci import _OFFLINE_LIMIT, _load
     from conductor.bundle.oci_source import OciWorkflowIdentity
 
     try:
-        data = json.loads(encoded)
+        identity = OciWorkflowIdentity.from_dict(_load(encoded.encode("utf-8"), _OFFLINE_LIMIT))
     except (ValueError, RecursionError):
         raise ConductorError("Invalid OCI background workflow identity.") from None
-    match data:
-        case {
-            "authored_ref": str(authored),
-            "pinned_ref": str(pin),
-            "bundle_digest": str(digest),
-            "entrypoint": str(entrypoint),
-            **extra,
-        } if not extra and all((authored, pin, digest, entrypoint)):
-            if workflow == pin:
-                return OciWorkflowIdentity(authored, pin, digest, entrypoint)
-            raise ConductorError("OCI background workflow does not match the recorded pin.")
-        case _:
-            raise ConductorError("Invalid OCI background workflow identity.")
+    if workflow != identity.pinned_ref:
+        raise ConductorError("OCI background workflow does not match the recorded pin.")
+    return identity
 
 
-def _open_oci_workflow(selector: str, *, offline: bool = False) -> OciWorkflowFiles | None:
+def _open_oci_workflow(
+    selector: str, *, offline: bool = False, inspect: bool = False
+) -> OciWorkflowFiles | None:
     """Resolve OCI before file and registry heuristics."""
     if not selector.startswith("oci://"):
         return None
 
     from conductor.bundle.oci import OciFormatError
-    from conductor.bundle.oci_source import OciWorkflowFiles, resolve_oci_source
+    from conductor.bundle.oci_source import OciWorkflowFiles, prepare_oci_source, resolve_oci_source
 
     try:
-        return OciWorkflowFiles(resolve_oci_source(selector, offline=offline))
+        source = resolve_oci_source(selector, offline=offline)
+        if inspect:
+            source = prepare_oci_source(source, request=selector, acquire=False)
+        return OciWorkflowFiles(source)
     except OciFormatError as exc:
         print_error(exc)
         raise typer.Exit(code=1) from None
@@ -1153,7 +1158,7 @@ def show(
     from conductor.registry.resolver import resolve_ref
 
     try:
-        oci_files = _open_oci_workflow(workflow)
+        oci_files = _open_oci_workflow(workflow, inspect=True)
         ref = resolve_ref(workflow) if oci_files is None else None
         if oci_files is not None:
             workflow_path = oci_files.entrypoint
@@ -1195,6 +1200,11 @@ def show(
     output_console.print(
         styled("[bold]Source:[/bold]      {}", source), soft_wrap=oci_files is not None
     )
+    composition = oci_files.source.identity.composition_digest if oci_files is not None else None
+    if composition is not None:
+        output_console.print(
+            styled("[bold]Composition snapshot:[/bold] {}", composition), soft_wrap=True
+        )
 
     if ref is not None and ref.kind == "registry":
         output_console.print(styled("[bold]Registry:[/bold]    {}", ref.registry_name))
@@ -1264,10 +1274,10 @@ def show(
 
     # Show example run command
     ref_str = (
-        oci_files.source.identity.pinned_ref
+        workflow
+        if composition is not None or (ref is not None and ref.kind == "registry")
+        else oci_files.source.identity.pinned_ref
         if oci_files is not None
-        else workflow
-        if ref is not None and ref.kind == "registry"
         else str(workflow_path)
     )
     if inputs:

@@ -33,6 +33,7 @@ from conductor.bundle.oci import (
     OciReference,
     encode_oci_manifest,
     parse_oci_config,
+    parse_oci_manifest,
     parse_oci_reference,
     prepare_oci_config,
     projected_relative_path,
@@ -146,6 +147,7 @@ def artifact(
 def registry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[oci_remote.PulledBundle, oci_remote.PulledBundle, list[str]]:
+    # Requirement: root refresh resolves the requested tag once, then transfers its exact M.
     monkeypatch.setenv("CONDUCTOR_HOME", str(tmp_path / "producer"))
     a, b = (
         artifact(
@@ -168,12 +170,26 @@ def registry(
     ) -> None:
         calls.append(str(reference))
 
+    def resolve(self: oci_remote.OciRemote) -> oci_remote.VerifiedManifest:
+        wire = encode_oci_manifest(
+            OciDescriptor(mediaType=CONFIG_MEDIA_TYPE, digest=a.manifest_digest, size=1),
+            OciDescriptor(mediaType=LAYER_MEDIA_TYPE, digest=b.manifest_digest, size=1),
+        )
+        return oci_remote.VerifiedManifest(
+            parse_oci_reference(f"{REPO}@{a.manifest_digest}"), parse_oci_manifest(wire)
+        )
+
     @contextmanager
-    def pull(self: oci_remote.OciRemote) -> Iterator[oci_remote.PulledBundle]:
+    def pull(
+        self: oci_remote.OciRemote, verified: oci_remote.VerifiedManifest | None = None
+    ) -> Iterator[oci_remote.PulledBundle]:
         assert calls[-1] in (TAG, f"{REPO}@{a.manifest_digest}")
+        if verified is not None:
+            assert verified.pin.selector == a.manifest_digest
         yield a
 
     monkeypatch.setattr(oci_remote.OciRemote, "__init__", connect)
+    monkeypatch.setattr(oci_remote.OciRemote, "resolve", resolve)
     monkeypatch.setattr(oci_remote.OciRemote, "pull", pull)
     return a, b, calls
 
@@ -316,7 +332,9 @@ def test_online_tag_keeps_its_pin_after_pointer_moves(
     assert calls == [TAG]
 
     @contextmanager
-    def fail_pull(self: oci_remote.OciRemote) -> Iterator[oci_remote.PulledBundle]:
+    def fail_pull(
+        self: oci_remote.OciRemote, verified: oci_remote.VerifiedManifest | None = None
+    ) -> Iterator[oci_remote.PulledBundle]:
         yield from ()
         raise oci_remote.OciRemoteError("Registry unavailable")
 
@@ -511,6 +529,7 @@ class CompositionRegistry:
 
 @pytest.fixture
 def composition_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> CompositionRegistry:
+    # Requirement: exercise real transport verification with no ambient HTTP or credentials.
     fixture = CompositionRegistry()
     monkeypatch.setenv("CONDUCTOR_HOME", str(tmp_path / "consumer"))
 
@@ -525,7 +544,11 @@ def composition_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Com
         repo, selector = path.rsplit("/manifests/", 1)
         address = f"{host}/{repo}"
         fixture.requests.append(("manifest", address, selector))
-        return fixture.response(fixture.manifests[address, selector])
+        payload = fixture.manifests.get((address, selector))
+        response = fixture.response(payload or b"")
+        if payload is None:
+            response.status_code = 404
+        return response
 
     def get_blob(_: Registry, container: Container, key: str, *, stream: bool) -> Response:
         assert stream
@@ -590,6 +613,113 @@ def test_composition_full_pins_share_one_cas_check_but_require_exact_receipts(
         oci_source.open_oci_composition(request)
     assert verified_cas == [str(root), str(leaf)]
     assert not registry.requests
+
+
+def test_fresh_composition_restores_the_original_child_after_ready_changes(
+    composition_registry: CompositionRegistry, tmp_path: Path
+) -> None:
+    # Requirement: cold/warm runs own the exact child source; restore ignores newer readiness.
+    from conductor.engine.checkpoint import CheckpointManager
+    from tests.oci_handoff_fixture import save_checkpoint
+
+    registry = composition_registry
+    requested = parse_oci_reference(TAG)
+    child_ref = "oci://registry.example/child:Live"
+    first = registry.add(child_ref, "old child")
+    root = registry.add(TAG, "root", (child_ref,))
+    examined = resolve_oci_source(TAG)
+    assert str(root) == examined.identity.pinned_ref
+    with pytest.raises(oci_receipts.OciReceiptMissing):
+        oci_receipts.read_receipt(requested)
+    with pytest.raises(BundleError, match="bundle pull") as failure:
+        oci_source.prepare_oci_source(examined, request=TAG, acquire=False)
+    assert TAG in str(failure.value)
+    assert all(row[1] != "registry.example/child" for row in registry.requests)
+
+    cold = oci_source.prepare_oci_source(examined, request=TAG)
+    checkpoint = save_checkpoint(cold, tmp_path / "events.jsonl", "composition-test")
+    files = OciWorkflowFiles(cold)
+    selected = files.child(files.entrypoint, child_ref)
+    assert selected is not None
+    assert selected.path.read_text(encoding="utf-8") == "old child"
+    assert selected.files.source.identity.pinned_ref == str(first)
+    assert selected.workspace_prefix == f"oci/{first.selector.removeprefix('sha256:')}"
+    with pytest.raises(BundleError, match="No verified OCI child"):
+        files.child(files.entrypoint, str(first))
+
+    registry.add(child_ref, "new child")
+    registry.requests.clear()
+    warm = oci_source.prepare_oci_source(resolve_oci_source(TAG), request=TAG)
+    assert warm.identity == cold.identity
+    assert registry.requests == [("manifest", "registry.example/team/run", "Live")]
+    assert oci_receipts.read_ready(root) is None
+
+    _, latest = oci_source.acquire_oci_composition(requested, auth="token")
+    assert latest != cold.identity.composition_digest
+    other_ref = "oci://registry.example/team/run:Other"
+    registry.add(other_ref, "different root", (child_ref,))
+    _, wrong_root = oci_source.acquire_oci_composition(parse_oci_reference(other_ref), auth="token")
+    assert wrong_root is not None
+    registry.requests.clear()
+    recorded = CheckpointManager.load_checkpoint(checkpoint).workflow_source
+    assert recorded is not None
+    with pytest.raises(BundleError, match="snapshot root does not match"):
+        restore_oci_source(replace(recorded, composition_digest=wrong_root))
+    restored = OciWorkflowFiles(restore_oci_source(recorded))
+    selected = restored.child(restored.entrypoint, child_ref)
+    assert selected is not None and selected.path.read_text(encoding="utf-8") == "old child"
+    old_digest = cold.identity.composition_digest
+    assert old_digest is not None
+    snapshot_file = (
+        bundle_store_base() / "oci-snapshots" / f"{store.bundle_store_key(old_digest)}.json"
+    )
+    saved = snapshot_file.with_suffix(".away")
+    snapshot_file.rename(saved)
+    with pytest.raises(BundleError, match="Missing OCI composition"):
+        restore_oci_source(recorded)
+    assert latest is not None
+    latest_path = bundle_store_base() / "oci-snapshots" / f"{store.bundle_store_key(latest)}.json"
+    snapshot_file.write_bytes(latest_path.read_bytes())
+    with pytest.raises(BundleError, match="snapshot digest mismatch"):
+        restore_oci_source(recorded)
+    with pytest.raises(BundleError, match="missing its composition snapshot"):
+        restore_oci_source(examined.identity)
+    assert not registry.requests
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [("--web", "--web-bg"), ("--input", "invalid"), ("--metadata", "invalid"), ()],
+)
+def test_fresh_cli_keeps_leaf_ready_when_a_moved_root_cannot_launch(
+    composition_registry: CompositionRegistry, flags: tuple[str, ...]
+) -> None:
+    # Requirement: bad flags never acquire children; a failed child cannot move either pointer.
+    from typer.testing import CliRunner
+
+    from conductor.cli.app import app
+
+    registry = composition_registry
+    request = parse_oci_reference(TAG)
+    leaf = registry.add(TAG, "old")
+    oci_source.acquire_oci_composition(request, auth="token")
+    child_ref = "oci://registry.example/absent:latest"
+    moved = registry.add(TAG, "new", (child_ref,))
+    address = sha256(TAG.encode()).hexdigest() + ".json"
+    pointers = tuple(
+        bundle_store_base() / directory / address for directory in ("oci-receipts", "oci-ready")
+    )
+    before = tuple(pointer.read_bytes() for pointer in pointers)
+    registry.requests.clear()
+    result = CliRunner().invoke(app, ["run", TAG, *flags])
+    assert result.exit_code == (2 if flags else 1), result.output
+    assert tuple(pointer.read_bytes() for pointer in pointers) == before
+    assert oci_receipts.read_receipt(request).ref == str(leaf)
+    assert oci_receipts.read_receipt(moved).ref == str(moved)
+    assert [row for row in registry.requests if row[0] == "manifest"] == [
+        ("manifest", "registry.example/team/run", "Live"),
+        *([] if flags else [("manifest", "registry.example/absent", "latest")]),
+    ]
 
 
 @pytest.mark.parametrize("limit", ["pins", "selectors", "bytes", "snapshot", "depth", "cycle"])

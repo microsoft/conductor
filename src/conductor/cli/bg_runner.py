@@ -128,7 +128,7 @@ import sys
 import tempfile
 import time
 from ctypes import wintypes
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
 from io import IOBase
@@ -2306,7 +2306,7 @@ def launch_background(
         "--no-interactive",
     ]
     if oci_identity is not None:
-        cmd.extend(["--oci-handoff", json.dumps(asdict(oci_identity), separators=(",", ":"))])
+        cmd.extend(["--oci-handoff", json.dumps(oci_identity.to_dict(), separators=(",", ":"))])
 
     # Forward inputs -- via the hidden, strictly-typed --input-json flag
     # (not --input's public, ambiguous heuristic), since these values are
@@ -2558,7 +2558,7 @@ def launch_background_resume(
             [
                 oci_identity.pinned_ref,
                 "--oci-handoff",
-                json.dumps(asdict(oci_identity), separators=(",", ":")),
+                json.dumps(oci_identity.to_dict(), separators=(",", ":")),
             ]
         )
     elif workflow_path is not None:
