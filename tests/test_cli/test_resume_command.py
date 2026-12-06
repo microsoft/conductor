@@ -164,6 +164,77 @@ def test_oci_background_resume_checks_identity_before_dispatch(
         handle.assert_not_called()
 
 
+def test_composed_web_resume_rejects_unselected_branch_before_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: invalid composed closure cannot seed or start a resumed dashboard.
+    from conductor.bundle.oci_remote import OciRemote
+    from conductor.bundle.oci_source import OciWorkflowFiles
+    from conductor.config.loader import ConfigLoader
+    from conductor.engine.context import WorkflowContext
+    from conductor.engine.limits import LimitEnforcer
+    from conductor.engine.workflow import WorkflowEngine
+    from conductor.web.server import WebDashboard
+    from tests.oci_handoff_fixture import publish_artifact, publish_composition
+
+    parent = "oci://registry.example/parent:live"
+    child = "oci://registry.example/child:live"
+    source = publish_composition(
+        parent,
+        {
+            parent: publish_artifact(
+                "parent",
+                authored_steps=(
+                    "- {name: step, type: set, value: done, routes: [{to: '$end'}]}\n"
+                    f"- {{name: unselected, type: workflow, workflow: {child}}}\n"
+                ),
+                children=(child,),
+            ),
+            child: publish_artifact(
+                "child",
+                authored_steps=(
+                    '- {name: step, type: set, value: "${WAVE4_CHILD_ENV}", '
+                    "routes: [{to: '$end'}]}\n"
+                ),
+            ),
+        },
+    )
+    event_log = tmp_path / "events.jsonl"
+    event_log.touch()
+    files = OciWorkflowFiles(source)
+    config = ConfigLoader(oci_files=files).load(files.entrypoint)
+    engine = WorkflowEngine(config, workflow_path=files.entrypoint, oci_files=files)
+    checkpoint = CheckpointManager.save_checkpoint(
+        files.entrypoint,
+        WorkflowContext(),
+        LimitEnforcer(),
+        "step",
+        None,
+        {},
+        event_log_path=str(event_log),
+        run_id="invalid-compose",
+        resume_contract=engine._resume_contract(),
+        workflow_source=source.identity,
+    )
+    assert checkpoint is not None
+    monkeypatch.delenv("WAVE4_CHILD_ENV", raising=False)
+    monkeypatch.setenv("CONDUCTOR_NO_UPDATE_CHECK", "1")
+    with (
+        patch.object(OciRemote, "__init__", side_effect=AssertionError("unexpected OCI network")),
+        patch.object(WorkflowEngine, "build_workflow_started_data") as preview,
+        patch.object(WebDashboard, "prepend_workflow_started") as started,
+        patch.object(WebDashboard, "start") as dashboard,
+    ):
+        result = runner.invoke(app, ["resume", "--from", str(checkpoint), "--web"])
+
+    assert result.exit_code == 1, result.output
+    assert "WAVE4_CHILD_ENV" in result.output
+    preview.assert_not_called()
+    started.assert_not_called()
+    dashboard.assert_not_called()
+    assert event_log.read_bytes() == b""
+
+
 def test_exact_legacy_resume_fetches_registry_selector_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

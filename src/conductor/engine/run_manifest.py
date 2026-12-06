@@ -1227,7 +1227,9 @@ def compile_run_manifest(
             "workflow.defaults.restart.mode: reuse is reserved until the restart follow-up."
         )
 
-    if workflow_path is not None:
+    # Composition preflight compiles each packed node with its own source,
+    # including the inherited workspace-policy check.
+    if workflow_path is not None and (oci_files is None or oci_files.source.composition is None):
         for key, step in _iter_executable_steps(config):
             if not isinstance(step, WorkflowStepDef):
                 continue
