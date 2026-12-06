@@ -128,6 +128,7 @@ def test_push_uses_direct_upload(
     ("fault", "message", "blob_requests"),
     [
         ("none", "", 2),
+        ("manifest-only", "", 0),
         ("header", "header mismatch", 0),
         ("selector", "requested digest", 0),
         ("encoding", "content encoding", 0),
@@ -147,7 +148,7 @@ def test_pull_verifies_wire_before_handoff(
     message: str,
     blob_requests: int,
 ) -> None:
-    # A matching digest does not excuse a short config or layer; neither may reach the caller.
+    # Requirement: resolve reads only M, and pull hands off only fully verified M/C/L.
     initial_paths = set(tmp_path.iterdir())
     config = oci.encode_oci_config(manifest)
     wire = (
@@ -213,6 +214,10 @@ def test_pull_verifies_wire_before_handoff(
         with pytest.raises(error_type, match=message) as error, remote.pull():
             pytest.fail("An invalid pull reached the consumer")
         assert "synthetic secret" not in "".join(format_exception(error.value))
+    elif fault == "manifest-only":
+        verified = remote.resolve()
+        assert verified.pin.selector == digest(wire)
+        assert verified.manifest.config.digest == digest(config)
     else:
         with remote.pull() as bundle:
             assert bundle.manifest_digest == digest(wire)

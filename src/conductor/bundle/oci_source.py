@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from conductor.bundle.errors import BundleError
 from conductor.bundle.importer import oci_store_path
@@ -15,20 +15,33 @@ from conductor.bundle.oci import (
     projected_relative_path,
 )
 from conductor.bundle.oci_receipts import (
+    MAX_COMPOSITION_SELECTORS,
     OciReceiptError,
     OciReceiptMissing,
+    OciSnapshot,
+    publish_ready,
+    read_ready,
+    read_receipt,
+    read_snapshot,
+    record_alias,
     record_receipt,
     resolve_receipt,
+    verify_receipt,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from pathlib import Path
 
-    from conductor.bundle.oci import OciBindings, OciReceipt, OciReference, _BindingKind
-    from conductor.bundle.oci_remote import AuthBackend
+    from conductor.bundle.model import BundleManifest
+    from conductor.bundle.oci import OciBindings, OciConfig, OciReceipt, OciReference, _BindingKind
+    from conductor.bundle.oci_remote import AuthBackend, VerifiedManifest
     from conductor.plugins.manifest import PluginFlavor, PluginManifest
     from conductor.skills.registry import ResolvedSkill
+
+_MAX_COMPOSITION_PINS: Final = 1024
+_MAX_COMPOSITION_BYTES: Final = 8 * 1024**3
+_MAX_COMPOSITION_DEPTH: Final = 10
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,3 +267,183 @@ def restore_oci_source(identity: OciWorkflowIdentity) -> OciWorkflowSource:
     ):
         raise OciReceiptError("Recorded OCI identity does not match the verified local receipt")
     return OciWorkflowSource(identity, oci_store_path(receipt.bundle_digest), receipt.bindings)
+
+
+class _CompositionWalk:
+    """Track resolution, verification and budgets for one root-first DFS."""
+
+    def __init__(
+        self,
+        root: OciReference,
+        *,
+        auth: AuthBackend | None = None,
+        snapshot: OciSnapshot | None = None,
+    ) -> None:
+        self.root = root
+        self.auth: AuthBackend | None = auth
+        self.snapshot = snapshot
+        self.active: set[OciReference] = set()
+        self.completed: dict[OciReference, tuple[OciReceipt, int]] = {}
+        self.verified: dict[str, tuple[OciReceipt, int]] = {}
+        self.pins: dict[OciReference, OciReference] = {}
+        self.resolutions: dict[str, str] = {}
+        self.payload_bytes = 0
+
+    def resolve(self, selector: OciReference) -> tuple[OciReference, VerifiedManifest | None]:
+        from conductor.bundle.oci_remote import OciRemote
+
+        if selector in self.pins:
+            return self.pins[selector], None
+        if len(self.pins) >= MAX_COMPOSITION_SELECTORS:
+            raise OciReceiptError("OCI composition exceeds its selector limit")
+        verified = None
+        if self.snapshot is not None:
+            exact = self.snapshot.resolutions.get(str(selector))
+            if exact is None:
+                raise OciReceiptError(f"Missing OCI snapshot resolution for {selector}")
+            pin = parse_oci_reference(exact)
+        elif selector.is_digest:
+            pin = selector
+        elif selector.authority != self.root.authority:
+            ready = read_ready(selector)
+            if ready is None:
+                raise _prime_required(selector)
+            pin = replace(selector, selector=ready.manifest_digest)
+        else:
+            assert self.auth is not None
+            verified = OciRemote(selector, self.auth).resolve()
+            pin = verified.pin
+        self.pins[selector] = pin
+        return pin, verified
+
+    def _account(self, size: int) -> None:
+        self.payload_bytes += size
+        if self.payload_bytes > _MAX_COMPOSITION_BYTES:
+            raise OciReceiptError("OCI composition exceeds its regular payload byte limit")
+
+    def _load(self, pin: OciReference, verified: VerifiedManifest | None) -> OciReceipt:
+        previous = self.verified.get(pin.selector)
+        try:
+            receipt = read_receipt(pin)
+        except OciReceiptMissing:
+            if self.auth is None:
+                raise
+            if pin.authority != self.root.authority:
+                raise _prime_required(pin) from None
+            from conductor.bundle.importer import import_bundle
+            from conductor.bundle.oci_remote import OciRemote
+
+            if previous is not None:
+                self._account(previous[1])
+                if verified is None:
+                    OciRemote(pin, self.auth).resolve()
+                return record_alias(pin, previous[0], auth=self.auth)
+
+            size = 0
+
+            def check_config(config: OciConfig) -> None:
+                nonlocal size
+                size = _regular_payload(config.manifest)
+                self._account(size)
+
+            with OciRemote(pin, self.auth).pull(verified, check_config=check_config) as pulled:
+                import_bundle(pulled.layer_path, pulled.config)
+            receipt = record_receipt(pin, pin.selector, pulled.config, auth=self.auth)
+        else:
+            if previous is not None:
+                first, size = previous
+                if (
+                    receipt.bundle_digest,
+                    receipt.entrypoint,
+                    receipt.bindings,
+                    receipt.children,
+                ) != (first.bundle_digest, first.entrypoint, first.bindings, first.children):
+                    raise OciReceiptError(f"Inconsistent OCI receipts for manifest {pin.selector}")
+            else:
+                size = _regular_payload(verify_receipt(receipt))
+            self._account(size)
+        self.verified.setdefault(pin.selector, (receipt, size))
+        return receipt
+
+    def visit(
+        self, pin: OciReference, depth: int, verified: VerifiedManifest | None = None
+    ) -> tuple[OciReceipt, int]:
+        if pin in self.active:
+            raise OciReceiptError(f"OCI composition cycle at {pin}")
+        if pin in self.completed:
+            receipt, height = self.completed[pin]
+            _check_depth(depth + height)
+            return receipt, height
+        if len(self.active) + len(self.completed) >= _MAX_COMPOSITION_PINS:
+            raise OciReceiptError("OCI composition exceeds its artifact limit")
+        self.active.add(pin)
+        receipt = self._load(pin, verified)
+        height = 0
+        for child in receipt.children:
+            _check_depth(depth + 1)
+            selector = parse_oci_reference(child.ref)
+            child_pin, child_manifest = self.resolve(selector)
+            self.resolutions[str(selector)] = str(child_pin)
+            _, child_height = self.visit(child_pin, depth + 1, child_manifest)
+            height = max(height, child_height + 1)
+        self.active.remove(pin)
+        self.completed[pin] = receipt, height
+        return receipt, height
+
+
+def _regular_payload(manifest: BundleManifest) -> int:
+    return sum(entry.size for entry in manifest.entries if entry.kind == "file")
+
+
+def _check_depth(depth: int) -> None:
+    if depth > _MAX_COMPOSITION_DEPTH:
+        raise OciReceiptError("OCI composition exceeds its depth limit")
+
+
+def _prime_required(reference: OciReference) -> OciReceiptError:
+    ref = f'"{reference}"' if reference.authority.startswith("[") else str(reference)
+    return OciReceiptError(
+        f"Cross-authority OCI child {reference} is not ready locally. "
+        f"Run conductor bundle pull {ref} separately on that registry."
+    )
+
+
+def acquire_oci_composition(
+    reference: OciReference, *, auth: AuthBackend
+) -> tuple[OciReceipt, str | None]:
+    """Acquire the graph and publish readiness for this selector alone."""
+    walk = _CompositionWalk(reference, auth=auth)
+    pin, verified = walk.resolve(reference)
+    receipt, _ = walk.visit(pin, 0, verified)
+    snapshot = (
+        OciSnapshot(version=1, root=str(pin), resolutions=walk.resolutions)
+        if walk.resolutions
+        else None
+    )
+    return receipt, publish_ready(reference, pin, snapshot)
+
+
+def open_oci_composition(reference: OciReference) -> tuple[OciReceipt, str | None]:
+    """Verify the exact ready closure, or use the legacy selector only for a leaf."""
+    ready = read_ready(reference)
+    if ready is None or ready.snapshot_digest is None:
+        receipt = resolve_receipt(reference)
+        if receipt.children:
+            ref = f'"{reference}"' if reference.authority.startswith("[") else str(reference)
+            raise OciReceiptError(
+                f"No ready OCI composition for {reference}. "
+                f"Run conductor bundle pull {ref} without --offline."
+            )
+        return receipt, None
+
+    digest = ready.snapshot_digest
+    pin = replace(reference, selector=ready.manifest_digest)
+    snapshot = read_snapshot(digest)
+    if snapshot.root != str(pin):
+        raise OciReceiptError("OCI composition snapshot root does not match readiness")
+    walk = _CompositionWalk(reference, snapshot=snapshot)
+    walk.pins[reference] = pin
+    receipt, _ = walk.visit(pin, 0)
+    if walk.resolutions != snapshot.resolutions:
+        raise OciReceiptError("OCI snapshot resolutions do not exactly cover the graph")
+    return receipt, digest

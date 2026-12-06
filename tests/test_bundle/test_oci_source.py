@@ -6,12 +6,17 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 from typing import Final
 
 import pytest
+from oras.container import Container
+from oras.provider import Registry
+from requests import Response
+from urllib3.response import HTTPResponse
 
-from conductor.bundle import oci_receipts, oci_remote, store
+from conductor.bundle import oci_receipts, oci_remote, oci_source, store
 from conductor.bundle.collector import collect_bundle
 from conductor.bundle.errors import BundleError
 from conductor.bundle.importer import import_bundle, prepare_bundle_push
@@ -21,6 +26,7 @@ from conductor.bundle.oci import (
     LAYER_MEDIA_TYPE,
     OciBinding,
     OciBindings,
+    OciChild,
     OciConfig,
     OciDescriptor,
     OciFormatError,
@@ -458,3 +464,274 @@ def test_yaml_include_requires_a_preserved_projection_or_binding(
     monkeypatch.setattr(Path, "read_bytes", read_workflow_only)
     with pytest.raises(BundleError, match="republish"):
         loader.load(oci_files.entrypoint)
+
+
+class CompositionRegistry:
+    """Synthetic registry at the SDK boundary, with real OCI bytes and local stores."""
+
+    def __init__(self) -> None:
+        self.manifests: dict[tuple[str, str], bytes] = {}
+        self.blobs: dict[str, bytes] = {}
+        self.requests: list[tuple[str, str, str]] = []
+        self.credentials: list[str] = []
+
+    def add(self, tag: str, payload: str, children: tuple[str, ...] = ()) -> OciReference:
+        base = artifact(ENTRY, {ENTRY: payload.encode()}, (), {})
+        _, raw = prepare_oci_config(
+            base.config.manifest,
+            children=tuple(OciChild(owner=ENTRY, ref=ref) for ref in sorted(children)),
+        )
+        layer = base.layer_path.read_bytes()
+        config_digest, layer_digest = digest(raw), digest(layer)
+        wire = encode_oci_manifest(
+            OciDescriptor(mediaType=CONFIG_MEDIA_TYPE, digest=config_digest, size=len(raw)),
+            OciDescriptor(mediaType=LAYER_MEDIA_TYPE, digest=layer_digest, size=len(layer)),
+        )
+        ref = parse_oci_reference(tag)
+        repo = f"{ref.authority}/{ref.repository}"
+        pin = replace(ref, selector=digest(wire))
+        self.manifests[repo, ref.selector] = self.manifests[repo, pin.selector] = wire
+        self.blobs.update({config_digest: raw, layer_digest: layer})
+        return pin
+
+    def alias(self, tag: str, pin: OciReference) -> OciReference:
+        ref = parse_oci_reference(tag)
+        repo = f"{ref.authority}/{ref.repository}"
+        original = self.manifests[f"{pin.authority}/{pin.repository}", pin.selector]
+        self.manifests[repo, ref.selector] = self.manifests[repo, pin.selector] = original
+        return replace(ref, selector=pin.selector)
+
+    @staticmethod
+    def response(raw: bytes) -> Response:
+        result = Response()
+        result.status_code = 200
+        result.raw = HTTPResponse(body=BytesIO(raw), preload_content=False)
+        return result
+
+
+@pytest.fixture
+def composition_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> CompositionRegistry:
+    fixture = CompositionRegistry()
+    monkeypatch.setenv("CONDUCTOR_HOME", str(tmp_path / "consumer"))
+
+    def load_credentials(_: Registry, container: Container) -> None:
+        fixture.credentials.append(container.registry)
+
+    def get_manifest(
+        _: Registry, url: str, method: str, *, headers: dict[str, str], stream: bool
+    ) -> Response:
+        assert method == "GET" and stream
+        host, path = url.removeprefix("https://").split("/v2/", 1)
+        repo, selector = path.rsplit("/manifests/", 1)
+        address = f"{host}/{repo}"
+        fixture.requests.append(("manifest", address, selector))
+        return fixture.response(fixture.manifests[address, selector])
+
+    def get_blob(_: Registry, container: Container, key: str, *, stream: bool) -> Response:
+        assert stream
+        fixture.requests.append(("blob", f"{container.registry}/{container.api_prefix}", key))
+        return fixture.response(fixture.blobs[key])
+
+    monkeypatch.setattr("oras.auth.TokenAuth.load_configs", load_credentials)
+    monkeypatch.setattr("requests.sessions.Session.request", lambda *_a, **_kw: pytest.fail("HTTP"))
+    monkeypatch.setattr(Registry, "do_request", get_manifest)
+    monkeypatch.setattr(Registry, "get_blob", get_blob)
+    monkeypatch.setattr(ConfigLoader, "load", lambda *_: pytest.fail("ConfigLoader"))
+    return fixture
+
+
+def test_composition_full_pins_share_one_cas_check_but_require_exact_receipts(
+    composition_registry: CompositionRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: aliases prove their own repository and reuse only identical metadata for M.
+    registry = composition_registry
+    leaf = registry.add("oci://registry.example/a:Leaf", "leaf")
+    alias = registry.alias("oci://registry.example/b:Alias", leaf)
+    root = registry.add(TAG, "root", (str(leaf), str(alias)))
+    request = parse_oci_reference(TAG)
+    oci_source.acquire_oci_composition(leaf, auth="token")
+    registry.requests.clear()
+    verified_cas: list[str] = []
+    verify = oci_source.verify_receipt
+
+    def count_cas(receipt: oci_receipts.OciReceipt) -> BundleManifest:
+        verified_cas.append(receipt.ref)
+        return verify(receipt)
+
+    monkeypatch.setattr(oci_source, "verify_receipt", count_cas)
+    receipt, snapshot = oci_source.acquire_oci_composition(request, auth="token")
+    assert receipt.ref == str(root)
+    assert snapshot is not None
+    document = oci_receipts.read_snapshot(snapshot)
+    assert document.resolutions == {str(pin): str(pin) for pin in (leaf, alias)}
+    assert verified_cas == [str(leaf)]
+    assert [row for row in registry.requests if row[1] == "registry.example/b"] == [
+        ("manifest", "registry.example/b", alias.selector)
+    ]
+    assert oci_receipts.read_ready(root) is None
+
+    registry.requests.clear()
+    verified_cas.clear()
+    assert oci_source.open_oci_composition(request) == (receipt, snapshot)
+    assert verified_cas == [str(root), str(leaf)]
+    assert not registry.requests
+    assert oci_source.acquire_oci_composition(root, auth="token")[1] == snapshot
+
+    directory = bundle_store_base() / "oci-receipts"
+    record = directory / f"{sha256(str(alias).encode()).hexdigest()}.json"
+    raw = record.read_text(encoding="utf-8")
+    leaf_receipt = oci_receipts.read_receipt(leaf)
+    record.write_text(
+        raw.replace(leaf_receipt.bundle_digest, receipt.bundle_digest), encoding="utf-8"
+    )
+    verified_cas.clear()
+    registry.requests.clear()
+    with pytest.raises(BundleError, match="Inconsistent OCI receipts"):
+        oci_source.open_oci_composition(request)
+    assert verified_cas == [str(root), str(leaf)]
+    assert not registry.requests
+
+
+@pytest.mark.parametrize("limit", ["pins", "selectors", "bytes", "snapshot", "depth", "cycle"])
+def test_composition_refuses_over_budget_before_disallowed_work(
+    composition_registry: CompositionRegistry, monkeypatch: pytest.MonkeyPatch, limit: str
+) -> None:
+    # Requirement: exceeded budgets and cycles do not publish or advance either root pointer.
+    registry = composition_registry
+    root_ref = parse_oci_reference(TAG)
+    old = registry.add(TAG, "old")
+    oci_source.acquire_oci_composition(root_ref, auth="token")
+    ready = oci_receipts.read_ready(root_ref)
+    a = "oci://registry.example/a:X"
+    b = "oci://registry.example/b:X"
+    leaf = registry.add(b, "leaf")
+    registry.alias(a, leaf)
+    children = (a, b)
+    if limit == "pins":
+        monkeypatch.setattr(oci_source, "_MAX_COMPOSITION_PINS", 1)
+    elif limit == "selectors":
+        monkeypatch.setattr(oci_source, "MAX_COMPOSITION_SELECTORS", 2)
+    elif limit == "bytes":
+        monkeypatch.setattr(oci_source, "_MAX_COMPOSITION_BYTES", 3)
+    elif limit == "snapshot":
+        monkeypatch.setattr(oci_receipts, "_SNAPSHOT_LIMIT", 4)
+    elif limit == "depth":
+        monkeypatch.setattr(oci_source, "_MAX_COMPOSITION_DEPTH", 2)
+        registry.add(a, "a", (b,))
+        c = "oci://registry.example/c:X"
+        registry.add(c, "c", (a,))
+        children = (a, c)
+    else:
+        children = (TAG,)
+    root = registry.add(TAG, "new", children)
+    registry.requests.clear()
+    message = {"pins": "artifact", "bytes": "payload"}.get(limit, limit.removesuffix("s"))
+    with pytest.raises(BundleError, match=message):
+        oci_source.acquire_oci_composition(root_ref, auth="token")
+    assert oci_receipts.read_ready(root_ref) == ready
+    assert oci_receipts.resolve_receipt(root_ref).ref == str(old)
+    requests = registry.requests
+    if limit in ("pins", "selectors"):
+        assert not any(repo == "registry.example/b" for _, repo, _ in requests)
+    if limit == "bytes":
+        assert [kind for kind, _, _ in requests] == ["manifest", "blob", "blob", "manifest", "blob"]
+        with pytest.raises(oci_receipts.OciReceiptMissing):
+            oci_receipts.read_receipt(replace(leaf, repository="a"))
+        assert oci_receipts.read_receipt(root).ref == str(root)
+    if limit == "depth":
+        assert len([r for r in requests if r[0] == "manifest" and r[1].endswith("/a")]) == 1
+    if limit == "cycle":
+        assert len([r for r in requests if r[0] == "manifest"]) == 1
+
+
+def test_composition_cross_authority_uses_primed_selector_not_its_snapshot(
+    composition_registry: CompositionRegistry, tmp_path: Path
+) -> None:
+    # Requirement: foreign tags need explicit readiness; that authority is never contacted.
+    registry = composition_registry
+    foreign_selector = "oci://outside.example/child:X"
+    local_leaf = registry.add("oci://outside.example/y:X", "leaf")
+    alias = registry.alias("oci://outside.example/z:X", local_leaf)
+    foreign = registry.add(foreign_selector, "foreign", (str(local_leaf), str(alias)))
+    root = parse_oci_reference(TAG)
+    registry.add(TAG, "root", (foreign_selector,))
+    oci_source.pull_oci_bundle(parse_oci_reference(foreign_selector), auth="token")
+    assert oci_receipts.resolve_receipt(parse_oci_reference(foreign_selector)).ref == str(foreign)
+    assert oci_receipts.read_ready(parse_oci_reference(foreign_selector)) is None
+
+    registry.requests.clear()
+    registry.credentials.clear()
+    with pytest.raises(BundleError, match="Cross-authority.*child:X"):
+        oci_source.acquire_oci_composition(root, auth="token")
+    assert set(registry.credentials) == {"registry.example"}
+
+    # Foreign priming is a separate root request; its snapshot need not be present.
+    _, foreign_snapshot = oci_source.acquire_oci_composition(
+        parse_oci_reference(foreign_selector), auth="token"
+    )
+    assert foreign_snapshot is not None
+    stored = (
+        bundle_store_base() / "oci-snapshots" / f"{store.bundle_store_key(foreign_snapshot)}.json"
+    )
+    stored.rename(tmp_path / "unavailable-snapshot.json")
+    alias_record = (
+        bundle_store_base() / "oci-receipts" / f"{sha256(str(alias).encode()).hexdigest()}.json"
+    )
+    saved_alias = tmp_path / "alias-receipt.json"
+    alias_record.rename(saved_alias)
+    registry.credentials.clear()
+    with pytest.raises(BundleError, match="Cross-authority.*outside.example/z@"):
+        oci_source.acquire_oci_composition(root, auth="token")
+    assert set(registry.credentials) == {"registry.example"}
+    assert oci_receipts.read_ready(root) is None
+
+    saved_alias.rename(alias_record)
+    registry.credentials.clear()
+    receipt, snapshot = oci_source.acquire_oci_composition(root, auth="token")
+    assert snapshot is not None
+    assert set(registry.credentials) == {"registry.example"}
+    registry.credentials.clear()
+    assert oci_source.open_oci_composition(root) == (receipt, snapshot)
+    assert not registry.credentials
+
+
+def test_composition_reacquires_moved_tag_and_keeps_old_ready_on_publish_failure(
+    composition_registry: CompositionRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: ready is the final write; offline ignores a moved ordinary pointer.
+    registry = composition_registry
+    child = "oci://registry.example/child:X"
+    selector = parse_oci_reference(TAG)
+    root = registry.add(TAG, "root", (child,))
+    registry.add(child, "old")
+    initial = oci_source.acquire_oci_composition(selector, auth="token")
+    new_child = registry.add(child, "new")
+    oci_source.acquire_oci_composition(new_child, auth="token")
+    new_root = registry.add(TAG, "new root", (child,))
+    ready = bundle_store_base() / "oci-ready" / f"{sha256(TAG.encode()).hexdigest()}.json"
+    before = ready.read_bytes()
+    replace_file = os.replace
+
+    def fail_ready(source: Path, target: Path) -> None:
+        if target == ready:
+            assert oci_receipts.resolve_receipt(selector).ref == str(new_root)
+            raise PermissionError("injected ready failure")
+        replace_file(source, target)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(os, "replace", fail_ready)
+        with pytest.raises(BundleError, match="injected ready failure"):
+            oci_source.acquire_oci_composition(selector, auth="token")
+    assert ready.read_bytes() == before
+    assert oci_source.open_oci_composition(selector) == initial
+    assert initial[0].ref == str(root)
+
+    registry.requests.clear()
+    current = oci_source.acquire_oci_composition(selector, auth="token")
+    assert current[1] is not None and current[1] != initial[1]
+    assert current[0].ref == str(new_root)
+    assert registry.requests == [
+        ("manifest", "registry.example/team/run", "Live"),
+        ("manifest", "registry.example/child", "X"),
+    ]
+    assert oci_source.open_oci_composition(selector) == current

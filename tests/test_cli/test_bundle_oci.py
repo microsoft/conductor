@@ -5,8 +5,9 @@ import re
 import subprocess
 import sys
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import replace as replace_ref
 from hashlib import sha256
 from pathlib import Path
 from tarfile import open as open_tar
@@ -18,9 +19,15 @@ from typer.testing import CliRunner
 from conductor.bundle import oci_receipts, oci_remote
 from conductor.bundle.collector import collect_bundle
 from conductor.bundle.oci import (
+    CONFIG_MEDIA_TYPE,
+    LAYER_MEDIA_TYPE,
+    OciConfig,
+    OciDescriptor,
     OciReference,
     encode_oci_config,
+    encode_oci_manifest,
     parse_oci_config,
+    parse_oci_manifest,
     parse_oci_reference,
 )
 from conductor.bundle.store import bundle_store_path
@@ -401,8 +408,7 @@ def test_terminal_bundle_build_still_checks_for_updates(
 def test_failed_online_pull_never_falls_back_and_pointer_failure_keeps_both_digests(
     workflow: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Requirement: a failed transfer does not use stale data; failed pointer replace
-    # leaves the old tag and the new immutable receipt available independently.
+    # Requirement: registry errors never fall back, and cached leaf pins still update the tag.
     monkeypatch.setenv("CONDUCTOR_HOME", str(workflow.parent / "[cas]"))
     built = runner.invoke(app, ["bundle", "build", str(workflow)])
     assert built.exit_code == 0, built.output
@@ -412,13 +418,30 @@ def test_failed_online_pull_never_falls_back_and_pointer_failure_keeps_both_dige
     config = parse_oci_config(encode_oci_config(collected.manifest))
     layer = bundle_store_path(config.bundle_digest) / "bundle.tar.gz"
 
-    @contextmanager
-    def download(self: oci_remote.OciRemote) -> Iterator[oci_remote.PulledBundle]:
+    def resolve(self: oci_remote.OciRemote) -> oci_remote.VerifiedManifest:
         if digest is None:
             raise oci_remote.OciRemoteError("Registry unavailable")
-        yield oci_remote.PulledBundle(digest, config, layer)
+        wire = encode_oci_manifest(
+            OciDescriptor(mediaType=CONFIG_MEDIA_TYPE, digest=_M1, size=1),
+            OciDescriptor(mediaType=LAYER_MEDIA_TYPE, digest=_M2, size=1),
+        )
+        return oci_remote.VerifiedManifest(
+            replace_ref(parse_oci_reference(_TAG), selector=digest), parse_oci_manifest(wire)
+        )
+
+    @contextmanager
+    def download(
+        self: oci_remote.OciRemote,
+        verified: oci_remote.VerifiedManifest,
+        *,
+        check_config: Callable[[OciConfig], None],
+    ) -> Iterator[oci_remote.PulledBundle]:
+        assert verified.pin.selector == _M1, "The cached second leaf must not download blobs"
+        check_config(config)
+        yield oci_remote.PulledBundle(_M1, config, layer)
 
     monkeypatch.setattr(oci_remote.OciRemote, "__init__", lambda self, ref, auth: None)
+    monkeypatch.setattr(oci_remote.OciRemote, "resolve", resolve)
     monkeypatch.setattr(oci_remote.OciRemote, "pull", download)
     digest: str | None = _M1
     args = ["bundle", "pull", _TAG]
@@ -436,6 +459,7 @@ def test_failed_online_pull_never_falls_back_and_pointer_failure_keeps_both_dige
     assert _M1 not in unavailable.stderr
 
     digest = _M2
+    oci_receipts.record_receipt(parse_oci_reference(f"{_REPO}@{_M2}"), _M2, config)
     pointer_name = f"{sha256(_TAG.encode()).hexdigest()}.json"
     replace = oci_receipts.os.replace
 
@@ -464,3 +488,7 @@ def test_failed_online_pull_never_falls_back_and_pointer_failure_keeps_both_dige
     assert {path.name for path in receipt_dir.iterdir()} == {
         f"{sha256(ref.encode()).hexdigest()}.json" for ref in expected_refs
     }
+    assert runner.invoke(app, args).exit_code == 0
+    moved = runner.invoke(app, [*args, "--offline"])
+    assert moved.exit_code == 0
+    assert f"{_REPO}@{_M2}" in moved.stdout

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from errno import ENOSPC
 from hashlib import sha256
 from io import BytesIO
@@ -22,6 +22,7 @@ from conductor.bundle.oci import (
     OciConfig,
     OciDescriptor,
     OciFormatError,
+    OciManifest,
     OciReference,
     encode_oci_manifest,
     parse_oci_config,
@@ -48,6 +49,14 @@ class PulledBundle:
     manifest_digest: str
     config: OciConfig
     layer_path: Path
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedManifest:
+    """Verified descriptors tied to the exact repository and wire digest."""
+
+    pin: OciReference
+    manifest: OciManifest
 
 
 @contextmanager
@@ -243,32 +252,51 @@ class OciRemote:
         if size != descriptor.size or digest != descriptor.digest:
             raise OciRemoteError("OCI blob does not match its descriptor")
 
+    def resolve(self) -> VerifiedManifest:
+        """Verify only the manifest, without requesting either blob."""
+        with _local_io(), self._sdk_request("manifest download"):
+            response = self._registry.do_request(
+                self._manifest_url,
+                "GET",
+                headers={"Accept": MANIFEST_MEDIA_TYPE, "Accept-Encoding": "identity"},
+                stream=True,
+            )
+        with _local_io(), BytesIO() as raw, response:
+            digest, _ = _stream(response, raw, MAX_MANIFEST_BYTES)
+            _check_manifest_header(response, digest)
+            if self._reference.is_digest and self._reference.selector != digest:
+                raise OciRemoteError("OCI manifest does not match the requested digest")
+            return VerifiedManifest(
+                replace(self._reference, selector=digest),
+                _parse_wire(parse_oci_manifest, raw.getvalue()),
+            )
+
     @contextmanager
-    def pull(self) -> Iterator[PulledBundle]:
-        """Download and verify M/C/L before giving the caller a temporary layer."""
+    def pull(
+        self,
+        verified: VerifiedManifest | None = None,
+        *,
+        check_config: Callable[[OciConfig], None] | None = None,
+    ) -> Iterator[PulledBundle]:
+        """Fetch the exact manifest's blobs, optionally checking C before downloading L."""
+        verified = self.resolve() if verified is None else verified
+        expected = (
+            self._reference
+            if self._reference.is_digest
+            else replace(self._reference, selector=verified.pin.selector)
+        )
+        if not verified.pin.is_digest or verified.pin != expected:
+            raise OciRemoteError("Verified OCI manifest does not match the pull reference")
+        manifest = verified.manifest
         with ExitStack() as stack:
             with _local_io():
-                directory = stack.enter_context(TemporaryDirectory())
-                with self._sdk_request("manifest download"):
-                    response = self._registry.do_request(
-                        self._manifest_url,
-                        "GET",
-                        headers={
-                            "Accept": MANIFEST_MEDIA_TYPE,
-                            "Accept-Encoding": "identity",
-                        },
-                        stream=True,
-                    )
-                with BytesIO() as manifest_bytes, response:
-                    digest, _ = _stream(response, manifest_bytes, MAX_MANIFEST_BYTES)
-                    _check_manifest_header(response, digest)
-                    if self._reference.is_digest and self._reference.selector != digest:
-                        raise OciRemoteError("OCI manifest does not match the requested digest")
-                    manifest = _parse_wire(parse_oci_manifest, manifest_bytes.getvalue())
                 with BytesIO() as config_bytes:
                     self._download_blob(manifest.config, config_bytes)
                     config = _parse_wire(parse_oci_config, config_bytes.getvalue())
+                if check_config is not None:
+                    check_config(config)
+                directory = stack.enter_context(TemporaryDirectory())
                 layer_path = Path(directory) / "layer.tar.gz"
                 with layer_path.open("wb") as layer_file:
                     self._download_blob(manifest.layers[0], layer_file)
-            yield PulledBundle(digest, config, layer_path)
+            yield PulledBundle(verified.pin.selector, config, layer_path)
