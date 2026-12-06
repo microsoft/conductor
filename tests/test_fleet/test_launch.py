@@ -384,6 +384,87 @@ class TestLaunchWorkflow:
         resolve.assert_called_once_with(TAG)
         assert fork.call_args.kwargs["oci_identity"] == a.identity
 
+    def test_composed_oci_launch_publishes_only_the_form_pin(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Requirement: launching a resolved form binds its original pin after the tag moves.
+        from hashlib import sha256
+
+        from oras.provider import Registry
+        from requests import Response
+
+        from conductor.bundle.oci import parse_oci_reference
+        from conductor.bundle.oci_receipts import read_ready, read_snapshot
+        from conductor.bundle.oci_source import acquire_oci_composition, restore_oci_source
+        from conductor.bundle.store import bundle_store_base
+        from tests.oci_handoff_fixture import TAG
+        from tests.test_bundle.test_oci_source import CompositionRegistry
+
+        registry = CompositionRegistry()
+        child = "oci://registry.example/fleet/child:Live"
+        selected_child = registry.add(
+            child, _WORKFLOW_YAML.replace("test-workflow", "selected-child")
+        )
+        selected_root = registry.add(
+            TAG,
+            "workflow: {name: form-a, entry_point: step}\n"
+            f"agents: [{{name: step, type: workflow, workflow: '{child}'}}]\n",
+            (child,),
+        )
+        manifests: list[str] = []
+
+        def manifest(
+            _: Registry, url: str, method: str, *, headers: dict[str, str], stream: bool
+        ) -> Response:
+            assert method == "GET" and stream
+            host, path = url.removeprefix("https://").split("/v2/", 1)
+            repo, selector = path.rsplit("/manifests/", 1)
+            manifests.append(f"{repo}/manifests/{selector}")
+            return registry.response(registry.manifests[f"{host}/{repo}", selector])
+
+        monkeypatch.setattr("oras.auth.TokenAuth.load_configs", lambda *_: None)
+        monkeypatch.setattr(
+            "requests.sessions.Session.request", lambda *_a, **_kw: pytest.fail("HTTP")
+        )
+        monkeypatch.setattr(Registry, "do_request", manifest)
+        monkeypatch.setattr(
+            Registry,
+            "get_blob",
+            lambda _, _container, key, *, stream: registry.response(registry.blobs[key]),
+        )
+
+        form = resolve_workflow(TAG)
+        assert form.name == "form-a"
+        assert manifests == ["fleet/handoff/manifests/Live"]
+        assert read_ready(selected_root) is None
+
+        tag = parse_oci_reference(TAG)
+        moved = registry.add(TAG, _WORKFLOW_YAML.replace("test-workflow", "moved-b"))
+        moved_receipt, _ = acquire_oci_composition(tag, auth="token")
+        assert moved_receipt.ref == str(moved)
+        filename = sha256(str(tag).encode()).hexdigest() + ".json"
+        records = [
+            bundle_store_base() / directory / filename
+            for directory in ("oci-receipts", "oci-ready")
+        ]
+        before = [path.read_bytes() for path in records]
+        manifests.clear()
+
+        with patch("conductor.cli.bg_runner.launch_background") as fork:
+            launch_workflow(form.path, {}, form.inputs, oci_source=form.oci_source)
+        assert manifests == ["fleet/child/manifests/Live"]
+        assert [path.read_bytes() for path in records] == before
+        identity = fork.call_args.kwargs["oci_identity"]
+        assert (identity.authored_ref, identity.pinned_ref) == (TAG, str(selected_root))
+        pin_ready = read_ready(selected_root)
+        assert pin_ready is not None and pin_ready.snapshot_digest is not None
+        assert identity.composition_digest == pin_ready.snapshot_digest
+        snapshot = read_snapshot(pin_ready.snapshot_digest)
+        assert snapshot.root == str(selected_root) and snapshot.resolutions == {
+            child: str(selected_child)
+        }
+        assert restore_oci_source(identity).store_path / identity.entrypoint == form.path
+
     def test_calls_launch_background_with_coerced_inputs(self, workflow_file: Path) -> None:
         input_defs = {
             "question": InputDef(type="string", required=True),

@@ -2888,20 +2888,21 @@ def _validate_subworkflow_refs(
             )
 
     for workflow_ref, label, inline in candidates:
-        child_files = oci_files
+        child_files = None
         file_ref = False
         if oci_files is not None and workflow_path is not None:
             try:
-                sub_path = oci_files.child(workflow_path, workflow_ref)
+                child = oci_files.child(workflow_path, workflow_ref)
             except ConfigurationError as exc:
                 errors.append(f"{label}: {exc}")
                 continue
             ref_errors = []
-            if sub_path is None:
-                child_files = None
+            if child is None:
                 sub_path, file_ref, ref_errors = _resolve_subworkflow_ref_for_validation(
                     workflow_ref, label, base_dir, oci_external=True
                 )
+            else:
+                sub_path, child_files = child.path, child.files
         else:
             sub_path, file_ref, ref_errors = _resolve_subworkflow_ref_for_validation(
                 workflow_ref, label, base_dir

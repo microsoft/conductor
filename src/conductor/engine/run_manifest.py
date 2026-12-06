@@ -1231,10 +1231,12 @@ def compile_run_manifest(
         for key, step in _iter_executable_steps(config):
             if not isinstance(step, WorkflowStepDef):
                 continue
+            child_files = None
             if oci_files is not None:
-                child_path = oci_files.child(workflow_path, step.workflow)
-                if child_path is None:
+                resolution = oci_files.child(workflow_path, step.workflow)
+                if resolution is None:
                     continue  # External workflows use the existing resolver at reach time.
+                child_path, child_files = resolution.path, resolution.files
             else:
                 child_path = workflow_path.parent / step.workflow
                 if not child_path.is_file():
@@ -1243,8 +1245,8 @@ def compile_run_manifest(
 
             try:
                 child = (
-                    ConfigLoader(oci_files=oci_files).load(child_path)
-                    if oci_files is not None
+                    ConfigLoader(oci_files=child_files).load(child_path)
+                    if child_files is not None
                     else load_config(child_path)
                 )
             except ConfigurationError:

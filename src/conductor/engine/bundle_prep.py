@@ -319,25 +319,30 @@ def oci_bundle_ref(files: OciWorkflowFiles) -> BundleRef:
 
 def packed_workflows(
     root: WorkflowConfig, path: Path, files: OciWorkflowFiles
-) -> Iterator[tuple[WorkflowConfig, Path]]:
-    """Walk only declared file children; explicit registry nodes stay external."""
+) -> Iterator[tuple[WorkflowConfig, Path, OciWorkflowFiles]]:
+    """Walk declared children; explicit external registry nodes stay external."""
     visited: set[Path] = set()
 
     def walk(
-        config: WorkflowConfig, owner: Path, depth: int
-    ) -> Iterator[tuple[WorkflowConfig, Path]]:
+        config: WorkflowConfig, owner: Path, source: OciWorkflowFiles, depth: int
+    ) -> Iterator[tuple[WorkflowConfig, Path, OciWorkflowFiles]]:
         if owner in visited:
             return
         visited.add(owner)
-        yield config, owner
+        yield config, owner, source
         if depth >= MAX_SUBWORKFLOW_DEPTH:
             return
         for step in _workflow_steps(config):
-            child = files.child(owner, step.workflow)
+            child = source.child(owner, step.workflow)
             if child is not None:
-                yield from walk(ConfigLoader(oci_files=files).load(child), child, depth + 1)
+                yield from walk(
+                    ConfigLoader(oci_files=child.files).load(child.path),
+                    child.path,
+                    child.files,
+                    depth + 1,
+                )
 
-    return walk(root, path, 0)
+    return walk(root, path, files, 0)
 
 
 def oci_local_dependencies(

@@ -1247,7 +1247,9 @@ class WorkflowEngine:
         # for this engine's lifetime; see `_resolve_subworkflow_path` and
         # `_resolve_subworkflow_path_uncached` for the full rationale and
         # resume semantics.
-        self._subworkflow_path_cache: dict[tuple[str, ...], tuple[Path, bool]] = {}
+        self._subworkflow_path_cache: dict[
+            tuple[str, ...], tuple[Path, bool, OciWorkflowFiles | None]
+        ] = {}
 
         # System metadata fields (set by CLI, used in workflow_started event)
         self._dashboard_port = self._run_context.dashboard_port
@@ -2341,6 +2343,7 @@ class WorkflowEngine:
         visited: frozenset[Path],
         *,
         oci_owner: Path | None = None,
+        oci_files: OciWorkflowFiles | None = None,
     ) -> dict[str, Any] | None:
         """Best-effort eager resolution of a sub-workflow's topology.
 
@@ -2381,15 +2384,14 @@ class WorkflowEngine:
         if depth >= MAX_SUBWORKFLOW_DEPTH:
             return None
         try:
-            sub_path, _ = await self._resolve_subworkflow_path(
-                agent_workflow, agent_name, base_dir, oci_owner=oci_owner
+            sub_path, _, child_files = await self._resolve_subworkflow_path(
+                agent_workflow, agent_name, base_dir, oci_owner=oci_owner, oci_files=oci_files
             )
             if not sub_path.is_file():
                 return None
             resolved = sub_path.resolve()
             if resolved in visited:
                 return None
-            child_files = self._packed_child_files(oci_owner, agent_workflow)
             sub_config = (
                 ConfigLoader(oci_files=child_files).load(sub_path)
                 if child_files is not None
@@ -2410,6 +2412,7 @@ class WorkflowEngine:
                         depth + 1,
                         next_visited,
                         oci_owner=resolved if child_files is not None else None,
+                        oci_files=child_files,
                     )
                 agents_out.append(entry)
 
@@ -2611,6 +2614,7 @@ class WorkflowEngine:
                     self._subworkflow_depth,
                     subworkflow_visited,
                     oci_owner=self.workflow_path if self._oci_files is not None else None,
+                    oci_files=self._oci_files,
                 )
             agents_list.append(entry)
 
@@ -3970,8 +3974,9 @@ class WorkflowEngine:
         base_dir: Path,
         *,
         oci_owner: Path | None = None,
-    ) -> tuple[Path, bool]:
-        """Resolve a sub-workflow path and whether it was selected via a file reference.
+        oci_files: OciWorkflowFiles | None = None,
+    ) -> tuple[Path, bool, OciWorkflowFiles | None]:
+        """Resolve a sub-workflow path, file-routing status and its verified source.
 
         Thin memoizing wrapper around :meth:`_resolve_subworkflow_path_uncached`
         (keyed by ``(base_dir, agent_workflow)`` for this engine instance's
@@ -3982,7 +3987,7 @@ class WorkflowEngine:
         twice per run. See :meth:`_resolve_subworkflow_path_uncached` for
         the full resolution algorithm and error semantics.
         """
-        files = self._oci_files if oci_owner is not None else None
+        files = oci_files if oci_owner is not None else None
         if files is not None and oci_owner is not None:
             cache_key = (
                 files.source.identity.pinned_ref,
@@ -3994,26 +3999,19 @@ class WorkflowEngine:
         cached = self._subworkflow_path_cache.get(cache_key)
         if cached is not None:
             return cached
-        if files is not None and oci_owner is not None:
-            packed_path = files.child(oci_owner, agent_workflow)
-            if packed_path is None:
-                resolved = await self._resolve_subworkflow_path_uncached(
-                    agent_workflow, agent_name, base_dir, registry_only=True
-                )
-            else:
-                resolved = (packed_path, True)
+        if (
+            files is not None
+            and oci_owner is not None
+            and (child := files.child(oci_owner, agent_workflow)) is not None
+        ):
+            resolved = (child.path, True, child.files)
         else:
-            resolved = await self._resolve_subworkflow_path_uncached(
-                agent_workflow, agent_name, base_dir
+            path, file_ref = await self._resolve_subworkflow_path_uncached(
+                agent_workflow, agent_name, base_dir, registry_only=files is not None
             )
+            resolved = (path, file_ref, None)
         self._subworkflow_path_cache[cache_key] = resolved
         return resolved
-
-    def _packed_child_files(
-        self, oci_owner: Path | None, reference: str
-    ) -> OciWorkflowFiles | None:
-        files = self._oci_files if oci_owner is not None else None
-        return files if files is not None and not files.external_child(reference) else None
 
     async def _resolve_subworkflow_path_uncached(
         self,
@@ -4219,10 +4217,9 @@ class WorkflowEngine:
             base_dir = Path.cwd()
 
         oci_owner = self.workflow_path if self._oci_files is not None else None
-        sub_path, _ = await self._resolve_subworkflow_path(
-            agent.workflow, agent.name, base_dir, oci_owner=oci_owner
+        sub_path, _, child_files = await self._resolve_subworkflow_path(
+            agent.workflow, agent.name, base_dir, oci_owner=oci_owner, oci_files=self._oci_files
         )
-        child_files = self._packed_child_files(oci_owner, agent.workflow)
 
         if not sub_path.is_file():
             raise ExecutionError(
@@ -4381,10 +4378,9 @@ class WorkflowEngine:
             base_dir = Path.cwd()
 
         oci_owner = self.workflow_path if self._oci_files is not None else None
-        sub_path, file_ref = await self._resolve_subworkflow_path(
-            agent.workflow, agent.name, base_dir, oci_owner=oci_owner
+        sub_path, file_ref, child_files = await self._resolve_subworkflow_path(
+            agent.workflow, agent.name, base_dir, oci_owner=oci_owner, oci_files=self._oci_files
         )
-        child_files = self._packed_child_files(oci_owner, agent.workflow)
 
         if not sub_path.is_file():
             raise ExecutionError(
@@ -4988,7 +4984,7 @@ class WorkflowEngine:
         concurrent = False
         dependencies: list[CollectedAgentDependencies] = []
         retained = self._workspace_persistence() is not None
-        for config, path in packed_workflows(self.config, self.workflow_path, files):
+        for config, path, node_files in packed_workflows(self.config, self.workflow_path, files):
             runtime = config.workflow.runtime
             concurrent |= any(len(group.agents) > 1 for group in config.parallel) or any(
                 group.max_concurrent > 1 for group in config.for_each
@@ -5015,14 +5011,14 @@ class WorkflowEngine:
                 config,
                 workflow_path=path,
                 environment=session.environment,
-                oci_files=files,
+                oci_files=node_files,
                 root_provider_settings=session.root_provider_settings,
                 _oci_root_workspace=self.config.workflow.workspace,
             )
             names.update(profile.backend for profile in manifest.profiles.values())
             session.note_participants(config, manifest)
             if retained:
-                dependencies.extend(oci_local_dependencies(files, config, path, default))
+                dependencies.extend(oci_local_dependencies(node_files, config, path, default))
         if retained:
             session.set_agent_dependencies(tuple(dependencies))
         session.oci_concurrent_work = concurrent
@@ -5161,6 +5157,8 @@ class WorkflowEngine:
             ValidationError: If agent output doesn't match schema.
             TemplateError: If template rendering fails.
         """
+        if self._oci_files is not None:
+            self._oci_files.require_execution_supported()
         if self._subworkflow_depth == 0:
             self._execution_session.begin_generation()
             self._execution_session.root_task = asyncio.current_task()
@@ -5334,6 +5332,8 @@ class WorkflowEngine:
             if checkpoint is not None and checkpoint.active_gate is not None
             else None
         )
+        if self._oci_files is not None:
+            self._oci_files.require_execution_supported()
 
         if self._subworkflow_depth == 0:
             self._execution_session.begin_generation(base)

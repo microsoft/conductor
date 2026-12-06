@@ -605,9 +605,14 @@ def _resolve_workflow(workflow: str, kind: str) -> tuple[Path, Any]:
     if kind == "file":
         return Path(workflow), None
     if kind == "oci":
-        from conductor.bundle.oci_source import OciWorkflowFiles, resolve_oci_source
+        from conductor.bundle.oci_source import (
+            OciWorkflowFiles,
+            prepare_oci_source,
+            resolve_oci_source,
+        )
 
-        files = OciWorkflowFiles(resolve_oci_source(workflow))
+        source = resolve_oci_source(workflow)
+        files = OciWorkflowFiles(prepare_oci_source(source, request=workflow))
         return files.entrypoint, files.source.identity
     from conductor.registry.cache import resolve_and_fetch
     from conductor.registry.resolver import resolve_ref
