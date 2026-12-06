@@ -2670,13 +2670,13 @@ def _validate_workspace_policy(
                 from conductor.engine.bundle_prep import packed_workflows
 
                 try:
-                    for packed, path in packed_workflows(config, workflow_path, oci_files):
+                    for packed, path, files in packed_workflows(config, workflow_path, oci_files):
                         compile_run_manifest(
                             packed,
                             workflow_path=path,
                             environment=environment,
                             root_provider_settings=config.workflow.runtime.provider,
-                            oci_files=oci_files,
+                            oci_files=files,
                             _oci_root_workspace=workspace,
                         )
                 except ConfigurationError as exc:

@@ -798,8 +798,7 @@ def _require_managed_local_consumer(
                         ) from exc
                     oci_logical_directory(candidate.relative_to(root / "work"))
             else:
-                base = oci_files.entrypoint.parent.relative_to(tree)
-                oci_logical_directory(base / path)
+                oci_logical_directory(Path(oci_files.run_base) / path)
         cwd = None
     settings = step.settings_dir if isinstance(step, AgentDef) else None
     # Relative traversal is decidable even for programmatic configurations. A

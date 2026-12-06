@@ -1148,7 +1148,7 @@ class DockerRunnerBackend:
             if state.run.bundle is not None:
                 await self._ensure_image(execution, diagnostics)
                 marker = await self._probe_marker(lease, execution)
-                if marker != state.run.bundle.digest:
+                if marker != state.run.bundle.staging_digest:
                     reason = "missing" if marker is None else "digest mismatch"
                     raise WorkspaceAttachError(f"Docker workspace staging marker {reason}")
             return
@@ -1156,9 +1156,9 @@ class DockerRunnerBackend:
         if state.attached and bundle is not None:
             await self._ensure_image(execution, diagnostics)
             marker = await self._probe_marker(lease, execution)
-            if marker is not None and marker != bundle.digest:
+            if marker is not None and marker != bundle.staging_digest:
                 raise WorkspaceAttachError("Docker workspace marker digest mismatch")
-            if marker == bundle.digest:
+            if marker == bundle.staging_digest:
                 state.staged = True
                 return
             if state.expect_staged or state.staged:
@@ -1309,9 +1309,9 @@ class DockerRunnerBackend:
             await self._ensure_image(execution, diagnostics)
         if existing and not state.attached:
             marker = await self._probe_marker(lease, execution)
-            if marker is not None and marker != bundle.digest:
+            if marker is not None and marker != bundle.staging_digest:
                 raise WorkspaceAttachError("Docker workspace marker digest mismatch")
-            if marker == bundle.digest:
+            if marker == bundle.staging_digest:
                 state.staged = True
                 return
         scratch = f"conductor-stage-{lease.lease_id[:8]}-{uuid4().hex[:6]}"
@@ -1333,7 +1333,7 @@ class DockerRunnerBackend:
             if rc != 0:
                 raise _DockerFailure(f"docker cp staging failed: {_bounded(stderr)}")
             marker = staging / ".conductor-staged"
-            marker.write_text(bundle.digest, encoding="utf-8")
+            marker.write_text(bundle.staging_digest, encoding="utf-8")
             rc, _stdout, stderr = await self._run_docker(
                 ("cp", "-a", str(marker), f"{scratch}:/workspace/.conductor-staged")
             )
@@ -1366,7 +1366,7 @@ class DockerRunnerBackend:
 
     @staticmethod
     def _build_staging_tree(bundle: BundleRef, staging: Path) -> None:
-        tree = Path(bundle.store_path) / "tree"
+        tree = Path(bundle.projection_path or bundle.store_path) / "tree"
         if not tree.is_dir():
             raise ExecutionSpecError(f"bundle tree does not exist: {tree}")
         if (tree / ".conductor-staged").exists() or (tree / ".conductor-staged").is_symlink():

@@ -37,6 +37,19 @@ StartErrorKind = Literal["file_not_found", "os_error"]
 executor chains today: a missing resolved command vs. any other OS error."""
 
 
+@dataclass(frozen=True, slots=True)
+class BundleSourcePaths:
+    """Source-local path provenance and topology, never sent to a runner."""
+
+    store_path: str
+    root: str
+    source_roots: tuple[tuple[str, str], ...]
+    agent_paths: tuple[tuple[str, str], ...]
+    entries: Mapping[str, str]
+    skills_topology: Mapping[str, str]
+    plugins_topology: Mapping[str, str]
+
+
 @dataclass(frozen=True)
 class BundleRef:
     """Reference to a published content-addressed run bundle.
@@ -61,6 +74,13 @@ class BundleRef:
     """Host directory and staged namespace pairs for runtime path translation."""
     agent_paths: tuple[tuple[str, str], ...] = ()
     """Host skill/plugin directory and its collected staged namespace."""
+    projection_path: str | None = field(default=None, repr=False)
+    workspace_digest: str | None = None
+    sources: Mapping[str, BundleSourcePaths] = field(default_factory=dict, repr=False)
+
+    @property
+    def staging_digest(self) -> str:
+        return self.workspace_digest or self.digest
 
 
 @dataclass(frozen=True, slots=True)
@@ -541,6 +561,8 @@ class AgentSpec:
     """Resolved Copilot Auto routing preference; None sends no preference."""
     continue_conversation: bool = False
     """Resume the primary turn through its active validation reservation."""
+    workspace_prefix: str | None = None
+    """Host-only source selection; empty means the unprefixed OCI root."""
 
 
 @dataclass(frozen=True)

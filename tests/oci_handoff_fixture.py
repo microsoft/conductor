@@ -46,6 +46,7 @@ def publish_artifact(
     children: tuple[str, ...] = (),
     packed: dict[str, str] | None = None,
     packed_children: tuple[OciChild, ...] = (),
+    packed_include: str = STEPS,
 ) -> Artifact:
     """Publish a root whose included steps require the portable binding."""
     root = authored_root or (
@@ -71,7 +72,7 @@ def publish_artifact(
             "  output: {result: {type: string}}\n"
             "  routes: [{to: '$end'}]\n"
         )
-    files = {ENTRY: root.encode(), STEPS: steps.encode()}
+    files = {ENTRY: root.encode(), packed_include: steps.encode()}
     files.update(
         {f"tree/main/{path}": content.encode() for path, content in (packed or {}).items()}
     )
@@ -84,7 +85,11 @@ def publish_artifact(
             executable=False,
             link_target=None,
             origin_kind=(
-                "workflow" if path == ENTRY else "include" if path == STEPS else "subworkflow"
+                "workflow"
+                if path == ENTRY
+                else "include"
+                if path == packed_include
+                else "subworkflow"
             ),
             origin_detail="workflow:root" if path == ENTRY else "fixture",
         )
@@ -98,7 +103,10 @@ def publish_artifact(
         plugins_topology={},
     )
     binding = OciBinding(
-        kind="yamlfile", owner=ENTRY, ref_digest=_digest(INCLUDE.encode()), targets=(STEPS,)
+        kind="yamlfile",
+        owner=ENTRY,
+        ref_digest=_digest(INCLUDE.encode()),
+        targets=(packed_include,),
     )
     config, raw = prepare_oci_config(
         manifest,

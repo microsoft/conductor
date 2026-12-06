@@ -1576,3 +1576,185 @@ async def test_oci_root_required_plugin_with_disabled_mcp_is_refused(tmp_path, m
     with pytest.raises(ConfigurationError, match="disabled MCP"):
         await engine.run({})
     assert provider.calls == []
+
+
+@pytest.mark.parametrize("damage", [None, "cwd", "settings", "descendant", "snapshot", "stale"])
+async def test_composition_retained_attach_uses_current_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str | None
+) -> None:
+    # Requirement: retained children share the root cwd but keep their own dependencies.
+    from dataclasses import asdict, replace
+
+    from conductor.bundle.oci import prepare_oci_config
+    from conductor.bundle.oci_remote import PulledBundle
+    from conductor.bundle.oci_source import OciWorkflowFiles
+    from conductor.engine.checkpoint import CheckpointManager
+    from conductor.engine.workflow import RunContext
+    from conductor.exceptions import CheckpointError
+    from conductor.execution.errors import WorkspaceAttachError
+    from tests.oci_handoff_fixture import Artifact, publish_artifact, publish_composition
+
+    child_yaml = """\
+workflow:
+  name: same
+  entry_point: step
+  bundle: {assets: ['cwd/data', 'settings/data']}
+  runtime: {provider: copilot, skills: [./skills/review], working_dir: cwd}
+agents:
+  - name: step
+    prompt: from snapshot
+    settings_dir: settings
+    routes: [{to: batch}]
+for_each:
+  - name: batch
+    type: for_each
+    source: step.output.items
+    as: item
+    agent: {name: step, prompt: '{{ item }}', settings_dir: settings}
+    routes: [{to: '$end'}]
+"""
+
+    def setup(producer: Path) -> None:
+        for name in ("cwd", "settings"):
+            (producer / name).mkdir()
+            (producer / name / "data").write_text(name, encoding="utf-8")
+        write_skill(producer / "skills/review", "PACKED")
+
+    child = publish_oci_plugin(tmp_path, monkeypatch, child_yaml, setup)
+    config, _ = prepare_oci_config(child.declared.manifest, child.source.bindings)
+    artifact = Artifact(
+        PulledBundle("sha256:" + "1" * 64, config, child.source.store_path / "bundle.tar.gz")
+    )
+    second = Artifact(replace(artifact.pulled, manifest_digest="sha256:" + "2" * 64))
+    origin = "oci://registry.example/"
+    root_ref, first, alias, peer = (
+        origin + name + ":v1" for name in ("root", "first", "alias", "peer")
+    )
+    parent = publish_artifact(
+        "parent",
+        authored_root=(
+            "workflow:\n  name: parent\n  entry_point: a\n"
+            "  workspace: {mode: shared, persistence: durable}\n"
+            "  runtime: {provider: copilot}\nagents: !yamlfile fixture-only/steps.yaml\n"
+        ),
+        authored_steps=(
+            f"- {{name: a, type: workflow, workflow: '{first}', routes: [{{to: b}}]}}\n"
+            f"- {{name: b, type: workflow, workflow: '{alias}', routes: [{{to: c}}]}}\n"
+            f"- {{name: c, type: workflow, workflow: '{peer}', routes: [{{to: '$end'}}]}}\n"
+        ),
+        children=(first, alias, peer),
+        packed={"cwd/data": "parent"},
+    )
+    files = OciWorkflowFiles(
+        publish_composition(
+            root_ref, {root_ref: parent, first: artifact, alias: artifact, peer: second}
+        )
+    )
+    monkeypatch.setattr(RecordingProvider, "CAPABILITIES", copilot_flavored_capabilities())
+    loaded = ConfigLoader(oci_files=files).load(files.entrypoint)
+
+    def engine(
+        provider: RecordingProvider, source_files: OciWorkflowFiles = files
+    ) -> WorkflowEngine:
+        provider.output.content = {"items": ["inline"]}
+        return WorkflowEngine(
+            loaded,
+            provider,
+            workflow_path=source_files.entrypoint,
+            oci_files=source_files,
+            run_context=RunContext(run_id="owned-oci-composition"),
+        )
+
+    first_provider = RecordingProvider(native=True)
+    initial = engine(first_provider)
+    await initial.run({})
+    assert len(first_provider.calls) == 6
+    bundle = initial._run_bundle
+    assert bundle is not None and bundle.projection_path is not None
+    assert not Path(bundle.projection_path).exists()
+    identity = initial._execution_session.workspace_identities()["local"]
+    directory = Path(first_provider.calls[0]["skill_directories"][0])
+    work = next(item for item in directory.parents if item.name == "work")
+    one, two = (work / "oci" / (digit * 64) for digit in "12")
+    root_cwd = work / "main/cwd"
+    assert [Path(call["agent"].working_dir) for call in first_provider.calls] == [root_cwd] * 6
+    assert (root_cwd / "data").read_text(encoding="utf-8") == "parent"
+    assert (one / "main/cwd/data").read_text(encoding="utf-8") == "cwd"
+    checkpoint_path = CheckpointManager.save_checkpoint(
+        workflow_path=files.entrypoint,
+        context=initial.context,
+        limits=initial.limits,
+        current_agent="a",
+        error=None,
+        inputs={},
+        run_id="owned-oci-composition",
+        trigger="periodic",
+        workflow_source=files.source.identity,
+        resume_contract=initial._resume_contract(bundle),
+        workspace={
+            "policy": "durable",
+            "identities": {"local": asdict(identity)},
+            "executed_backends": ["local"],
+        },
+    )
+    assert checkpoint_path is not None
+    checkpoint = CheckpointManager.load_checkpoint(checkpoint_path)
+    assert checkpoint.resume_contract is not None
+    assert checkpoint.resume_contract["bundle_digest"] == parent.pulled.config.bundle_digest
+    provider = RecordingProvider(native=True)
+    resumed = engine(provider)
+    if damage == "snapshot":
+        different = OciWorkflowFiles(
+            publish_composition(
+                root_ref, {root_ref: parent, first: artifact, alias: artifact, peer: artifact}
+            )
+        )
+        assert different.source.identity.bundle_digest == files.source.identity.bundle_digest
+        assert (
+            different.source.identity.composition_digest != files.source.identity.composition_digest
+        )
+        resumed = engine(provider, different)
+        with pytest.raises(CheckpointError, match="verified source"):
+            await resumed.resume("a", checkpoint=checkpoint)
+    elif damage == "stale":
+        marker = work.parent / "identity.json"
+        identity_data = json.loads(marker.read_text(encoding="utf-8"))
+        assert identity_data["bundle_digest"] == bundle.staging_digest != bundle.digest
+        identity_data["bundle_digest"] = bundle.digest
+        marker.write_text(json.dumps(identity_data), encoding="utf-8")
+        with pytest.raises(WorkspaceAttachError):
+            await resumed.resume("a", checkpoint=checkpoint)
+    elif damage == "cwd":
+        root_cwd.rename(root_cwd.with_name("cwd-original"))
+        try:
+            root_cwd.symlink_to(tmp_path, target_is_directory=True)
+        except OSError:
+            pytest.skip("Symlink creation unavailable")
+        with pytest.raises(ConfigurationError, match="symlink_escape"):
+            await resumed.resume("a", checkpoint=checkpoint)
+    elif damage is not None:
+        logical = {
+            "settings": "main/settings",
+            "descendant": "skills/review/references/read.md",
+        }[damage]
+        selected = one / logical
+        selected.rename(selected.with_name(selected.name + "-original"))
+        try:
+            selected.symlink_to(two / logical, target_is_directory=damage != "descendant")
+        except OSError:
+            pytest.skip("Symlink creation unavailable")
+        with pytest.raises(ConfigurationError, match="oci_source_escape|Unsafe bundle store node"):
+            await resumed.resume("a", checkpoint=checkpoint)
+    else:
+        (root_cwd / "data").write_text("retained", encoding="utf-8")
+        await resumed.resume("a", checkpoint=checkpoint)
+        assert [Path(call["agent"].working_dir) for call in provider.calls] == [root_cwd] * 6
+        assert [Path(call["skill_directories"][0]) for call in provider.calls] == [
+            *(one / "skills/review" for _ in range(4)),
+            *(two / "skills/review" for _ in range(2)),
+        ]
+        assert (root_cwd / "data").read_text(encoding="utf-8") == "retained"
+    if damage is not None:
+        assert provider.calls == []
+    if resumed._run_bundle is not None:
+        assert not Path(resumed._run_bundle.projection_path or "").exists()

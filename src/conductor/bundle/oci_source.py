@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass, field, replace
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Final
 
 from conductor.bundle.errors import BundleError
@@ -152,6 +153,17 @@ class OciWorkflowFiles:
     @property
     def entrypoint(self) -> Path:
         return self.source.store_path / self.source.identity.entrypoint
+
+    @property
+    def run_base(self) -> PurePosixPath:
+        """Return the root bundle directory relative to the projected tree."""
+        graph = self.source.composition
+        entrypoint = (
+            self.source.identity.entrypoint
+            if graph is None
+            else graph.receipts[parse_oci_reference(graph.snapshot.root)].entrypoint
+        )
+        return PurePosixPath(entrypoint).relative_to("tree").parent
 
     def require_execution_supported(self) -> None:
         # Cross-artifact execution requires the isolated workspace projection.

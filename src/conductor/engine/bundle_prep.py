@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shutil
 from collections.abc import Callable, Iterator
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
@@ -32,6 +33,8 @@ from conductor.bundle.collector import (
     collect_bundle,
 )
 from conductor.bundle.errors import BundleError
+from conductor.bundle.importer import _components, _layout, _plain, _verify_entry, oci_store_path
+from conductor.bundle.oci import parse_oci_reference
 from conductor.bundle.store import publish_bundle
 from conductor.config.environment import ResolvedEnvironment
 from conductor.config.loader import ConfigLoader, load_config
@@ -43,6 +46,7 @@ from conductor.config.schema import (
     WorkflowConfig,
     WorkflowStepDef,
 )
+from conductor.digest import canonical_json_digest
 from conductor.engine.run_manifest import (
     ResolvedRunManifest,
     RunPreflight,
@@ -51,9 +55,11 @@ from conductor.engine.run_manifest import (
 )
 from conductor.exceptions import ConfigurationError
 from conductor.execution import BundleRef
+from conductor.execution.types import BundleSourcePaths
 from conductor.filesystem import stat_or_none
 
 if TYPE_CHECKING:
+    from conductor.bundle.model import BundleManifest
     from conductor.bundle.oci_source import OciWorkflowFiles
     from conductor.config.schema import ProviderName
 
@@ -280,11 +286,22 @@ async def prepare_run_bundle(
 
 def oci_bundle_ref(files: OciWorkflowFiles) -> BundleRef:
     """Translate the existing verified CAS tree into the existing backend contract."""
+    source = _oci_source_paths(
+        files.declared.manifest, files.source.store_path, files.source.identity.entrypoint
+    )
+    return BundleRef(
+        digest=files.source.identity.bundle_digest,
+        store_path=source.store_path,
+        root=source.root,
+        source_roots=source.source_roots,
+        agent_paths=source.agent_paths,
+    )
+
+
+def _oci_source_paths(manifest: BundleManifest, store: Path, entrypoint: str) -> BundleSourcePaths:
     from conductor.plugins.manifest import PLUGIN_MANIFESTS
 
-    manifest = files.declared.manifest
-    store = files.source.store_path
-    root = PurePosixPath(files.source.identity.entrypoint).parent
+    root = PurePosixPath(entrypoint).parent
     workflow_dirs = {
         PurePosixPath(entry.logical_path).parent
         for entry in manifest.entries
@@ -302,8 +319,7 @@ def oci_bundle_ref(files: OciWorkflowFiles) -> BundleRef:
         for relative in PLUGIN_MANIFESTS
         if path.endswith(f"/{relative.as_posix()}")
     )
-    return BundleRef(
-        digest=manifest.bundle_digest,
+    return BundleSourcePaths(
         store_path=str(store),
         root=root.relative_to("tree").as_posix(),
         source_roots=tuple(
@@ -314,7 +330,89 @@ def oci_bundle_ref(files: OciWorkflowFiles) -> BundleRef:
             (str(store / directory), directory.relative_to("tree").as_posix())
             for directory in sorted(dependency_dirs)
         ),
+        entries={entry.logical_path: entry.digest for entry in manifest.entries},
+        skills_topology=dict(manifest.skills_topology),
+        plugins_topology=dict(manifest.plugins_topology),
     )
+
+
+def compose_oci_bundle(files: OciWorkflowFiles, destination: Path) -> BundleRef:
+    """Populate an already-owned temporary directory from the verified closure."""
+
+    identity = files.source.identity
+    graph = files.source.composition
+    assert graph is not None and identity.composition_digest is not None
+    root_pin = parse_oci_reference(identity.pinned_ref)
+    root_manifest = graph.manifests[root_pin.selector]
+    if any(entry.logical_path.split("/")[1].casefold() == "oci" for entry in root_manifest.entries):
+        raise BundleError("OCI composition root occupies the reserved tree/oci namespace.")
+    sources: dict[str, BundleSourcePaths] = {}
+    seen: set[str] = set()
+    for pin in sorted(graph.receipts, key=lambda pin: (pin != root_pin, str(pin))):
+        if pin.selector in seen:
+            continue
+        seen.add(pin.selector)
+        receipt = graph.receipts[pin]
+        prefix = "" if pin == root_pin else f"oci/{pin.selector.removeprefix('sha256:')}"
+        manifest = graph.manifests[pin.selector]
+        if prefix:
+            for entry in manifest.entries:
+                _components(f"tree/{prefix}/{entry.logical_path.removeprefix('tree/')}")
+        store = oci_store_path(receipt.bundle_digest)
+        source = _oci_source_paths(manifest, store, receipt.entrypoint)
+        _stage_oci_source(manifest, store, destination / "tree" / prefix)
+        sources[prefix] = source
+
+    root = sources[""]
+    return BundleRef(
+        digest=identity.bundle_digest,
+        store_path=root.store_path,
+        root=root.root,
+        source_roots=root.source_roots,
+        agent_paths=root.agent_paths,
+        projection_path=str(destination),
+        workspace_digest=canonical_json_digest(
+            {
+                "version": 1,
+                "source": identity.bundle_digest,
+                "composition": identity.composition_digest,
+            }
+        ),
+        sources=sources,
+    )
+
+
+def _stage_oci_source(manifest: BundleManifest, store: Path, target: Path) -> None:
+    layout = _layout(manifest)
+    try:
+        for directory in sorted(layout.directories):
+            _plain(store / directory, directory=True)
+            (target / PurePosixPath(directory).relative_to("tree")).mkdir(
+                parents=True, exist_ok=True
+            )
+        for logical, entry in layout.entries.items():
+            path = target / PurePosixPath(logical).relative_to("tree")
+            directory_link = logical in layout.directory_links
+            if entry.link_target is not None:
+                _verify_entry(store / logical, entry, directory_link=directory_link)
+                path.symlink_to(
+                    entry.link_target.replace("/", os.sep), target_is_directory=directory_link
+                )
+            else:
+                source = store / logical
+                original = _plain(source)
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+                with os.fdopen(os.open(source, flags), "rb") as reader:
+                    opened = os.fstat(reader.fileno())
+                    if (opened.st_dev, opened.st_ino) != (original.st_dev, original.st_ino):
+                        raise BundleError("OCI workspace source changed while opening a file.")
+                    with path.open("xb") as writer:
+                        shutil.copyfileobj(reader, writer)
+                if entry.executable:
+                    path.chmod(0o755)
+                _verify_entry(path, entry, directory_link=False)
+    except OSError as exc:
+        raise BundleError("Cannot materialize the verified OCI workspace source.") from exc
 
 
 def packed_workflows(
@@ -451,6 +549,7 @@ def oci_local_dependencies(
     from conductor.skills.registry import resolve_skill_plugin
 
     owner = files.owner(path)
+    prefix = PurePosixPath(files.workspace_prefix)
     runtime = config.workflow.runtime
     steps: list[tuple[str | None, AgentDef]] = [
         (None, step) for step in config.agents if isinstance(step, AgentDef)
@@ -479,20 +578,25 @@ def oci_local_dependencies(
             skills.append(
                 CollectedSkill(
                     skill.name,
-                    files.owner(skill.directory).removeprefix("tree/"),
+                    (prefix / files.owner(skill.directory).removeprefix("tree/")).as_posix(),
                     False,
                     read_skill_frontmatter(skill.directory).name,
-                    files.owner(owning_plugin.plugin_root).removeprefix("tree/")
+                    (
+                        prefix / files.owner(owning_plugin.plugin_root).removeprefix("tree/")
+                    ).as_posix()
                     if owning_plugin is not None
                     else None,
                 )
             )
         yield CollectedAgentDependencies(
-            owner.removeprefix("tree/"),
+            (prefix / owner.removeprefix("tree/")).as_posix(),
             step.name,
             tuple(skills),
             tuple(
-                (plugin.source, files.owner(plugin.root).removeprefix("tree/"))
+                (
+                    plugin.source,
+                    (prefix / files.owner(plugin.root).removeprefix("tree/")).as_posix(),
+                )
                 for plugin in plugins
             ),
             group_name,

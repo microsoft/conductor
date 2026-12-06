@@ -1027,6 +1027,13 @@ class AgentExecutor:
             execution=execution,
             fusion_tier=routing.fusion_tier,
             auto_tier=routing.auto_tier,
+            workspace_prefix=(
+                self._oci_files.workspace_prefix
+                if backend_name == "docker"
+                and self._oci_files is not None
+                and self._oci_files.source.composition is not None
+                else None
+            ),
         )
 
     def render_prompt(self, agent: AgentDef, context: dict[str, Any]) -> str:
@@ -1216,6 +1223,12 @@ class AgentExecutor:
         if self._oci_files is not None and self._oci_owner is not None:
             from conductor.plugins.registry import resolve_plugins
 
+            if (
+                self._oci_files.source.composition is not None
+                and self._managed_dependencies is not None
+            ):
+                for _, directory in self._managed_dependencies.plugins:
+                    self._managed_directory(directory)
             capabilities = self._capabilities
             flavor = capabilities.plugin_flavor if capabilities is not None else None
             resolved = resolve_plugins(
@@ -1316,6 +1329,15 @@ class AgentExecutor:
         if work is None:
             raise ConfigurationError("OCI native skill has no writable work projection.")
         files = self._oci_files
+        if files.source.composition is not None:
+            from pathlib import PurePosixPath
+
+            from conductor.engine.local_workspace import checked_live_directory
+
+            prefix = files.workspace_prefix
+            logical = PurePosixPath(prefix) / files.owner(skill.directory).removeprefix("tree/")
+            checked_live_directory(work, logical, prefix=prefix)
+            work = work / prefix
         if self._plugin_root:
             owning = resolve_skill_plugin(skill.directory)
             if owning is None:
@@ -1329,13 +1351,27 @@ class AgentExecutor:
 
     def _managed_directory(self, namespace: str) -> Path:
         """Check selected directories and every live descendant before readers run."""
-        from conductor.engine.local_workspace import LocalWorkspacePathMapper
+        from pathlib import PurePosixPath
+
+        from conductor.engine.local_workspace import (
+            LocalWorkspacePathMapper,
+            check_oci_scope,
+            checked_live_directory,
+        )
 
         assert self._managed_binding is not None
-        directory = Path(
-            LocalWorkspacePathMapper(self._managed_binding).map_selected_directory(namespace)
+        prefix = (
+            self._oci_files.workspace_prefix
+            if self._oci_files is not None and self._oci_files.source.composition is not None
+            else None
         )
-        work = Path(self._managed_binding.work_root).resolve(strict=True)
+        live = Path(self._managed_binding.work_root)
+        directory = Path(
+            checked_live_directory(live, PurePosixPath(namespace), prefix=prefix)
+            if prefix is not None
+            else LocalWorkspacePathMapper(self._managed_binding).map_selected_directory(namespace)
+        )
+        work = live.resolve(strict=True)
         try:
             pending = [directory]
             checked: set[Path] = set()
@@ -1343,6 +1379,7 @@ class AgentExecutor:
                 path = pending.pop().resolve(strict=True)
                 if not path.is_relative_to(work):
                     raise ConfigurationError("Managed dependency escapes its work tree.")
+                check_oci_scope(PurePosixPath(path.relative_to(work).as_posix()), prefix)
                 if path in checked:
                     continue
                 checked.add(path)

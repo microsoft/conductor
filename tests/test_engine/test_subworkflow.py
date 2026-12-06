@@ -221,7 +221,7 @@ async def test_oci_preview_and_run_use_the_imported_file_child(
     ],
 )
 async def test_composed_depth_covers_unselected_branches(case: str, diagnostic: str | None) -> None:
-    # Requirement: run and validate enforce the packed closure even off the selected route.
+    # Requirement: run accepts a leaf at depth ten and rejects invalid unselected branches.
     from conductor.bundle.oci import OciChild
     from conductor.bundle.oci_source import OciWorkflowFiles
     from conductor.config.loader import ConfigLoader
@@ -272,8 +272,7 @@ async def test_composed_depth_covers_unselected_branches(case: str, diagnostic: 
     if diagnostic is None:
         validate_workflow_config(config, files.entrypoint, oci_files=files)
         engine.check_oci_composition()
-        with pytest.raises(ConfigurationError, match="workspace projection support"):
-            await engine.run({})
+        assert await engine.run({}) == {"branch": "parent"}
     else:
         with pytest.raises(ConfigurationError, match=diagnostic):
             validate_workflow_config(config, files.entrypoint, oci_files=files)
