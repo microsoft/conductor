@@ -801,7 +801,7 @@ class ClaudeProvider(AgentProvider):
 
         Reasoning-effort support is derived from the same static heuristic
         used to gate extended thinking (:func:`is_claude_thinking_model`):
-        thinking-capable models (Claude 3.7+ / 4.x) advertise all five
+        thinking-capable models (Claude 3.7+ / 4.x / 5) advertise all five
         :data:`ReasoningEffort` levels; other models advertise an empty list
         — a definitive "supports none", not "unknown". Anthropic has no
         notion of a model-specific *default* effort (unlike the Copilot SDK),
@@ -1097,15 +1097,13 @@ class ClaudeProvider(AgentProvider):
         Raises:
             ProviderError: If the dialog turn fails.
         """
-        from anthropic.types.beta.beta_thinking_config_enabled_param import (
-            BetaThinkingConfigEnabledParam,
-        )
         from pydantic_ai import Agent
         from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
         from pydantic_ai.models.anthropic import AnthropicModelSettings
 
         from conductor.config.schema import AgentDef
         from conductor.providers._pydantic_ai.agent_builder import (
+            _apply_anthropic_reasoning,
             _coerce_for_thinking,
             _resolve_anthropic_model,
         )
@@ -1136,7 +1134,6 @@ class ClaudeProvider(AgentProvider):
                     ),
                 )
             budget = effort_to_budget_tokens(self._default_reasoning_effort)
-            thinking = BetaThinkingConfigEnabledParam(type="enabled", budget_tokens=budget)
             _, coerced_max = _coerce_for_thinking(
                 temperature=None,
                 max_tokens=max_tokens,
@@ -1145,7 +1142,9 @@ class ClaudeProvider(AgentProvider):
             )
             coerced_max = coerced_max or max_tokens
             model_settings["max_tokens"] = coerced_max
-            model_settings["anthropic_thinking"] = thinking
+            _apply_anthropic_reasoning(
+                model_settings, self._default_reasoning_effort, resolved_model
+            )
         else:
             model_settings["max_tokens"] = max_tokens
 

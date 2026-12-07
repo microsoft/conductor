@@ -6,6 +6,8 @@ discrete ``reasoning.effort`` levels and each SDK's native parameter shape:
 - Copilot SDK uses a discrete ``reasoning_effort`` literal.
 - Anthropic SDK uses a token budget passed via ``thinking={"type":"enabled",
   "budget_tokens": N}`` and is only valid on extended-thinking-capable models.
+  Claude Opus 4.7+ and the Claude 5 family reject that shape and take the
+  effort level as ``output_config.effort`` with adaptive thinking instead.
 """
 
 from __future__ import annotations
@@ -72,6 +74,24 @@ Anthropic introduced extended thinking with Claude 3.7 and continued it on
 the Claude 4.x family. Older 3.5 / 3 / instant models are not supported.
 """
 
+_CLAUDE_EXPLICIT_ADAPTIVE_MODEL_PREFIXES: tuple[str, ...] = (
+    "claude-opus-4-7",
+    "claude-opus-4-8",
+)
+"""Models that reject ``budget_tokens`` and think only when asked to.
+
+They need ``thinking={"type": "adaptive"}`` next to the effort level.
+"""
+
+_CLAUDE_DEFAULT_ADAPTIVE_MODEL_PREFIXES: tuple[str, ...] = (
+    "claude-opus-5",
+    "claude-sonnet-5",
+    "claude-haiku-5",
+    "claude-fable-5",
+    "claude-mythos-5",
+)
+"""Claude 5 models: adaptive thinking is the default, only the effort is sent."""
+
 
 def effort_to_budget_tokens(effort: ReasoningEffort) -> int:
     """Translate a Conductor effort level into a Claude ``budget_tokens`` value.
@@ -97,13 +117,29 @@ def effort_to_budget_tokens(effort: ReasoningEffort) -> int:
 def is_claude_thinking_model(model_id: str) -> bool:
     """Return ``True`` when ``model_id`` supports Anthropic extended thinking.
 
+    This includes the models matched by :func:`is_claude_adaptive_thinking_model`.
+
     Matching is prefix-based to handle dated suffixes (e.g.
     ``claude-opus-4-20250514``) and ``-latest`` aliases.
     """
     if not model_id:
         return False
     lowered = model_id.lower()
-    return any(lowered.startswith(prefix) for prefix in _CLAUDE_THINKING_MODEL_PREFIXES)
+    return lowered.startswith(_CLAUDE_THINKING_MODEL_PREFIXES) or is_claude_adaptive_thinking_model(
+        lowered
+    )
+
+
+def is_claude_adaptive_thinking_model(model_id: str) -> bool:
+    """Return ``True`` when ``model_id`` takes an effort level, not a token budget."""
+    return model_id.lower().startswith(
+        _CLAUDE_EXPLICIT_ADAPTIVE_MODEL_PREFIXES + _CLAUDE_DEFAULT_ADAPTIVE_MODEL_PREFIXES
+    )
+
+
+def needs_explicit_adaptive_thinking(model_id: str) -> bool:
+    """Return ``True`` when adaptive thinking stays off unless requested."""
+    return model_id.lower().startswith(_CLAUDE_EXPLICIT_ADAPTIVE_MODEL_PREFIXES)
 
 
 def resolve_reasoning_effort(

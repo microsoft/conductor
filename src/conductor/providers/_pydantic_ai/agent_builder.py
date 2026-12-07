@@ -36,7 +36,9 @@ from conductor.providers._pydantic_ai.converters import (
 from conductor.providers.reasoning import (
     ReasoningEffort,
     effort_to_budget_tokens,
+    is_claude_adaptive_thinking_model,
     is_claude_thinking_model,
+    needs_explicit_adaptive_thinking,
     resolve_reasoning_effort,
 )
 from conductor.telemetry import guards
@@ -269,7 +271,8 @@ def _resolve_anthropic_thinking(
 
     Returns:
         ``{"type": "enabled", "budget_tokens": N}`` when reasoning is requested,
-        or ``None`` when no reasoning effort is configured.
+        or ``None`` when no reasoning effort is configured. The budget sizes
+        ``max_tokens``; :func:`_apply_anthropic_reasoning` decides what is sent.
 
     Raises:
         ValidationError: If reasoning effort is requested for a model that does
@@ -350,6 +353,33 @@ def _coerce_for_thinking(
         )
 
     return 1.0, effective_max_tokens
+
+
+def _apply_anthropic_reasoning(
+    settings: AnthropicModelSettings,
+    effort: ReasoningEffort,
+    model: str,
+) -> None:
+    """Write the reasoning settings ``model`` accepts for ``effort``.
+
+    Adaptive-thinking models get ``anthropic_effort`` (plus an explicit
+    adaptive config where thinking is off by default). Older thinking models
+    get a ``budget_tokens`` config.
+
+    Args:
+        settings: Anthropic model settings, updated in place.
+        effort: Resolved reasoning effort.
+        model: Resolved model identifier.
+    """
+    if not is_claude_adaptive_thinking_model(model):
+        settings["anthropic_thinking"] = BetaThinkingConfigEnabledParam(
+            type="enabled",
+            budget_tokens=effort_to_budget_tokens(effort),
+        )
+        return
+    settings["anthropic_effort"] = effort
+    if needs_explicit_adaptive_thinking(model):
+        settings["anthropic_thinking"] = {"type": "adaptive"}
 
 
 def _openai_model_supports_reasoning(model_name: str) -> bool | None:
@@ -507,12 +537,22 @@ def _build_anthropic_model_settings(
         default_model=default_model,
     )
 
-    effective_temperature, _ = _coerce_for_thinking(
-        temperature,
-        effective_max_tokens,
-        thinking,
-        model_name,
-    )
+    if thinking is not None and is_claude_adaptive_thinking_model(model_name):
+        # These models reject non-default sampling parameters, so send none.
+        if temperature is not None:
+            logger.info(
+                "Omitting temperature %s for adaptive thinking on model %s",
+                temperature,
+                model_name,
+            )
+        effective_temperature = None
+    else:
+        effective_temperature, _ = _coerce_for_thinking(
+            temperature,
+            effective_max_tokens,
+            thinking,
+            model_name,
+        )
 
     settings: AnthropicModelSettings = AnthropicModelSettings()
     if effective_temperature is not None:
@@ -521,11 +561,9 @@ def _build_anthropic_model_settings(
         settings["max_tokens"] = effective_max_tokens
     if timeout is not None:
         settings["timeout"] = timeout
-    if thinking is not None:
-        settings["anthropic_thinking"] = BetaThinkingConfigEnabledParam(
-            type="enabled",
-            budget_tokens=thinking["budget_tokens"],
-        )
+    effort = resolve_reasoning_effort(agent, default_reasoning_effort)
+    if effort is not None:
+        _apply_anthropic_reasoning(settings, effort, model_name)
     return settings
 
 

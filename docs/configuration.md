@@ -691,6 +691,8 @@ agents (none of which call a model).
 
   Extended thinking is only valid on thinking-capable models, including `claude-3-7-*`, `claude-opus-4*`, `claude-sonnet-4*`, and `claude-haiku-4*` formats. A `ValidationError` is raised otherwise. The provider also auto-coerces `temperature` to `1.0` (required by the Anthropic API for extended thinking, logged at INFO) and bumps `max_tokens` to at least `budget + 4096`, capped at `64000` (logged at INFO when clamped). For `low` and `medium` efforts, because the budget plus headroom is below 16384, the default `max_tokens` of 16384 is sent.
 
+  `claude-opus-4-7`, `claude-opus-4-8` and the Claude 5 models (`claude-opus-5*`, `claude-sonnet-5*`, `claude-haiku-5*`, `claude-fable-5*`, `claude-mythos-5*`) reject `budget_tokens`. For them the effort is sent verbatim as `output_config.effort`; Opus 4.7 and 4.8 also get `thinking={"type": "adaptive"}`, while Claude 5 models use adaptive thinking by default. The budget in the table is not sent to these models and only sizes `max_tokens` as described above. No `temperature` is sent with reasoning on these models.
+
 - **Claude Agent SDK** — Forwards the chosen effort verbatim as
   `ClaudeAgentOptions.effort`, which the SDK passes to the `claude` CLI as
   `--effort <level>`. The SDK's own `EffortLevel` is the same five literals as
