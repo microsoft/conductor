@@ -14,6 +14,15 @@ monitor, it:
    monitor has not completed, and its backoff has elapsed. The launch intent
    is journaled before spawning.
 
+A *scheduled* monitor is reconciled by :meth:`Supervisor._reconcile_scheduled`
+instead: each occurrence of its schedule becomes (at most) one coalesced work
+item, consumed by launching a fresh single pass in the same journal write as
+the launch intent. Failed passes retry after backoff; a pass still running
+when the next occurrence comes due either skips or queues it, and three such
+blocked occurrences in a row mark the monitor degraded. A pass that outlives
+its ``pass_timeout`` is stopped, with the decision journaled first so the
+timeout counts exactly once.
+
 Ownership comes from the runs' own ``workflow_started`` metadata (tags);
 the state store only adds what the runs cannot say themselves. Untagged runs
 are never stopped. A run waiting at a human gate, or whose identity cannot
@@ -35,19 +44,35 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from conductor.exceptions import ConductorError
+from conductor.service.schedule import ScheduleError
 from conductor.service.state import (
+    ActivePass,
     MonitorState,
     PendingLaunch,
+    ScheduleState,
     ServiceState,
     ServiceStateError,
+    SkipRecord,
     StateStore,
+    WorkItem,
 )
 
 if TYPE_CHECKING:
     from conductor.fleet.records import RunRecord
-    from conductor.service.config import MonitorConfig, RestartConfig, ServiceConfig
+    from conductor.service.config import (
+        MonitorConfig,
+        RestartConfig,
+        ScheduleConfig,
+        ServiceConfig,
+    )
 
 logger = logging.getLogger(__name__)
+
+DEGRADED_AFTER_BLOCKED = 3
+"""Consecutive occurrences blocked by a still-running pass that mark a monitor degraded."""
+
+MISSED_GRACE_SECONDS = 60.0
+"""After a restart or suspension, an occurrence older than this counts as missed."""
 
 
 class DiscoveryError(ConductorError):
@@ -112,10 +137,30 @@ class Inventory:
 
 @dataclass(frozen=True)
 class TerminalInfo:
-    """What a terminal record says about an ended run."""
+    """What a terminal record says about an ended run.
+
+    Attributes:
+        status: ``success``, ``failed`` or another recorded status.
+        ended_at: Epoch seconds the run ended, when recorded.
+        error: ``ErrorType: message`` of a failed run, when recorded.
+    """
 
     status: str
     ended_at: float | None
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class Occurrence:
+    """The scheduled occurrence a pass is launched for.
+
+    Attributes:
+        due_at: Epoch seconds the occurrence came due.
+        missed: Whether the pass recovers an occurrence missed while the supervisor was away.
+    """
+
+    due_at: float
+    missed: bool = False
 
 
 class PendingEvidence(str, Enum):
@@ -158,6 +203,8 @@ class LaunchOutcome:
         error: Diagnostic for ``failed`` and ``unconfirmed``.
         candidate_pids: Pids that may belong to an unconfirmed launch.
         helper_pid: The launch helper's pid, when known.
+        terminal: For ``failed``, the run's own terminal record when the workflow started
+            and ended before the launcher could confirm it (its real outcome).
     """
 
     kind: Literal["launched", "failed", "unconfirmed"]
@@ -167,6 +214,7 @@ class LaunchOutcome:
     error: str | None = None
     candidate_pids: tuple[int, ...] = ()
     helper_pid: int | None = None
+    terminal: TerminalInfo | None = None
 
 
 @dataclass(frozen=True)
@@ -197,8 +245,17 @@ class ServiceAdapter(Protocol):
         """Return a fresh run id and a free dashboard port."""
         ...
 
-    def launch(self, monitor: MonitorConfig, run_id: str, port: int) -> LaunchOutcome:
-        """Launch ``monitor`` under the preallocated identity."""
+    def launch(
+        self,
+        monitor: MonitorConfig,
+        run_id: str,
+        port: int,
+        occurrence: Occurrence | None = None,
+    ) -> LaunchOutcome:
+        """Launch ``monitor`` under the preallocated identity.
+
+        ``occurrence`` is given for a scheduled pass and stamped on the run.
+        """
         ...
 
     def stop(self, runs: list[LiveRun]) -> list[StopResult]:
@@ -208,10 +265,23 @@ class ServiceAdapter(Protocol):
         """
         ...
 
+    def stop_timed_out(self, run: LiveRun) -> StopResult:
+        """Stop a pass that exceeded its ``pass_timeout``, even at a human gate.
+
+        Keeps every strict identity and confirmed-termination requirement of :meth:`stop`.
+        """
+        ...
+
 
 @dataclass
 class MonitorReport:
-    """What one reconciliation found and did for one monitor."""
+    """What one reconciliation found and did for one monitor.
+
+    Attributes:
+        scheduled: Schedule and pass details of a scheduled monitor (see
+            :func:`schedule_summary`), else ``None``.
+        health: ``healthy``, ``failing`` (the last pass failed) or ``degraded``.
+    """
 
     name: str
     status: str = "idle"
@@ -219,6 +289,8 @@ class MonitorReport:
     url: str | None = None
     actions: list[str] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
+    scheduled: dict[str, Any] | None = None
+    health: str | None = None
 
 
 @dataclass
@@ -304,6 +376,7 @@ class Supervisor:
         *,
         due: set[str] | None = None,
         should_stop: Callable[[], bool] = lambda: False,
+        resumed: set[str] | None = None,
     ) -> ReconcileReport:
         """Run one reconciliation pass.
 
@@ -314,6 +387,9 @@ class Supervisor:
             due: Monitors whose check interval has elapsed; ``None`` means all.
                 Disabled and removed monitors are always handled.
             should_stop: Polled between monitors; ``True`` ends the pass early.
+            resumed: Scheduled monitors evaluated for the first time after a supervisor
+                restart or a system suspension: occurrences that came due meanwhile (beyond
+                :data:`MISSED_GRACE_SECONDS`) are missed. Ordinary lateness never is.
 
         Returns:
             A :class:`ReconcileReport`. ``error`` is set, and nothing was
@@ -355,19 +431,46 @@ class Supervisor:
                 continue
             ms = state.monitors.setdefault(name, MonitorState())
             mreport = report.monitors.setdefault(name, MonitorReport(name=name))
+            # A fresh clock per monitor: launching an earlier one can take a while.
+            now = self.clock()
+            if desired is not None and monitor is not None and monitor.unavailable is not None:
+                # Its schedule cannot be evaluated here (the `service` extra is missing):
+                # report it loudly every pass and change nothing, so no run of it is
+                # stopped or launched, and its state survives until the extra is installed.
+                from conductor.service.config import unavailable_message
+
+                mreport.status = "error"
+                mreport.problems.append(unavailable_message(monitor.unavailable))
+                mreport.health = "unavailable"
+                continue
             try:
-                self._reconcile_monitor(
-                    name,
-                    monitor,
-                    desired,
-                    ms,
-                    owned.get(name, []),
-                    live_ids,
-                    bool(unknown),
-                    now,
-                    state,
-                    mreport,
-                )
+                if desired is not None and monitor is not None and monitor.scheduled is not None:
+                    self._reconcile_scheduled(
+                        name,
+                        monitor,
+                        desired,
+                        ms,
+                        owned.get(name, []),
+                        live_ids,
+                        bool(unknown),
+                        now,
+                        state,
+                        mreport,
+                        resumed=resumed is not None and name in resumed,
+                    )
+                else:
+                    self._reconcile_monitor(
+                        name,
+                        monitor,
+                        desired,
+                        ms,
+                        owned.get(name, []),
+                        live_ids,
+                        bool(unknown),
+                        now,
+                        state,
+                        mreport,
+                    )
             except _PersistFailed as exc:
                 report.error = str(exc)
                 return report
@@ -425,12 +528,15 @@ class Supervisor:
             ms.completed_spec = None
             ms.failures = 0
             ms.retry_at = None
+        self._drop_schedule(ms)
 
         matching = [r for r in runs if desired is not None and _spec_of(r) == desired]
         obsolete = [r for r in runs if desired is None or _spec_of(r) != desired]
         keeper = _choose_keeper(matching, ms.last_run_id)
         duplicates = [r for r in matching if r is not keeper]
         blocked = self._stop_runs(name, obsolete, duplicates, ms, mreport)
+        # A stop above may have ended the last scheduled pass.
+        self._drop_schedule(ms)
 
         if keeper is not None:
             self._adopt(ms, keeper, desired, restart, now)
@@ -466,6 +572,257 @@ class Supervisor:
             return
         self._launch(monitor, desired, ms, now, state, mreport)
 
+    @staticmethod
+    def _drop_schedule(ms: MonitorState) -> None:
+        """Forget the schedule of a monitor that is no longer scheduled.
+
+        Queued work is dropped at once (it must never be launched as a long-lived run);
+        the rest goes once no pass of it is active, so that pass is still counted once.
+        A later schedule starts afresh at its next occurrence.
+        """
+        st = ms.schedule
+        if st is None:
+            return
+        st.work = None
+        if st.active is None:
+            ms.schedule = None
+
+    # -- scheduled monitors --------------------------------------------
+
+    def _reconcile_scheduled(
+        self,
+        name: str,
+        monitor: MonitorConfig,
+        desired: str,
+        ms: MonitorState,
+        runs: list[LiveRun],
+        live_ids: set[str],
+        unknown_present: bool,
+        now: float,
+        state: ServiceState,
+        mreport: MonitorReport,
+        *,
+        resumed: bool,
+    ) -> None:
+        """Reconcile one scheduled single-pass monitor.
+
+        Order matters: settle the pending launch and count the last pass's end first (so a
+        just-finished pass does not block the occurrence that is due now), then enforce
+        the pass timeout, then turn due occurrences into work, then launch.
+        """
+        sc = monitor.scheduled
+        assert sc is not None
+        restart = monitor.restart
+        ms.completed_spec = None
+        st = self._schedule_state(ms, sc, now)
+
+        pending_unresolved = ms.pending is not None and not self._resolve_pending(
+            ms, live_ids, restart, now, mreport
+        )
+        if not pending_unresolved and not self._count_last_attempt(
+            ms, live_ids, restart, now, mreport
+        ):
+            mreport.status = "error"
+            self._summarize(ms, st, sc, now, mreport)
+            return
+        if (
+            st.active is not None
+            and ms.pending is None
+            and st.active.run_id not in live_ids
+            and st.active.run_id == ms.last_counted_run_id
+        ):
+            st.active = None
+            st.blocked_streak = 0
+
+        matching = [r for r in runs if _spec_of(r) == desired]
+        obsolete = [r for r in runs if _spec_of(r) != desired]
+        preferred = st.active.run_id if st.active is not None else ms.last_run_id
+        keeper = _choose_keeper(matching, preferred)
+        duplicates = [r for r in matching if r is not keeper]
+        blocked = self._stop_runs(name, obsolete, duplicates, ms, mreport)
+
+        if keeper is not None:
+            self._adopt(ms, keeper, desired, restart, now)
+            if st.active is None or st.active.run_id != keeper.run_id:
+                started = parse_iso_epoch(keeper.record.started_at) or now
+                st.active = ActivePass(
+                    run_id=keeper.run_id,
+                    due_at=started,
+                    started_at=started,
+                    deadline=(started + sc.pass_timeout if sc.pass_timeout is not None else None),
+                )
+            if (
+                st.active.deadline is not None
+                and now >= st.active.deadline
+                and self._enforce_timeout(ms, st, keeper, restart, now, state, mreport)
+            ):
+                keeper = None
+
+        self._advance_schedule(
+            st, sc, now, resumed=resumed, busy=keeper is not None or pending_unresolved
+        )
+
+        if keeper is not None:
+            mreport.status = "running"
+            mreport.run_id = keeper.run_id
+            if keeper.record.port is not None:
+                mreport.url = f"http://127.0.0.1:{keeper.record.port}"
+        elif pending_unresolved:
+            mreport.status = "pending"
+        elif blocked:
+            mreport.status = "blocked"
+            mreport.problems.append("waiting for obsolete or duplicate runs to stop")
+        elif st.work is None:
+            mreport.status = "backoff" if ms.retry_at is not None and now < ms.retry_at else "idle"
+        elif unknown_present:
+            mreport.status = "blocked"
+            mreport.problems.append(
+                "a background run's ownership is not known yet, so nothing was launched"
+            )
+        elif ms.retry_at is not None and now < ms.retry_at:
+            mreport.status = "backoff"
+        else:
+            self._transition_spec(ms, desired)
+            self._launch(monitor, desired, ms, now, state, mreport)
+        self._summarize(ms, st, sc, now, mreport)
+
+    def _schedule_state(self, ms: MonitorState, sc: ScheduleConfig, now: float) -> ScheduleState:
+        """Return the schedule state, starting or re-anchoring it when the cadence is new.
+
+        A new cadence starts at its next occurrence and invents no missed work; an in-flight
+        pass, queued work and backoff survive a cadence-only edit.
+        """
+        st = ms.schedule
+        if st is None:
+            st = ScheduleState(key=sc.key, anchor=now, cursor=now)
+            ms.schedule = st
+        elif st.key != sc.key:
+            st.key = sc.key
+            st.anchor = now
+            st.cursor = now
+            st.next_due = None
+        return st
+
+    def _advance_schedule(
+        self,
+        st: ScheduleState,
+        sc: ScheduleConfig,
+        now: float,
+        *,
+        resumed: bool,
+        busy: bool,
+    ) -> None:
+        """Turn the occurrences due since the cursor into (at most) one work item.
+
+        Never replays a backlog: only the latest due occurrence is considered. Occurrences
+        at or before the cursor are consumed, so a clock moving backwards replays nothing.
+        """
+        schedule = sc.schedule
+        latest = schedule.latest_in(st.cursor, now, anchor=st.anchor) if now > st.cursor else None
+        if latest is not None:
+            missed = resumed and now - latest > MISSED_GRACE_SECONDS
+            blocked_count = (
+                schedule.count_in(st.cursor, now, anchor=st.anchor, limit=DEGRADED_AFTER_BLOCKED)
+                if busy and not missed
+                else 1
+            )
+            st.cursor = latest
+            if missed and sc.missed == "skip":
+                st.skipped += 1
+                st.last_skip = SkipRecord(due_at=latest, at=now, reason="missed")
+            elif busy:
+                st.blocked_streak += max(blocked_count, 1)
+                if sc.overlap == "skip":
+                    st.skipped += max(blocked_count, 1)
+                    st.last_skip = SkipRecord(due_at=latest, at=now, reason="overlap")
+                else:
+                    st.work = WorkItem(due_at=latest, queued_at=now, missed=missed)
+            else:
+                st.work = WorkItem(due_at=latest, queued_at=now, missed=missed)
+        try:
+            st.next_due = schedule.next_after(max(st.cursor, now), anchor=st.anchor)
+        except ScheduleError:
+            st.next_due = None
+
+    def _enforce_timeout(
+        self,
+        ms: MonitorState,
+        st: ScheduleState,
+        run: LiveRun,
+        restart: RestartConfig | None,
+        now: float,
+        state: ServiceState,
+        mreport: MonitorReport,
+    ) -> bool:
+        """Stop a pass past its deadline; return ``True`` once it is confirmed gone.
+
+        A pass that has already written its terminal record is finishing on its own and is
+        left alone. The timeout decision is journaled before stopping, so a crash mid-stop
+        still counts the pass as timed out, once. An unidentifiable or unconfirmed stop
+        blocks replacement and is reported, never retried unsafely.
+        """
+        active = st.active
+        assert active is not None
+        try:
+            terminal = self.adapter.terminal(run.run_id)
+        except DiscoveryError as exc:
+            mreport.problems.append(f"cannot tell whether pass {run.run_id} finished: {exc}")
+            return False
+        if terminal is not None:
+            return False
+        if active.timeout_requested_at is None:
+            active.timeout_requested_at = now
+            self._persist(state)
+            mreport.actions.append(f"pass {run.run_id} exceeded its pass_timeout")
+        if run.journaled or run.identity is not ProcessIdentity.CONFIRMED:
+            active.stop_problem = (
+                f"timed-out pass {run.run_id} could not be identified ({run.identity.value}) "
+                "and was not stopped"
+            )
+            mreport.problems.append(active.stop_problem)
+            ms.last_error = active.stop_problem
+            return False
+        result = self.adapter.stop_timed_out(run)
+        if not result.stopped:
+            active.stop_problem = (
+                f"stopping timed-out pass {run.run_id} was not confirmed ({result.outcome})"
+            )
+            mreport.problems.append(active.stop_problem)
+            ms.last_error = active.stop_problem
+            return False
+        mreport.actions.append(f"stopped timed-out pass {run.run_id}")
+        self._record_end(
+            ms, restart, "timeout", active.started_at, now, run_id=run.run_id, error=None
+        )
+        ms.last_counted_run_id = run.run_id
+        return True
+
+    def _summarize(
+        self,
+        ms: MonitorState,
+        st: ScheduleState,
+        sc: ScheduleConfig,
+        now: float,
+        mreport: MonitorReport,
+    ) -> None:
+        mreport.scheduled = schedule_summary(ms, sc.schedule.describe(), now)
+        active = st.active
+        if active is not None and active.stop_problem:
+            mreport.status = "stop-unconfirmed"
+        elif st.blocked_streak >= DEGRADED_AFTER_BLOCKED and mreport.status in (
+            "running",
+            "pending",
+            "idle",
+        ):
+            mreport.status = "degraded"
+        elif mreport.status == "idle" and st.work is not None:
+            mreport.status = "queued"
+        mreport.health = mreport.scheduled["health"]
+        if mreport.scheduled.get("degraded_reason"):
+            mreport.problems.append(mreport.scheduled["degraded_reason"])
+
+    # -- pending launches ----------------------------------------------
+
     def _resolve_pending(
         self,
         ms: MonitorState,
@@ -495,7 +852,15 @@ class Supervisor:
         if check.evidence is PendingEvidence.COMPLETED:
             return True
         if check.evidence is PendingEvidence.ABSENT:
-            self._record_end(ms, restart, "unknown", pending.created_at, now)
+            self._record_end(
+                ms,
+                restart,
+                "unknown",
+                pending.created_at,
+                now,
+                run_id=pending.run_id,
+                error=f"launch {pending.run_id} left no run: {check.detail}",
+            )
             ms.last_counted_run_id = pending.run_id
             mreport.actions.append(f"released pending launch {pending.run_id}: {check.detail}")
             return True
@@ -532,6 +897,7 @@ class Supervisor:
         if run_id in live_ids:
             if (
                 restart is not None
+                and ms.schedule is None
                 and ms.failures
                 and ms.last_started_at is not None
                 and now - ms.last_started_at >= restart.healthy_after
@@ -546,9 +912,14 @@ class Supervisor:
             return False
         status = terminal.status if terminal is not None else "unknown"
         ended_at = terminal.ended_at if terminal is not None and terminal.ended_at else now
-        self._record_end(ms, restart, status, ms.last_started_at, ended_at)
+        error = terminal.error if terminal is not None else None
+        if terminal is None:
+            error = f"run {run_id} ended without a terminal record"
+        counted = self._record_end(
+            ms, restart, status, ms.last_started_at, ended_at, run_id=run_id, error=error
+        )
         ms.last_counted_run_id = run_id
-        mreport.actions.append(f"run {run_id} ended ({status})")
+        mreport.actions.append(f"run {run_id} ended ({counted})")
         return True
 
     def _record_end(
@@ -558,24 +929,81 @@ class Supervisor:
         status: str,
         started_at: float | None,
         ended_at: float,
-    ) -> None:
+        *,
+        run_id: str | None = None,
+        error: str | None = None,
+    ) -> str:
+        """Account for an ended attempt; return the status it was counted as."""
+        if ms.schedule is not None:
+            return self._record_scheduled_end(
+                ms, ms.schedule, restart, status, ended_at, run_id, error
+            )
         ms.last_exit = status
         ms.last_ended_at = ended_at
         ms.retry_at = None
         if restart is None:
-            return
+            return status
         if restart.policy == "never" or (restart.policy == "on-failure" and status == "success"):
             ms.completed_spec = ms.spec
             if status == "launch-failed":
                 ms.failures += 1
-            return
+            return status
         ran_for = ended_at - started_at if started_at is not None else 0.0
         if status != "launch-failed" and ran_for >= restart.healthy_after:
             ms.failures = 0
             ms.retry_at = None
-            return
+            return status
         ms.failures += 1
         ms.retry_at = ended_at + restart.backoff(ms.failures)
+        return status
+
+    def _record_scheduled_end(
+        self,
+        ms: MonitorState,
+        st: ScheduleState,
+        restart: RestartConfig | None,
+        status: str,
+        ended_at: float,
+        run_id: str | None,
+        error: str | None,
+    ) -> str:
+        """Count a scheduled pass's end exactly once and decide its retry.
+
+        Success resets the failure count; ``healthy_after`` and uptime never do. A failure
+        under ``always`` or ``on-failure`` retries after backoff, as the work item already
+        queued (newer scheduled work) or else as a retry of the failed occurrence; ``never``
+        only records it.
+        """
+        active = st.active
+        if active is None or (run_id is not None and active.run_id != run_id):
+            # Not a pass of this schedule (an adopted long-lived run being replaced).
+            ms.last_exit = status
+            ms.last_ended_at = ended_at
+            return status
+        if active.timeout_requested_at is not None and status != "success":
+            status = "timeout"
+            error = f"pass {active.run_id} exceeded its pass_timeout and was stopped"
+        st.active = None
+        st.blocked_streak = 0
+        ms.last_exit = status
+        ms.last_ended_at = ended_at
+        if status == "success":
+            ms.failures = 0
+            ms.retry_at = None
+            ms.last_error = None
+            st.last_success_at = ended_at
+            return status
+        ms.failures += 1
+        ms.last_error = error or f"pass {active.run_id} ended: {status}"
+        if restart is None or restart.policy == "never":
+            ms.retry_at = None
+            return status
+        ms.retry_at = ended_at + restart.backoff(ms.failures)
+        if st.work is None:
+            st.work = WorkItem(
+                due_at=active.due_at, queued_at=ended_at, missed=active.missed, retry=True
+            )
+        return status
 
     def _stop_runs(
         self,
@@ -617,6 +1045,10 @@ class Supervisor:
                 if result.run_id == ms.last_run_id:
                     # A deliberate stop is not a failure of the monitor.
                     ms.last_counted_run_id = result.run_id
+                st = ms.schedule
+                if st is not None and st.active is not None and st.active.run_id == result.run_id:
+                    st.active = None
+                    st.blocked_streak = 0
             else:
                 blocked = True
                 problem = f"stopping run {result.run_id} was not confirmed ({result.outcome})"
@@ -633,12 +1065,16 @@ class Supervisor:
         now: float,
     ) -> None:
         self._transition_spec(ms, desired)
-        ms.retry_at = None
+        if ms.schedule is None:
+            # A scheduled monitor's backoff belongs to its queued retry, not to
+            # whichever pass happens to be running.
+            ms.retry_at = None
         if ms.last_run_id != keeper.run_id:
             ms.last_run_id = keeper.run_id
             ms.last_started_at = parse_iso_epoch(keeper.record.started_at) or now
         if (
             restart is not None
+            and ms.schedule is None
             and ms.failures
             and ms.last_started_at is not None
             and now - ms.last_started_at >= restart.healthy_after
@@ -666,14 +1102,37 @@ class Supervisor:
         ms.pending = PendingLaunch(run_id=run_id, port=port, spec=desired, created_at=now)
         self._transition_spec(ms, desired)
         ms.retry_at = None
+        occurrence: Occurrence | None = None
+        st = ms.schedule if monitor.scheduled is not None else None
+        if st is not None and st.work is not None:
+            # Consume the work item in the same journal write as the launch intent: a
+            # crash can neither lose the occurrence nor launch it twice.
+            work = st.work
+            occurrence = Occurrence(due_at=work.due_at, missed=work.missed)
+            ms.pending.due_at = work.due_at
+            ms.pending.missed = work.missed
+            timeout = monitor.scheduled.pass_timeout if monitor.scheduled is not None else None
+            st.active = ActivePass(
+                run_id=run_id,
+                due_at=work.due_at,
+                started_at=now,
+                missed=work.missed,
+                deadline=now + timeout if timeout is not None else None,
+            )
+            st.work = None
         self._persist(state)
 
-        outcome = self.adapter.launch(monitor, run_id, port)
+        outcome = (
+            self.adapter.launch(monitor, run_id, port, occurrence)
+            if occurrence is not None
+            else self.adapter.launch(monitor, run_id, port)
+        )
         mreport.run_id = run_id
         if outcome.kind == "launched":
             ms.last_run_id = run_id
             ms.last_started_at = now
-            ms.last_error = None
+            if st is None:
+                ms.last_error = None
             if outcome.still_running and not outcome.run_record_written:
                 ms.pending.stage = "unrecorded"
                 mreport.status = "pending"
@@ -691,9 +1150,39 @@ class Supervisor:
             ms.last_counted_run_id = run_id
             ms.last_started_at = now
             ms.last_error = outcome.error
-            self._record_end(ms, monitor.restart, "launch-failed", now, now)
-            mreport.status = "backoff"
-            mreport.problems.append(f"launch failed: {outcome.error}")
+            if outcome.terminal is not None:
+                # The workflow ran and ended before the launcher could confirm it: count its
+                # real outcome, not a generic launch failure.
+                terminal = outcome.terminal
+                counted = self._record_end(
+                    ms,
+                    monitor.restart,
+                    terminal.status,
+                    now,
+                    terminal.ended_at or now,
+                    run_id=run_id,
+                    error=terminal.error or outcome.error,
+                )
+                if terminal.error or outcome.error:
+                    ms.last_error = terminal.error or outcome.error
+                mreport.status = "backoff" if ms.retry_at else "idle"
+                mreport.problems.append(
+                    f"run {run_id} ended during launch ({counted}): "
+                    f"{terminal.error or outcome.error}"
+                )
+            else:
+                self._record_end(
+                    ms,
+                    monitor.restart,
+                    "launch-failed",
+                    now,
+                    now,
+                    run_id=run_id,
+                    error=outcome.error,
+                )
+                ms.last_error = outcome.error
+                mreport.status = "backoff"
+                mreport.problems.append(f"launch failed: {outcome.error}")
         else:
             ms.pending.stage = "unconfirmed"
             ms.pending.candidate_pids = sorted(set(outcome.candidate_pids))
@@ -729,6 +1218,76 @@ def _forgettable(ms: MonitorState, mreport: MonitorReport) -> bool:
     return ms.pending is None and mreport.status == "disabled"
 
 
+def schedule_summary(ms: MonitorState, describe: str | None, now: float) -> dict[str, Any]:
+    """JSON-compatible schedule and pass details of a scheduled monitor, for status.
+
+    Epoch values are kept alongside timezone-qualified local ISO renderings.
+    """
+    from conductor.service.metadata import format_due_at
+
+    def stamp(value: float | None) -> str | None:
+        return None if value is None else format_due_at(value)
+
+    st = ms.schedule
+    summary: dict[str, Any] = {
+        "schedule": describe,
+        "next_due_at": None,
+        "next_due": None,
+        "queued": None,
+        "active": None,
+        "last_success_at": None,
+        "last_outcome": ms.last_exit,
+        "last_error": ms.last_error,
+        "failures": ms.failures,
+        "retry_at": stamp(ms.retry_at) if ms.retry_at and ms.retry_at > now else None,
+        "blocked_occurrences": 0,
+        "skipped": 0,
+        "last_skip": None,
+        "degraded_reason": None,
+        "health": "failing" if ms.failures else "healthy",
+    }
+    if st is None:
+        return summary
+    summary["next_due_at"] = st.next_due
+    summary["next_due"] = stamp(st.next_due)
+    if st.work is not None:
+        summary["queued"] = {
+            "due_at": stamp(st.work.due_at),
+            "missed": st.work.missed,
+            "retry": st.work.retry,
+        }
+    if st.active is not None:
+        summary["active"] = {
+            "run_id": st.active.run_id,
+            "due_at": stamp(st.active.due_at),
+            "missed": st.active.missed,
+            "started_at": stamp(st.active.started_at),
+            "deadline": stamp(st.active.deadline),
+            "timed_out": st.active.timeout_requested_at is not None,
+            "stop_problem": st.active.stop_problem,
+        }
+    summary["last_success_at"] = stamp(st.last_success_at)
+    summary["blocked_occurrences"] = st.blocked_streak
+    summary["skipped"] = st.skipped
+    if st.last_skip is not None:
+        summary["last_skip"] = {
+            "due_at": stamp(st.last_skip.due_at),
+            "at": stamp(st.last_skip.at),
+            "reason": st.last_skip.reason,
+        }
+    if st.active is not None and st.active.stop_problem:
+        summary["degraded_reason"] = st.active.stop_problem
+    elif st.blocked_streak >= DEGRADED_AFTER_BLOCKED:
+        blocker = st.active.run_id if st.active is not None else "the previous pass"
+        summary["degraded_reason"] = (
+            f"{st.blocked_streak} consecutive occurrences came due while pass {blocker} "
+            "was still running"
+        )
+    if summary["degraded_reason"]:
+        summary["health"] = "degraded"
+    return summary
+
+
 def describe_retry(ms: MonitorState, now: float) -> str | None:
     """Human description of a pending backoff, for status output."""
     if ms.retry_at is None or ms.retry_at <= now:
@@ -750,6 +1309,8 @@ def report_to_dict(report: ReconcileReport) -> dict[str, Any]:
                 "url": m.url,
                 "actions": m.actions,
                 "problems": m.problems,
+                **({"scheduled": m.scheduled} if m.scheduled else {}),
+                **({"health": m.health} if m.health else {}),
             }
             for name, m in report.monitors.items()
         },

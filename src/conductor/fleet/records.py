@@ -1425,6 +1425,10 @@ class TerminalRunRecord:
         billing: Provenance of the executions behind ``total_cost_usd`` (engine
             basis), or ``None`` when no execution stated it (older records,
             providers that report nothing).
+        service: Snapshot of the run's reserved ``conductor_service*`` metadata
+            (monitor, spec, scheduled occurrence) for a service-launched run,
+            else ``None``. Optional enrichment: a malformed value is logged
+            and read as ``None`` rather than making the outcome unreadable.
     """
 
     run_id: str
@@ -1443,9 +1447,16 @@ class TerminalRunRecord:
     bg_stderr_log: str | None
     bg_stdout_log: str | None
     billing: AggregateBilling | None = None
+    service: dict[str, str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-safe representation."""
+        data = self._base_dict()
+        if self.service:
+            data["service"] = dict(self.service)
+        return data
+
+    def _base_dict(self) -> dict[str, Any]:
         return {
             "run_id": self.run_id,
             "workflow_path": self.workflow_path,
@@ -1505,7 +1516,20 @@ class TerminalRunRecord:
             bg_stderr_log=_coerce_optional_str_or_none(data.get("bg_stderr_log"), "bg_stderr_log"),
             bg_stdout_log=_coerce_optional_str_or_none(data.get("bg_stdout_log"), "bg_stdout_log"),
             billing=_coerce_billing(data.get("billing"), "billing"),
+            service=_coerce_service_snapshot(data.get("service")),
         )
+
+
+def _coerce_service_snapshot(value: Any) -> dict[str, str] | None:
+    """Read the optional service snapshot, tolerating (and reporting) a malformed one."""
+    if value is None:
+        return None
+    if isinstance(value, dict) and all(
+        isinstance(k, str) and isinstance(v, str) for k, v in value.items()
+    ):
+        return dict(value)
+    logger.warning("Ignoring malformed service metadata in a terminal run record")
+    return None
 
 
 def terminal_records_dir() -> Path:

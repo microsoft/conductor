@@ -317,3 +317,213 @@ class TestSpecHash:
         b = load(tmp_path, self.BASE + "# comment\n")
         assert a.digest != b.digest
         assert os.path.isabs(str(a.path))
+
+    def test_unscheduled_hash_is_the_legacy_digest(self, tmp_path: Path) -> None:
+        import hashlib
+        import json
+
+        spec = load(tmp_path, self.BASE).monitors["mon"].spec
+        legacy = {
+            "workflow": spec.workflow,
+            "workflow_kind": spec.workflow_kind,
+            "inputs": spec.inputs,
+            "metadata": spec.metadata,
+            "provider": spec.provider,
+            "environment": spec.environment,
+            "env": spec.env,
+            "cwd": spec.cwd,
+            "skip_gates": spec.skip_gates,
+        }
+        encoded = json.dumps(legacy, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        assert spec.spec_hash == hashlib.sha256(encoded.encode("ascii")).hexdigest()[:16]
+        assert spec.gates is None and spec.scheduled is False
+
+
+class TestScheduledMonitors:
+    BASE = TestSpecHash.BASE + "    schedule: 15m\n"
+
+    def _mon(self, tmp_path: Path, text: str):
+        return load(tmp_path, text).monitors["mon"]
+
+    def test_scheduled_defaults(self, tmp_path: Path) -> None:
+        mon = self._mon(tmp_path, self.BASE)
+        assert mon.scheduled is not None
+        assert mon.scheduled.schedule.interval == 900.0
+        assert (mon.scheduled.overlap, mon.scheduled.missed) == ("skip", "run_once")
+        assert mon.scheduled.pass_timeout is None
+        assert mon.spec.gates == "fail" and mon.spec.skip_gates is False
+        assert mon.spec.scheduled is True
+
+    def test_all_fields(self, tmp_path: Path) -> None:
+        mon = self._mon(
+            tmp_path,
+            TestSpecHash.BASE
+            + "    schedule: '0 9 * * 1-5; 30 17 * * 1-5'\n"
+            + "    overlap: queue\n    missed: skip\n    gates: skip\n    pass_timeout: 1h\n",
+        )
+        assert mon.scheduled is not None
+        assert mon.scheduled.schedule.expressions == ("0 9 * * 1-5", "30 17 * * 1-5")
+        assert (mon.scheduled.overlap, mon.scheduled.missed) == ("queue", "skip")
+        assert mon.scheduled.pass_timeout == 3600.0
+        assert mon.spec.gates == "skip" and mon.spec.skip_gates is True
+
+    def test_legacy_skip_gates_means_skip(self, tmp_path: Path) -> None:
+        mon = self._mon(tmp_path, self.BASE + "    skip_gates: true\n")
+        assert mon.spec.gates == "skip"
+
+    @pytest.mark.parametrize(
+        ("extra", "fragment"),
+        [
+            ("    skip_gates: true\n    gates: fail\n", "ambiguous"),
+            ("    skip_gates: true\n    gates: wait\n", "ambiguous"),
+            ("    overlap: sometimes\n", "overlap"),
+            ("    missed: replay\n", "missed"),
+            ("    gates: ask\n", "gates"),
+            ("    pass_timeout: 0s\n", "pass_timeout"),
+        ],
+    )
+    def test_invalid_scheduled_options(self, tmp_path: Path, extra: str, fragment: str) -> None:
+        with pytest.raises(ServiceConfigError, match=fragment):
+            load(tmp_path, self.BASE + extra)
+
+    @pytest.mark.parametrize(
+        ("schedule", "fragment"),
+        [
+            ("'@daily'", "schedule"),
+            ("'0 0 * * * *'", "five fields"),
+            ("'0 0 30 2 *'", "no upcoming occurrence"),
+            ("0", "at least"),
+            ("true", "schedule"),
+        ],
+    )
+    def test_invalid_schedules(self, tmp_path: Path, schedule: str, fragment: str) -> None:
+        with pytest.raises(ServiceConfigError, match=fragment):
+            load(tmp_path, TestSpecHash.BASE + f"    schedule: {schedule}\n")
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            "    overlap: queue\n",
+            "    missed: skip\n",
+            "    gates: fail\n",
+            "    pass_timeout: 5m\n",
+        ],
+    )
+    def test_scheduled_only_options_require_a_schedule(self, tmp_path: Path, extra: str) -> None:
+        with pytest.raises(ServiceConfigError, match="only applies to a scheduled monitor"):
+            load(tmp_path, TestSpecHash.BASE + extra)
+
+    @pytest.mark.parametrize(
+        "key",
+        [
+            "conductor_service_due_at",
+            "conductor_service_missed",
+            "conductor_service_anything",
+        ],
+    )
+    def test_service_metadata_keys_are_reserved(self, tmp_path: Path, key: str) -> None:
+        with pytest.raises(ServiceConfigError, match="reserved"):
+            load(tmp_path, self.BASE + f"    metadata: {{{key}: x}}\n")
+
+    def test_scheduled_mode_and_gate_policy_change_the_hash(self, tmp_path: Path) -> None:
+        legacy = self._mon(tmp_path, TestSpecHash.BASE).spec.spec_hash
+        fail = self._mon(tmp_path, self.BASE).spec.spec_hash
+        wait = self._mon(tmp_path, self.BASE + "    gates: wait\n").spec.spec_hash
+        skip = self._mon(tmp_path, self.BASE + "    gates: skip\n").spec.spec_hash
+        assert len({legacy, fail, wait, skip}) == 4
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            "    overlap: queue\n",
+            "    missed: skip\n",
+            "    pass_timeout: 10m\n",
+            "    check_interval: 5s\n",
+        ],
+    )
+    def test_operational_schedule_settings_do_not_change_the_hash(
+        self, tmp_path: Path, extra: str
+    ) -> None:
+        base = self._mon(tmp_path, self.BASE).spec.spec_hash
+        assert base == self._mon(tmp_path, self.BASE + extra).spec.spec_hash
+        cadence = self._mon(tmp_path, self.BASE.replace("15m", "'0 * * * *'"))
+        assert base == cadence.spec.spec_hash
+
+    def test_unbounded_wait_is_a_warning(self, tmp_path: Path) -> None:
+        config = load(tmp_path, self.BASE + "    gates: wait\n")
+        assert any("gates: wait" in w for w in config_warnings(config))
+        bounded = load(tmp_path, self.BASE + "    gates: wait\n    pass_timeout: 1h\n")
+        assert not any("gates: wait" in w for w in config_warnings(bounded))
+
+    def test_template_documents_a_schedule(self) -> None:
+        assert "schedule:" in DEFAULT_CONFIG_TEMPLATE
+
+
+def _without_service_extra(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Simulate an install without the `service` extra: importing it raises ImportError."""
+    import sys
+
+    monkeypatch.setitem(sys.modules, "croniter", None)
+    monkeypatch.setitem(sys.modules, "tzlocal", None)
+
+
+class TestWithoutTheServiceExtra:
+    BASE = "monitors:\n  mon:\n    workflow: ./wf.yaml\n"
+
+    def test_the_simulation_really_hides_croniter(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from conductor.service.schedule import missing_dependencies
+
+        _without_service_extra(monkeypatch)
+        with pytest.raises(ImportError):
+            import croniter  # noqa: F401
+        assert missing_dependencies() == ["croniter", "tzlocal"]
+
+    def test_unscheduled_monitors_validate(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from conductor.service.config import require_available
+
+        _without_service_extra(monkeypatch)
+        config = load(tmp_path, self.BASE)
+        assert config.monitors["mon"].unavailable is None
+        require_available(config)
+
+    @pytest.mark.parametrize("schedule", ["'0 9 * * 1-5'", "15m"])
+    def test_scheduled_monitors_are_refused_with_an_install_hint(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, schedule: str
+    ) -> None:
+        from conductor.service.config import require_available, unavailable_monitors
+
+        _without_service_extra(monkeypatch)
+        config = load(tmp_path, self.BASE + f"    schedule: {schedule}\n")
+        reason = unavailable_monitors(config)["mon"]
+        assert "'service' extra" in reason and "croniter" in reason
+        with pytest.raises(ServiceConfigError) as info:
+            require_available(config)
+        assert "service" in (info.value.suggestion or "")
+        assert "Install with" in (info.value.suggestion or "")
+
+    def test_malformed_schedules_are_still_rejected(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _without_service_extra(monkeypatch)
+        with pytest.raises(ServiceConfigError, match="five fields"):
+            load(tmp_path, self.BASE + "    schedule: '0 0 * * * *'\n")
+
+    def test_evaluating_a_cron_schedule_fails_loudly(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from conductor.service.schedule import ScheduleDependencyError, parse_schedule
+
+        _without_service_extra(monkeypatch)
+        with pytest.raises(ScheduleDependencyError, match="'service' extra"):
+            parse_schedule("0 9 * * *")
+        schedule = parse_schedule("0 9 * * *", syntax_only=True)
+        with pytest.raises(ScheduleDependencyError):
+            schedule.next_after(0.0, anchor=0.0)
+
+    def test_the_spec_hash_does_not_depend_on_the_extra(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        text = self.BASE + "    schedule: '0 9 * * *'\n"
+        with_extra = load(tmp_path, text).monitors["mon"].spec.spec_hash
+        _without_service_extra(monkeypatch)
+        assert load(tmp_path, text).monitors["mon"].spec.spec_hash == with_extra

@@ -82,6 +82,8 @@ add a flag to `run`, add it to `resume` unless one of the documented exclusions 
 | `--provider` / `-p` | yes | yes | runtime provider override |
 | `--metadata` / `-m` | yes | yes | merged over YAML metadata |
 | `--skip-gates` | yes | yes | auto-select first gate option |
+| `--gates` | yes | yes | `wait`/`skip`/`fail`; conflicts with `--skip-gates` unless `skip` |
+| `--exit-on-completion` | yes | yes | skip the post-execution dashboard wait |
 | `--log-file` / `-l` | yes | yes | `auto` or explicit path |
 | `--no-interactive` | yes | yes | disables Esc/Ctrl+G listener |
 | `--web`, `--web-port`, `--web-bg` | yes | yes | dashboard and background launch |
@@ -402,6 +404,62 @@ Implementation parity:
   original path is free and deletes it only after finalization. `ServiceManager.install(start=
   False)` means persistently disabled and stopped, never a transient start. Only surviving
   monitor runs are adopted; installer-terminated runs restart by policy.
+- **Scheduled monitors (#704).** A monitor with `schedule` is reconciled by
+  `Supervisor._reconcile_scheduled`, beside (never instead of) `_reconcile_monitor`.
+  `src/conductor/service/schedule.py` is pure (instants and the timezone are injected) and never
+  enumerates a backlog: "latest due" is one backwards cron step per expression. State lives in
+  `MonitorState.schedule` (`ScheduleState`: key, anchor, cursor, next occurrence, the one
+  coalesced `WorkItem`, the `ActivePass`, last success, blocked-occurrence streak, skip
+  diagnostics); `PendingLaunch` gains `due_at`/`missed`. These are omitted when unset, so state
+  without schedules is exactly what earlier releases write and read; malformed scheduled state is
+  refused like any other. Invariants:
+  - The work item is consumed in the *same* journal write as the launch intent (`_launch`), and
+    `ActivePass` is recorded there too. Launch failure, positive absence and a confirmed quick
+    failure all re-queue the occurrence as a retry (keeping its due time and missed flag) unless
+    newer work is queued; unknown evidence keeps blocking.
+  - Every end is counted once through `_record_end` -> `_record_scheduled_end`. Success resets
+    failures; `healthy_after` and uptime never do for scheduled monitors, and `completed_spec` is
+    never used. `always`/`on-failure` retry failures after backoff; `never` records them.
+    Retries never bypass `retry_at`.
+  - Occurrences, not ticks, are counted: an occurrence that comes due while a pass (or an
+    unresolved pending launch) is active is skipped or queued per `overlap` and increments
+    `blocked_streak`; three make the monitor degraded. The streak resets when the blocking pass's
+    end is counted or it is deliberately stopped.
+  - `missed` applies only to monitors the daemon marks *resumed* (first evaluation after the
+    process starts, or after a sleep that overshot by more than
+    `daemon.SUSPENSION_TOLERANCE_SECONDS`) and only to occurrences older than
+    `supervisor.MISSED_GRACE_SECONDS`. Occurrences at or before the cursor are consumed, so a
+    clock moving backwards replays nothing; a cadence-key change re-anchors without dropping work,
+    the active pass or backoff.
+  - `pass_timeout`: a pass with a terminal record is left to finish; otherwise
+    `timeout_requested_at` is journaled *before* `ServiceAdapter.stop_timed_out`, which skips the
+    human-gate refusal but keeps strict identity and confirmed death. Unconfirmed stops set
+    `ActivePass.stop_problem` (status `stop-unconfirmed`) and block replacement.
+  - The daemon wakes for the earliest *future* deadline from `daemon.state_deadlines` (retry,
+    next occurrence, active timeout) or the health-check interval, so an overdue but blocked
+    deadline cannot busy-loop.
+  - The scheduled spec hash adds `execution: scheduled-pass` and the effective gate policy to the
+    unchanged legacy canonical form; cadence, `overlap`, `missed` and `pass_timeout` are
+    operational. Passes are stamped with `conductor_service_due_at` (local ISO 8601 with offset)
+    and `conductor_service_missed` (`"true"`/`"false"`), launched with `gates=` and
+    `exit_on_completion=True`; long-lived launches pass neither. Reserved keys and decoding live
+    in `src/conductor/service/metadata.py`.
+- **The `service` extra.** Schedules need `croniter`/`tzlocal` from the optional `service`
+  extra (also in the `dev` group so tests have them). Parsing never requires them: without them
+  a scheduled monitor's schedule is only syntax-checked (`parse_schedule(syntax_only=True)`) and
+  the monitor carries `MonitorConfig.unavailable`. `validate` and `install` refuse such a
+  configuration with `install_command("service")`; the supervisor logs it at load and reports
+  the monitor as `error` (health `unavailable`) every pass without stopping, launching or
+  forgetting anything; `status` shows the same. Unscheduled monitors are unaffected. The extra
+  is listed in `install_hint.ExtraName` and both installers' `--extras` validation, so upgrades
+  preserve it from the uv receipt.
+- **Exit on completion and terminal enrichment.** `--exit-on-completion` skips both
+  post-execution dashboard waits in `run_workflow_async`/`resume_workflow_async` (the
+  `wait_for_clients_disconnect` of a background run and the foreground "press Ctrl+C" wait), so
+  the existing terminal-record and cleanup path runs immediately. The terminal record gains an
+  optional `service` snapshot of the scrubbed string `conductor_service*` metadata
+  (`_service_metadata_snapshot`); other metadata, of any type, is never copied, and a malformed
+  snapshot reads as `None` with a warning.
 - Regression tests: `tests/test_service/` (supervisor semantics with a fake adapter and clock,
   configuration, state, lock, daemon loop, platform definitions, and the real-process
   crash-and-adopt test in `tests/test_service/test_integration.py`) and
@@ -497,10 +555,15 @@ Implementation parity:
   but MUST be swallowed by the startup sweep.
 - `src/conductor/fleet/retention.py::maybe_prune_event_logs` is the opportunistic sweep
   `src/conductor/cli/run.py` calls; it is gated by `[fleet.retention].enabled` and MUST never raise.
-  `prune_event_logs` never deletes the `checkpoints/` subdirectory or a log a live/resuming run
-  references, keeps or prunes `.bg.*.log` companions and the matching terminal record with their
-  log, and separately bounds orphaned terminal records. Pinned by
-  `tests/test_fleet/test_retention.py`.
+  `prune_event_logs` never deletes the `checkpoints/` subdirectory or anything of a live/resuming
+  run id. It groups artifacts into logical runs by `run_id` (every event log of a resumed run, its
+  `.bg.*.log` companions and its terminal record, including an orphan record whose logs are gone),
+  attributes each run to a bucket with `src/conductor/fleet/grouping.py` (terminal `service`
+  snapshot first, else the first root `workflow_started` of its oldest log; never nested events,
+  workflow names or `service.yaml`), and applies `keep_last` per bucket: one allowance per service
+  monitor plus one for ordinary runs. Bucketing happens before any limit, here and in History and
+  `fleet list`. Pinned by `tests/test_fleet/test_retention.py` and
+  `tests/test_fleet/test_grouping.py`.
 
 ### Registry snapshot lifetime
 

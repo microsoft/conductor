@@ -80,7 +80,7 @@ conductor update --apply
 
 `--apply` launches the install script automatically — on Windows it opens in a new console window so you can watch progress; on macOS/Linux it replaces the current process. Either way, the running `conductor` exits before the installer touches the venv, so file locks release cleanly.
 
-**Optional extras survive the upgrade.** `uv tool install --force` replaces the tool's entire requirement set, so an upgrade that named no extras used to silently uninstall `[tui]` or `[aca]`. Both install scripts now read the existing install's uv receipt and carry those extras forward, and `conductor update` tells you which ones it found. To add one during an upgrade, or to drop back to a bare install:
+**Optional extras survive the upgrade.** `uv tool install --force` replaces the tool's entire requirement set, so an upgrade that named no extras used to silently uninstall `[tui]`, `[aca]` or `[service]`. Both install scripts now read the existing install's uv receipt and carry those extras forward, and `conductor update` tells you which ones it found. To add one during an upgrade, or to drop back to a bare install:
 
 ```bash
 curl -sSfL https://aka.ms/conductor/install.sh | sh -s -- --extras tui
@@ -377,15 +377,19 @@ See [docs/fleet.md](docs/fleet.md) for every screen, key binding, the status voc
 
 ## Background Monitors
 
-Keep long-running monitor workflows alive with `conductor service`. Declare them in `~/.conductor/service.yaml`:
+Run monitor workflows in the background with `conductor service`. Declare them in `~/.conductor/service.yaml`:
 
 ```yaml
 monitors:
-  pr-monitor:
+  pr-monitor:                       # long-lived: one run, kept alive
     workflow: ./workflows/pr-monitor.yaml
     cwd: ~/src/my-repo
     inputs:
       repo: owner/name
+  nightly-triage:                   # scheduled: one fresh pass per occurrence
+    workflow: triage@team
+    schedule: "0 2 * * *"           # or a duration such as 15m
+    pass_timeout: 1h
 ```
 
 ```bash
@@ -394,7 +398,7 @@ conductor service status     # supervisor heartbeat and every monitor's run
 conductor service stop       # stop supervising; runs keep going
 ```
 
-Each monitor gets exactly one `--web-bg` run, restarted with capped backoff when it ends and adopted (not duplicated) when the supervisor restarts. See [docs/service.md](docs/service.md) for the configuration reference, restart policies, and platform notes.
+A long-lived monitor gets exactly one `--web-bg` run, restarted with capped backoff when it ends and adopted (not duplicated) when the supervisor restarts. A scheduled monitor gets a fresh single-pass run at each occurrence of its duration or cron schedule: failed passes retry with backoff, an occurrence that arrives while a pass is still running is skipped or queued, missed occurrences run once, and human gates fail the pass by default instead of waiting unattended. `conductor fleet` groups a monitor's passes into one row. Scheduled monitors need the optional `service` extra (`--extras service` with the install scripts). See [docs/service.md](docs/service.md) for the configuration reference, scheduling, restart policies, and platform notes.
 
 ## Providers
 

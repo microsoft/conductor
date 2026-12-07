@@ -3332,3 +3332,53 @@ class TestBooleanUsageValuesAreIgnoredEverywhere:
         assert row.cost_usd == 0.05
         assert row.billing is not None
         assert dict(row.billing.breakdown) == {"subscription": 1}
+
+
+class TestServiceAttribution:
+    TAGS = {
+        "conductor_service": "true",
+        "conductor_service_monitor": "nightly",
+        "conductor_service_spec": "abc",
+        "conductor_service_due_at": "2026-12-07T02:00:00-05:00",
+        "conductor_service_missed": "true",
+    }
+
+    def test_first_root_workflow_started_attributes_the_run(self, tmp_path: Path) -> None:
+        record = _make_record(tmp_path)
+        _write_jsonl(
+            Path(record.event_log_path),
+            [
+                _event("workflow_started", {"metadata": self.TAGS, "agents": []}),
+                _event("agent_started", {"agent_name": "a"}),
+                _event("agent_completed", {"agent_name": "a", "tokens": 5, "cost_usd": 0.1}),
+                # A resume writes a second root event; ownership never changes.
+                _event("workflow_started", {"metadata": {}, "agents": []}),
+            ],
+        )
+        summary = derive_run_summary(record)
+        assert summary.service_monitor == "nightly"
+        assert summary.service_due_at == "2026-12-07T02:00:00-05:00"
+        assert summary.service_missed is True
+        assert summary.total_tokens == 5
+        assert summary.status == "running"
+
+    def test_nested_tags_are_ignored(self, tmp_path: Path) -> None:
+        record = _make_record(tmp_path)
+        _write_jsonl(
+            Path(record.event_log_path),
+            [
+                _event("workflow_started", {"metadata": {}, "agents": []}),
+                _event(
+                    "workflow_started",
+                    {"metadata": self.TAGS, "subworkflow_path": ["child"], "agents": []},
+                ),
+            ],
+        )
+        summary = derive_run_summary(record)
+        assert summary.service_monitor is None and summary.service_due_at is None
+
+    def test_ordinary_runs_have_no_attribution(self, tmp_path: Path) -> None:
+        record = _make_record(tmp_path)
+        _write_jsonl(Path(record.event_log_path), [_event("workflow_started", {"agents": []})])
+        summary = derive_run_summary(record)
+        assert (summary.service_monitor, summary.service_missed) == (None, None)

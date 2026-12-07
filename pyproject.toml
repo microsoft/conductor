@@ -104,6 +104,17 @@ tui = [
     # changed before it.
     "textual>=8.0",
 ]
+service = [
+    # Cron schedules for `conductor service` monitors (`service/schedule.py`).
+    # Only the supervisor and service validation import these, lazily; a
+    # scheduled monitor without them is refused at install, validate and
+    # supervisor start. Upper-bounded below 7 because next/previous-match
+    # semantics around DST transitions are pinned by tests.
+    "croniter>=6.0.0,<7",
+    # The DST-aware system-local zone (an IANA ``ZoneInfo``, never a fixed
+    # offset snapshot) that service cron schedules are evaluated in.
+    "tzlocal>=5.2,<6",
+]
 pricing = [
     # Published per-model rates, refreshed from the providers' pricing pages;
     # `engine/pricing.py::get_pricing` consults it before `DEFAULT_PRICING`.
@@ -156,6 +167,9 @@ dev = [
     # So Fleet Manager TUI pilot tests (App.run_test()) run in CI/dev without
     # requiring an end user to install the `tui` extra just to run the suite.
     "textual>=8.0",
+    # The `service` extra, for the same reason: the service tests need it.
+    "croniter>=6.0.0,<7",
+    "tzlocal>=5.2,<6",
     # So the `pricing` extra's lookup path is tested in CI.
     "llm-prices>=1.8.0,<2",
 ]

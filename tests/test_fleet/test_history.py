@@ -1769,3 +1769,99 @@ class TestHistoryBooleanUsageValues:
         assert entry.total_tokens == 100
         assert entry.total_cost_usd == 0.05
         assert _counts(entry) == {"subscription": 1}
+
+
+def _tagged_started(monitor: str | None, *, ts: float | None = None, **extra: str) -> str:
+    metadata: dict[str, str] = {}
+    if monitor:
+        metadata = {
+            "conductor_service": "true",
+            "conductor_service_monitor": monitor,
+            "conductor_service_spec": "s",
+            **extra,
+        }
+    return _event("workflow_started", {"metadata": metadata}, ts=ts)
+
+
+def _aged(path: Path, age: float) -> Path:
+    import os
+
+    now = time.time()
+    os.utime(path, (now - age, now - age))
+    return path
+
+
+class TestMonitorBuckets:
+    def _fill(self, root: Path, *, passes: int, ordinary: int) -> None:
+        for i in range(passes):
+            _aged(
+                _write_log(
+                    root,
+                    run_id=f"pass{i:03d}",
+                    lines=[_tagged_started("busy"), _event("workflow_completed", {})],
+                ),
+                i,
+            )
+        for i in range(ordinary):
+            _aged(
+                _write_log(
+                    root,
+                    run_id=f"ord{i:03d}",
+                    lines=[_tagged_started(None), _event("workflow_failed", {})],
+                ),
+                10_000 + i,
+            )
+
+    def test_ordinary_runs_survive_a_large_monitor_history(
+        self, temp_root: Path, terminal_env: Path
+    ) -> None:
+        self._fill(temp_root, passes=12, ordinary=3)
+        entries = build_history_entries(keep_last=5)
+        ordinary = [e for e in entries if e.service_monitor is None]
+        busy = [e for e in entries if e.service_monitor == "busy"]
+        assert len(ordinary) == 3
+        assert len(busy) == 5
+        assert [e.run_id for e in busy] == [f"pass{i:03d}" for i in range(5)]
+
+    def test_monitor_drill_down_is_bounded(self, temp_root: Path, terminal_env: Path) -> None:
+        self._fill(temp_root, passes=8, ordinary=2)
+        entries = build_history_entries(keep_last=3, monitor="busy")
+        assert [e.run_id for e in entries] == ["pass000", "pass001", "pass002"]
+        assert build_history_entries(keep_last=3, monitor="nope") == []
+
+    def test_view_groups_monitors_and_scans_only_the_latest_pass(
+        self, temp_root: Path, terminal_env: Path
+    ) -> None:
+        from conductor.fleet.history import build_history_view
+
+        self._fill(temp_root, passes=6, ordinary=2)
+        scanned: list[Path] = []
+        original = history_module._build_entry
+
+        def counting(path: Path) -> HistoryEntry:
+            scanned.append(path)
+            return original(path)
+
+        with patch.object(history_module, "_build_entry", counting):
+            view = build_history_view(keep_last=4)
+        assert [e.run_id for e in view.entries] == ["ord000", "ord001"]
+        [group] = view.groups
+        assert group.monitor == "busy" and group.retained == 4
+        assert group.latest.run_id == "pass000" and group.latest.outcome == "completed"
+        assert len(scanned) == 3
+
+    def test_due_and_missed_are_exposed(self, temp_root: Path, terminal_env: Path) -> None:
+        _write_log(
+            temp_root,
+            lines=[
+                _tagged_started(
+                    "nightly",
+                    conductor_service_due_at="2026-12-07T02:00:00-05:00",
+                    conductor_service_missed="true",
+                )
+            ],
+        )
+        [entry] = build_history_entries(keep_last=5)
+        assert entry.service_monitor == "nightly"
+        assert entry.service_due_at == "2026-12-07T02:00:00-05:00"
+        assert entry.service_missed is True

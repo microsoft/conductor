@@ -45,8 +45,13 @@ class FleetRetentionSettings(BaseModel):
     silently into a boolean."""
 
     keep_last: StrictInt = 200
-    """Number of most-recent event logs to retain. Mirrors the
-    ``keep_last`` vocabulary already used by
+    """Number of most-recent runs to retain *per bucket*: each
+    ``conductor service`` monitor keeps its own newest ``keep_last`` passes,
+    and ordinary (non-service) runs keep their own newest ``keep_last``, so
+    total storage is about ``(monitors + 1) * keep_last`` runs plus live ones.
+    A run's event logs, background logs and terminal record count once and
+    are kept or pruned together. Mirrors the ``keep_last`` vocabulary already
+    used by
     ``CheckpointManager.rotate_periodic_checkpoints``, including its
     ``keep_last < 1`` guard (a value below 1 is treated as "prune
     nothing", not "delete everything") — see

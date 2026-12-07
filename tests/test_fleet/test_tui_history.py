@@ -38,7 +38,7 @@ from textual.widgets import DataTable, Static
 
 from conductor.cli.bg_runner import BackgroundLaunch
 from conductor.engine.checkpoint import CheckpointManager
-from conductor.fleet.history import build_history_entries
+from conductor.fleet.history import build_history_view
 from conductor.fleet.retention import event_log_root
 from conductor.fleet.tui.app import FleetApp
 from conductor.fleet.tui.screens.history import HistoryScreen
@@ -455,7 +455,7 @@ class TestHistoryReplayDelegation:
 
 
 class TestHistoryWorkerThreading:
-    async def test_build_history_entries_runs_off_the_main_thread(
+    async def test_build_history_view_runs_off_the_main_thread(
         self, fleet_env: Path, event_log_dir: Path
     ) -> None:
         _write_log(
@@ -472,10 +472,10 @@ class TestHistoryWorkerThreading:
 
         def _tracking_build():
             seen_main_thread.append(threading.current_thread() is threading.main_thread())
-            return build_history_entries()
+            return build_history_view()
 
         with patch(
-            "conductor.fleet.tui.screens.history.build_history_entries",
+            "conductor.fleet.tui.screens.history.build_history_view",
             side_effect=_tracking_build,
         ):
             app = FleetApp()
@@ -506,10 +506,10 @@ class TestHistoryWorkerThreading:
 
         def _blocking_build():
             release.wait(timeout=10)
-            return build_history_entries()
+            return build_history_view()
 
         with patch(
-            "conductor.fleet.tui.screens.history.build_history_entries",
+            "conductor.fleet.tui.screens.history.build_history_view",
             side_effect=_blocking_build,
         ):
             app = FleetApp()
@@ -542,7 +542,7 @@ class TestHistoryWorkerThreading:
         poll to self-heal, that claim is permanent and the operator stops
         looking (issue #446 review)."""
         with patch(
-            "conductor.fleet.tui.screens.history.build_history_entries",
+            "conductor.fleet.tui.screens.history.build_history_view",
             side_effect=OSError("unreadable"),
         ):
             app = FleetApp()
@@ -1748,3 +1748,132 @@ class TestHistoryBillingLabels:
         assert mock_notify.call_args.args[0] == (
             f"Replay with: conductor replay {log_path}\nCost basis: billing source unknown"
         )
+
+
+# ---------------------------------------------------------------------------
+# Service monitor grouping (issue #704)
+# ---------------------------------------------------------------------------
+
+
+def _pass_lines(monitor: str, *, outcome: str = "workflow_completed") -> list[str]:
+    return [
+        _event(
+            "workflow_started",
+            {
+                "name": "triage",
+                "metadata": {
+                    "conductor_service": "true",
+                    "conductor_service_monitor": monitor,
+                    "conductor_service_spec": "s",
+                    "conductor_service_due_at": "2026-12-07T02:00:00-05:00",
+                    "conductor_service_missed": "false",
+                },
+            },
+            ts=1000.0,
+        ),
+        _event(outcome, {"elapsed": 5.0}, ts=1005.0),
+    ]
+
+
+def _seed_monitor(root: Path, passes: int) -> list[Path]:
+    import os
+
+    paths = []
+    now = time.time()
+    for i in range(passes):
+        path = _write_log(
+            root,
+            name="triage",
+            run_id=f"pass{i:04d}",
+            lines=_pass_lines(
+                "nightly", outcome="workflow_failed" if i == 0 else "workflow_completed"
+            ),
+        )
+        os.utime(path, (now - i, now - i))
+        paths.append(path)
+    return paths
+
+
+class TestHistoryMonitorGroups:
+    async def test_one_row_per_monitor_expands_into_passes(
+        self, fleet_env: Path, event_log_dir: Path
+    ) -> None:
+        _seed_monitor(event_log_dir, 4)
+        _write_log(
+            event_log_dir,
+            name="handrun",
+            run_id="ordinary1",
+            lines=[_event("workflow_started", {"name": "handrun"}, ts=1.0)],
+        )
+        app = FleetApp()
+        async with app.run_test() as pilot:
+            await _goto_history(pilot)
+            screen = app.screen
+            assert isinstance(screen, HistoryScreen)
+            table = screen.query_one(DataTable)
+            assert table.row_count == 2
+            group_row = table.get_row_at(table.get_row_index("group:nightly"))
+            assert "nightly" in str(group_row[0]) and "4 passes" in str(group_row[0])
+            assert "failed" in str(group_row[1]).lower()
+
+            table.move_cursor(row=table.get_row_index("group:nightly"))
+            await pilot.pause()
+            assert screen.check_action("resume", ()) is False
+            with patch.object(screen, "notify") as notify:
+                await pilot.press("enter")
+                await settle(pilot)
+            # Expanding is not a replay notification.
+            assert not any("Replay" in str(c.args[0]) for c in notify.call_args_list)
+            assert table.row_count == 6
+            pass_keys = [k for k in screen._displayed_entries if "-nightly-pass-" in k]
+            assert len(pass_keys) == 4
+
+            table.move_cursor(row=table.get_row_index(pass_keys[0]))
+            await pilot.pause()
+            with patch.object(screen, "notify") as notify:
+                await pilot.press("enter")
+                await pilot.pause()
+            message = notify.call_args.args[0]
+            assert "conductor replay" in message and "Monitor nightly" in message
+
+            table.move_cursor(row=table.get_row_index("group:nightly"))
+            await pilot.pause()
+            await pilot.press("enter")
+            await settle(pilot)
+            assert table.row_count == 2
+
+    async def test_drill_down_is_bounded(self, fleet_env: Path, event_log_dir: Path) -> None:
+        _seed_monitor(event_log_dir, 6)
+        with patch("conductor.fleet.history._resolve_keep_last", return_value=3):
+            app = FleetApp()
+            async with app.run_test() as pilot:
+                await _goto_history(pilot)
+                screen = app.screen
+                table = screen.query_one(DataTable)
+                assert "3 passes" in str(table.get_row_at(0)[0])
+                table.move_cursor(row=0)
+                await pilot.press("enter")
+                await settle(pilot)
+                assert table.row_count == 4
+
+    async def test_passes_are_read_off_the_main_thread(
+        self, fleet_env: Path, event_log_dir: Path
+    ) -> None:
+        from conductor.fleet import history as history_mod
+
+        _seed_monitor(event_log_dir, 2)
+        seen: list[bool] = []
+        original = history_mod.build_history_entries
+
+        def _tracking(**kwargs: Any):
+            seen.append(threading.current_thread() is threading.main_thread())
+            return original(**kwargs)
+
+        with patch("conductor.fleet.tui.screens.history.build_history_entries", _tracking):
+            app = FleetApp()
+            async with app.run_test() as pilot:
+                await _goto_history(pilot)
+                app.screen.query_one(DataTable).move_cursor(row=0)
+                await pilot.press("enter")
+                await settle(pilot)
+        assert seen == [False]

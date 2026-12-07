@@ -298,6 +298,12 @@ class TestInstallShExtras:
         assert run_sh(sh_helpers, "validate_extras pricing", sh_helpers.parent) == ""
         assert run_sh(sh_helpers, "validate_extras tui,pricing", sh_helpers.parent) == ""
 
+    def test_the_service_extra_is_accepted(self, sh_helpers: Path) -> None:
+        """`service` (cron schedules for `conductor service`) is declared in
+        pyproject.toml, so `--extras service` must not be refused as unknown."""
+        assert run_sh(sh_helpers, "validate_extras service", sh_helpers.parent) == ""
+        assert run_sh(sh_helpers, "validate_extras tui,service", sh_helpers.parent) == ""
+
     def test_an_extra_is_accepted_regardless_of_case(self, sh_helpers: Path) -> None:
         """PowerShell's `-notcontains` is case-insensitive; rejecting `TUI`
         only on POSIX would be a new cross-platform divergence."""
@@ -542,6 +548,11 @@ class TestInstallPs1Extras:
 
         assert out == "accepted"
 
+    def test_the_service_extra_is_accepted(self, tool_dir: Path) -> None:
+        out = run_pwsh("Test-ExtrasKnown 'tui,service'; Write-Output 'accepted'", tool_dir)
+
+        assert out == "accepted"
+
     def test_an_unknown_extra_is_refused(self, tool_dir: Path) -> None:
         out = run_pwsh(
             'function Write-Err { param([string]$Msg) Write-Output "refused: $Msg" }; '
@@ -550,7 +561,7 @@ class TestInstallPs1Extras:
         )
 
         assert out.startswith("refused: unknown extra 'pricingg'")
-        assert "pricing)" in out
+        assert "pricing, service)" in out
 
     def test_merge_sorts_and_deduplicates(self, tool_dir: Path) -> None:
         out = run_pwsh("Write-Output (Merge-Extras 'tui,aca' ' tui ')", tool_dir)

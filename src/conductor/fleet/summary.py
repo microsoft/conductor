@@ -362,6 +362,17 @@ class RunSummary:
     ``workflow_started``/``run_continued`` marker. ``None`` for a run whose events carry no
     ``generation`` annotation (a workflow without a ``$continue`` route)."""
 
+    service_monitor: str | None = None
+    """The ``conductor service`` monitor that launched this run, from the **first** root
+    ``workflow_started``'s metadata (the same ownership evidence the supervisor reads);
+    ``None`` for an ordinary run. A resume's later ``workflow_started`` never changes it."""
+
+    service_due_at: str | None = None
+    """The scheduled occurrence (ISO 8601) a service pass ran for, when stamped."""
+
+    service_missed: bool | None = None
+    """Whether a service pass recovers an occurrence missed while the supervisor was away."""
+
     @property
     def has_unpriced(self) -> bool:
         """``True`` when at least one completed agent had no cost data."""
@@ -621,10 +632,27 @@ class _ScanResult:
     inputs: dict[str, Any] | None = None
     billing_counts: dict[BillingClass, int] = field(default_factory=dict)
     generation: int | None = None
+    root_seen: bool = False
+    service_monitor: str | None = None
+    service_due_at: str | None = None
+    service_missed: bool | None = None
 
     @property
     def billing(self) -> AggregateBilling | None:
         return AggregateBilling.from_counts(self.billing_counts)
+
+
+def _note_service_attribution(result: Any, data: dict[str, Any]) -> None:
+    """Record service ownership from the first root ``workflow_started`` only."""
+    if result.root_seen:
+        return
+    result.root_seen = True
+    from conductor.fleet.grouping import attribution_from_metadata
+
+    attribution = attribution_from_metadata(data.get("metadata"))
+    result.service_monitor = attribution.monitor
+    result.service_due_at = attribution.due_at
+    result.service_missed = attribution.missed
 
 
 def _close_step(open_steps: list[tuple[str, str, float]], step_type: str, name: str) -> None:
@@ -720,6 +748,7 @@ def _scan_events(events: Iterable[dict[str, Any]]) -> _ScanResult:
             continue
 
         if etype == "workflow_started":
+            _note_service_attribution(result, data)
             # The workflow's *declared* name (`workflow.name`), which is not
             # the file stem the run record carries: a repo that stores each
             # workflow as `<name>/workflow.yaml` makes every run show up as
@@ -1213,6 +1242,9 @@ def derive_run_summary(record: RunRecord) -> RunSummary:
         inputs=scan.inputs,
         billing=scan.billing,
         generation=scan.generation,
+        service_monitor=scan.service_monitor,
+        service_due_at=scan.service_due_at,
+        service_missed=scan.service_missed,
     )
 
 

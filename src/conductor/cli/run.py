@@ -2411,6 +2411,7 @@ def _write_terminal_record_for_current_process(
     engine: WorkflowEngine | None,
     bg_stderr_log: str | None = None,
     bg_stdout_log: str | None = None,
+    service_metadata: dict[str, str] | None = None,
 ) -> None:
     """Write this run's Fleet Manager *terminal* run record (MCP server plan E2).
 
@@ -2444,6 +2445,11 @@ def _write_terminal_record_for_current_process(
 
     ``bg_stderr_log``/``bg_stdout_log`` are the launcher-handoff values the
     caller captured at entry; the environment no longer holds them.
+
+    ``service_metadata`` is the caller's already-scrubbed snapshot of the
+    reserved ``conductor_service*`` metadata (ownership, occurrence), so Fleet
+    can group and retain a service pass without reading its event log. Other
+    workflow metadata, of any type, is never copied here.
 
     Never raises: a diagnostic write must not break the dashboard/event-log
     cleanup that runs immediately after this in the same ``finally`` block.
@@ -2497,10 +2503,28 @@ def _write_terminal_record_for_current_process(
                 bg_stderr_log=bg_stderr_log,
                 bg_stdout_log=bg_stdout_log,
                 billing=billing,
+                service=service_metadata or None,
             )
         )
     except Exception:
         logger.warning("Failed to write terminal run record", exc_info=True)
+
+
+def _service_metadata_snapshot(config: Any, redactor: RunRedactor | None) -> dict[str, str]:
+    """The run's reserved service metadata, scrubbed, for its terminal record.
+
+    Never raises: a diagnostic enrichment must not affect the run's outcome.
+    """
+    try:
+        from conductor.service.metadata import service_metadata_snapshot
+
+        snapshot = service_metadata_snapshot(config.workflow.metadata)
+        if redactor is not None and redactor.active:
+            snapshot = {key: redactor.scrub(value) for key, value in snapshot.items()}
+        return snapshot
+    except Exception:
+        logger.warning("Failed to snapshot service metadata", exc_info=True)
+        return {}
 
 
 async def run_workflow_async(
@@ -2520,6 +2544,8 @@ async def run_workflow_async(
     print_loaded_instructions: bool = False,
     environment: str | None = None,
     oci_files: OciWorkflowFiles | None = None,
+    gates: str | None = None,
+    exit_on_completion: bool = False,
 ) -> dict[str, Any]:
     """Execute a workflow asynchronously.
 
@@ -2542,6 +2568,11 @@ async def run_workflow_async(
         environment: Optional execution environment name or path to an
             environment document, resolved against the workflow file's
             directory and handed to the engine as ``execution_environment``.
+        gates: Explicit gate policy (``fail``/``skip``/``wait``); ``None``
+            leaves it to ``skip_gates``.
+        exit_on_completion: Skip the post-execution dashboard wait so the
+            process ends (and writes its terminal record) as soon as the
+            workflow does, even with connected dashboard clients.
 
     Returns:
         The workflow output as a dictionary.
@@ -2589,6 +2620,7 @@ async def run_workflow_async(
     terminal_error_type: str | None = None
     terminal_error_message: str | None = None
     engine: WorkflowEngine | None = None
+    config: Any = None
     # Secret machinery owned by the CLI: created in ``_prepare_run_secrets``
     # and injected into the engine constructor, so the engine's session is
     # non-owning and never clears it. The outermost finally clears both and
@@ -2855,6 +2887,7 @@ async def run_workflow_async(
                 config,
                 registry=registry,
                 skip_gates=skip_gates,
+                gates=gates,
                 workflow_path=workflow_path,
                 interrupt_event=interrupt_event,
                 event_emitter=emitter,
@@ -2948,7 +2981,7 @@ async def run_workflow_async(
             # Post-execution dashboard lifecycle — runs for both clean exits
             # and explicit-terminate failures so the user can observe the
             # final dashboard state in either case.
-            if dashboard is not None:
+            if dashboard is not None and not exit_on_completion:
                 # Auto-shutdown if either --web-bg was passed directly or
                 # this is a background child process (captured launcher marker)
                 if bg_mode:
@@ -3049,6 +3082,11 @@ async def run_workflow_async(
                 engine=engine,
                 bg_stderr_log=handoff.bg_stderr_log,
                 bg_stdout_log=handoff.bg_stdout_log,
+                service_metadata=(
+                    _service_metadata_snapshot(config, secret_redactor)
+                    if config is not None
+                    else None
+                ),
             )
 
             # Clean up the Fleet Manager run record on every exit path (E2 —
@@ -3465,6 +3503,8 @@ async def resume_workflow_async(
     environment: str | None = None,
     workflow_selector: str | None = None,
     expected_oci_identity: OciWorkflowIdentity | None = None,
+    gates: str | None = None,
+    exit_on_completion: bool = False,
 ) -> dict[str, Any]:
     """Resume a workflow from a checkpoint.
 
@@ -3503,6 +3543,9 @@ async def resume_workflow_async(
             resumed workflow file's directory. A resumed run re-resolves the
             environment from scratch — nothing is compared against the
             original run's manifest.
+        gates: Explicit gate policy (run/resume parity).
+        exit_on_completion: Skip the post-execution dashboard wait (run/resume
+            parity).
 
     Returns:
         The workflow output as a dictionary.
@@ -3557,6 +3600,7 @@ async def resume_workflow_async(
     terminal_error_type: str | None = None
     terminal_error_message: str | None = None
     engine: WorkflowEngine | None = None
+    config: Any = None
     resolved_workflow_path: Path | None = None
     # CLI-owned secret machinery, mirroring ``run_workflow_async``: cleared
     # with the contextvar restored in the outermost finally, after the
@@ -3873,6 +3917,7 @@ async def resume_workflow_async(
                 config,
                 registry=registry,
                 skip_gates=skip_gates,
+                gates=gates,
                 workflow_path=resolved_workflow_path,
                 interrupt_event=interrupt_event,
                 event_emitter=emitter,
@@ -4120,7 +4165,7 @@ async def resume_workflow_async(
 
             # Post-execution dashboard lifecycle (parity with run) — kept
             # alive for both clean exits and explicit-terminate failures.
-            if dashboard is not None:
+            if dashboard is not None and not exit_on_completion:
                 if bg_mode:
                     await dashboard.wait_for_clients_disconnect()
                 else:
@@ -4209,6 +4254,11 @@ async def resume_workflow_async(
                 engine=engine,
                 bg_stderr_log=handoff.bg_stderr_log,
                 bg_stdout_log=handoff.bg_stdout_log,
+                service_metadata=(
+                    _service_metadata_snapshot(config, secret_redactor)
+                    if config is not None
+                    else None
+                ),
             )
 
             # Clean up the Fleet Manager run record on every exit path (E2 —

@@ -82,7 +82,8 @@ The bundled `conductor` skill and plugin manifest under `plugins/conductor/` are
   inside a function: `src/conductor/duration.py`, `src/conductor/filesystem.py`,
   `src/conductor/run_id.py`, `src/conductor/rundir.py`, `src/conductor/billing.py`,
   `src/conductor/digest.py`, `src/conductor/redaction.py`, `src/conductor/install_hint.py`,
-  `src/conductor/templating.py`, `src/conductor/file_string.py` (stdlib only),
+  `src/conductor/templating.py`, `src/conductor/file_string.py`,
+  `src/conductor/gate_policy.py` (stdlib only),
   `src/conductor/console.py` (stdlib plus rich) and `src/conductor/frontmatter.py` (stdlib plus
   ruamel.yaml).
 - `src/conductor/service/` reaches the CLI only through `src/conductor/service/adapter.py`,
@@ -91,6 +92,16 @@ The bundled `conductor` skill and plugin manifest under `plugins/conductor/` are
   never import `conductor.cli`, so `src/conductor/cli/service.py` (loaded on every invocation)
   can import them lazily inside its commands without cost or cycles. Pinned by
   `tests/test_cli/test_service.py::test_service_cli_module_imports_nothing_heavy`.
+  `src/conductor/service/metadata.py` (the reserved `conductor_service*` keys and their
+  decoding) imports nothing from `conductor`, so `conductor.fleet` (grouping, retention) uses it
+  without loading the service. `croniter` and `tzlocal` belong to the optional `service` extra:
+  `src/conductor/service/schedule.py` imports them only inside the functions that validate or
+  evaluate cron schedules (`missing_dependencies` probes with `importlib.util.find_spec`), and
+  a scheduled monitor without them is marked `MonitorConfig.unavailable` instead of failing to
+  import; pinned by `tests/test_service/test_schedule.py::
+  test_conductor_imports_and_runs_without_the_service_extra`. The service
+  configuration validates gate policies through the `gate_policy` leaf rather than the `gates`
+  package; pinned by `tests/test_gate_policy.py`.
 - Put a helper that more than one layer needs into a leaf module. NEVER make `engine/`,
   `executor/`, `providers/`, `gates/`, `web/` or `fleet/` import `conductor.cli` at module
   level. The existing verbose-logging bridges (for example in

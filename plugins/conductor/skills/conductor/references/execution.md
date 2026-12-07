@@ -20,6 +20,8 @@ conductor run <workflow.yaml> [OPTIONS]
 | `--provider`, `-p PROVIDER` | Override provider (`copilot`, `openai`, `claude`, `claude-agent-sdk`, `hermes`) |
 | `--dry-run` | Show execution plan only |
 | `--skip-gates` | Auto-select first option at human gates |
+| `--gates wait\|skip\|fail` | Human decision points: wait (default), take defaults, or fail the run with the prompt |
+| `--exit-on-completion` | Exit when the workflow ends instead of keeping the dashboard open |
 | `--web` | Start real-time web dashboard |
 | `--web-bg` | Run in background, print dashboard URL, exit |
 | `--web-port PORT` | Port for web dashboard (0 = auto) |
@@ -198,6 +200,8 @@ conductor resume --from <checkpoint.json> [OPTIONS]
 | `--provider`, `-p PROVIDER` | Override provider for the resumed run |
 | `--metadata`, `-m KEY=VALUE` | Workflow metadata, merged on top of YAML metadata (repeatable) |
 | `--skip-gates` | Auto-select first option at human gates |
+| `--gates wait\|skip\|fail` | Gate policy for the resumed run |
+| `--exit-on-completion` | Exit when the workflow ends instead of keeping the dashboard open |
 | `--log-file`, `-l PATH` | Write debug output to file |
 | `--no-interactive` | Disable Esc-to-interrupt |
 | `--web` | Start real-time web dashboard for the resumed run |

@@ -2218,6 +2218,8 @@ def launch_background(
     interpreter: str | None = None,
     run_id: str | None = None,
     windowless: bool = False,
+    gates: str | None = None,
+    exit_on_completion: bool = False,
 ) -> BackgroundLaunch:
     """Fork a detached child process running the workflow with a web dashboard.
 
@@ -2262,6 +2264,10 @@ def launch_background(
             can journal it before spawning. ``None`` allocates one.
         windowless: Windows only: start the helper and workflow without
             console windows (used from a ``pythonw.exe`` supervisor).
+        gates: Explicit gate policy (``fail``/``skip``/``wait``), forwarded as
+            ``--gates``; ``None`` forwards nothing.
+        exit_on_completion: Forward ``--exit-on-completion`` so the child
+            exits as soon as the workflow ends, even with dashboard clients.
 
     Returns:
         A ``BackgroundLaunch`` describing the launch (dashboard URL,
@@ -2321,6 +2327,7 @@ def launch_background(
 
     if skip_gates:
         cmd.append("--skip-gates")
+    _extend_cmd_with_lifecycle(cmd, gates, exit_on_completion)
 
     if log_file:
         cmd.extend(["--log-file", str(log_file)])
@@ -2445,6 +2452,8 @@ def launch_background_resume(
     env_overrides: Mapping[str, str] | None = None,
     interpreter: str | None = None,
     windowless: bool = False,
+    gates: str | None = None,
+    exit_on_completion: bool = False,
 ) -> BackgroundLaunch:
     """Fork a detached child process resuming the workflow with a web dashboard.
 
@@ -2486,6 +2495,8 @@ def launch_background_resume(
         interpreter: Console-capable Python for the child and helper;
             ``None`` means ``sys.executable``.
         windowless: Windows only: no console windows for helper or child.
+        gates: Explicit gate policy, forwarded as ``--gates`` (run/resume parity).
+        exit_on_completion: Forward ``--exit-on-completion`` (run/resume parity).
 
     There is no ``run_id`` parameter: a resumed run's identity is owned by
     its checkpoint (see :func:`_peek_resume_run_id`).
@@ -2578,6 +2589,7 @@ def launch_background_resume(
 
     if skip_gates:
         cmd.append("--skip-gates")
+    _extend_cmd_with_lifecycle(cmd, gates, exit_on_completion)
 
     if log_file:
         cmd.extend(["--log-file", str(log_file)])
@@ -2605,6 +2617,16 @@ def launch_background_resume(
         reparent=reparent,
         **_service_launch_kwargs(env_overrides, interpreter, windowless),
     )
+
+
+def _extend_cmd_with_lifecycle(cmd: list[str], gates: str | None, exit_on_completion: bool) -> None:
+    """Append the opt-in gate-policy and completion flags; nothing when both are unset."""
+    if gates is not None:
+        from conductor.gate_policy import parse_gate_policy
+
+        cmd.extend(["--gates", parse_gate_policy(gates)])
+    if exit_on_completion:
+        cmd.append("--exit-on-completion")
 
 
 def _extend_cmd_with_environment(cmd: list[str], environment: str | None) -> None:

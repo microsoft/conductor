@@ -15,6 +15,17 @@ the last valid configuration and is reported), reconciles the monitors that
 are due, writes a heartbeat and sleeps until the next monitor or retry is
 due. A signal ends the loop between monitors. Shutting down never stops
 monitor runs: they keep running and the next supervisor adopts them.
+
+Two kinds of deadline wake the loop: each monitor's health-check interval, and
+the deadlines its state names (a scheduled occurrence, a retry, queued work
+or a pass timeout). Only future deadlines count, so an overdue deadline that
+cannot be acted on yet falls back to the health-check interval instead of a
+busy loop; the bounded heartbeat sleep keeps status and reloads current.
+
+A scheduled monitor's first evaluation after this process starts, or after a
+sleep that overshot its request (the machine was suspended), is *resumed*:
+occurrences that came due meanwhile count as missed. Time spent reconciling
+(launching another monitor, say) is never mistaken for a suspension.
 """
 
 from __future__ import annotations
@@ -47,6 +58,8 @@ EXIT_LOCKED = 3
 HEARTBEAT_INTERVAL_SECONDS = 15.0
 """Longest sleep between iterations, so status and reloads stay current."""
 MIN_SLEEP_SECONDS = 0.5
+SUSPENSION_TOLERANCE_SECONDS = 30.0
+"""A sleep overshooting its request by more than this means the machine was suspended."""
 
 LOG_DIR_NAME = "logs"
 LOG_FILE_NAME = "supervisor.log"
@@ -124,6 +137,11 @@ class _Daemon:
         self.config: ServiceConfig | None = None
         self.config_error: str | None = None
         self.next_due: dict[str, float] = {}
+        """When each monitor is next due: the earlier of its health check and deadlines."""
+        self.next_check: dict[str, float] = {}
+        self.deadlines: dict[str, float] = {}
+        self.resumed: set[str] = set()
+        """Monitors whose next evaluation follows a restart or suspension."""
         self.started_at = clock()
         self.last_action_at: float | None = None
         self.last_report: ReconcileReport | None = None
@@ -137,7 +155,27 @@ class _Daemon:
             self.config_error = error_message(exc)
             logger.error("Not starting: %s", exc)
             return False
+        self.resumed = set(self.config.monitors)
+        self._log_unavailable(self.config)
         return True
+
+    def _log_unavailable(self, config: ServiceConfig) -> None:
+        """Say loudly, once per (re)load, which monitors cannot run in this environment."""
+        from conductor.service.config import unavailable_message, unavailable_monitors
+
+        for reason in unavailable_monitors(config).values():
+            logger.error("%s", unavailable_message(reason))
+
+    def note_sleep(self, requested: float, started: float, ended: float) -> None:
+        """Record how a sleep went; an overshoot marks every monitor as resumed."""
+        if ended - started > requested + SUSPENSION_TOLERANCE_SECONDS:
+            logger.info(
+                "Slept %.0fs instead of %.0fs; treating the gap as a suspension",
+                ended - started,
+                requested,
+            )
+            if self.config is not None:
+                self.resumed = set(self.config.monitors)
 
     def reload(self) -> None:
         """Adopt an edited configuration only if it is valid."""
@@ -173,7 +211,11 @@ class _Daemon:
         removed = set(self.config.monitors) - set(config.monitors)
         for name in added | changed | removed:
             self.next_due.pop(name, None)
+            self.next_check.pop(name, None)
+            self.deadlines.pop(name, None)
+        self.resumed -= removed
         self.config = config
+        self._log_unavailable(config)
         self.config_error = None
         logger.info("Reloaded configuration (%d monitors)", len(config.monitors))
 
@@ -183,10 +225,17 @@ class _Daemon:
         assert self.config is not None
         now = self.clock()
         due = {n for n in self.config.monitors if self.next_due.get(n, 0.0) <= now}
-        report = self.supervisor.reconcile(self.config, due=due, should_stop=self.stop_event.is_set)
+        report = self.supervisor.reconcile(
+            self.config,
+            due=due,
+            should_stop=self.stop_event.is_set,
+            resumed=self.resumed & due,
+        )
+        reconciled = due & set(report.monitors) if not report.error else set()
+        self.resumed -= reconciled
         for name in due:
-            self.next_due[name] = now + self.config.monitors[name].check_interval
-        self._wake_for_retries()
+            self.next_check[name] = now + self.config.monitors[name].check_interval
+        self._refresh_deadlines(self.clock())
         self.last_report = report
         if report.acted:
             self.last_action_at = now
@@ -200,18 +249,29 @@ class _Daemon:
         logger.debug("Reconciled: %s", report_to_dict(report))
         return report
 
-    def _wake_for_retries(self) -> None:
+    def _refresh_deadlines(self, now: float) -> None:
+        """Recompute state deadlines and the combined wake-up map."""
         from conductor.service.state import ServiceStateError
 
+        assert self.config is not None
         try:
             state = self.store.load()
         except ServiceStateError:
-            return
-        assert self.config is not None
-        for name, ms in state.monitors.items():
-            if name in self.config.monitors and ms.retry_at is not None:
-                current = self.next_due.get(name, ms.retry_at)
-                self.next_due[name] = min(current, ms.retry_at)
+            state = None
+        self.deadlines = {}
+        if state is not None:
+            for name, ms in state.monitors.items():
+                if name not in self.config.monitors:
+                    continue
+                future = [d for d in state_deadlines(ms) if d > now]
+                if future:
+                    self.deadlines[name] = min(future)
+        self.next_check = {n: t for n, t in self.next_check.items() if n in self.config.monitors}
+        self.next_due = {}
+        for name in set(self.next_check) | set(self.deadlines):
+            self.next_due[name] = min(
+                self.next_check.get(name, float("inf")), self.deadlines.get(name, float("inf"))
+            )
 
     def sleep_seconds(self) -> float:
         now = self.clock()
@@ -242,6 +302,25 @@ class _Daemon:
             write_heartbeat(self.heartbeat_path, payload)
         except (OSError, ValueError) as exc:
             logger.warning("Could not write heartbeat %s: %s", self.heartbeat_path, exc)
+
+
+def state_deadlines(ms: Any) -> list[float]:
+    """Instants at which a monitor's state needs another look.
+
+    The retry deadline, plus, for a scheduled monitor, its next occurrence and the active
+    pass's timeout (until the timeout stop has been decided).
+    """
+    deadlines: list[float] = []
+    if ms.retry_at is not None:
+        deadlines.append(ms.retry_at)
+    st = ms.schedule
+    if st is not None:
+        if st.next_due is not None:
+            deadlines.append(st.next_due)
+        active = st.active
+        if active is not None and active.deadline is not None:
+            deadlines.append(active.deadline)
+    return deadlines
 
 
 def run_service(
@@ -308,8 +387,11 @@ def run_service(
             daemon.write_heartbeat(stopping=once)
             if once:
                 return EXIT_ERROR if report.error or _has_problems(report) else EXIT_OK
-            if stop_event.wait(daemon.sleep_seconds()):
+            requested = daemon.sleep_seconds()
+            slept_from = clock()
+            if stop_event.wait(requested):
                 break
+            daemon.note_sleep(requested, slept_from, clock())
             daemon.reload()
         logger.info("Supervisor stopping; monitor runs are left running")
         daemon.write_heartbeat(stopping=True)

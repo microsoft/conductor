@@ -1,12 +1,19 @@
 # Conductor Service: Keep Monitors Running
 
-`conductor service` keeps long-running *monitor* workflows (a PR watcher, an
-inbox triager, anything that loops) running in the background. A small
-per-user supervisor reads `$CONDUCTOR_HOME/service.yaml`, makes sure each
-enabled monitor has exactly one background run, restarts runs that end, and
-backs off when they keep failing. It runs under your operating system's
-per-user service manager, so it starts when you log in and comes back if it
-crashes.
+`conductor service` runs *monitor* workflows (a PR watcher, an inbox
+triager, a nightly report) in the background. A small per-user supervisor
+reads `$CONDUCTOR_HOME/service.yaml` and runs each enabled monitor in one of
+two modes:
+
+- **Long-lived** (no `schedule`): it makes sure the monitor has exactly one
+  background run, restarts runs that end, and backs off when they keep
+  failing. Use this for a workflow that loops by itself.
+- **Scheduled single pass** (`schedule:` set): it launches a fresh run at each
+  occurrence of a duration or cron schedule, and the run ends when the pass
+  is done. See [Scheduled monitors](#scheduled-monitors).
+
+It runs under your operating system's per-user service manager, so it starts
+when you log in and comes back if it crashes.
 
 Every run it starts is an ordinary `conductor run --web-bg` run: it shows up
 in `conductor status`, `conductor fleet`, and its own dashboard, and you can
@@ -70,9 +77,11 @@ monitors:
 | `provider` | Provider override, as with `--provider`. |
 | `environment` | Execution environment name or document path, as with `--environment`. |
 | `env` | Environment variables for this monitor's run only. String values. The supervisor's own environment is never changed. |
-| `skip_gates` | Auto-select the first option at human gates. Default `false`. |
+| `skip_gates` | Auto-select the first option at human gates. Default `false`. On a scheduled monitor it means `gates: skip` and cannot be combined with `gates`. |
 | `enabled` | `false` stops the monitor's runs and launches nothing. Default `true`. |
 | `check_interval`, `restart` | Override the defaults for this monitor. |
+| `schedule` | Makes the monitor scheduled: a duration (`15m`) or `;`-separated five-field cron expressions. Needs the optional [`service` extra](#the-service-extra). See [Scheduled monitors](#scheduled-monitors). |
+| `overlap`, `missed`, `gates`, `pass_timeout` | Scheduled monitors only; rejected without a `schedule`. |
 
 Durations accept seconds or a `ms`/`s`/`m`/`h` suffix and must be positive.
 The file is rejected, with every problem listed, for unknown fields, duplicate
@@ -81,7 +90,8 @@ keys, non-string metadata or `env` values, non-finite numbers, a
 `policy: never`, or an `env` entry the service owns (`CONDUCTOR_HOME`,
 `CONDUCTOR_RUN_ID`, `CONDUCTOR_WEB_BG`, `CONDUCTOR_WEB_PORT`,
 `CONDUCTOR_SELF_RUN_ID`, `CONDUCTOR_BG_STDERR_LOG`, `CONDUCTOR_BG_STDOUT_LOG`,
-`PYTHONUTF8`).
+`PYTHONUTF8`). `validate` and the running supervisor use the same parser, so
+a file `validate` accepts is a file the supervisor accepts, and vice versa.
 
 ### Path rules
 
@@ -116,9 +126,11 @@ For each monitor:
 - **Exactly one.** It keeps one run whose tags match the current settings
   (the one it launched, else the oldest) and stops duplicates.
 - **Edits.** Changing `workflow`, `inputs`, `metadata`, `provider`,
-  `environment`, `env`, `cwd` or `skip_gates` stops the old run, then
+  `environment`, `env`, `cwd`, `skip_gates` (or, for a scheduled monitor,
+  `gates`, or adding or removing `schedule`) stops the old run, then
   launches a replacement, only after the stop is confirmed. Changing
-  `enabled`, `check_interval` or `restart` does not restart a healthy run.
+  `enabled`, `check_interval`, `restart`, or a scheduled monitor's cadence,
+  `overlap`, `missed` or `pass_timeout` does not restart a healthy run.
 - **Disable or remove.** The monitor's runs are stopped and nothing new is
   launched. Re-enabling starts it again with a fresh backoff.
 - **Human gates.** A run waiting at a human gate is never stopped
@@ -165,12 +177,221 @@ timeout alone never permits another launch. `conductor service status` shows
 pending launches with the run id, port and reason so you can investigate with
 `conductor status` or `conductor stop --run-id <id>`.
 
+## Scheduled monitors
+
+A monitor with a `schedule` runs one fresh *pass* per occurrence instead of
+keeping one run alive. Each pass is a separate background run with its own
+run id, dashboard and registry resolution, so a workflow published to a
+registry is picked up at the next pass without restarting anything.
+
+### The `service` extra
+
+Scheduled monitors need the optional `service` extra (`croniter` for cron
+arithmetic and `tzlocal` for the system time zone). Long-lived monitors do
+not. Like the Fleet TUI's `tui` extra, the install command depends on how
+Conductor was installed, so Conductor prints the one that works on your
+machine:
+
+| How you installed | Command |
+| --- | --- |
+| The install script | `uv tool install --force 'conductor-cli[service] @ git+https://github.com/microsoft/conductor.git@v<version>'` (or re-run the installer with `--extras service`, `$env:CONDUCTOR_INSTALL_EXTRAS = 'service'` on Windows) |
+| A source checkout (`uv sync`) | `uv sync --extra service` |
+| Anything else | `pip install 'conductor-cli[service]'` |
+
+The suggested command keeps any extras already installed (for example
+`conductor-cli[tui,service]`), and the install scripts and `conductor update`
+carry `service` forward across upgrades like every other extra.
+
+Without the extra, a scheduled monitor is never silently skipped:
+
+- `conductor service validate` and `conductor service install` refuse the
+  configuration, naming each scheduled monitor and printing the install
+  command:
+
+  ```text
+  $ conductor service validate
+  Error: monitor 'nightly-triage' has a schedule, which needs the optional 'service' extra (croniter, tzlocal); it is not installed.
+  Install with: uv tool install --force 'conductor-cli[service] @ git+https://github.com/microsoft/conductor.git@v<version>'
+  ```
+
+- A running supervisor logs the same error when it starts or reloads, and
+  reports the monitor with status `error` (health `unavailable`) on every
+  pass and in `conductor service status`, so `run --once` exits non-zero. It
+  launches and stops nothing for that monitor and keeps its state; long-lived
+  monitors in the same file keep running.
+- A schedule's syntax is still checked without the extra; whether a cron
+  expression can ever fire is checked once the extra is installed.
+
+The supervisor reads `service.yaml` only when it changes, so after installing
+the extra, restart it (`conductor service stop` then `conductor service
+start`); upgrading with the install scripts already re-registers and
+restarts it. Because a re-registration runs `conductor service install`, an
+upgrade that would drop the extra while a scheduled monitor is configured
+fails and restores the previous registration instead of registering a
+supervisor that cannot run it.
+
+```yaml
+monitors:
+  nightly-triage:
+    workflow: triage@team
+    cwd: ~/src/my-repo
+    schedule: "0 2 * * *"       # or a duration such as 15m
+    overlap: skip                # skip | queue
+    missed: run_once             # run_once | skip
+    gates: fail                  # fail | skip | wait
+    pass_timeout: 1h             # optional
+    restart:
+      policy: always             # retry failed passes (always | on-failure | never)
+      backoff_initial: 1m
+      backoff_max: 30m
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `schedule` | — | A positive duration (at least `1s`), anchored at the moment the schedule was first enabled, or standard five-field cron expressions (`minute hour day-of-month month day-of-week`) separated by `;`. |
+| `overlap` | `skip` | What happens to an occurrence that comes due while the previous pass is still running. `skip` records a visible skip and runs nothing; `queue` keeps one pending pass (later occurrences replace it) that starts when the running pass ends. |
+| `missed` | `run_once` | Occurrences that came due while the supervisor was not running or the machine was asleep. `run_once` runs a single recovery pass for the latest one; `skip` skips them. A backlog is never replayed. |
+| `gates` | `fail` | Human decision points in a pass. `fail` fails the pass with the rendered prompt; `skip` takes each gate's default, exactly like `skip_gates`; `wait` waits for someone to answer (in the dashboard or with `conductor gate respond`). |
+| `pass_timeout` | none | A pass still running this long after it started is stopped and counted as a failure. |
+
+### Cron syntax and time zones
+
+Cron fields accept numbers, `*`, lists (`1,15`), ranges (`1-5`), steps
+(`*/10`) and English month and day names (`JAN`, `MON-FRI`). When both day
+fields are restricted, a day matching either one matches, as in standard
+cron. Seconds or year fields, `@daily`-style macros and the `L`, `W`, `#`,
+`?`, `H` and `R` extensions are rejected, as is an expression that can never
+fire (`0 0 30 2 *`). Several expressions are one schedule: an instant that
+matches more than one fires once.
+
+Cron schedules follow the system's local time zone, including daylight-saving
+rules, and pick up a time zone change at the next evaluation. Each matching
+local wall-clock time fires once: when clocks go back, a repeated time such as
+`30 1 * * *` fires at its first instant only (an hourly schedule skips the
+repeated hour); when clocks go forward, a time inside the skipped hour fires
+once, at the end of the gap. Duration schedules are fixed intervals of real
+time and ignore daylight saving.
+
+### When passes run
+
+- **A new schedule starts at its next occurrence.** Enabling a monitor, or
+  adding a schedule, never invents work for occurrences before that moment.
+  A duration schedule is anchored at that moment.
+- **Editing the schedule** (and only the schedule) restarts the cadence from
+  the edit, without discarding a running pass, queued work or a pending
+  retry. Editing inputs, metadata or other settings keeps the cadence.
+- **Cadence is independent of how long passes take.** Occurrences are
+  computed from the schedule, not from when the last pass ended.
+- **Restarts and sleep.** After the supervisor starts, or after the machine
+  wakes from sleep (a sleep that overshot its request by more than 30
+  seconds), an occurrence more than a minute old counts as *missed*. A busy
+  supervisor that is late because it was launching another monitor never
+  counts as missed.
+- **The clock moving backwards** never replays an occurrence that already ran.
+
+### Failures, retries and health
+
+A pass that fails (any outcome other than success, including a gate refused
+under `gates: fail`, a timeout, a launch failure or a run that vanished)
+counts as a failure. Under `restart.policy: always` or `on-failure`, the
+failed occurrence is retried after the usual capped exponential backoff,
+even between scheduled occurrences. A retry keeps the occurrence it is for
+(its due time and missed flag) unless a newer occurrence has come due
+meanwhile, in which case the two coalesce into one pending pass for the newer
+occurrence. A pending pass never starts before an outstanding backoff
+deadline. `never` records the failure without retrying; later occurrences
+and already queued work still run.
+
+A successful pass resets the failure count and is never repeated before the
+next occurrence. Unlike long-lived monitors, uptime and `healthy_after` never
+reset a scheduled monitor's failures: only a successful pass does.
+
+The monitor is reported **degraded** when three consecutive occurrences come
+due while a pass is still running, whether they were skipped or queued. The
+count is of occurrences, not checks, and it resets when the blocking pass
+ends. A monitor whose last pass failed is reported **failing** until a pass
+succeeds.
+
+### Pass timeouts
+
+When a pass outlives `pass_timeout`, the supervisor first checks whether it
+has in fact finished (its terminal record exists); otherwise it records the
+decision to stop it and stops it with the strict stop ladder. This is the
+only automatic stop allowed while a run waits at a human gate. The pass's
+identity must still be confirmed by its own dashboard, and only a confirmed
+termination counts: a pass that cannot be identified or whose stop is not
+confirmed is left running, blocks later passes, and is reported as
+`stop-unconfirmed`. The timeout is counted exactly once, as a failure, even if
+the supervisor crashes mid-stop.
+
+The timeout is enforced by the supervisor, not by an operating-system
+watchdog: while the supervisor is stopped, or busy launching or stopping
+another monitor, enforcement is delayed.
+
+### Gate policies
+
+`gates: fail` is the default for scheduled monitors because an unattended
+pass must not wait forever. The failure message includes the rendered gate,
+questions, dialog or iteration-limit prompt, and is shown by `conductor
+service status`. It is never absorbed by a dialog's fail-open handling or by
+a parallel or `for_each` group with `failure_mode: continue_on_error`.
+
+`gates: wait` is allowed, but without a `pass_timeout` a pass waiting at a
+gate blocks every later occurrence until someone answers it, so `validate`
+and `status` warn about it.
+
+The same policies are available to any run with `conductor run --gates
+fail|skip|wait`; see the [CLI reference](cli-reference.md#conductor-run).
+
+### Pass completion and metadata
+
+Each pass is launched with `--exit-on-completion`, so it ends (and writes its
+terminal record) as soon as its workflow does, even with a dashboard open in
+a browser. Besides the three ownership tags, every pass carries:
+
+| Metadata | Value |
+| --- | --- |
+| `conductor_service_due_at` | The occurrence the pass ran for, as a local ISO 8601 timestamp with its UTC offset. |
+| `conductor_service_missed` | `"true"` for a recovery pass after a missed occurrence, else `"false"`. |
+
+These and the ownership tags are copied into the run's terminal record,
+which is how `conductor fleet` groups a monitor's passes. See
+[Fleet](fleet.md#service-monitors).
+
+### Status of a scheduled monitor
+
+`conductor service status` reports one of `idle` (waiting for the next
+occurrence), `running`, `queued` (a pass is owed but has not started, for
+example while another background run's ownership is unknown), `backoff`,
+`pending`, `degraded` or `stop-unconfirmed`, plus the next occurrence, the
+last success, the last outcome and error, the number of skipped occurrences
+and the most recent one, and a running pass's timeout deadline. `--json`
+reports the same under each monitor's `scheduled` object and `health`
+(`healthy`, `failing` or `degraded`).
+
+### Moving a looping workflow to a schedule
+
+A workflow that loops (`wait` step, then route back to the top) can usually
+become a single pass:
+
+1. Remove the loop: route the last step to `$end` instead of back to the
+   start, and drop the `wait` step.
+2. Make the pass safe to repeat. A retry or a recovery pass can run the same
+   work again, so a pass should check what is already done (an existing
+   comment, a processed label) before acting. Scheduling coordinates passes
+   safely across crashes, but it cannot make an external side effect happen
+   exactly once.
+3. Move the interval into `schedule` (`schedule: 5m` for a five-minute
+   loop) and choose `overlap`, `missed` and `gates`.
+4. Run `conductor service validate`; the supervisor picks up the edit and
+   stops the old long-lived run before the first pass.
+
 ## Commands
 
 | Command | What it does |
 | --- | --- |
 | `conductor service install [--force] [--no-start]` | Creates `service.yaml` from a template if it does not exist (never overwrites), validates it, registers the per-user supervisor and starts it. Refuses to replace a registration that supervises a different Conductor home unless `--force`. `--no-start` writes (or refreshes) the registration persistently disabled and stopped without starting it, even briefly; start it later with `conductor service start`. |
-| `conductor service status [--json]` | Read-only: the service manager's state, the supervisor's heartbeat freshness, configuration errors, and per monitor the run, uptime, dashboard URL, failures, backoff and pending launches. Never prunes records. |
+| `conductor service status [--json]` | Read-only: the service manager's state, the supervisor's heartbeat freshness, configuration errors, and per monitor the run, uptime, dashboard URL, failures, backoff and pending launches; for a scheduled monitor also its next occurrence, queued pass, last success and outcome, skips, timeout and health. Never prunes records. |
 | `conductor service validate [PATH]` | Offline check of the configuration. |
 | `conductor service stop` | Stops the supervisor and disables it persistently (across logins and reboots). Monitor runs keep running. |
 | `conductor service start` | Re-enables and starts the supervisor. |

@@ -393,6 +393,24 @@ A root route to `$continue` starts a new generation of the same run
 
 ### Gates and interrupt
 
+- Gate policy (`src/conductor/gate_policy.py`, a leaf) is `wait`, `skip` or `fail`.
+  `WorkflowEngine(gates=...)` normalizes it with `skip_gates` (a conflicting pair is a
+  `ConfigurationError`), keeps `skip_gates` true only for `skip`, and passes `gates=` to both
+  child-engine constructors. Under `fail`, every human decision point raises
+  `HumanGatePolicyError` (a `HumanGateError`) carrying the gate name and the rendered prompt,
+  before anything is presented: the `human_gate` step (before `gate_presented`), a non-empty
+  `questions` node (before `questions_presented`), `_resolve_human_prompt`,
+  `_resolve_max_iterations_gate` (`gate_name="max_iterations"`, after `iteration_limit_reached`,
+  so the resolved event still closes the gate as aborted) and a triggered dialog. `skip`
+  auto-selects in `_resolve_human_prompt` before any background web-only wait is chosen;
+  questions keep their honest skipped answers.
+- A policy refusal is the run's outcome, not a recoverable step error: `_handle_dialog`
+  re-raises it ahead of its fail-open `except Exception`, and parallel and `for_each` groups
+  re-raise it (found through the cause chain with `find_gate_policy_error`) under every
+  `failure_mode`, including a partially successful `continue_on_error` group. Cancellation and
+  draining are unchanged. It reaches `workflow_failed` and the terminal record through the
+  ordinary failure and redaction paths. Pinned by `tests/test_engine/test_gate_policy.py`.
+
 - `src/conductor/gates/human.py::read_multiline_lines(console, *, sentinel)` is the single
   blocking multi-line reader for both the human gate (`MULTILINE_SENTINEL`, `.`) and dialog gate
   (`DIALOG_SUBMIT_SENTINEL`, `/send`). `sentinel` stays keyword-only and required. It returns

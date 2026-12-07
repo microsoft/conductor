@@ -23,6 +23,7 @@ from conductor.service.supervisor import (
     Inventory,
     LaunchOutcome,
     LiveRun,
+    Occurrence,
     Ownership,
     PendingCheck,
     PendingEvidence,
@@ -118,7 +119,10 @@ class FakeAdapter:
     launch_outcomes: list[LaunchOutcome] = field(default_factory=list)
     stop_refusals: dict[str, str] = field(default_factory=dict)
     launches: list[tuple[str, str, int]] = field(default_factory=list)
+    occurrences: list[Occurrence | None] = field(default_factory=list)
     stops: list[str] = field(default_factory=list)
+    timeout_stops: list[str] = field(default_factory=list)
+    timeout_stop_refusals: dict[str, str] = field(default_factory=dict)
     register_launched: bool = True
     clock: Any = None
     _counter: int = 0
@@ -141,8 +145,15 @@ class FakeAdapter:
         self._counter += 1
         return f"run{self._counter:04d}", 40000 + self._counter
 
-    def launch(self, monitor: MonitorConfig, run_id: str, port: int) -> LaunchOutcome:
+    def launch(
+        self,
+        monitor: MonitorConfig,
+        run_id: str,
+        port: int,
+        occurrence: Occurrence | None = None,
+    ) -> LaunchOutcome:
         self.launches.append((monitor.name, run_id, port))
+        self.occurrences.append(occurrence)
         outcome = (
             self.launch_outcomes.pop(0)
             if self.launch_outcomes
@@ -170,6 +181,13 @@ class FakeAdapter:
                 self.runs.pop(run.run_id, None)
                 results.append(StopResult(run.run_id, True, "stopped"))
         return results
+
+    def stop_timed_out(self, run: LiveRun) -> StopResult:
+        self.timeout_stops.append(run.run_id)
+        if run.run_id in self.timeout_stop_refusals:
+            return StopResult(run.run_id, False, self.timeout_stop_refusals[run.run_id])
+        self.runs.pop(run.run_id, None)
+        return StopResult(run.run_id, True, "stopped")
 
     # helpers ------------------------------------------------------------
 
@@ -202,7 +220,13 @@ class FakeAdapter:
         self.runs[run_id] = run
         return run
 
-    def end(self, run_id: str, status: str | None, ended_at: float | None = None) -> None:
+    def end(
+        self,
+        run_id: str,
+        status: str | None,
+        ended_at: float | None = None,
+        error: str | None = None,
+    ) -> None:
         self.runs.pop(run_id, None)
         if status is not None:
-            self.terminals[run_id] = TerminalInfo(status=status, ended_at=ended_at)
+            self.terminals[run_id] = TerminalInfo(status=status, ended_at=ended_at, error=error)

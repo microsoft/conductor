@@ -19,6 +19,7 @@ same run-discovery mechanism.
 - [Gates: display vs. resolve](#gates-display-vs-resolve)
 - [Division of labor: TUI vs. dashboard](#division-of-labor-tui-vs-dashboard)
 - [Terminal records](#terminal-records)
+- [Service monitors](#service-monitors)
 - [Retention](#retention)
 - [See Also](#see-also)
 
@@ -561,31 +562,73 @@ Terminal records are pruned by the exact same `[fleet.retention]` sweep
 described below, in the same pass as the event log they point at — see
 [Retention](#retention) for the mechanics and `keep_last` semantics.
 
+A run launched by `conductor service` also carries a `service` object in its
+terminal record: a copy of its reserved `conductor_service*` metadata
+(monitor, launch-spec hash, and for a scheduled pass the occurrence it ran
+for and whether it recovered a missed one). Older records simply have no
+such field; a malformed one is ignored with a warning rather than making the
+record's outcome unreadable.
+
+## Service monitors
+
+A [scheduled service monitor](service.md#scheduled-monitors) starts a new
+run for every pass, which would otherwise bury everything else. Fleet groups
+a monitor's runs by the monitor they were launched for — read from the
+terminal record's `service` snapshot, or, for an older run, from the
+metadata of its event log's first root `workflow_started` event. Workflow
+names and nested sub-workflow events are never used, so two monitors running
+the same workflow stay apart, and a monitor that has since been removed from
+`service.yaml` keeps its own group. Ordinary runs are never grouped.
+
+- **Runs screen.** When a monitor has more than one live pass, they share one
+  row showing the most urgent member status (a gate first, then a failure)
+  and how many are running; `enter` expands it into the individual passes.
+  A group row is never a target for `k`, `w`, `g` or `x`: those act on a
+  concrete pass row only. Notifications, totals, hidden runs and `K` keep
+  covering every pass. A single live pass keeps its own row, tagged with the
+  monitor's name; its preview shows the monitor, the occurrence it is for
+  (`due …`) and whether it recovers a missed occurrence.
+- **History screen.** Each monitor is one row with its newest pass's outcome,
+  duration, tokens and cost, and how many passes are retained. `enter`
+  expands it into the passes (read on demand, off the event loop, and bounded
+  like the rest of the screen); replay and Resume act on a pass row, never on
+  the group row.
+- **`conductor fleet list`.** One row per monitor (its newest pass and how
+  many are listed), plus every ordinary run. `--all-passes` lists each pass
+  with its monitor and due time; `--monitor NAME` lists one monitor's passes.
+  `--live` keeps its live-only scope.
+
 ## Retention
 
 `$TMPDIR/conductor/` accumulates one JSONL event log per run indefinitely
 unless bounded. `~/.conductor/config.toml`'s `[fleet.retention]` table
 controls an opportunistic sweep that runs at the start of every
-`conductor run`/`resume`, keeping only the most-recent `keep_last` event
-logs (default `200`) and never touching a log a live (or currently
+`conductor run`/`resume`, and never touches a log a live (or currently
 resuming) run still references, nor the `checkpoints/` subdirectory that
-also lives under the same root. The same `keep_last` also bounds
-[terminal records](#terminal-records): a run's terminal record is pruned
-or kept in the same pass as its event log, matched by `run_id`, so a
-`run_id` resolves completely or not at all rather than a stale record
-outliving the log it points at. A terminal record whose event log has
-*already* disappeared (pruned by an earlier sweep, or reaped
-independently) is bounded by a second pass over `terminal/` using that
-same `keep_last`, newest-first by when the run actually ended. See
+also lives under the same root.
+
+`keep_last` (default `200`) is an allowance **per bucket**, not one global
+budget: every [service monitor](#service-monitors) keeps its own newest
+`keep_last` passes, and ordinary runs keep their own newest `keep_last`. A
+monitor that runs every few minutes therefore never prunes an ordinary run,
+and total storage is roughly `(number of monitors + 1) × keep_last` runs
+plus whatever is live. The unit is a run, keyed by `run_id`: a resumed run's
+several event logs, its `.bg.stderr.log`/`.bg.stdout.log` companions and its
+[terminal record](#terminal-records) are counted once and kept or pruned
+together, so a `run_id` resolves completely or not at all. A terminal record
+whose event log has *already* disappeared (pruned by an earlier sweep, or
+reaped independently) spends from its bucket's same allowance, newest-first
+by when the run actually ended, rather than from a separate one. Nothing
+belonging to a live run id is ever deleted, whatever its age. See
 [Machine-Wide Settings](configuration.md#machine-wide-settings-conductorconfigtoml)
 for the full settings reference, and `conductor fleet prune`
 (documented in the [CLI reference](cli-reference.md#conductor-fleet-prune))
 for the explicit manual entry point, which always works regardless of
 whether the automatic sweep is enabled.
 
-The History screen's list is bounded by this exact same setting — and,
-independently, is never shown beyond a fixed 200-entry display cap even
-when `keep_last` is configured below 1 ("unbounded" for the pruning sweep
+The History screen's list is bounded by this exact same setting, applied per
+bucket in the same way — and, independently, no bucket is ever shown beyond
+a fixed 200-entry display cap even when `keep_last` is configured below 1 ("unbounded" for the pruning sweep
 itself, not for this display). There is no pagination: per the design's
 *What single-user removes*, this deliberately omits long-horizon audit
 history in favor of staying simple. Pruning an event log makes that

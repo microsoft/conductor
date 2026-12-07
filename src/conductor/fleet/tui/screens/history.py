@@ -30,6 +30,15 @@ command. ``r`` is bound via :meth:`check_action`, which is checkpoint-driven
 and never consults ``outcome`` -- see :mod:`conductor.fleet.resume`'s module
 docstring for why an already-``completed`` row can offer Resume too.
 
+**Service monitors get one row each** (issue #704). A scheduled
+``conductor service`` monitor writes one log per pass, so its passes are
+folded into a single row showing the newest pass's outcome and how many
+passes are retained (:func:`conductor.fleet.history.build_history_view`).
+``enter`` on that row expands it into the monitor's individual passes, read
+on demand and bounded (:func:`conductor.fleet.history.build_history_entries`
+with ``monitor=``), off the event loop. Replay and Resume act only on a
+concrete pass or run row, never on a group row.
+
 Loaded once on mount, like the Providers/Registries screens (E10/E11) --
 unlike the Runs/run-detail screens' live ~2s poll, a completed run's
 history does not change once written, so there is no live state here to
@@ -48,6 +57,7 @@ available a beat after the table itself paints rather than blocking it.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from functools import partial
 from pathlib import Path
@@ -62,7 +72,13 @@ from textual.widgets import DataTable, Footer, Header, Static
 
 from conductor.billing import aggregate_label, estimate_note
 from conductor.console import styled
-from conductor.fleet.history import HistoryEntry, build_history_entries
+from conductor.fleet.history import (
+    HistoryEntry,
+    HistoryGroup,
+    HistoryView,
+    build_history_entries,
+    build_history_view,
+)
 from conductor.fleet.launch import LaunchError, launch_resume
 from conductor.fleet.resume import ResumableCheckpoint, correlate_checkpoints
 from conductor.fleet.tui.actions import report_background_launch
@@ -186,6 +202,18 @@ class HistoryScreen(Screen):
         is already in flight -- mirrors ``NewRunScreen._launching``. A
         fresh :class:`HistoryScreen` is constructed on every
         ``push_history()``, so this can never go stale across visits."""
+        self._ordinary: list[HistoryEntry] = []
+        """Ordinary (non-service) runs from the last load."""
+        self._groups: dict[str, HistoryGroup] = {}
+        """One summary per service monitor, keyed by monitor name."""
+        self._expanded: dict[str, list[HistoryEntry]] = {}
+        """Monitors whose group row is expanded, with their loaded passes."""
+        self._loading_passes: set[str] = set()
+        """Monitors whose passes are being read, so a second ``enter`` does
+        not start a second read."""
+        self._displayed_groups: dict[str, str] = {}
+        """Maps a group row key to its monitor. Never in
+        :attr:`_displayed_entries`, so replay and resume cannot target it."""
 
     def action_back(self) -> None:
         """Pop back to the Runs screen -- bound to ``escape``."""
@@ -229,7 +257,7 @@ class HistoryScreen(Screen):
         """
         loading = self.query_one("#history-loading", Static)
         try:
-            entries = await asyncio.to_thread(build_history_entries)
+            view = await asyncio.to_thread(build_history_view)
         except Exception as e:  # noqa: BLE001 - surfaced, not crashed
             logger.warning("Failed to build run history", exc_info=True)
             loading.update(styled("[red]Could not read run history:[/red] {}", str(e)))
@@ -237,8 +265,9 @@ class HistoryScreen(Screen):
             self.notify("Could not read run history.", severity="error", markup=False)
             return
 
+        entries = [*view.entries, *(group.latest for group in view.groups)]
         try:
-            self._render_history(entries)
+            self._render_history(view)
         except Exception:  # noqa: BLE001 - a render bug must not exit the app
             # Matches the guard on the two polled screens: a ``@work``
             # method defaults to ``exit_on_error``, so an exception here
@@ -268,23 +297,54 @@ class HistoryScreen(Screen):
             return
         self.refresh_bindings()
 
-    def _render_history(self, entries: list[HistoryEntry]) -> None:
-        """Repopulate the table (or the empty state) from a completed load."""
+    def _render_history(self, view: HistoryView | list[HistoryEntry] | None = None) -> None:
+        """Repopulate the table (or the empty state) from a completed load.
+
+        ``None`` re-renders the current state (after a group is expanded or
+        collapsed); a plain list is treated as ordinary runs only.
+        """
+        if isinstance(view, HistoryView):
+            self._ordinary = list(view.entries)
+            self._groups = {group.monitor: group for group in view.groups}
+        elif view is not None:
+            self._ordinary = list(view)
+            self._groups = {}
+        entries = self._ordinary
         table = self.query_one(DataTable)
         empty_state = self.query_one("#history-empty-state", Static)
         self.query_one("#history-loading", Static).display = False
+        previous_key = highlighted_row_key(table) if table.row_count else None
         table.clear()
 
-        if not entries:
+        if not entries and not self._groups:
             table.display = False
             empty_state.display = True
             self._displayed_entries = {}
+            self._displayed_groups = {}
             return
 
         table.display = True
         empty_state.display = False
 
         displayed: dict[str, HistoryEntry] = {}
+        groups: dict[str, str] = {}
+        for monitor, group in self._groups.items():
+            group_key = f"group:{monitor}"
+            try:
+                self._add_group_row(table, group, group_key)
+            except Exception:
+                logger.warning("Failed to add history group row for %s", monitor, exc_info=True)
+                continue
+            groups[group_key] = monitor
+            for index, entry in enumerate(self._expanded.get(monitor, [])):
+                key = f"{entry.run_id or '_no-run-id'}-{monitor}-pass-{index}"
+                try:
+                    self._add_row(table, entry, key, indent=True)
+                except Exception:
+                    logger.warning("Failed to add pass row for %s", entry.run_id, exc_info=True)
+                    continue
+                displayed[key] = entry
+        self._displayed_groups = groups
         for index, entry in enumerate(entries):
             # `run_id` is not guaranteed unique across retained event logs:
             # a nested `conductor` invocation inherits `CONDUCTOR_RUN_ID`
@@ -305,16 +365,46 @@ class HistoryScreen(Screen):
                 continue
             displayed[key] = entry
         self._displayed_entries = displayed
+        if previous_key is not None and (previous_key in displayed or previous_key in groups):
+            with contextlib.suppress(Exception):
+                table.move_cursor(row=table.get_row_index(previous_key))
         # The row set just changed shape (a load can go from zero rows to
         # many, or vice versa on a rebuild), so the footer's `enter` label
         # needs to be re-evaluated the same way a cursor move would --
         # this screen has no poll timer, so nothing else would trigger it.
         self.refresh_bindings()
 
-    def _add_row(self, table: DataTable, entry: HistoryEntry, key: str) -> None:
-        """Add one history entry's row: workflow, outcome, duration, tokens, cost."""
+    def _add_group_row(self, table: DataTable, group: HistoryGroup, key: str) -> None:
+        """Add a service monitor's row: its newest pass, and how many are retained."""
+        expanded = group.monitor in self._expanded
+        name = Text("▾ " if expanded else "▸ ", style="dim")
+        name.append(group.monitor, style="bold")
+        noun = "pass" if group.retained == 1 else "passes"
+        name.append(f"  monitor · {group.retained} {noun}", style="dim")
+        latest = group.latest
         table.add_row(
-            Text(entry.workflow_name),
+            name,
+            status_label(latest.outcome),
+            Text(_format_duration(latest.duration_seconds)),
+            Text(_format_tokens(latest.total_tokens)),
+            Text(_format_cost(latest)),
+            key=key,
+        )
+
+    def _add_row(
+        self, table: DataTable, entry: HistoryEntry, key: str, *, indent: bool = False
+    ) -> None:
+        """Add one history entry's row: workflow, outcome, duration, tokens, cost."""
+        name = Text(entry.workflow_name)
+        if indent:
+            name = Text("   ")
+            name.append(entry.workflow_name)
+            if entry.service_due_at:
+                name.append(f"  due {entry.service_due_at}", style="dim")
+            if entry.service_missed:
+                name.append("  missed", style="yellow")
+        table.add_row(
+            name,
             status_label(entry.outcome),
             # `Text`, not `str`: `DataTable` markup-parses every `str` cell.
             # These format helpers cannot emit a bracket today, but the sink
@@ -385,6 +475,10 @@ class HistoryScreen(Screen):
         notification so the operator can run it in a terminal (per the
         design's *Division of labor*, TUI = breadth).
         """
+        monitor = self._displayed_groups.get(key)
+        if monitor is not None:
+            self._toggle_group(monitor)
+            return
         entry = self._displayed_entries.get(key)
         if entry is None:
             return
@@ -402,9 +496,54 @@ class HistoryScreen(Screen):
             lines.insert(0, f"Failed: {reason}")
         elif entry.outcome == "completed" and entry.output:
             lines.insert(0, f"Output: {entry.output}")
+        if entry.service_monitor:
+            detail = f"Monitor {entry.service_monitor}"
+            if entry.service_due_at:
+                detail += f", due {entry.service_due_at}"
+            if entry.service_missed:
+                detail += " (recovering a missed occurrence)"
+            lines.append(detail)
         lines.extend(_cost_basis_lines(entry))
 
         self.notify("\n".join(lines), markup=False)
+
+    def _toggle_group(self, monitor: str) -> None:
+        """Expand (reading its passes off the event loop) or collapse a monitor's row."""
+        if monitor in self._expanded:
+            del self._expanded[monitor]
+            self._rerender()
+            return
+        if monitor in self._loading_passes:
+            return
+        self._loading_passes.add(monitor)
+        self._load_passes(monitor)
+
+    @work
+    async def _load_passes(self, monitor: str) -> None:
+        """Read one monitor's retained passes (bounded) and show them under its row."""
+        try:
+            passes = await asyncio.to_thread(partial(build_history_entries, monitor=monitor))
+        except Exception:  # noqa: BLE001 - surfaced, not crashed
+            logger.warning("Failed to read passes of monitor %s", monitor, exc_info=True)
+            self.notify(f"Could not read the passes of {monitor}.", severity="error", markup=False)
+            return
+        finally:
+            self._loading_passes.discard(monitor)
+        self._expanded[monitor] = passes
+        self._rerender()
+        try:
+            resumable = await asyncio.to_thread(correlate_checkpoints, passes)
+        except Exception:  # noqa: BLE001 - Resume simply stays unavailable
+            logger.warning("Failed to correlate checkpoints for %s", monitor, exc_info=True)
+            return
+        self._resumable.update(resumable)
+        self.refresh_bindings()
+
+    def _rerender(self) -> None:
+        try:
+            self._render_history()
+        except Exception:  # noqa: BLE001 - a render bug must not exit the app
+            logger.warning("Failed to re-render run history", exc_info=True)
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         """Refresh the footer as the cursor moves (issues #459, #460).

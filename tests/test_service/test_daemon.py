@@ -275,6 +275,130 @@ class TestScheduling:
         assert daemon.sleep_seconds() == daemon_mod.HEARTBEAT_INTERVAL_SECONDS
 
 
+SCHEDULED = (
+    "monitors:\n  mon:\n    workflow: ./wf.yaml\n    check_interval: 5m\n    schedule: 10m\n"
+)
+
+
+class TestScheduledDeadlines:
+    def _daemon(self, home: Path, clock: FakeClock, adapter: FakeAdapter) -> _Daemon:
+        daemon = _Daemon(home, adapter=adapter, clock=clock, stop_event=threading.Event())
+        assert daemon.load_initial()
+        return daemon
+
+    def test_wakes_for_the_next_occurrence_not_the_health_check(
+        self, home: Path, clock: FakeClock
+    ) -> None:
+        _write(home, SCHEDULED.replace("schedule: 10m", "schedule: 2m"))
+        adapter = FakeAdapter(clock=clock)
+        daemon = self._daemon(home, clock, adapter)
+        t0 = clock.now
+        daemon.iterate()
+        assert daemon.next_due["mon"] == t0 + 120
+        assert daemon.deadlines["mon"] == t0 + 120
+        assert daemon.next_check["mon"] == t0 + 300
+        clock.now = t0 + 120
+        daemon.iterate()
+        assert len(adapter.launches) == 1
+
+    def test_pass_timeout_is_a_wake_up_deadline(self, home: Path, clock: FakeClock) -> None:
+        _write(home, SCHEDULED + "    pass_timeout: 30s\n")
+        adapter = FakeAdapter(clock=clock)
+        daemon = self._daemon(home, clock, adapter)
+        t0 = clock.now
+        daemon.iterate()
+        clock.now = t0 + 600
+        daemon.iterate()
+        assert daemon.next_due["mon"] == t0 + 630
+        clock.now = t0 + 630
+        daemon.iterate()
+        assert adapter.timeout_stops == ["run0001"]
+
+    def test_overdue_deadlines_do_not_spin(self, home: Path, clock: FakeClock) -> None:
+        _write(home, SCHEDULED)
+        adapter = FakeAdapter(clock=clock)
+        daemon = self._daemon(home, clock, adapter)
+        t0 = clock.now
+        daemon.iterate()
+        clock.now = t0 + 600
+        # Work is due but blocked by a background run of unknown ownership.
+        adapter.add_run("stranger", None, None, ownership=None)
+        daemon.iterate()
+        assert adapter.launches == []
+        assert daemon.next_due["mon"] > clock.now
+        assert daemon.sleep_seconds() == daemon_mod.HEARTBEAT_INTERVAL_SECONDS
+
+    def test_first_evaluation_after_start_is_resumed(self, home: Path, clock: FakeClock) -> None:
+        _write(home, SCHEDULED)
+        adapter = FakeAdapter(clock=clock)
+        first = self._daemon(home, clock, adapter)
+        t0 = clock.now
+        first.iterate()
+        assert first.resumed == set()
+        # The supervisor is down for an hour, then a new process starts.
+        clock.now = t0 + 3600 + 120
+        second = self._daemon(home, clock, adapter)
+        assert second.resumed == {"mon"}
+        second.iterate()
+        assert adapter.occurrences[0] is not None and adapter.occurrences[0].missed
+        assert second.resumed == set()
+
+    def test_suspension_is_detected_from_an_overshooting_sleep(
+        self, home: Path, clock: FakeClock
+    ) -> None:
+        _write(home, SCHEDULED)
+        adapter = FakeAdapter(clock=clock)
+        daemon = self._daemon(home, clock, adapter)
+        t0 = clock.now
+        daemon.iterate()
+        daemon.note_sleep(15.0, t0, t0 + 20.0)
+        assert daemon.resumed == set()
+        daemon.note_sleep(15.0, t0, t0 + 3700.0)
+        assert daemon.resumed == {"mon"}
+        clock.now = t0 + 3700
+        daemon.iterate()
+        assert adapter.occurrences[0] is not None and adapter.occurrences[0].missed
+
+    def test_a_busy_iteration_is_not_a_suspension(self, home: Path, clock: FakeClock) -> None:
+        _write(home, SCHEDULED + "    missed: skip\n")
+        adapter = FakeAdapter(clock=clock)
+        daemon = self._daemon(home, clock, adapter)
+        t0 = clock.now
+        daemon.iterate()
+        # Reconciling took minutes (another monitor's launch), but every sleep was normal.
+        daemon.note_sleep(15.0, t0, t0 + 15.2)
+        clock.now = t0 + 600 + 240
+        daemon.iterate()
+        assert len(adapter.launches) == 1
+        assert adapter.occurrences[0] is not None and not adapter.occurrences[0].missed
+
+    def test_unrelated_reloads_keep_the_cadence(self, home: Path, clock: FakeClock) -> None:
+        _write(home, SCHEDULED)
+        adapter = FakeAdapter(clock=clock)
+        daemon = self._daemon(home, clock, adapter)
+        t0 = clock.now
+        daemon.iterate()
+        clock.now = t0 + 300
+        _write(home, SCHEDULED + "    inputs: {repo: a/b}\n    metadata: {team: x}\n")
+        daemon.reload()
+        daemon.iterate()
+        st = daemon.store.load().monitors["mon"].schedule
+        assert st is not None and st.anchor == t0 and st.next_due == t0 + 600
+
+    def test_invalid_reload_preserves_the_schedule(self, home: Path, clock: FakeClock) -> None:
+        _write(home, SCHEDULED)
+        adapter = FakeAdapter(clock=clock)
+        daemon = self._daemon(home, clock, adapter)
+        t0 = clock.now
+        daemon.iterate()
+        _write(home, SCHEDULED.replace("10m", "'0 0 30 2 *'"))
+        daemon.reload()
+        assert daemon.config_error is not None
+        clock.now = t0 + 600
+        daemon.iterate()
+        assert len(adapter.launches) == 1
+
+
 class TestShutdown:
     def test_stop_during_reconciliation_ends_the_loop_without_stopping_runs(
         self, home: Path, clock: FakeClock

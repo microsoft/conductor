@@ -186,3 +186,43 @@ class TestFailuresAreReported:
         assert "Failed to delete" in result.output
         assert "Permission denied" in " ".join(result.output.split())
         assert doomed.exists()
+
+
+def _tagged_log(root: Path, run_id: str, monitor: str | None, *, age_seconds: float) -> Path:
+    import json
+    import os
+
+    metadata = (
+        {
+            "conductor_service": "true",
+            "conductor_service_monitor": monitor,
+            "conductor_service_spec": "s",
+        }
+        if monitor
+        else {}
+    )
+    path = root / f"conductor-wf-20260101-000000-{run_id}.events.jsonl"
+    path.write_text(json.dumps({"type": "workflow_started", "data": {"metadata": metadata}}) + "\n")
+    now = time.time()
+    os.utime(path, (now - age_seconds, now - age_seconds))
+    return path
+
+
+class TestPerBucketPrune:
+    def test_each_bucket_keeps_its_own_newest_runs(
+        self, temp_root: Path, settings_home: Path
+    ) -> None:
+        ordinary = _tagged_log(temp_root, "ord1", None, age_seconds=5000)
+        passes = [_tagged_log(temp_root, f"p{i}", "busy", age_seconds=i) for i in range(3)]
+
+        result = runner.invoke(app, ["fleet", "prune", "--keep-last", "1"])
+
+        assert result.exit_code == 0, result.output
+        assert "Deleted 2 file(s)" in result.output
+        assert ordinary.exists() and passes[0].exists()
+        assert not passes[1].exists() and not passes[2].exists()
+
+    def test_help_describes_the_allowance(self) -> None:
+        result = runner.invoke(app, ["fleet", "prune", "--help"], env={"COLUMNS": "200"})
+        assert result.exit_code == 0
+        assert "per service monitor" in result.output

@@ -29,6 +29,17 @@ independently of the sweep's own ``enabled`` toggle: retention's
 this screen's list must stay bounded regardless of whether that sweep is
 turned on, per *What single-user removes*: no long-horizon audit history,
 no pagination.
+
+**Service monitors are bucketed before any limit applies.** A scheduled
+``conductor service`` monitor writes one log per pass, so a busy monitor
+would otherwise push every ordinary run off a single global cap. Each log is
+first attributed (cheaply, from its terminal record's service snapshot or its
+first root ``workflow_started``; see :mod:`conductor.fleet.grouping`) and the
+display cap then applies per bucket: ordinary runs and each monitor's passes
+are bounded independently. :func:`build_history_view` returns ordinary runs
+plus one :class:`HistoryGroup` per monitor (its latest pass fully scanned, the
+rest only counted); :func:`build_history_entries` with ``monitor=`` is the
+bounded drill-down into one monitor's passes.
 """
 
 from __future__ import annotations
@@ -41,7 +52,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from conductor.billing import AggregateBilling, BillingClass
-from conductor.fleet import summary
+from conductor.fleet import grouping, summary
 from conductor.fleet.records import read_terminal_record
 from conductor.fleet.retention import event_log_root
 from conductor.run_id import RUN_ID_PATTERN_SOURCE
@@ -175,6 +186,16 @@ class HistoryEntry:
     """The last continue-as-new generation the log reached (issue #669), from the latest root
     ``workflow_started``/``run_continued`` marker; ``None`` for an unannotated (legacy) log."""
 
+    service_monitor: str | None = None
+    """The ``conductor service`` monitor that launched this run (first root
+    ``workflow_started``'s metadata), or ``None`` for an ordinary run."""
+
+    service_due_at: str | None = None
+    """The scheduled occurrence (ISO 8601) a service pass ran for, when stamped."""
+
+    service_missed: bool | None = None
+    """Whether a service pass recovered an occurrence missed while the supervisor was away."""
+
     @property
     def has_unpriced(self) -> bool:
         """``True`` when at least one completed agent had no cost data."""
@@ -220,6 +241,10 @@ class _ScanResult:
     unpriced_agent_count: int = 0
     billing_counts: dict[BillingClass, int] = field(default_factory=dict)
     generation: int | None = None
+    root_seen: bool = False
+    service_monitor: str | None = None
+    service_due_at: str | None = None
+    service_missed: bool | None = None
 
     @property
     def billing(self) -> AggregateBilling | None:
@@ -292,6 +317,7 @@ def _scan_history_events(events: Iterable[dict[str, Any]]) -> _ScanResult:
                 result.generation = generation
 
         if etype == "workflow_started":
+            summary._note_service_attribution(result, data)
             if seen_workflow_started:
                 # A later root-level workflow_started (a resume) -- the
                 # prior terminal state no longer describes this log's
@@ -462,6 +488,9 @@ def _build_entry(path: Path) -> HistoryEntry:
         unpriced_agent_count=scan.unpriced_agent_count,
         billing=scan.billing,
         generation=scan.generation,
+        service_monitor=scan.service_monitor,
+        service_due_at=scan.service_due_at,
+        service_missed=scan.service_missed,
     )
 
 
@@ -548,46 +577,75 @@ def _enrich_with_terminal_record(entry: HistoryEntry) -> HistoryEntry:
     )
 
 
-def build_history_entries(*, keep_last: int | None = None) -> list[HistoryEntry]:
-    """Enumerate completed runs from retained event logs (E14-T1).
+@dataclass(frozen=True, slots=True)
+class HistoryGroup:
+    """One service monitor's retained passes, summarized for a single History row."""
 
-    Args:
-        keep_last: Explicit override for the retention bound (primarily
-            for testing); defaults to :func:`_resolve_keep_last`'s
-            settings-driven value. A value less than 1 means "unbounded"
-            -- mirrors ``prune_event_logs``'s own ``keep_last < 1`` guard
-            (retention *disabled* is not the same as *zero*).
+    monitor: str
+    """The monitor's name (as stamped on its passes; it may since have been removed)."""
 
-    Returns:
-        :class:`HistoryEntry` rows, sorted newest-first by mtime, bounded
-        to the newest ``keep_last`` logs -- and, independently, never more
-        than :data:`_MAX_HISTORY_ENTRIES` even when ``keep_last`` is
-        configured below 1 ("unbounded" for the *pruning* sweep, not for
-        this display -- E14 review round 1). Never raises: a failure
-        resolving the event-log root, listing its contents, or building
-        any individual entry is logged and that file (or the whole list,
-        for a root-level failure) is simply omitted rather than crashing
-        the History screen (E14-T4).
-    """
-    if keep_last is None:
-        keep_last = _resolve_keep_last()
+    latest: HistoryEntry
+    """The newest retained pass, fully scanned."""
 
+    retained: int
+    """How many of the monitor's passes are retained (within the display cap)."""
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryView:
+    """The default History listing: ordinary runs plus one group per monitor."""
+
+    entries: list[HistoryEntry]
+    """Ordinary (unattributed) runs, newest first, bounded independently of any monitor."""
+
+    groups: list[HistoryGroup]
+    """One row per monitor, newest pass first."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Candidate:
+    path: Path
+    run_id: str | None
+    attribution: grouping.Attribution
+
+    @property
+    def bucket(self) -> str:
+        return self.attribution.bucket
+
+
+def _display_cap(keep_last: int) -> int:
+    return min(keep_last, _MAX_HISTORY_ENTRIES) if keep_last >= 1 else _MAX_HISTORY_ENTRIES
+
+
+def _candidates() -> list[_Candidate] | None:
+    """Every retained log, newest first, with its lightweight attribution."""
     try:
         root = event_log_root()
-        candidates = sorted(
+        paths = sorted(
             (p for p in root.glob(_EVENT_LOG_GLOB) if p.is_file()),
             key=_safe_mtime,
             reverse=True,
         )
     except Exception:
         logger.warning("Failed to enumerate event logs for history", exc_info=True)
-        return []
+        return None
+    candidates: list[_Candidate] = []
+    for path in paths:
+        _name, run_id = _parse_filename(path)
+        try:
+            attribution = grouping.attribute(run_id, path)
+        except Exception:  # noqa: BLE001 - attribution must never drop a row
+            logger.warning("Could not attribute event log %s", path, exc_info=True)
+            attribution = grouping.ORDINARY
+        candidates.append(_Candidate(path=path, run_id=run_id, attribution=attribution))
+    return candidates
 
-    display_cap = min(keep_last, _MAX_HISTORY_ENTRIES) if keep_last >= 1 else _MAX_HISTORY_ENTRIES
-    candidates = candidates[:display_cap]
 
+def _build_entries(candidates: list[_Candidate]) -> list[HistoryEntry]:
+    """Fully scan ``candidates``, skipping unreadable or corrupt logs."""
     entries: list[HistoryEntry] = []
-    for path in candidates:
+    for candidate in candidates:
+        path = candidate.path
         try:
             entry = _build_entry(path)
         except (OSError, _CorruptEventLogError):
@@ -598,5 +656,85 @@ def build_history_entries(*, keep_last: int | None = None) -> list[HistoryEntry]
                 "Unexpected failure building history entry for %s; skipping", path, exc_info=True
             )
             continue
+        if entry.service_monitor is None and candidate.attribution.monitor is not None:
+            # The terminal snapshot attributed it although the log's own tags are gone.
+            entry = replace(
+                entry,
+                service_monitor=candidate.attribution.monitor,
+                service_due_at=candidate.attribution.due_at,
+                service_missed=candidate.attribution.missed,
+            )
         entries.append(_enrich_with_terminal_record(entry))
     return entries
+
+
+def build_history_entries(
+    *, keep_last: int | None = None, monitor: str | None = None
+) -> list[HistoryEntry]:
+    """Enumerate completed runs from retained event logs (E14-T1).
+
+    Args:
+        keep_last: Explicit override for the retention bound (primarily
+            for testing); defaults to :func:`_resolve_keep_last`'s
+            settings-driven value. A value less than 1 means "unbounded"
+            -- mirrors ``prune_event_logs``'s own ``keep_last < 1`` guard
+            (retention *disabled* is not the same as *zero*).
+        monitor: Only this service monitor's passes (the bounded drill-down
+            behind a grouped History row). ``None`` lists every bucket.
+
+    Returns:
+        :class:`HistoryEntry` rows, sorted newest-first by mtime. Logs are
+        bucketed (ordinary runs, then one bucket per service monitor) *before*
+        the bound applies, so each bucket keeps its own newest ``keep_last``
+        logs -- and, independently, never more than
+        :data:`_MAX_HISTORY_ENTRIES` per bucket even when ``keep_last`` is
+        configured below 1 ("unbounded" for the *pruning* sweep, not for
+        this display -- E14 review round 1). Never raises: a failure
+        resolving the event-log root, listing its contents, or building
+        any individual entry is logged and that file (or the whole list,
+        for a root-level failure) is simply omitted rather than crashing
+        the History screen (E14-T4).
+    """
+    if keep_last is None:
+        keep_last = _resolve_keep_last()
+    candidates = _candidates()
+    if candidates is None:
+        return []
+    if monitor is not None:
+        candidates = [c for c in candidates if c.attribution.monitor == monitor]
+    selected = grouping.select_per_bucket(
+        candidates, bucket=lambda c: c.bucket, limit=_display_cap(keep_last)
+    )
+    return _build_entries(selected)
+
+
+def build_history_view(*, keep_last: int | None = None) -> HistoryView:
+    """The default History listing: ordinary runs, and one group per service monitor.
+
+    Only the ordinary runs and each monitor's newest pass are fully scanned; a
+    monitor's other passes are counted from their lightweight attribution and
+    read only on drill-down (:func:`build_history_entries` with ``monitor=``).
+    Never raises (see :func:`build_history_entries`).
+    """
+    if keep_last is None:
+        keep_last = _resolve_keep_last()
+    candidates = _candidates()
+    if candidates is None:
+        return HistoryView(entries=[], groups=[])
+    cap = _display_cap(keep_last)
+    selected = grouping.select_per_bucket(candidates, bucket=lambda c: c.bucket, limit=cap)
+    ordinary = [c for c in selected if c.attribution.monitor is None]
+    by_monitor: dict[str, list[_Candidate]] = {}
+    for candidate in selected:
+        if candidate.attribution.monitor is not None:
+            by_monitor.setdefault(candidate.attribution.monitor, []).append(candidate)
+    groups: list[HistoryGroup] = []
+    for name, passes in by_monitor.items():
+        latest: list[HistoryEntry] = []
+        for candidate in passes:
+            latest = _build_entries([candidate])
+            if latest:
+                break
+        if latest:
+            groups.append(HistoryGroup(monitor=name, latest=latest[0], retained=len(passes)))
+    return HistoryView(entries=_build_entries(ordinary), groups=groups)
