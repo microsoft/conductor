@@ -249,3 +249,109 @@ class TestHeartbeat:
         path.write_text("[1]", encoding="utf-8")
         with pytest.raises(ServiceStateError):
             read_heartbeat(path)
+
+
+def _scheduled_sample() -> ServiceState:
+    from conductor.service.state import ActivePass, ScheduleState, SkipRecord, WorkItem
+
+    return ServiceState(
+        monitors={
+            "nightly": MonitorState(
+                spec="def",
+                failures=1,
+                retry_at=200.0,
+                last_run_id="run2",
+                pending=PendingLaunch(
+                    run_id="run3",
+                    port=4100,
+                    spec="def",
+                    created_at=150.0,
+                    due_at=140.0,
+                    missed=True,
+                ),
+                schedule=ScheduleState(
+                    key="every 60s",
+                    anchor=20.0,
+                    cursor=140.0,
+                    next_due=200.0,
+                    work=WorkItem(due_at=80.0, queued_at=90.0, missed=False, retry=True),
+                    active=ActivePass(
+                        run_id="run3",
+                        due_at=140.0,
+                        started_at=150.0,
+                        missed=True,
+                        deadline=210.0,
+                        timeout_requested_at=None,
+                        stop_problem=None,
+                    ),
+                    last_success_at=10.0,
+                    blocked_streak=2,
+                    skipped=4,
+                    last_skip=SkipRecord(due_at=120.0, at=121.0, reason="overlap"),
+                ),
+            )
+        }
+    )
+
+
+class TestScheduledState:
+    def test_round_trip(self, tmp_path: Path) -> None:
+        store = StateStore(tmp_path / "state.json")
+        store.save(_scheduled_sample())
+        assert store.load() == _scheduled_sample()
+
+    def test_legacy_state_omits_scheduled_fields(self, tmp_path: Path) -> None:
+        store = StateStore(tmp_path / "state.json")
+        store.save(_sample())
+        raw = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+        monitor = raw["monitors"]["mon"]
+        assert "schedule" not in monitor
+        assert "due_at" not in monitor["pending"] and "missed" not in monitor["pending"]
+
+    def test_version_one_state_without_scheduled_fields_still_loads(self, tmp_path: Path) -> None:
+        path = tmp_path / "state.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "monitors": {
+                        "mon": {
+                            "spec": "abc",
+                            "failures": 0,
+                            "pending": {
+                                "run_id": "run1",
+                                "port": 4000,
+                                "spec": "abc",
+                                "created_at": 1.0,
+                            },
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        ms = StateStore(path).load().monitors["mon"]
+        assert ms.schedule is None
+        assert ms.pending is not None and ms.pending.due_at is None
+
+    @pytest.mark.parametrize(
+        ("mutate", "fragment"),
+        [
+            (lambda m: m["schedule"].pop("cursor"), "cursor"),
+            (lambda m: m["schedule"].update(blocked_streak=-1), "blocked_streak"),
+            (lambda m: m["schedule"].update(surprise=1), "unrecognized"),
+            (lambda m: m["schedule"]["work"].update(missed="yes"), "missed"),
+            (lambda m: m["schedule"]["active"].update(run_id="../x"), "run id"),
+            (lambda m: m["schedule"]["last_skip"].pop("reason"), "reason"),
+            (lambda m: m["pending"].update(due_at="soon"), "due_at"),
+        ],
+    )
+    def test_corrupt_scheduled_state_fails_closed(
+        self, tmp_path: Path, mutate, fragment: str
+    ) -> None:
+        data = _scheduled_sample().to_dict()
+        mutate(data["monitors"]["nightly"])
+        path = tmp_path / "state.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        with pytest.raises(ServiceStateError, match=fragment):
+            StateStore(path).load()

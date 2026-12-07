@@ -18,7 +18,13 @@ Everything the reconciliation loop does to the outside world happens here:
   overrides and a console-capable interpreter. Workflows are not parsed here;
   the child validates them on its own execution path.
 - **Stopping** goes through :func:`conductor.cli.app.stop_records` in strict
-  identity mode.
+  identity mode. A run at a human gate is never stopped, except by
+  :meth:`CliServiceAdapter.stop_timed_out` for a scheduled pass past its
+  ``pass_timeout``, which still requires a confirmed identity and death.
+- **Scheduled passes** are stamped with their occurrence
+  (``conductor_service_due_at``/``conductor_service_missed``) and launched with
+  an explicit gate policy and ``--exit-on-completion``, so an open dashboard
+  never keeps a finished pass alive.
 
 CLI and fleet modules are imported inside functions: importing
 ``conductor.cli`` pulls in the whole Typer application.
@@ -37,16 +43,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from conductor.service.config import (
+from conductor.service.metadata import (
+    DUE_AT_METADATA_KEY,
+    MISSED_METADATA_KEY,
     MONITOR_METADATA_KEY,
     SERVICE_METADATA_KEY,
     SPEC_METADATA_KEY,
+    decode_service_tags,
+    format_due_at,
 )
 from conductor.service.supervisor import (
     DiscoveryError,
     Inventory,
     LaunchOutcome,
     LiveRun,
+    Occurrence,
     Ownership,
     PendingCheck,
     PendingEvidence,
@@ -137,16 +148,13 @@ def read_root_ownership(event_log_path: str) -> Ownership | None:
 
 
 def _ownership_from_metadata(metadata: Any) -> Ownership | None:
-    if not isinstance(metadata, dict) or metadata.get(SERVICE_METADATA_KEY) is None:
-        return Ownership(tagged=False)
-    if metadata.get(SERVICE_METADATA_KEY) != "true":
-        return Ownership(tagged=False)
-    monitor = metadata.get(MONITOR_METADATA_KEY)
-    spec = metadata.get(SPEC_METADATA_KEY)
-    if not isinstance(monitor, str) or not monitor or not isinstance(spec, str) or not spec:
+    tags = decode_service_tags(metadata)
+    if tags is None:
         # Claims service ownership but cannot say which monitor or spec.
         return None
-    return Ownership(tagged=True, monitor=monitor, spec=spec)
+    if not tags.tagged:
+        return Ownership(tagged=False)
+    return Ownership(tagged=True, monitor=tags.monitor, spec=tags.spec)
 
 
 def probe_dashboard(port: int | None) -> dict[str, Any] | None:
@@ -339,7 +347,12 @@ class CliServiceAdapter:
             raise DiscoveryError(str(exc)) from exc
         if record is None:
             return None
-        return TerminalInfo(status=record.status, ended_at=parse_iso_epoch(record.ended_at))
+        error = None
+        if record.error_type or record.error_message:
+            error = ": ".join(p for p in (record.error_type, record.error_message) if p)
+        return TerminalInfo(
+            status=record.status, ended_at=parse_iso_epoch(record.ended_at), error=error
+        )
 
     def check_pending(self, pending: PendingLaunch) -> PendingCheck:
         """Look for any evidence of a pending launch beyond its (absent) live record."""
@@ -429,8 +442,19 @@ class CliServiceAdapter:
 
         return new_run_id(), _find_free_port()
 
-    def launch(self, monitor: MonitorConfig, run_id: str, port: int) -> LaunchOutcome:
-        """Launch ``monitor`` as a reparented background run."""
+    def launch(
+        self,
+        monitor: MonitorConfig,
+        run_id: str,
+        port: int,
+        occurrence: Occurrence | None = None,
+    ) -> LaunchOutcome:
+        """Launch ``monitor`` as a reparented background run.
+
+        The workflow reference is resolved afresh on every attempt. A scheduled pass is
+        stamped with ``occurrence`` and launched with its gate policy and
+        ``--exit-on-completion``.
+        """
         from conductor.cli.bg_runner import launch_background
         from conductor.exceptions import BackgroundLaunchUnconfirmedError
 
@@ -446,6 +470,12 @@ class CliServiceAdapter:
             MONITOR_METADATA_KEY: monitor.name,
             SPEC_METADATA_KEY: spec.spec_hash,
         }
+        scheduled_kwargs: dict[str, Any] = {}
+        if spec.scheduled:
+            if occurrence is not None:
+                metadata[DUE_AT_METADATA_KEY] = format_due_at(occurrence.due_at)
+                metadata[MISSED_METADATA_KEY] = "true" if occurrence.missed else "false"
+            scheduled_kwargs = {"gates": spec.gates, "exit_on_completion": True}
         try:
             launch = launch_background(
                 workflow_path=workflow_path,
@@ -462,6 +492,7 @@ class CliServiceAdapter:
                 interpreter=self.interpreter,
                 run_id=run_id,
                 windowless=self.windowless,
+                **scheduled_kwargs,
             )
         except BackgroundLaunchUnconfirmedError as exc:
             pids = set(exc.surviving_pids)
@@ -474,13 +505,47 @@ class CliServiceAdapter:
                 helper_pid=exc.helper_pid if not exc.helper_reaped else None,
             )
         except (RuntimeError, ValueError, OSError) as exc:
-            return LaunchOutcome(kind="failed", error=str(exc))
+            terminal: TerminalInfo | None = None
+            try:
+                terminal = self.terminal(run_id)
+            except DiscoveryError as read_exc:
+                logger.warning("Could not read terminal record of %s: %s", run_id, read_exc)
+                return LaunchOutcome(
+                    kind="unconfirmed",
+                    error=f"{exc}; terminal evidence unreadable: {read_exc}",
+                )
+            return LaunchOutcome(kind="failed", error=str(exc), terminal=terminal)
         return LaunchOutcome(
             kind="launched",
             url=launch.url,
             still_running=launch.still_running,
             run_record_written=launch.run_record_written,
         )
+
+    def stop_timed_out(self, run: LiveRun) -> StopResult:
+        """Stop a scheduled pass past its ``pass_timeout``, even at a human gate.
+
+        The gate exception is the only difference from :meth:`stop`: the identity must be
+        confirmed by the run's own dashboard, and only confirmed termination counts.
+        """
+        from conductor.cli.app import stop_records
+        from conductor.console import make_console
+
+        if run.journaled or run.identity is not ProcessIdentity.CONFIRMED:
+            return StopResult(run.run_id, False, f"identity not confirmed ({run.identity.value})")
+        buffer = io.StringIO()
+        con = make_console(file=buffer, width=200)
+        outcome = stop_records([run.record], con, strict_identity=True)
+        text = buffer.getvalue().strip()
+        if text:
+            logger.info("Stop ladder (pass timeout): %s", text)
+        for record in outcome.stopped:
+            if record.run_id == run.run_id:
+                return StopResult(run.run_id, True, "stopped")
+        for record, why in outcome.failed:
+            if record.run_id == run.run_id:
+                return StopResult(run.run_id, False, why)
+        return StopResult(run.run_id, False, "the stop ladder reported no outcome")
 
     def stop(self, runs: list[LiveRun]) -> list[StopResult]:
         """Stop ``runs`` through the strict stop ladder."""

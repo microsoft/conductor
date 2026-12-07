@@ -444,6 +444,263 @@ class TestStatus:
         assert payload["manager"]["enabled"] is False
 
 
+class TestScheduledStatus:
+    CONFIG = (
+        "monitors:\n  mon:\n    workflow: ./wf.yaml\n    schedule: 15m\n    pass_timeout: 10m\n"
+    )
+
+    def _state(self, home: Path, ms: MonitorState) -> None:
+        StateStore(service_dir(home) / "state.json").save(ServiceState(monitors={"mon": ms}))
+
+    def _status(self, home: Path, ms: MonitorState | None = None) -> dict[str, Any]:
+        home.mkdir(parents=True, exist_ok=True)
+        config_path(home).write_text(self.CONFIG)
+        if ms is not None:
+            self._state(home, ms)
+        result = runner.invoke(app, ["service", "status", "--json"], env=_WIDE)
+        assert result.exit_code == 0, result.output
+        return json.loads(result.stdout)["monitors"][0]
+
+    def test_never_evaluated_schedule_is_idle(
+        self, manager: FakeManager, home: Path, empty_inventory: None
+    ) -> None:
+        row = self._status(home)
+        assert row["status"] == "idle"
+        assert row["scheduled"]["schedule"] == "every 15m"
+        assert row["health"] == "healthy"
+
+    @pytest.mark.parametrize("stopping", [False, True])
+    def test_fresh_reconciliation_error_is_visible_until_recovery(
+        self, manager: FakeManager, home: Path, empty_inventory: None, stopping: bool
+    ) -> None:
+        import time
+
+        from conductor.service.state import HEARTBEAT_FILE_NAME, write_heartbeat
+
+        home.mkdir(parents=True, exist_ok=True)
+        heartbeat = {
+            "updated_at_epoch": time.time(),
+            "heartbeat_interval": 15,
+            "stopping": stopping,
+            "last_report": {"monitors": {}},
+            "monitor_reports": {
+                "mon": {
+                    "status": "error",
+                    "problems": ["cannot tell how run run0001 ended: terminal [record] is corrupt"],
+                }
+            },
+        }
+        path = service_dir(home) / HEARTBEAT_FILE_NAME
+        write_heartbeat(path, heartbeat)
+        row = self._status(home)
+        assert row["status"] == "error"
+        assert row["health"] == row["scheduled"]["health"] == "failing"
+        assert "terminal [record] is corrupt" in row["last_error"]
+        result = runner.invoke(app, ["service", "status"], env=_WIDE)
+        assert result.exit_code == 0, result.output
+        assert "terminal [record] is corrupt" in result.output
+
+        heartbeat["monitor_reports"] = {"mon": {"status": "idle", "problems": []}}
+        write_heartbeat(path, heartbeat)
+        row = self._status(home)
+        assert row["status"] == "idle" and row["health"] == "healthy"
+        assert row["last_error"] is None
+
+    @pytest.mark.parametrize("stopping", [False, True])
+    def test_stale_monitor_diagnostic_does_not_override_current_status(
+        self, manager: FakeManager, home: Path, empty_inventory: None, stopping: bool
+    ) -> None:
+        import time
+
+        from conductor.service.state import HEARTBEAT_FILE_NAME, write_heartbeat
+
+        home.mkdir(parents=True, exist_ok=True)
+        write_heartbeat(
+            service_dir(home) / HEARTBEAT_FILE_NAME,
+            {
+                "updated_at_epoch": time.time() - 300,
+                "heartbeat_interval": 15,
+                "stopping": stopping,
+                "monitor_reports": {"mon": {"status": "error", "problems": ["old error"]}},
+            },
+        )
+        row = self._status(home)
+        assert row["status"] == "idle" and row["health"] == "healthy"
+        assert row["last_error"] is None
+
+    def test_degraded_skips_and_outcomes_are_reported(
+        self, manager: FakeManager, home: Path, empty_inventory: None
+    ) -> None:
+        import time
+
+        from conductor.service.state import ScheduleState, SkipRecord
+
+        now = time.time()
+        ms = MonitorState(
+            failures=2,
+            last_exit="failed",
+            last_error="HumanGatePolicyError: Human gate 'approve' needs a human decision",
+            schedule=ScheduleState(
+                key="every 900s",
+                anchor=now - 3600,
+                cursor=now - 60,
+                next_due=now + 840,
+                last_success_at=now - 7200,
+                blocked_streak=3,
+                skipped=3,
+                last_skip=SkipRecord(due_at=now - 60, at=now - 59, reason="overlap"),
+            ),
+        )
+        row = self._status(home, ms)
+        assert row["status"] == "degraded" and row["health"] == "degraded"
+        scheduled = row["scheduled"]
+        assert "3 consecutive occurrences" in scheduled["degraded_reason"]
+        assert scheduled["last_skip"]["reason"] == "overlap"
+        assert scheduled["next_due"] and scheduled["last_success_at"]
+        assert scheduled["last_outcome"] == "failed"
+
+        result = runner.invoke(app, ["service", "status"], env=_WIDE)
+        assert result.exit_code == 0, result.output
+        assert "degraded" in result.output and "skipped 3" in result.output
+        assert "needs a human decision" in result.output
+
+    def test_queued_backoff_and_timeout_states(
+        self, manager: FakeManager, home: Path, empty_inventory: None
+    ) -> None:
+        import time
+
+        from conductor.service.state import ActivePass, ScheduleState, WorkItem
+
+        now = time.time()
+        base = {"key": "every 900s", "anchor": now - 900, "cursor": now - 10}
+        queued = MonitorState(
+            schedule=ScheduleState(**base, work=WorkItem(due_at=now - 10, queued_at=now - 10))
+        )
+        assert self._status(home, queued)["status"] == "queued"
+        backoff = MonitorState(
+            failures=1,
+            retry_at=now + 60,
+            schedule=ScheduleState(
+                **base, work=WorkItem(due_at=now - 10, queued_at=now, retry=True)
+            ),
+        )
+        row = self._status(home, backoff)
+        assert row["status"] == "backoff" and row["scheduled"]["queued"]["retry"] is True
+        stuck = MonitorState(
+            schedule=ScheduleState(
+                **base,
+                active=ActivePass(
+                    run_id="run0001",
+                    due_at=now - 900,
+                    started_at=now - 900,
+                    deadline=now - 300,
+                    timeout_requested_at=now - 299,
+                    stop_problem="stopping timed-out pass run0001 was not confirmed (alive)",
+                ),
+            )
+        )
+        row = self._status(home, stuck)
+        assert row["status"] == "stop-unconfirmed"
+        assert row["scheduled"]["active"]["timed_out"] is True
+        assert "not confirmed" in row["scheduled"]["degraded_reason"]
+
+    def test_validate_shows_the_schedule(self, home: Path) -> None:
+        home.mkdir(parents=True, exist_ok=True)
+        config_path(home).write_text(self.CONFIG)
+        result = runner.invoke(app, ["service", "validate"], env=_WIDE)
+        assert result.exit_code == 0, result.output
+        assert "every 15m" in result.output and "gates fail" in result.output
+
+    def test_validate_and_runtime_reject_the_same_schedule(self, home: Path) -> None:
+        from conductor.service.config import ServiceConfigError, load_config
+
+        home.mkdir(parents=True, exist_ok=True)
+        bad = "monitors:\n  mon:\n    workflow: ./wf.yaml\n    schedule: '@hourly'\n"
+        config_path(home).write_text(bad)
+        result = runner.invoke(app, ["service", "validate"], env=_WIDE)
+        assert result.exit_code == 1
+        with pytest.raises(ServiceConfigError):
+            load_config(config_path(home))
+
+
+class TestWithoutTheServiceExtra:
+    SCHEDULED = "monitors:\n  mon:\n    workflow: ./wf.yaml\n    schedule: '0 9 * * *'\n"
+
+    @pytest.fixture(autouse=True, params=[("croniter",), ("tzlocal",), ("croniter", "tzlocal")])
+    def _no_extra(self, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+        import sys
+
+        for module in request.param:
+            monkeypatch.setitem(sys.modules, module, None)
+
+    def test_validate_refuses_a_scheduled_monitor_with_an_install_hint(self, home: Path) -> None:
+        home.mkdir(parents=True, exist_ok=True)
+        config_path(home).write_text(self.SCHEDULED)
+        result = runner.invoke(app, ["service", "validate"], env=_WIDE)
+        assert result.exit_code == 1
+        assert "'service' extra" in result.output
+        assert "Install with:" in result.output and "service" in result.output.split("Install")[1]
+
+    def test_validate_accepts_an_unscheduled_monitor(self, home: Path) -> None:
+        home.mkdir(parents=True, exist_ok=True)
+        config_path(home).write_text("monitors:\n  mon:\n    workflow: ./wf.yaml\n")
+        result = runner.invoke(app, ["service", "validate"], env=_WIDE)
+        assert result.exit_code == 0, result.output
+        assert "Valid" in result.output
+
+    def test_install_refuses_without_registering(self, manager: FakeManager, home: Path) -> None:
+        home.mkdir(parents=True, exist_ok=True)
+        config_path(home).write_text(self.SCHEDULED)
+        result = runner.invoke(app, ["service", "install"], env=_WIDE)
+        assert result.exit_code == 1
+        assert "'service' extra" in result.output
+        assert "install" not in manager.calls and not manager.installed
+
+    def test_install_accepts_an_unscheduled_monitor(self, manager: FakeManager, home: Path) -> None:
+        home.mkdir(parents=True, exist_ok=True)
+        config_path(home).write_text("monitors:\n  mon:\n    workflow: ./wf.yaml\n")
+        result = runner.invoke(app, ["service", "install", "--no-start"], env=_WIDE)
+        assert result.exit_code == 0, result.output
+        assert manager.installed
+
+    def test_status_reports_the_monitor_as_an_error(
+        self, manager: FakeManager, home: Path, empty_inventory: None
+    ) -> None:
+        home.mkdir(parents=True, exist_ok=True)
+        config_path(home).write_text(self.SCHEDULED)
+        result = runner.invoke(app, ["service", "status", "--json"], env=_WIDE)
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.stdout)
+        row = payload["monitors"][0]
+        assert row["status"] == "error" and row["health"] == "unavailable"
+        assert "'service' extra" in row["unavailable"]
+        assert any("'service' extra" in p for p in payload["problems"])
+
+    def test_supervisor_once_reports_an_error(self, home: Path, empty_inventory: None) -> None:
+        home.mkdir(parents=True, exist_ok=True)
+        config_path(home).write_text(self.SCHEDULED)
+        result = runner.invoke(app, ["service", "run", "--once"], env=_WIDE)
+        assert result.exit_code == 1
+
+
+class TestUnimportableServiceExtra(TestWithoutTheServiceExtra):
+    @pytest.fixture(autouse=True, params=["croniter", "tzlocal"])
+    def _no_extra(self, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+        import builtins
+
+        from conductor.service.schedule import missing_dependencies
+
+        assert missing_dependencies() == []
+        original_import = builtins.__import__
+
+        def guarded_import(name: str, *args: Any, **kwargs: Any) -> Any:
+            if name == request.param:
+                raise ImportError(f"{name} dependency is unavailable")
+            return original_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", guarded_import)
+
+
 class TestRun:
     def test_relative_home_is_absolute_in_child_with_different_cwd(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_inventory: None

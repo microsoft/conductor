@@ -685,6 +685,67 @@ class HumanGateError(ExecutionError):
         super().__init__(message, suggestion, file_path, line_number)
 
 
+class HumanGatePolicyError(HumanGateError):
+    """A human decision point was reached under the ``fail`` gate policy.
+
+    Distinct from a recoverable gate or dialog error: it is an operator's refusal to wait,
+    so dialog fail-open handling and ``continue_on_error`` groups propagate it instead of
+    absorbing it.
+
+    Attributes:
+        gate_name: The gate, questions node or agent that asked.
+        prompt: The rendered prompt that would have been shown.
+        policy: The gate policy in force (always ``fail`` today).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        gate_name: str,
+        prompt: str,
+        policy: str = "fail",
+        suggestion: str | None = None,
+    ) -> None:
+        """Initialize a HumanGatePolicyError.
+
+        Args:
+            message: What was refused.
+            gate_name: The gate, questions node or agent that asked.
+            prompt: The rendered prompt.
+            policy: The gate policy in force.
+            suggestion: Optional advice; a default explains the policy.
+        """
+        self.prompt = prompt
+        self.policy = policy
+        super().__init__(
+            f"{message}\nPrompt: {prompt}" if prompt else message,
+            suggestion=suggestion
+            or (
+                "This run's gate policy is 'fail', so it does not wait for a human. Use "
+                "'--gates wait' (or 'gates: wait' for a service monitor) to wait, or "
+                "'--gates skip' to take each gate's default."
+            ),
+            gate_name=gate_name,
+        )
+
+
+def find_gate_policy_error(exc: BaseException | None) -> HumanGatePolicyError | None:
+    """Return the :class:`HumanGatePolicyError` that caused ``exc``, if any.
+
+    Follows ``__cause__``/``__context__`` (bounded, cycle-safe), so a policy failure wrapped
+    by a sub-workflow or group error is still recognized.
+    """
+    seen: set[int] = set()
+    current = exc
+    while current is not None and id(current) not in seen and len(seen) < 32:
+        if isinstance(current, HumanGatePolicyError):
+            return current
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return None
+
+
 class WorkflowTerminated(ExecutionError):
     """Raised when a ``type: terminate`` step ends the workflow with ``status: failed``.
 

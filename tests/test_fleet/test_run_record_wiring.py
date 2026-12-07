@@ -1564,3 +1564,167 @@ class TestLauncherHandoffConsumption:
         assert terminal is not None
         assert terminal.bg_stderr_log is None
         assert terminal.bg_stdout_log is None
+
+
+# ---------------------------------------------------------------------------
+# --exit-on-completion and the terminal record's service snapshot
+# ---------------------------------------------------------------------------
+
+_SERVICE_METADATA = {
+    "conductor_service": "true",
+    "conductor_service_monitor": "nightly",
+    "conductor_service_spec": "abc123",
+    "conductor_service_due_at": "2026-12-07T02:00:00-05:00",
+    "conductor_service_missed": "false",
+}
+
+
+def _patched_run(mock_config: Any, mock_engine: Any, dashboard: Any) -> Any:
+    import contextlib
+    import sys
+
+    mock_web_module = MagicMock()
+    mock_web_module.WebDashboard.return_value = dashboard
+    stack = contextlib.ExitStack()
+    stack.enter_context(patch("conductor.cli.run.load_config", return_value=mock_config))
+    stack.enter_context(patch("conductor.cli.run.WorkflowEngine", return_value=mock_engine))
+    registry = stack.enter_context(patch("conductor.cli.run.ProviderRegistry"))
+    registry.return_value.__aenter__ = AsyncMock(return_value=registry)
+    registry.return_value.__aexit__ = AsyncMock(return_value=None)
+    stack.enter_context(
+        patch("conductor.cli.run._build_mcp_servers", new_callable=AsyncMock, return_value=None)
+    )
+    stack.enter_context(patch.dict(sys.modules, {"conductor.web.server": mock_web_module}))
+    return stack
+
+
+def _connected_dashboard(port: int) -> MagicMock:
+    """A dashboard whose clients never disconnect."""
+    dashboard = _mock_dashboard(port)
+
+    async def _clients_stay() -> None:
+        await asyncio.Event().wait()
+
+    dashboard.wait_for_clients_disconnect = _clients_stay
+    return dashboard
+
+
+class TestExitOnCompletion:
+    @pytest.mark.parametrize("web_bg", [True, False])
+    async def test_run_exits_with_connected_clients(
+        self, tmp_path: Path, fleet_env: Path, web_bg: bool
+    ) -> None:
+        from conductor.cli.run import run_workflow_async
+
+        wf_path = _write_workflow(tmp_path)
+        mock_config = _mock_config()
+        mock_config.workflow.metadata = {**_SERVICE_METADATA, "count": 3, "nested": {"a": [1]}}
+        mock_engine = MagicMock()
+        mock_engine.run = AsyncMock(return_value={"result": "done"})
+        mock_engine.get_execution_summary.return_value = {}
+        dashboard = _connected_dashboard(8130)
+
+        with _patched_run(mock_config, mock_engine, dashboard):
+            result = await asyncio.wait_for(
+                run_workflow_async(
+                    wf_path,
+                    {},
+                    web=True,
+                    web_bg=web_bg,
+                    no_interactive=True,
+                    gates="fail",
+                    exit_on_completion=True,
+                ),
+                timeout=20,
+            )
+
+        assert result == {"result": "done"}
+        dashboard.stop.assert_awaited()
+        assert read_run_records() == []
+        [record] = read_terminal_records()
+        assert record.status == "success"
+        assert record.service == _SERVICE_METADATA
+
+    async def test_resume_exits_with_connected_clients(
+        self, tmp_path: Path, fleet_env: Path
+    ) -> None:
+        from conductor.cli.run import resume_workflow_async
+
+        wf_path, _ = _write_checkpoint_and_config(tmp_path)
+        mock_config = _mock_config(agent_names=["a"])
+        mock_config.workflow.metadata = dict(_SERVICE_METADATA)
+        mock_engine = MagicMock()
+        mock_engine.resume = AsyncMock(return_value={"result": "resumed"})
+        mock_engine.set_context = MagicMock()
+        mock_engine.set_limits = MagicMock()
+        mock_engine.get_execution_summary.return_value = {}
+        mock_engine.clear_web_dashboard = MagicMock()
+        mock_engine.build_workflow_started_data = AsyncMock(return_value={})
+        mock_engine.suppress_workflow_started_emit = MagicMock()
+        dashboard = _connected_dashboard(8230)
+
+        with _patched_run(mock_config, mock_engine, dashboard):
+            result = await asyncio.wait_for(
+                resume_workflow_async(
+                    workflow_path=wf_path,
+                    web=True,
+                    web_bg=True,
+                    no_interactive=True,
+                    exit_on_completion=True,
+                ),
+                timeout=20,
+            )
+
+        assert result == {"result": "resumed"}
+        dashboard.stop.assert_awaited()
+        [record] = read_terminal_records()
+        assert record.service == _SERVICE_METADATA
+
+    async def test_gate_policy_reaches_the_engine(self, tmp_path: Path, fleet_env: Path) -> None:
+        from conductor.cli.run import run_workflow_async
+
+        wf_path = _write_workflow(tmp_path)
+        mock_engine = MagicMock()
+        mock_engine.run = AsyncMock(return_value={})
+        mock_engine.get_execution_summary.return_value = {}
+        with (
+            _patched_run(_mock_config(), mock_engine, _mock_dashboard(1)),
+            patch("conductor.cli.run.WorkflowEngine", return_value=mock_engine) as engine_cls,
+        ):
+            await run_workflow_async(wf_path, {}, gates="fail")
+        assert engine_cls.call_args.kwargs["gates"] == "fail"
+
+    async def test_without_service_metadata_the_record_has_none(
+        self, tmp_path: Path, fleet_env: Path
+    ) -> None:
+        from conductor.cli.run import run_workflow_async
+
+        wf_path = _write_workflow(tmp_path)
+        mock_config = _mock_config()
+        mock_config.workflow.metadata = {"team": "core", "count": 3}
+        mock_engine = MagicMock()
+        mock_engine.run = AsyncMock(return_value={})
+        mock_engine.get_execution_summary.return_value = {}
+        with _patched_run(mock_config, mock_engine, _mock_dashboard(1)):
+            await run_workflow_async(wf_path, {})
+        [record] = read_terminal_records()
+        assert record.service is None
+        assert "service" not in record.to_dict()
+
+
+async def test_service_snapshot_is_scrubbed() -> None:
+    from conductor.cli.run import _service_metadata_snapshot
+    from conductor.redaction import RunRedactor
+
+    redactor = RunRedactor()
+    redactor.register(["nightly-secret-value"])
+    config = MagicMock()
+    config.workflow.metadata = {
+        "conductor_service_monitor": "nightly-secret-value",
+        "conductor_service_spec": "abc",
+        "other": object(),
+    }
+    snapshot = _service_metadata_snapshot(config, redactor)
+    assert "nightly-secret-value" not in snapshot["conductor_service_monitor"]
+    assert snapshot["conductor_service_spec"] == "abc"
+    assert "other" not in snapshot

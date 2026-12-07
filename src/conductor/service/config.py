@@ -12,6 +12,14 @@ gate handling) is hashed. The hash is stamped on every run the supervisor
 launches, which is how a later supervisor recognizes a run as current or
 obsolete. ``enabled``, ``check_interval`` and ``restart`` are operational and
 deliberately excluded: changing them must not restart a healthy run.
+
+A monitor with a ``schedule`` is a *scheduled* monitor: instead of keeping one
+long-lived run alive, the supervisor launches a fresh single pass at each
+occurrence. Its hash additionally covers the scheduled execution mode and the
+effective gate policy (both change how a pass behaves), but never the cadence,
+``overlap``, ``missed`` or ``pass_timeout``, which are operational. An
+unscheduled monitor's hash is computed exactly as before, so existing runs stay
+current across an upgrade.
 """
 
 from __future__ import annotations
@@ -39,14 +47,32 @@ from pydantic import ValidationError as PydanticValidationError
 
 from conductor import duration
 from conductor.exceptions import ConductorError
+from conductor.gate_policy import GatePolicy
+from conductor.service.metadata import (
+    MONITOR_METADATA_KEY,
+    RESERVED_METADATA_KEYS,
+    RESERVED_METADATA_PREFIX,
+    SERVICE_METADATA_KEY,
+    SPEC_METADATA_KEY,
+)
+from conductor.service.schedule import (
+    SERVICE_EXTRA,
+    Schedule,
+    ScheduleDependencyError,
+    ScheduleError,
+    missing_dependencies,
+    parse_schedule,
+)
 
 CONFIG_FILE_NAME = "service.yaml"
 SERVICE_DIR_NAME = "service"
 
-SERVICE_METADATA_KEY = "conductor_service"
-MONITOR_METADATA_KEY = "conductor_service_monitor"
-SPEC_METADATA_KEY = "conductor_service_spec"
-_RESERVED_METADATA_PREFIX = "conductor_service"
+__all__ = [
+    "MONITOR_METADATA_KEY",
+    "SERVICE_METADATA_KEY",
+    "SPEC_METADATA_KEY",
+]
+_RESERVED_METADATA_PREFIX = RESERVED_METADATA_PREFIX
 
 # Variables the background launcher and the supervisor own. An override would
 # redirect the launch handoff, or (``CONDUCTOR_HOME``) make the run write its
@@ -67,6 +93,13 @@ RESERVED_ENV_NAMES = frozenset(
 MONITOR_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 RestartPolicy = Literal["always", "on-failure", "never"]
+OverlapPolicy = Literal["skip", "queue"]
+MissedPolicy = Literal["run_once", "skip"]
+
+DEFAULT_OVERLAP: OverlapPolicy = "skip"
+DEFAULT_MISSED: MissedPolicy = "run_once"
+DEFAULT_SCHEDULED_GATES: GatePolicy = "fail"
+_SCHEDULED_ONLY_FIELDS = ("overlap", "missed", "gates", "pass_timeout")
 
 DEFAULT_CHECK_INTERVAL = 60.0
 MIN_CHECK_INTERVAL = 1.0
@@ -100,6 +133,16 @@ monitors: {}
 #     cwd: ~/src/my-repo                      # relative to this file
 #     inputs:
 #       repo: owner/name
+#
+# A monitor with a `schedule` runs one fresh pass per occurrence instead of
+# one long-lived run:
+#   nightly-triage:
+#     workflow: ./workflows/triage.yaml
+#     schedule: "0 2 * * *"     # or a duration such as 15m
+#     overlap: skip             # skip | queue (while a pass is still running)
+#     missed: run_once          # run_once | skip (occurrences missed while down)
+#     gates: fail               # fail | skip | wait (human decision points)
+#     pass_timeout: 1h          # optional; stops a pass that runs longer
 """
 
 
@@ -204,6 +247,38 @@ class _MonitorModel(BaseModel):
     skip_gates: StrictBool = False
     check_interval: float | None = None
     restart: _RestartModel | None = None
+    schedule: StrictStr | int | float | None = None
+    overlap: OverlapPolicy | None = None
+    missed: MissedPolicy | None = None
+    gates: GatePolicy | None = None
+    pass_timeout: float | None = None
+
+    @field_validator("schedule", mode="before")
+    @classmethod
+    def _schedule(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, str | int | float):
+            raise ValueError("schedule must be a duration like '15m' or a cron expression")
+        try:
+            # Shape only here; whether it can fire needs the `service` extra and is
+            # checked when the monitor is resolved.
+            parse_schedule(value, syntax_only=True)
+        except ScheduleError as exc:
+            raise ValueError(str(exc)) from None
+        return value
+
+    @field_validator("pass_timeout", mode="before")
+    @classmethod
+    def _pass_timeout(cls, value: Any) -> Any:
+        return None if value is None else _positive_duration(value)
+
+    @field_validator("overlap", "missed", "gates", mode="before")
+    @classmethod
+    def _policy_strings(cls, value: Any) -> Any:
+        if value is not None and not isinstance(value, str):
+            raise ValueError("must be a string")
+        return value
 
     @field_validator("workflow")
     @classmethod
@@ -231,8 +306,9 @@ class _MonitorModel(BaseModel):
                 raise ValueError("metadata keys must not be empty")
             if key.startswith(_RESERVED_METADATA_PREFIX):
                 raise ValueError(
-                    f"metadata key {key!r} is reserved: the service stamps "
-                    f"{SERVICE_METADATA_KEY}, {MONITOR_METADATA_KEY} and {SPEC_METADATA_KEY}"
+                    f"metadata key {key!r} is reserved: keys starting with "
+                    f"{_RESERVED_METADATA_PREFIX!r} belong to the service, which stamps "
+                    + ", ".join(RESERVED_METADATA_KEYS)
                 )
         return value
 
@@ -338,6 +414,9 @@ class LaunchSpec:
         env: Environment variable overrides for the run only.
         cwd: Absolute working directory of the run.
         skip_gates: Whether human gates auto-select their first option.
+        gates: The effective gate policy of a scheduled pass; ``None`` for an
+            unscheduled monitor, whose gate handling is ``skip_gates`` alone.
+        scheduled: Whether each launch is a scheduled single pass.
     """
 
     workflow: str
@@ -350,9 +429,22 @@ class LaunchSpec:
     cwd: str
     skip_gates: bool
     spec_hash: str = field(default="", compare=False)
+    gates: GatePolicy | None = None
+    scheduled: bool = False
 
     def canonical(self) -> dict[str, Any]:
-        """Return the JSON-compatible form that :attr:`spec_hash` digests."""
+        """Return the JSON-compatible form that :attr:`spec_hash` digests.
+
+        An unscheduled monitor's form is unchanged from earlier releases, so its
+        hash, and therefore its running run, survives an upgrade.
+        """
+        canonical = self._legacy_canonical()
+        if self.scheduled:
+            canonical["execution"] = "scheduled-pass"
+            canonical["gates"] = self.gates
+        return canonical
+
+    def _legacy_canonical(self) -> dict[str, Any]:
         return {
             "workflow": self.workflow,
             "workflow_kind": self.workflow_kind,
@@ -374,14 +466,47 @@ def _hash_spec(canonical: dict[str, Any]) -> str:
 
 
 @dataclass(frozen=True)
+class ScheduleConfig:
+    """How a scheduled monitor's passes are timed.
+
+    Attributes:
+        schedule: The validated cadence.
+        overlap: ``skip`` or ``queue`` an occurrence that comes due while a pass runs.
+        missed: ``run_once`` (one recovery pass) or ``skip`` for occurrences missed while
+            the supervisor was not running or the machine was suspended.
+        pass_timeout: Seconds a pass may run before it is stopped, or ``None``.
+    """
+
+    schedule: Schedule
+    overlap: OverlapPolicy = DEFAULT_OVERLAP
+    missed: MissedPolicy = DEFAULT_MISSED
+    pass_timeout: float | None = None
+
+    @property
+    def key(self) -> str:
+        """The cadence identity; changing it resets the schedule's anchor."""
+        return self.schedule.key
+
+
+@dataclass(frozen=True)
 class MonitorConfig:
-    """One resolved monitor."""
+    """One resolved monitor.
+
+    Attributes:
+        scheduled: The schedule of a single-pass monitor; ``None`` for a long-lived one.
+        unavailable: Why a scheduled monitor cannot run here (the optional ``service``
+            extra is missing), else ``None``. Its schedule is then only syntax-checked and
+            must not be evaluated; ``validate`` and ``install`` refuse it and the supervisor
+            reports it as an error without touching it.
+    """
 
     name: str
     enabled: bool
     spec: LaunchSpec
     check_interval: float
     restart: RestartConfig
+    scheduled: ScheduleConfig | None = None
+    unavailable: str | None = None
 
 
 @dataclass(frozen=True)
@@ -480,6 +605,42 @@ def _resolve_monitor(
         environment = _absolute(environment, Path(cwd))
     if model.restart is not None:
         model.restart.check_combination()
+    scheduled: ScheduleConfig | None = None
+    gates: GatePolicy | None = None
+    unavailable: str | None = None
+    if model.schedule is None:
+        stated = [name for name in _SCHEDULED_ONLY_FIELDS if getattr(model, name) is not None]
+        if stated:
+            raise ValueError(
+                f"{', '.join(stated)} only applies to a scheduled monitor; add a `schedule` "
+                "or remove it (an unscheduled monitor uses `skip_gates`)"
+            )
+    else:
+        if model.skip_gates and model.gates is not None:
+            raise ValueError(
+                f"skip_gates and gates: {model.gates} are ambiguous together; "
+                "use only `gates` (skip_gates: true is the same as gates: skip)"
+            )
+        gates = model.gates or ("skip" if model.skip_gates else DEFAULT_SCHEDULED_GATES)
+        missing = missing_dependencies()
+        if missing:
+            unavailable = (
+                f"monitor {name!r} has a schedule, which needs the optional "
+                f"'{SERVICE_EXTRA}' extra ({', '.join(missing)}); it is not installed"
+            )
+        try:
+            schedule = parse_schedule(model.schedule, syntax_only=bool(missing))
+        except ScheduleDependencyError as exc:
+            unavailable = f"monitor {name!r}: {exc}"
+            schedule = parse_schedule(model.schedule, syntax_only=True)
+        except ScheduleError as exc:
+            raise ValueError(str(exc)) from None
+        scheduled = ScheduleConfig(
+            schedule=schedule,
+            overlap=model.overlap or DEFAULT_OVERLAP,
+            missed=model.missed or DEFAULT_MISSED,
+            pass_timeout=model.pass_timeout,
+        )
     spec = LaunchSpec(
         workflow=workflow,
         workflow_kind=kind,
@@ -489,7 +650,9 @@ def _resolve_monitor(
         environment=environment,
         env=dict(sorted(model.env.items())),
         cwd=cwd,
-        skip_gates=model.skip_gates,
+        skip_gates=gates == "skip" if scheduled is not None else model.skip_gates,
+        gates=gates,
+        scheduled=scheduled is not None,
     )
     spec = dataclasses.replace(spec, spec_hash=_hash_spec(spec.canonical()))
     return MonitorConfig(
@@ -500,6 +663,8 @@ def _resolve_monitor(
             model.check_interval if model.check_interval is not None else defaults.check_interval
         ),
         restart=_resolve_restart(defaults.restart, model.restart),
+        scheduled=scheduled,
+        unavailable=unavailable,
     )
 
 
@@ -588,6 +753,42 @@ def load_config(path: Path) -> ServiceConfig:
     return parse_config(read_config_text(path), path)
 
 
+def service_extra_hint() -> str:
+    """The command that installs the ``service`` extra for this Conductor."""
+    from conductor.install_hint import install_command
+
+    return install_command("service")
+
+
+def unavailable_monitors(config: ServiceConfig) -> dict[str, str]:
+    """Monitors that cannot run here, with why (each scheduled monitor, without the extra)."""
+    return {
+        name: monitor.unavailable
+        for name, monitor in config.monitors.items()
+        if monitor.unavailable is not None
+    }
+
+
+def unavailable_message(reason: str) -> str:
+    """``reason`` with the install command appended, for status and supervisor reports."""
+    return f"{reason}. Install it with: {service_extra_hint()}"
+
+
+def require_available(config: ServiceConfig) -> None:
+    """Refuse a configuration with a monitor that cannot run here.
+
+    Raises:
+        ServiceConfigError: Naming every such monitor, with the install command as the
+            suggestion.
+    """
+    problems = unavailable_monitors(config)
+    if problems:
+        raise ServiceConfigError(
+            f"Service configuration {config.path} cannot run here: " + "; ".join(problems.values()),
+            suggestion=f"Install with: {service_extra_hint()}",
+        )
+
+
 def config_warnings(config: ServiceConfig) -> list[str]:
     """Return non-fatal problems ``validate`` and ``status`` should mention.
 
@@ -606,4 +807,15 @@ def config_warnings(config: ServiceConfig) -> list[str]:
                 warnings.append(f"{monitor.name}: workflow {spec.workflow} does not exist")
         except OSError as exc:
             warnings.append(f"{monitor.name}: could not check paths ({exc})")
+        scheduled = monitor.scheduled
+        if (
+            monitor.enabled
+            and scheduled is not None
+            and spec.gates == "wait"
+            and scheduled.pass_timeout is None
+        ):
+            warnings.append(
+                f"{monitor.name}: gates: wait has no pass_timeout, so a pass waiting at a "
+                "human gate blocks every later occurrence until someone answers it"
+            )
     return warnings

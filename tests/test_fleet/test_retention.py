@@ -451,9 +451,7 @@ class TestTerminalRecordCompanion:
     def test_terminal_record_survives_when_older_log_shares_live_run_id(
         self, temp_root: Path, fleet_env: Path
     ) -> None:
-        """A resumed run's *new* leg is live, but an *older* prunable events
-        log can still share its `run_id`. Pruning that stale log must not
-        delete the shared terminal record out from under the live run."""
+        """A live resumed run keeps all artifacts beyond its bucket's allowance."""
         stale_log = _make_event_log(
             temp_root,
             "conductor-bgrun-20260101-000000-abcd1234.events.jsonl",
@@ -462,7 +460,7 @@ class TestTerminalRecordCompanion:
         live_log = _make_event_log(
             temp_root,
             "conductor-bgrun-20260102-000000-abcd1234.events.jsonl",
-            age_seconds=0,
+            age_seconds=100,
         )
         write_terminal_record(
             _make_terminal_record(run_id="abcd1234", event_log_path=str(live_log))
@@ -471,21 +469,30 @@ class TestTerminalRecordCompanion:
         write_run_record(
             _make_record(run_id="abcd1234", pid=os.getpid(), event_log_path=str(live_log))
         )
+        newest = _make_event_log(temp_root, "conductor-bgrun-20260103-000000-newer.events.jsonl")
+        companions = [
+            temp_root / f"conductor-bgrun-20260101-000000-abcd1234.bg.{stream}.log"
+            for stream in ("stderr", "stdout")
+        ]
+        for path in companions:
+            path.write_text("captured output")
+        artifacts = {stale_log, live_log, terminal_path, newest, *companions}
 
-        result = prune_event_logs(keep_last=1)
-
-        assert not stale_log.exists()
-        assert live_log.exists()
-        assert terminal_path.exists()
-        assert terminal_path not in result.deleted
+        for dry_run in (True, False):
+            result = prune_event_logs(keep_last=1, dry_run=dry_run)
+            assert result.error is None
+            assert result.deleted == []
+            assert live_log in result.skipped_live
+            assert artifacts.isdisjoint(result.deleted)
+            assert all(path.exists() for path in artifacts)
 
     def test_terminal_record_survives_when_older_log_shares_non_live_run_id(
         self, temp_root: Path, fleet_env: Path
     ) -> None:
         """Two *completed* (non-live) event logs can share a `run_id` from a
-        resumed run whose dashboard has since stopped. `keep_last` retains
-        the newer log while pruning the older one; the shared terminal
-        record must survive because the retained log still needs it."""
+        resumed run whose dashboard has since stopped. They are one logical
+        run: `keep_last=1` retains it whole, both logs and the shared
+        terminal record together."""
         stale_log = _make_event_log(
             temp_root,
             "conductor-bgrun-20260101-000000-abcd1234.events.jsonl",
@@ -503,7 +510,7 @@ class TestTerminalRecordCompanion:
 
         result = prune_event_logs(keep_last=1)
 
-        assert not stale_log.exists()
+        assert stale_log.exists()
         assert retained_log.exists()
         assert terminal_path.exists()
         assert terminal_path not in result.deleted
@@ -788,3 +795,187 @@ class TestMaybePruneEventLogs:
 
         assert result is None
         assert old_log.exists()
+
+
+# ---------------------------------------------------------------------------
+# Per-bucket allowances (service monitors and ordinary runs)
+# ---------------------------------------------------------------------------
+
+
+def _service_log(
+    root: Path, run_id: str, monitor: str | None, *, age_seconds: float, nested: bool = False
+) -> Path:
+    """An event log whose first root ``workflow_started`` carries service tags."""
+    import json
+
+    metadata = (
+        {
+            "conductor_service": "true",
+            "conductor_service_monitor": monitor,
+            "conductor_service_spec": "s",
+        }
+        if monitor
+        else {"team": "core"}
+    )
+    events = []
+    if nested:
+        events.append(
+            {
+                "type": "workflow_started",
+                "data": {"subworkflow_path": ["x"], "metadata": {"conductor_service": "true"}},
+            }
+        )
+    events.append({"type": "workflow_started", "data": {"metadata": metadata}})
+    path = root / f"conductor-wf-20260101-000000-{run_id}.events.jsonl"
+    path.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+    now = time.time()
+    os.utime(path, (now - age_seconds, now - age_seconds))
+    return path
+
+
+class TestPerBucketAllowance:
+    @pytest.mark.parametrize("unreadable_age", [0, 1000])
+    def test_unreadable_attribution_preserves_every_bucket(
+        self,
+        temp_root: Path,
+        fleet_env: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        unreadable_age: float,
+    ) -> None:
+        ordinary = [_service_log(temp_root, f"ord{i}", None, age_seconds=100 + i) for i in range(2)]
+        passes = [_service_log(temp_root, f"pass{i}", "busy", age_seconds=10 + i) for i in range(2)]
+        unreadable = _service_log(temp_root, "unknown", "busy", age_seconds=unreadable_age)
+        artifacts = set(ordinary + passes + [unreadable])
+        for log in tuple(artifacts):
+            run_id = log.name.removesuffix(".events.jsonl").rsplit("-", 1)[1]
+            write_terminal_record(_make_terminal_record(run_id=run_id))
+            artifacts.add(terminal_records_dir() / f"{run_id}.json")
+            for stream in ("stderr", "stdout"):
+                companion = log.with_name(
+                    log.name.removesuffix(".events.jsonl") + f".bg.{stream}.log"
+                )
+                companion.write_text("captured output")
+                artifacts.add(companion)
+        original_open = Path.open
+
+        def guarded_open(path: Path, *args: Any, **kwargs: Any) -> Any:
+            if path == unreadable:
+                raise PermissionError("attribution unreadable")
+            return original_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", guarded_open)
+
+        for dry_run in (True, False):
+            result = prune_event_logs(keep_last=1, dry_run=dry_run)
+            assert result.error is not None
+            assert "attribution" in result.error
+            assert result.deleted == []
+            assert all(path.exists() for path in artifacts)
+
+    def test_a_busy_monitor_cannot_prune_ordinary_runs(
+        self, temp_root: Path, fleet_env: Path
+    ) -> None:
+        ordinary = [
+            _service_log(temp_root, f"ord{i}", None, age_seconds=10_000 + i) for i in range(2)
+        ]
+        passes = [_service_log(temp_root, f"pass{i}", "busy", age_seconds=i) for i in range(5)]
+
+        result = prune_event_logs(keep_last=2)
+
+        assert all(p.exists() for p in ordinary)
+        assert [p.exists() for p in passes] == [True, True, False, False, False]
+        assert set(result.deleted) == set(passes[2:])
+
+    def test_each_monitor_has_its_own_allowance(self, temp_root: Path, fleet_env: Path) -> None:
+        a = [_service_log(temp_root, f"a{i}", "alpha", age_seconds=i) for i in range(3)]
+        b = [_service_log(temp_root, f"b{i}", "beta", age_seconds=100 + i) for i in range(3)]
+
+        prune_event_logs(keep_last=1)
+
+        assert [p.exists() for p in a] == [True, False, False]
+        assert [p.exists() for p in b] == [True, False, False]
+
+    def test_terminal_snapshot_attributes_a_log_without_tags(
+        self, temp_root: Path, fleet_env: Path
+    ) -> None:
+        newest = _service_log(temp_root, "t1", None, age_seconds=0)
+        older = _service_log(temp_root, "t2", None, age_seconds=50)
+        for run_id in ("t1", "t2"):
+            write_terminal_record(
+                _make_terminal_record(
+                    run_id=run_id,
+                    service={
+                        "conductor_service": "true",
+                        "conductor_service_monitor": "nightly",
+                        "conductor_service_spec": "s",
+                    },
+                )
+            )
+        ordinary = _service_log(temp_root, "o1", None, age_seconds=100)
+
+        prune_event_logs(keep_last=1)
+
+        assert newest.exists() and not older.exists() and ordinary.exists()
+        assert not (terminal_records_dir() / "t2.json").exists()
+
+    def test_nested_events_are_never_ownership_evidence(
+        self, temp_root: Path, fleet_env: Path
+    ) -> None:
+        tagged = _service_log(temp_root, "n1", None, age_seconds=0, nested=True)
+        other = _service_log(temp_root, "n2", None, age_seconds=10)
+
+        prune_event_logs(keep_last=1)
+
+        # Both are ordinary (the nested claim is ignored), so only one survives.
+        assert tagged.exists() and not other.exists()
+
+    def test_orphans_share_their_bucket_budget(self, temp_root: Path, fleet_env: Path) -> None:
+        log = _service_log(temp_root, "live1", "nightly", age_seconds=0)
+        write_terminal_record(
+            _make_terminal_record(
+                run_id="orphan1",
+                ended_at="2020-01-01T00:00:00+00:00",
+                service={
+                    "conductor_service": "true",
+                    "conductor_service_monitor": "nightly",
+                    "conductor_service_spec": "s",
+                },
+            )
+        )
+        write_terminal_record(
+            _make_terminal_record(run_id="orphan2", ended_at="2020-01-01T00:00:00+00:00")
+        )
+
+        prune_event_logs(keep_last=1)
+
+        assert log.exists()
+        # The monitor's allowance is spent on its log-backed pass.
+        assert not (terminal_records_dir() / "orphan1.json").exists()
+        # The ordinary orphan has its own allowance.
+        assert (terminal_records_dir() / "orphan2.json").exists()
+
+    def test_live_passes_are_protected_beyond_the_allowance(
+        self, temp_root: Path, fleet_env: Path
+    ) -> None:
+        newest = _service_log(temp_root, "p1", "busy", age_seconds=0)
+        live = _service_log(temp_root, "p2", "busy", age_seconds=10)
+        write_run_record(_make_record(run_id="p2", pid=os.getpid(), event_log_path=str(live)))
+
+        result = prune_event_logs(keep_last=1)
+
+        assert newest.exists() and live.exists()
+        assert live in result.skipped_live
+
+    def test_bg_companions_and_terminal_go_with_their_pass(
+        self, temp_root: Path, fleet_env: Path
+    ) -> None:
+        _service_log(temp_root, "keep1", "m", age_seconds=0)
+        old = _service_log(temp_root, "drop1", "m", age_seconds=100)
+        stderr = temp_root / "conductor-wf-20260101-000001-drop1.bg.stderr.log"
+        stderr.write_text("x")
+        write_terminal_record(_make_terminal_record(run_id="drop1"))
+
+        result = prune_event_logs(keep_last=1, dry_run=True)
+
+        assert old.exists() and stderr.exists()
+        assert {old, stderr, terminal_records_dir() / "drop1.json"} <= set(result.deleted)

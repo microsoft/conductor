@@ -658,6 +658,27 @@ def run(
             help="Auto-select first option at human gates (for automation).",
         ),
     ] = False,
+    gates: Annotated[
+        str | None,
+        typer.Option(
+            "--gates",
+            help=(
+                "How human decision points (gates, questions, dialogs, iteration limits) "
+                "are handled: 'wait' for a human (default), 'skip' to take each default "
+                "(same as --skip-gates), or 'fail' to fail the run with the prompt."
+            ),
+        ),
+    ] = None,
+    exit_on_completion: Annotated[
+        bool,
+        typer.Option(
+            "--exit-on-completion",
+            help=(
+                "Exit as soon as the workflow ends instead of keeping its dashboard "
+                "open, even while a browser is connected."
+            ),
+        ),
+    ] = False,
     log_file: Annotated[
         str | None,
         typer.Option(
@@ -751,6 +772,7 @@ def run(
         conductor run workflow.yaml --provider copilot
         conductor run workflow.yaml --dry-run
         conductor run workflow.yaml --skip-gates
+        conductor run workflow.yaml --gates fail --exit-on-completion
         conductor run workflow.yaml --log-file auto
         conductor run workflow.yaml --log-file debug.log
         conductor --silent run workflow.yaml --log-file auto
@@ -812,6 +834,7 @@ def run(
     # Validate mutually exclusive flags
     if web and web_bg:
         raise typer.BadParameter("--web and --web-bg are mutually exclusive")
+    gate_policy = _effective_gate_policy(gates, skip_gates)
 
     # Collect inputs from both --input and --input.* patterns
     inputs: dict[str, Any] = {}
@@ -847,7 +870,7 @@ def run(
         # Background human gates are now resolvable from the dashboard /
         # ``conductor gate respond`` (issue #286), so we no longer abort the
         # launch — we just note how to resolve them once the URL is known.
-        notify_gate = not skip_gates and _workflow_has_human_gate(
+        notify_gate = gate_policy == "wait" and _workflow_has_human_gate(
             workflow_path, **({"oci_files": oci_files} if oci_files is not None else {})
         )
         from conductor.cli.bg_runner import launch_background
@@ -867,6 +890,7 @@ def run(
                 print_loaded_instructions=print_loaded_instructions,
                 environment=environment,
                 oci_identity=oci_files.source.identity if oci_files is not None else None,
+                **_lifecycle_kwargs(gates, exit_on_completion),
             )
             if is_verbose():
                 if not launch.still_running:
@@ -916,6 +940,7 @@ def run(
                 print_loaded_instructions=print_loaded_instructions,
                 environment=environment,
                 oci_files=oci_files,
+                **_lifecycle_kwargs(gates, exit_on_completion),
             )
         )
 
@@ -950,6 +975,27 @@ def run(
     except Exception as e:
         print_error(e)
         raise typer.Exit(code=1) from None
+
+
+def _effective_gate_policy(gates: str | None, skip_gates: bool) -> str:
+    """Validate ``--gates`` against ``--skip-gates`` and return the effective policy."""
+    from conductor.gate_policy import normalize_gate_policy
+
+    try:
+        return normalize_gate_policy(gates, skip_gates=skip_gates)
+    except ValueError as exc:
+        message = str(exc).replace("skip-gates", "--skip-gates")
+        raise typer.BadParameter(message, param_hint="--gates") from None
+
+
+def _lifecycle_kwargs(gates: str | None, exit_on_completion: bool) -> dict[str, Any]:
+    """Only the opt-in lifecycle options that were given, so default calls stay unchanged."""
+    kwargs: dict[str, Any] = {}
+    if gates is not None:
+        kwargs["gates"] = gates
+    if exit_on_completion:
+        kwargs["exit_on_completion"] = True
+    return kwargs
 
 
 def _parse_oci_handoff(
@@ -1288,6 +1334,27 @@ def resume(
             help="Auto-select first option at human gates (for automation).",
         ),
     ] = False,
+    gates: Annotated[
+        str | None,
+        typer.Option(
+            "--gates",
+            help=(
+                "How human decision points (gates, questions, dialogs, iteration limits) "
+                "are handled: 'wait' for a human (default), 'skip' to take each default "
+                "(same as --skip-gates), or 'fail' to fail the run with the prompt."
+            ),
+        ),
+    ] = None,
+    exit_on_completion: Annotated[
+        bool,
+        typer.Option(
+            "--exit-on-completion",
+            help=(
+                "Exit as soon as the workflow ends instead of keeping its dashboard "
+                "open, even while a browser is connected."
+            ),
+        ),
+    ] = False,
     log_file: Annotated[
         str | None,
         typer.Option(
@@ -1395,6 +1462,7 @@ def resume(
     # Validate mutually exclusive flags
     if web and web_bg:
         raise typer.BadParameter("--web and --web-bg are mutually exclusive")
+    gate_policy = _effective_gate_policy(gates, skip_gates)
 
     # Select an OCI checkpoint before resolving any workflow name or probing its config.
     from conductor.engine.checkpoint import CheckpointManager, _load_oci_identity
@@ -1516,11 +1584,11 @@ def resume(
         # ``conductor gate respond`` (issue #286); compute the notice flag
         # here instead of aborting.
         notify_gate = (
-            not skip_gates
+            gate_policy == "wait"
             and gate_check_workflow is not None
             and _workflow_has_human_gate(gate_check_workflow)
         )
-        if checkpoint_identity is not None and not skip_gates:
+        if checkpoint_identity is not None and gate_policy == "wait":
             from conductor.bundle.oci import OciFormatError
             from conductor.bundle.oci_source import OciWorkflowFiles, restore_oci_source
 
@@ -1543,6 +1611,7 @@ def resume(
                 guidance=guidance,
                 environment=environment,
                 oci_identity=checkpoint_identity,
+                **_lifecycle_kwargs(gates, exit_on_completion),
             )
             if is_verbose():
                 if not launch.still_running:
@@ -1590,6 +1659,7 @@ def resume(
                 guidance=guidance,
                 environment=environment,
                 expected_oci_identity=expected_identity,
+                **_lifecycle_kwargs(gates, exit_on_completion),
                 **(
                     {"workflow_selector": workflow}
                     if resolved_workflow is None

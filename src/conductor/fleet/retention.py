@@ -46,6 +46,18 @@ a ``run_id`` that still has a live run record — sourced from the same
 ``_live_event_log_paths()`` call, not a second ``read_run_records()`` — since
 a resumed run reuses its ``run_id`` and its previous leg's terminal record
 is about to be replaced.
+
+**Allowances are per bucket.** ``keep_last`` is not one global budget: every
+``conductor service`` monitor gets its own ``keep_last`` allowance of passes,
+and ordinary (non-service) runs get one more, so a monitor that runs every
+few minutes can never prune away an ordinary run (see
+:mod:`conductor.fleet.grouping` for how a run is attributed). The unit is a
+*logical run*, keyed by ``run_id``: a resumed run's several event logs, its
+bg companions and its terminal record are kept or pruned together, and an
+orphan terminal record (whose logs are gone) spends from the same bucket's
+allowance rather than from a separate one. Total storage is therefore about
+``(monitors + 1) * keep_last`` runs, plus whatever is live.
+An unreadable attribution aborts the sweep before any artifacts are deleted.
 """
 
 from __future__ import annotations
@@ -259,80 +271,13 @@ def _safe_unlink(path: Path) -> tuple[bool, str | None]:
     return True, None
 
 
-def _prune_orphaned_terminal_records(
-    *, keep_last: int, known_run_ids: set[str], live_run_ids: set[str], dry_run: bool
-) -> tuple[list[Path], list[tuple[Path, str]]]:
-    """Bound terminal records whose events log has already disappeared.
-
-    A terminal record's own events log is normally pruned or kept *with*
-    it via :func:`_companion_paths` (MCP plan E3/DD13's "fourth
-    companion"). But a record whose log vanished before this feature
-    existed, or was reaped independently of Conductor's own sweep, is
-    never visited by that path — left unbounded, the ``terminal/``
-    directory would grow without limit for exactly the runs whose logs
-    disappeared first. This second, orphan-only sweep closes that gap:
-    same ``keep_last``, sorted newest-first by the record's own
-    ``ended_at`` (not mtime, since a record's on-disk mtime has no
-    necessary relationship to when its run actually ended).
-
-    Args:
-        keep_last: Number of most-recent orphaned terminal records to
-            retain. Callers are expected to have already applied the
-            ``keep_last < 1`` "prune nothing" guard before calling this.
-        known_run_ids: ``run_id``s with an events log file currently
-            present under ``event_log_root()`` — these are excluded here
-            because :func:`_companion_paths` already accounts for them
-            (kept or deleted alongside their log) in the main sweep.
-        live_run_ids: ``run_id``s belonging to a currently-live run
-            record, sourced from the same ``_live_event_log_paths()`` call
-            the main sweep already made — a resumed run reuses its
-            ``run_id``, so its previous leg's terminal record must survive
-            regardless of age.
-        dry_run: When True, compute what would be deleted without actually
-            deleting anything.
-
-    Returns:
-        ``(deleted, failed)`` — the same shapes :func:`_prune_event_logs_impl`
-        folds into its own :class:`PruneResult`.
-    """
-    from conductor.fleet.records import read_terminal_record, terminal_records_dir
-
-    orphans: list[tuple[Path, str]] = []
-    for path in terminal_records_dir().glob("*.json"):
-        run_id = path.stem
-        if run_id in known_run_ids or run_id in live_run_ids:
-            continue
-        # A corrupt or unreadable record (including a directory colliding
-        # with the glob pattern, which `read_terminal_record` treats as
-        # unparseable rather than raising) sorts as "" -- oldest, per
-        # `ended_at`'s ISO 8601 lexicographic ordering -- so it is bounded
-        # like any other orphan instead of accumulating forever.
-        record = read_terminal_record(run_id)
-        ended_at = record.ended_at if record is not None else ""
-        orphans.append((path, ended_at))
-
-    orphans.sort(key=lambda item: item[1], reverse=True)
-    prune_candidates = orphans[keep_last:]
-
-    deleted: list[Path] = []
-    failed: list[tuple[Path, str]] = []
-    for path, _ended_at in prune_candidates:
-        if dry_run:
-            deleted.append(path)
-            continue
-        removed, reason = _safe_unlink(path)
-        if removed:
-            deleted.append(path)
-        elif reason is not None:
-            failed.append((path, reason))
-
-    return deleted, failed
-
-
 def prune_event_logs(*, keep_last: int, dry_run: bool = False) -> PruneResult:
-    """Delete event logs under ``event_log_root()`` beyond the newest ``keep_last``.
+    """Delete runs beyond the newest ``keep_last`` of each bucket.
 
-    Sorted newest-first by mtime, mirroring
+    Each service monitor and the ordinary (non-service) runs form separate
+    buckets with their own ``keep_last`` allowance (see the module docstring).
+    Within a bucket, runs are sorted newest-first (an event log's mtime, an
+    orphan terminal record's ``ended_at``), mirroring
     ``CheckpointManager.rotate_periodic_checkpoints``'s semantics
     (including its ``keep_last < 1`` guard: a non-positive ``keep_last``
     means "prune nothing", not "delete everything" — without this guard, a
@@ -370,13 +315,77 @@ def prune_event_logs(*, keep_last: int, dry_run: bool = False) -> PruneResult:
         return PruneResult(error=f"{type(exc).__name__}: {exc}")
 
 
+@dataclass
+class _LogicalRun:
+    """Every retained artifact of one run id, for per-bucket retention."""
+
+    key: str
+    run_id: str | None
+    logs: list[Path] = field(default_factory=list)
+    terminal: Path | None = None
+    newest: float = float("-inf")
+    bucket: str = ""
+
+
+def _epoch(value: str | None) -> float:
+    from datetime import datetime
+
+    if not value:
+        return float("-inf")
+    try:
+        return datetime.fromisoformat(value).timestamp()
+    except ValueError:
+        return float("-inf")
+
+
+def _logical_runs(logs: list[Path], live_run_ids: set[str]) -> list[_LogicalRun]:
+    """Group logs and terminal records by run id, attribute each run, newest first."""
+    from conductor.fleet import grouping
+    from conductor.fleet.records import read_terminal_record, terminal_records_dir
+
+    runs: dict[str, _LogicalRun] = {}
+    for log in logs:
+        match = _RUN_ID_FROM_EVENT_LOG.search(log.name)
+        run_id = match.group(1) if match is not None else None
+        key = run_id if run_id is not None else f"path:{log}"
+        run = runs.setdefault(key, _LogicalRun(key=key, run_id=run_id))
+        run.logs.append(log)
+        run.newest = max(run.newest, _safe_mtime(log))
+
+    for path in terminal_records_dir().glob("*.json"):
+        run_id = path.stem
+        run = runs.get(run_id)
+        if run is None:
+            if run_id in live_run_ids:
+                # A live run's record is never an orphan, whatever its age.
+                continue
+            run = runs.setdefault(run_id, _LogicalRun(key=run_id, run_id=run_id))
+        run.terminal = path
+
+    for run in runs.values():
+        # A corrupt or unreadable record reads as None: attributed from the log,
+        # and (as an orphan) sorted oldest so it is bounded like any other.
+        record = (
+            read_terminal_record(run.run_id) if run.terminal is not None and run.run_id else None
+        )
+        if not run.logs:
+            run.newest = _epoch(record.ended_at if record is not None else None)
+        oldest_log = min(run.logs, key=_safe_mtime) if run.logs else None
+        run.bucket = grouping.attribute(
+            run.run_id, oldest_log, terminal=record, read_terminal=False
+        ).bucket
+
+    return sorted(runs.values(), key=lambda r: (r.newest, r.key), reverse=True)
+
+
 def _prune_event_logs_impl(*, keep_last: int, dry_run: bool) -> PruneResult:
     """The actual sweep, allowed to raise -- wrapped by :func:`prune_event_logs`."""
     # Mirrors CheckpointManager.rotate_periodic_checkpoints's guard: without
-    # it, `candidates[keep_last:]` with a negative keep_last would retain
-    # (not delete) exactly the files meant to be pruned.
+    # it, a negative keep_last would read as "keep nothing".
     if keep_last < 1:
         return PruneResult()
+
+    from conductor.fleet import grouping
 
     root = event_log_root()
     live_paths = _live_event_log_paths()
@@ -388,67 +397,50 @@ def _prune_event_logs_impl(*, keep_last: int, dry_run: bool) -> PruneResult:
 
     # Non-recursive glob: never descends into the checkpoints/ subdirectory
     # that also lives under `root`. Filter to files only -- a directory
-    # that happens to match the glob pattern must not consume a
-    # `keep_last` slot meant for real event log files.
-    candidates = sorted(
-        (p for p in root.glob(_EVENT_LOG_GLOB) if p.is_file()), key=_safe_mtime, reverse=True
-    )
-
-    prune_candidates = candidates[keep_last:]
-    retained_candidates = candidates[:keep_last]
-
-    # Computed once, before the main loop, so a candidate log that shares a
-    # run_id with a still-live one (a resumed run reuses its run_id across
-    # event logs) never has its terminal-record companion deleted -- see
-    # `_companion_paths`'s `live_run_ids` exclusion below. A pruned log can
-    # also share a run_id with a *retained* (non-live) log -- e.g. two
-    # completed event logs from the same resumed run, where keep_last keeps
-    # the newer one -- so `retained_run_ids` protects those too; otherwise
-    # the shared terminal record would be deleted alongside the older log,
-    # splitting it from the log that is still being kept.
+    # that happens to match the glob pattern must not consume a slot meant
+    # for real event log files.
+    logs = [p for p in root.glob(_EVENT_LOG_GLOB) if p.is_file()]
     live_run_ids = _live_run_ids(live_paths)
-    retained_run_ids = _live_run_ids(set(retained_candidates))
-    protected_run_ids = live_run_ids | retained_run_ids
+    runs = _logical_runs(logs, live_run_ids)
+    if any(run.bucket == grouping.UNKNOWN.bucket for run in runs):
+        return PruneResult(error="Could not determine run attribution; retaining all artifacts")
+
+    # Bucket first, then apply the allowance per bucket: ordinary runs and
+    # each monitor's passes keep their own newest `keep_last`.
+    retained = grouping.select_per_bucket(runs, bucket=lambda r: r.bucket, limit=keep_last)
+    retained_keys = {r.key for r in retained}
+    # Every artifact shared with a retained or live run id is protected: a
+    # resumed run reuses its run_id across event logs.
+    protected_run_ids = live_run_ids | {r.run_id for r in retained if r.run_id}
 
     deleted: list[Path] = []
     skipped_live: list[Path] = []
     failed: list[tuple[Path, str]] = []
 
-    for event_log in prune_candidates:
-        if event_log in live_paths:
-            skipped_live.append(event_log)
+    for run in runs:
+        if run.key in retained_keys:
+            continue
+        live_logs = [log for log in run.logs if log in live_paths]
+        if live_logs or (run.run_id is not None and run.run_id in live_run_ids):
+            skipped_live.extend(live_logs or run.logs)
             continue
 
-        companions = _companion_paths(event_log, live_run_ids=protected_run_ids)
+        targets: list[Path] = []
+        for log in sorted(run.logs, key=_safe_mtime, reverse=True):
+            targets.append(log)
+            targets.extend(_companion_paths(log, live_run_ids=protected_run_ids))
+        if run.terminal is not None:
+            targets.append(run.terminal)
+        unique = list(dict.fromkeys(targets))
         if dry_run:
-            deleted.append(event_log)
-            deleted.extend(companions)
+            deleted.extend(unique)
             continue
-
-        for target in (event_log, *companions):
+        for target in unique:
             removed, reason = _safe_unlink(target)
             if removed:
                 deleted.append(target)
             elif reason is not None:
                 failed.append((target, reason))
-
-    # Every run_id with an events log file currently present is already
-    # accounted for above (kept or deleted alongside its log via
-    # `_companion_paths`), so the orphan sweep below only ever considers a
-    # terminal record whose events log is *not* in this set.
-    known_run_ids = {
-        match.group(1)
-        for p in candidates
-        if (match := _RUN_ID_FROM_EVENT_LOG.search(p.name)) is not None
-    }
-    orphan_deleted, orphan_failed = _prune_orphaned_terminal_records(
-        keep_last=keep_last,
-        known_run_ids=known_run_ids,
-        live_run_ids=live_run_ids,
-        dry_run=dry_run,
-    )
-    deleted.extend(orphan_deleted)
-    failed.extend(orphan_failed)
 
     return PruneResult(deleted=deleted, skipped_live=skipped_live, failed=failed)
 

@@ -17,6 +17,12 @@ owner-only; Windows access depends on inherited filesystem ACLs. Permission
 failures abort the write.
 A corrupt or unrecognized file is an error, never an empty state: an empty
 state would forget a pending launch and allow a duplicate.
+
+Scheduled monitors add a ``schedule`` object (cadence cursor, the one coalesced
+work item, the active pass, health counters) and pending launches gain their
+occurrence (``due_at``, ``missed``). These fields are written only when set, so
+the state of a configuration without schedules is byte-for-byte what earlier
+releases wrote and read.
 """
 
 from __future__ import annotations
@@ -67,6 +73,8 @@ class PendingLaunch:
         candidate_pids: Pids that may belong to the launch.
         helper_pid: The launch helper's pid, when known.
         reason: The launcher's diagnostic, when there was one.
+        due_at: The scheduled occurrence the launch is for (scheduled monitors only).
+        missed: Whether that occurrence is a recovery for a missed one.
     """
 
     run_id: str
@@ -77,6 +85,98 @@ class PendingLaunch:
     candidate_pids: list[int] = field(default_factory=list)
     helper_pid: int | None = None
     reason: str | None = None
+    due_at: float | None = None
+    missed: bool | None = None
+
+
+@dataclass
+class WorkItem:
+    """The one pass a scheduled monitor still owes.
+
+    Newly due occurrences and failure retries coalesce into this single item; it is
+    consumed in the same journal write that records the launch intent.
+
+    Attributes:
+        due_at: The occurrence (epoch seconds) the pass is for.
+        missed: Whether the occurrence was missed while the supervisor was away.
+        retry: Whether the item retries a failed pass rather than a new occurrence.
+        queued_at: Epoch seconds the item was created or last coalesced.
+    """
+
+    due_at: float
+    queued_at: float
+    missed: bool = False
+    retry: bool = False
+
+
+@dataclass
+class ActivePass:
+    """The scheduled pass currently launched and not yet counted as ended.
+
+    Attributes:
+        run_id: The pass's run id.
+        due_at: Its occurrence.
+        missed: Whether it recovers a missed occurrence.
+        started_at: Epoch seconds it was launched.
+        deadline: Epoch seconds after which it is stopped (``pass_timeout``), or ``None``.
+        timeout_requested_at: When the timeout stop was decided; journaled before stopping
+            so the timeout is counted exactly once, even across a crash.
+        stop_problem: Why the timeout stop could not be confirmed, while it cannot.
+    """
+
+    run_id: str
+    due_at: float
+    started_at: float
+    missed: bool = False
+    deadline: float | None = None
+    timeout_requested_at: float | None = None
+    stop_problem: str | None = None
+
+
+@dataclass
+class SkipRecord:
+    """The most recent occurrence a scheduled monitor did not run.
+
+    Attributes:
+        due_at: The skipped occurrence.
+        at: When it was skipped.
+        reason: ``overlap`` (a pass was still running) or ``missed`` (missed while away).
+    """
+
+    due_at: float
+    at: float
+    reason: str
+
+
+@dataclass
+class ScheduleState:
+    """Cadence and health of a scheduled monitor.
+
+    Attributes:
+        key: The cadence identity the cursor belongs to; a different key resets it.
+        anchor: The instant an interval schedule counts from (when it was enabled).
+        cursor: Occurrences at or before this instant are consumed and never revisited,
+            even if the clock moves backwards.
+        next_due: The next occurrence after the cursor, for status and wake-ups.
+        work: The coalesced pass still owed, if any.
+        active: The launched pass not yet counted as ended.
+        last_success_at: When a pass last succeeded.
+        blocked_streak: Consecutive occurrences that came due while a pass was still
+            running; three or more mark the monitor degraded.
+        skipped: Occurrences skipped in total.
+        last_skip: The most recent skipped occurrence.
+    """
+
+    key: str
+    anchor: float
+    cursor: float
+    next_due: float | None = None
+    work: WorkItem | None = None
+    active: ActivePass | None = None
+    last_success_at: float | None = None
+    blocked_streak: int = 0
+    skipped: int = 0
+    last_skip: SkipRecord | None = None
 
 
 @dataclass
@@ -97,6 +197,7 @@ class MonitorState:
         last_error: The last launch or stop problem, for status.
         last_exit: Terminal status, ``launch-failed`` or ``unknown`` for the last end.
         last_ended_at: Epoch seconds the last attempt was seen to end.
+        schedule: Cadence and pass state of a scheduled monitor; ``None`` otherwise.
     """
 
     spec: str | None = None
@@ -110,6 +211,23 @@ class MonitorState:
     last_error: str | None = None
     last_exit: str | None = None
     last_ended_at: float | None = None
+    schedule: ScheduleState | None = None
+
+
+_OPTIONAL_PENDING_FIELDS = ("due_at", "missed")
+
+
+def _monitor_to_dict(ms: MonitorState) -> dict[str, Any]:
+    """Serialize ``ms``, omitting scheduled-only fields that are unset."""
+    data = asdict(ms)
+    if data.get("schedule") is None:
+        data.pop("schedule", None)
+    pending = data.get("pending")
+    if isinstance(pending, dict):
+        for name in _OPTIONAL_PENDING_FIELDS:
+            if pending.get(name) is None:
+                pending.pop(name, None)
+    return data
 
 
 @dataclass
@@ -122,7 +240,7 @@ class ServiceState:
         """Serialize with the schema version."""
         return {
             "version": STATE_VERSION,
-            "monitors": {name: asdict(ms) for name, ms in sorted(self.monitors.items())},
+            "monitors": {name: _monitor_to_dict(ms) for name, ms in sorted(self.monitors.items())},
         }
 
 
@@ -153,6 +271,100 @@ def _run_id_or_none(value: Any, where: str) -> str | None:
     if text is not None and not is_valid_run_id(text):
         raise ValueError(f"{where} is not a valid run id")
     return text
+
+
+def _bool_or_none(value: Any, where: str) -> bool | None:
+    if value is None or isinstance(value, bool):
+        return value
+    raise ValueError(f"{where} must be a boolean or null")
+
+
+def _required_number(value: Any, where: str) -> float:
+    number = _number_or_none(value, where)
+    if number is None:
+        raise ValueError(f"{where} is required")
+    return number
+
+
+def _count(value: Any, where: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{where} must be a non-negative integer")
+    return value
+
+
+def _object(data: Any, cls: type, where: str) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise ValueError(f"{where} must be an object")
+    if data.keys() - {f.name for f in fields(cls)}:
+        raise ValueError(f"{where} contains unrecognized fields")
+    return data
+
+
+def _work_from_dict(data: Any, where: str) -> WorkItem | None:
+    if data is None:
+        return None
+    data = _object(data, WorkItem, where)
+    return WorkItem(
+        due_at=_required_number(data.get("due_at"), f"{where}.due_at"),
+        queued_at=_required_number(data.get("queued_at"), f"{where}.queued_at"),
+        missed=bool(_bool_or_none(data.get("missed", False), f"{where}.missed")),
+        retry=bool(_bool_or_none(data.get("retry", False), f"{where}.retry")),
+    )
+
+
+def _active_from_dict(data: Any, where: str) -> ActivePass | None:
+    if data is None:
+        return None
+    data = _object(data, ActivePass, where)
+    run_id = _run_id_or_none(data.get("run_id"), f"{where}.run_id")
+    if run_id is None:
+        raise ValueError(f"{where}.run_id is required")
+    return ActivePass(
+        run_id=run_id,
+        due_at=_required_number(data.get("due_at"), f"{where}.due_at"),
+        started_at=_required_number(data.get("started_at"), f"{where}.started_at"),
+        missed=bool(_bool_or_none(data.get("missed", False), f"{where}.missed")),
+        deadline=_number_or_none(data.get("deadline"), f"{where}.deadline"),
+        timeout_requested_at=_number_or_none(
+            data.get("timeout_requested_at"), f"{where}.timeout_requested_at"
+        ),
+        stop_problem=_str_or_none(data.get("stop_problem"), f"{where}.stop_problem"),
+    )
+
+
+def _skip_from_dict(data: Any, where: str) -> SkipRecord | None:
+    if data is None:
+        return None
+    data = _object(data, SkipRecord, where)
+    reason = _str_or_none(data.get("reason"), f"{where}.reason")
+    if reason is None:
+        raise ValueError(f"{where}.reason is required")
+    return SkipRecord(
+        due_at=_required_number(data.get("due_at"), f"{where}.due_at"),
+        at=_required_number(data.get("at"), f"{where}.at"),
+        reason=reason,
+    )
+
+
+def _schedule_from_dict(data: Any, where: str) -> ScheduleState | None:
+    if data is None:
+        return None
+    data = _object(data, ScheduleState, where)
+    key = _str_or_none(data.get("key"), f"{where}.key")
+    if not key:
+        raise ValueError(f"{where}.key is required")
+    return ScheduleState(
+        key=key,
+        anchor=_required_number(data.get("anchor"), f"{where}.anchor"),
+        cursor=_required_number(data.get("cursor"), f"{where}.cursor"),
+        next_due=_number_or_none(data.get("next_due"), f"{where}.next_due"),
+        work=_work_from_dict(data.get("work"), f"{where}.work"),
+        active=_active_from_dict(data.get("active"), f"{where}.active"),
+        last_success_at=_number_or_none(data.get("last_success_at"), f"{where}.last_success_at"),
+        blocked_streak=_count(data.get("blocked_streak", 0), f"{where}.blocked_streak"),
+        skipped=_count(data.get("skipped", 0), f"{where}.skipped"),
+        last_skip=_skip_from_dict(data.get("last_skip"), f"{where}.last_skip"),
+    )
 
 
 def _pid(value: Any, where: str) -> int:
@@ -194,6 +406,8 @@ def _pending_from_dict(data: Any, where: str) -> PendingLaunch | None:
         candidate_pids=[_pid(p, f"{where}.candidate_pids") for p in pids],
         helper_pid=None if helper_pid is None else _pid(helper_pid, f"{where}.helper_pid"),
         reason=_str_or_none(data.get("reason"), f"{where}.reason"),
+        due_at=_number_or_none(data.get("due_at"), f"{where}.due_at"),
+        missed=_bool_or_none(data.get("missed"), f"{where}.missed"),
     )
 
 
@@ -219,6 +433,7 @@ def _monitor_from_dict(data: Any, where: str) -> MonitorState:
         last_error=_str_or_none(data.get("last_error"), f"{where}.last_error"),
         last_exit=_str_or_none(data.get("last_exit"), f"{where}.last_exit"),
         last_ended_at=_number_or_none(data.get("last_ended_at"), f"{where}.last_ended_at"),
+        schedule=_schedule_from_dict(data.get("schedule"), f"{where}.schedule"),
     )
 
 

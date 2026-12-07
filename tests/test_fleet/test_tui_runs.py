@@ -3746,3 +3746,153 @@ class TestSummaryBarHiddenSegment:
         summary = _run_summary(total_cost_usd=1.0, billing=None)
         assert _summary_bar_text([summary], []).plain == _summary_bar_text([summary]).plain
         assert "hidden" not in _summary_bar_text([summary], [], show_hidden=True).plain
+
+
+def _service_log(tmp_path: Path, run_id: str, monitor: str, *extra: str) -> str:
+    started = _event(
+        "workflow_started",
+        {
+            "name": "triage",
+            "agents": [],
+            "metadata": {
+                "conductor_service": "true",
+                "conductor_service_monitor": monitor,
+                "conductor_service_spec": "s",
+                "conductor_service_due_at": "2026-12-07T02:00:00-05:00",
+                "conductor_service_missed": "true",
+            },
+        },
+    )
+    path = tmp_path / f"{run_id}.events.jsonl"
+    _write_events(path, [started, *extra])
+    return str(path)
+
+
+def _gate_event() -> str:
+    return _event(
+        "gate_presented",
+        {"agent_name": "review", "prompt": "OK?", "options": ["yes"], "option_details": []},
+    )
+
+
+class TestServiceMonitorGrouping:
+    def _seed(self, tmp_path: Path, *, gate: bool = False) -> None:
+        for index, run_id in enumerate(("pass-a", "pass-b")):
+            extra = [_gate_event()] if gate and index == 1 else []
+            _write_record(
+                tmp_path,
+                run_id,
+                workflow_name="triage",
+                event_log_path=_service_log(tmp_path, run_id, "nightly", *extra),
+                started_at=f"2026-01-01T00:0{index}:00+00:00",
+            )
+        _write_record(tmp_path, "ordinary", workflow_name="handrun")
+
+    async def test_concurrent_passes_share_one_row_that_expands(
+        self, fleet_env: Path, tmp_path: Path
+    ) -> None:
+        self._seed(tmp_path)
+        app = FleetApp()
+        async with app.run_test() as pilot:
+            await settle(pilot)
+            screen = app.screen
+            assert isinstance(screen, RunsScreen)
+            table = screen.query_one(DataTable)
+            keys = list(screen._row_keys)
+            assert "group:nightly" in keys and "ordinary" in keys
+            assert "pass-a" not in keys and "pass-b" not in keys
+            # The concrete maps still cover every run.
+            assert {"pass-a", "pass-b", "ordinary"} <= set(screen._displayed_records)
+
+            table.move_cursor(row=table.get_row_index("group:nightly"))
+            await pilot.pause()
+            assert screen.check_action("kill", ()) is False
+            assert screen.check_action("open_dashboard", ()) is False
+            assert screen.check_action("resolve_gate", ()) is False
+            assert screen.check_action("hide", ()) is False
+            assert screen.check_action("open_detail", ()) is True
+
+            await pilot.press("enter")
+            await pilot.pause()
+            assert {"pass-a", "pass-b"} <= set(screen._row_keys)
+            assert isinstance(app.screen, RunsScreen)
+
+            table.move_cursor(row=table.get_row_index("pass-a"))
+            await pilot.pause()
+            assert screen.check_action("kill", ()) is True
+
+    async def test_kill_on_a_group_row_targets_nothing(
+        self, fleet_env: Path, tmp_path: Path
+    ) -> None:
+        self._seed(tmp_path)
+        app = FleetApp()
+        async with app.run_test() as pilot:
+            await settle(pilot)
+            screen = app.screen
+            table = screen.query_one(DataTable)
+            table.move_cursor(row=table.get_row_index("group:nightly"))
+            await pilot.pause()
+            assert screen._selected_record() is None
+            with patch.object(runs_module, "kill_runs") as kill:
+                screen.action_kill()
+                await pilot.pause()
+            kill.assert_not_called()
+
+    async def test_a_gate_inside_a_group_is_visible(self, fleet_env: Path, tmp_path: Path) -> None:
+        self._seed(tmp_path, gate=True)
+        app = FleetApp()
+        async with app.run_test() as pilot:
+            await settle(pilot)
+            table = app.screen.query_one(DataTable)
+            row = table.get_row_at(table.get_row_index("group:nightly"))
+            assert "▲" in str(row[0]) and "1 at gate" in str(row[0])
+            assert "2 passes" in str(row[0])
+
+    async def test_a_single_pass_keeps_its_own_row_with_service_details(
+        self, fleet_env: Path, tmp_path: Path
+    ) -> None:
+        _write_record(
+            tmp_path,
+            "solo",
+            workflow_name="triage",
+            event_log_path=_service_log(tmp_path, "solo", "nightly"),
+        )
+        app = FleetApp()
+        async with app.run_test() as pilot:
+            await settle(pilot)
+            screen = app.screen
+            assert screen._row_keys == ["solo"]
+            row = screen.query_one(DataTable).get_row_at(0)
+            assert "nightly" in str(row[0])
+            preview = str(screen.query_one("#run-preview", Static).render())
+            assert "Monitor" in preview and "2026-12-07T02:00:00-05:00" in preview
+            assert "missed" in preview
+
+    async def test_notifications_and_totals_cover_grouped_runs(
+        self, fleet_env: Path, tmp_path: Path
+    ) -> None:
+        self._seed(tmp_path, gate=True)
+        app = FleetApp()
+        with patch.object(runs_module, "emit_terminal_notification") as notify:
+            async with app.run_test() as pilot:
+                await settle(pilot)
+                screen = app.screen
+                screen.refresh_runs(explicit=True)
+                await settle(pilot)
+        # One gate-entry notification for the grouped pass, never repeated.
+        assert notify.call_count == 1
+        assert "triage" in notify.call_args.args[1]
+
+    async def test_hidden_passes_leave_the_group(self, fleet_env: Path, tmp_path: Path) -> None:
+        self._seed(tmp_path)
+        app = FleetApp()
+        async with app.run_test() as pilot:
+            await settle(pilot)
+            screen = app.screen
+            app.hide_run("pass-b")
+            screen._rebuild_view(follow_selection=False)
+            await pilot.pause()
+            # Only one visible pass remains, so it is an ordinary, actionable row.
+            assert "group:nightly" not in screen._row_keys
+            assert "pass-a" in screen._row_keys
+            assert "pass-b" in screen._displayed_records

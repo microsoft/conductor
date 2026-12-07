@@ -53,6 +53,26 @@ def _fail(error: Exception) -> typer.Exit:
     return typer.Exit(code=1)
 
 
+def _refuse_unavailable(config: ServiceConfig) -> None:
+    """Refuse (exit 1) a configuration with a scheduled monitor this install cannot run.
+
+    Mirrors ``conductor fleet``'s missing-``tui`` message: the error, then a copy-pasteable
+    install command on its own, never hard-wrapped, line.
+    """
+    from conductor.service.config import service_extra_hint, unavailable_monitors
+
+    problems = unavailable_monitors(config)
+    if not problems:
+        return
+    for reason in problems.values():
+        console.print(styled("[bold red]Error:[/bold red] {}.", reason))
+    console.print(
+        styled("Install with: [cyan]{}[/cyan]", service_extra_hint()),
+        soft_wrap=True,
+    )
+    raise typer.Exit(code=1)
+
+
 def _home() -> Path:
     from conductor.service.config import conductor_home
 
@@ -108,6 +128,7 @@ def install(
         ensure_private_dir(service_dir(home))
         created = _create_config_if_missing(cfg, DEFAULT_CONFIG_TEMPLATE)
         config = load_config(cfg)
+        _refuse_unavailable(config)
         manager = get_manager()
         if not force:
             ensure_no_conflict(manager.status(), home)
@@ -184,9 +205,18 @@ def validate(
         config = load_config(target)
     except ServiceConfigError as exc:
         raise _fail(exc) from None
+    _refuse_unavailable(config)
 
     table = Table(title=styled("Monitors in {}", str(target)))
-    for column in ("Monitor", "Enabled", "Workflow", "Working directory", "Restart", "Spec"):
+    for column in (
+        "Monitor",
+        "Enabled",
+        "Workflow",
+        "Working directory",
+        "Schedule",
+        "Restart",
+        "Spec",
+    ):
         table.add_column(column)
     for monitor in config.monitors.values():
         table.add_row(
@@ -194,6 +224,7 @@ def validate(
             "yes" if monitor.enabled else "no",
             monitor.spec.workflow,
             monitor.spec.cwd,
+            _describe_schedule(monitor),
             monitor.restart.policy,
             monitor.spec.spec_hash,
         )
@@ -201,6 +232,22 @@ def validate(
     for warning in config_warnings(config):
         console.print(styled("[yellow]Warning:[/yellow] {}", warning))
     console.print(styled("[green]Valid[/green] ({} monitors)", len(config.monitors)))
+
+
+def _describe_schedule(monitor: Any) -> str:
+    """One-cell description of a monitor's mode for ``validate``."""
+    scheduled = monitor.scheduled
+    if scheduled is None:
+        return "long-lived"
+    parts = [
+        scheduled.schedule.describe(),
+        f"overlap {scheduled.overlap}",
+        f"missed {scheduled.missed}",
+        f"gates {monitor.spec.gates}",
+    ]
+    if scheduled.pass_timeout is not None:
+        parts.append(f"timeout {_fmt_seconds(scheduled.pass_timeout)}")
+    return ", ".join(parts)
 
 
 @service_app.command("status")
@@ -213,7 +260,9 @@ def status(
 
     Reports the service manager's state separately from the supervisor's
     heartbeat, then each monitor's run, uptime, dashboard URL, failures,
-    backoff, pending launches and configuration errors.
+    backoff, pending launches and configuration errors. Scheduled monitors
+    also show their next occurrence, queued work, last success and outcome,
+    skipped occurrences, pass timeout and any degradation.
     """
     payload = _collect_status(_home())
     if json_output:
@@ -258,6 +307,9 @@ def _collect_status(home: Path) -> dict[str, Any]:
         config = load_config(config_path(home))
         payload["config_error"] = None
         problems.extend(config_warnings(config))
+        from conductor.service.config import unavailable_message, unavailable_monitors
+
+        problems.extend(unavailable_message(r) for r in unavailable_monitors(config).values())
     except ServiceConfigError as exc:
         payload["config_error"] = error_message(exc)
     if heartbeat and heartbeat.get("config_error") and not payload["config_error"]:
@@ -279,6 +331,29 @@ def _collect_status(home: Path) -> dict[str, Any]:
         payload["discovery_error"] = str(exc)
 
     payload["monitors"], payload["unknown_runs"] = _monitor_rows(config, state, inventory, now)
+    supervisor = payload["supervisor"]
+    recent_report = supervisor["heartbeat"] == "fresh" or (
+        heartbeat is not None
+        and supervisor["heartbeat"] == "stopped"
+        and supervisor["age_seconds"]
+        <= heartbeat.get("heartbeat_interval", 15.0) * _STALE_HEARTBEAT_FACTOR
+    )
+    if heartbeat and recent_report:
+        reports = heartbeat.get("monitor_reports", {})
+        if isinstance(reports, dict):
+            for row in payload["monitors"]:
+                report = reports.get(row["name"])
+                if not isinstance(report, dict) or report.get("status") != "error":
+                    continue
+                diagnostics = report.get("problems")
+                if not isinstance(diagnostics, list):
+                    continue
+                message = "; ".join(p for p in diagnostics if isinstance(p, str))
+                row["status"] = "error"
+                row["last_error"] = message or row["last_error"]
+                if row.get("scheduled") is not None:
+                    row["health"] = row["scheduled"]["health"] = "failing"
+                    row["scheduled"]["last_error"] = row["last_error"]
     payload["problems"] = problems
     return payload
 
@@ -351,11 +426,13 @@ def _monitor_rows(
     inventory: Inventory | None,
     now: float,
 ) -> tuple[list[dict[str, Any]], list[str]]:
+    from conductor.service.state import MonitorState
     from conductor.service.supervisor import (
         Inventory,
         attribute_runs,
         describe_retry,
         parse_iso_epoch,
+        schedule_summary,
     )
 
     owned, unknown = attribute_runs(inventory or Inventory(runs=[]), state)
@@ -401,6 +478,20 @@ def _monitor_rows(
                 "stage": ms.pending.stage,
                 "reason": ms.pending.reason,
             }
+        if monitor is not None and monitor.unavailable is not None:
+            from conductor.service.config import unavailable_message
+
+            row["unavailable"] = unavailable_message(monitor.unavailable)
+            row["health"] = "unavailable"
+        elif monitor is not None and monitor.scheduled is not None:
+            summary = schedule_summary(
+                ms or MonitorState(), monitor.scheduled.schedule.describe(), now
+            )
+            if ms is None or ms.schedule is None:
+                # Not evaluated by a supervisor yet: it starts at its next occurrence.
+                summary["next_due"] = None
+            row["scheduled"] = summary
+            row["health"] = summary["health"]
         if inventory is not None:
             row["status"] = _monitor_status(row, monitor, ms, spec, runs)
         rows.append(row)
@@ -411,6 +502,11 @@ def _monitor_rows(
 def _monitor_status(
     row: dict[str, Any], monitor: Any, ms: Any, spec: str | None, runs: list
 ) -> str:
+    if monitor is not None and monitor.enabled and monitor.unavailable is not None:
+        return "error"
+    scheduled = row.get("scheduled")
+    if scheduled is not None and monitor is not None and monitor.enabled:
+        return _scheduled_status(row, scheduled, runs)
     if row["pending"]:
         return f"pending ({row['pending']['stage']})"
     if runs:
@@ -426,6 +522,54 @@ def _monitor_status(
     if row["retry"]:
         return "backoff"
     return "not running"
+
+
+def _scheduled_status(row: dict[str, Any], scheduled: dict[str, Any], runs: list) -> str:
+    """Status of an enabled scheduled monitor (see ``docs/service.md``)."""
+    active = scheduled.get("active") or {}
+    if active.get("stop_problem"):
+        return "stop-unconfirmed"
+    if scheduled.get("health") == "degraded":
+        return "degraded"
+    if row["pending"]:
+        return f"pending ({row['pending']['stage']})"
+    if runs:
+        if len(runs) > 1:
+            return f"running ({len(runs)} runs)"
+        return "running" if row["runs"][0]["current_spec"] else "running (outdated)"
+    if row["retry"]:
+        return "backoff"
+    if scheduled.get("queued"):
+        return "queued"
+    return "idle"
+
+
+def _scheduled_notes(scheduled: dict[str, Any]) -> list[str]:
+    """Human notes for a scheduled monitor's status row."""
+    notes: list[str] = []
+    if scheduled.get("degraded_reason"):
+        notes.append(f"degraded: {scheduled['degraded_reason']}")
+    active = scheduled.get("active")
+    if active:
+        if active.get("deadline"):
+            notes.append(f"timeout at {active['deadline']}")
+        if active.get("missed"):
+            notes.append(f"recovering missed occurrence {active.get('due_at')}")
+    queued = scheduled.get("queued")
+    if queued:
+        kind = "retry" if queued.get("retry") else "missed" if queued.get("missed") else "pass"
+        notes.append(f"queued {kind} for {queued.get('due_at')}")
+    if scheduled.get("next_due"):
+        notes.append(f"next {scheduled['next_due']}")
+    if scheduled.get("last_success_at"):
+        notes.append(f"last success {scheduled['last_success_at']}")
+    if scheduled.get("last_outcome") and scheduled.get("last_outcome") != "success":
+        notes.append(f"last outcome {scheduled['last_outcome']}")
+    skip = scheduled.get("last_skip")
+    if skip:
+        count = scheduled.get("skipped", 0)
+        notes.append(f"skipped {count} (last {skip.get('due_at')}, {skip.get('reason')})")
+    return notes
 
 
 def _fmt_seconds(seconds: Any) -> str:
@@ -496,8 +640,12 @@ def _render_status(payload: dict[str, Any]) -> None:
                 f"run {row['pending']['run_id']} port {row['pending']['port']}: "
                 f"{row['pending']['reason'] or 'awaiting evidence'}"
             )
+        if row.get("unavailable"):
+            notes.append(row["unavailable"])
         if run.get("at_gate"):
             notes.append("waiting at a human gate")
+        if row.get("scheduled"):
+            notes.extend(_scheduled_notes(row["scheduled"]))
         if row["last_error"]:
             notes.append(row["last_error"])
         table.add_row(

@@ -25,8 +25,10 @@ path (issue #441).
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated, Any
 
 import typer
 from rich.table import Table
@@ -34,6 +36,9 @@ from rich.text import Text
 
 from conductor.console import make_console, styled
 from conductor.install_hint import install_command
+
+if TYPE_CHECKING:
+    from conductor.fleet.grouping import Attribution
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +111,23 @@ def list_runs(
             ),
         ),
     ] = False,
+    all_passes: Annotated[
+        bool,
+        typer.Option(
+            "--all-passes",
+            help=(
+                "List every retained pass of every service monitor individually "
+                "instead of one row per monitor."
+            ),
+        ),
+    ] = False,
+    monitor: Annotated[
+        str | None,
+        typer.Option(
+            "--monitor",
+            help="List only this service monitor's passes, one row per pass.",
+        ),
+    ] = None,
 ) -> None:
     r"""List every live Conductor run, plus recently-completed ones.
 
@@ -113,33 +135,64 @@ def list_runs(
     background), status, PID, dashboard port, and start time. Discovers
     live runs the same way `conductor stop` does — via the Fleet Manager run
     record (`~/.conductor/runs/`) — so foreground runs show up here too, not
-    just `--web-bg` ones.
+    just `--web-bg` ones. Listing never modifies or prunes any record.
 
     Also lists recently-completed runs (`completed`/`failed`, bounded by
     \[fleet.retention].keep_last) — pass `--live` to see only currently-
     running workflows, matching this command's scope before completed runs
     were added.
 
+    Runs launched by a `conductor service` monitor are grouped into one row
+    per monitor (its newest pass, and how many passes are listed); ordinary
+    runs are never grouped. `--all-passes` lists every pass, and `--monitor
+    NAME` lists one monitor's passes. The keep_last bound applies to each
+    monitor and to ordinary runs separately.
+
     \b
     Examples:
         conductor fleet list
         conductor fleet list --live
+        conductor fleet list --all-passes
+        conductor fleet list --monitor nightly-triage
     """
-    from conductor.fleet.records import TerminalRunRecord, read_run_records
+    from conductor.fleet import grouping
+    from conductor.fleet.records import TerminalRunRecord, scan_run_records
 
-    records = read_run_records()
+    records = scan_run_records()
+    live = [
+        (record, grouping.attribute(record.run_id, record.event_log_path, read_terminal=False))
+        for record in records
+    ]
 
-    completed: list[TerminalRunRecord] = []
+    completed: list[tuple[TerminalRunRecord, grouping.Attribution]] = []
     if not live_only:
         from conductor.fleet.records import read_terminal_records
 
         keep_last = _resolve_completed_keep_last()
-        completed = read_terminal_records(limit=keep_last if keep_last >= 1 else None)
+        # Bucketed before the bound applies: a busy monitor must not push
+        # ordinary runs out of the listing.
+        completed = grouping.select_per_bucket(
+            (
+                (
+                    terminal,
+                    grouping.attribution_from_terminal(terminal)
+                    or grouping.read_log_attribution(terminal.event_log_path),
+                )
+                for terminal in read_terminal_records()
+            ),
+            bucket=lambda item: item[1].bucket,
+            limit=keep_last if keep_last >= 1 else None,
+        )
 
-    if not records and not completed:
+    if monitor is not None:
+        live = [item for item in live if item[1].monitor == monitor]
+        completed = [item for item in completed if item[1].monitor == monitor]
+
+    if not live and not completed:
         output_console.print(Text.from_markup("[dim]No runs found.[/dim]"))
         return
 
+    grouped = monitor is None and not all_passes
     table = Table(title="Fleet")
     table.add_column("Workflow", style="cyan")
     table.add_column("Mode", style="magenta")
@@ -147,12 +200,28 @@ def list_runs(
     table.add_column("PID", style="yellow")
     table.add_column("Port", style="blue")
     table.add_column("Started", style="dim")
+    show_service = not grouped or any(a.monitor for _, a in live + completed)
+    if show_service:
+        table.add_column("Monitor", style="cyan")
+        table.add_column("Due", style="dim")
 
-    for record in records:
+    def _service_cells(attribution: grouping.Attribution) -> list[str]:
+        if not show_service:
+            return []
+        due = attribution.due_at or "—"
+        if attribution.missed:
+            due += " (missed)"
+        return [attribution.monitor or "—", due if attribution.monitor else "—"]
+
+    if grouped:
+        _add_monitor_rows(table, live, completed, _service_cells)
+    for record, attribution in live:
+        if grouped and attribution.monitor is not None:
+            continue
         table.add_row(
             Path(record.workflow_path or "unknown").stem or "unknown",
             record.mode,
-            # All records returned by read_run_records() are live (it
+            # All records returned by scan_run_records() are live (it
             # filters to processes that pass is_process_alive), but a live
             # run may not be plainly "running" -- e.g. it can be blocked
             # at a human gate. This non-interactive table intentionally
@@ -167,9 +236,11 @@ def list_runs(
             str(record.pid),
             str(record.port) if record.port is not None else "—",
             record.started_at or "?",
+            *_service_cells(attribution),
         )
-
-    for terminal in completed:
+    for terminal, attribution in completed:
+        if grouped and attribution.monitor is not None:
+            continue
         table.add_row(
             terminal.workflow_name or Path(terminal.workflow_path or "unknown").stem or "unknown",
             "—",
@@ -177,9 +248,63 @@ def list_runs(
             "—",
             "—",
             terminal.started_at or "?",
+            *_service_cells(attribution),
         )
-
     output_console.print(table)
+
+
+def _add_monitor_rows(
+    table: Table,
+    live: list[tuple[Any, Attribution]],
+    completed: list[tuple[Any, Attribution]],
+    cells: Callable[[Attribution], list[str]],
+) -> None:
+    """One row per service monitor: its newest pass, and how many passes are listed."""
+    names: list[str] = []
+    for _, attribution in [*live, *completed]:
+        if attribution.monitor and attribution.monitor not in names:
+            names.append(attribution.monitor)
+    for name in names:
+        running = [(r, a) for r, a in live if a.monitor == name]
+        done = [(t, a) for t, a in completed if a.monitor == name]
+        passes = len(running) + len(done)
+        noun = "pass" if passes == 1 else "passes"
+        if running:
+
+            def started_key(item: tuple[Any, Attribution]) -> tuple[datetime, str]:
+                record, _ = item
+                try:
+                    started = datetime.fromisoformat(record.started_at)
+                    if started.tzinfo is None:
+                        started = started.replace(tzinfo=UTC)
+                except (TypeError, ValueError):
+                    started = datetime.min.replace(tzinfo=UTC)
+                return started, record.run_id or ""
+
+            record, attribution = max(running, key=started_key)
+            table.add_row(
+                styled("{} [dim](monitor)[/dim]", Path(record.workflow_path or "").stem or name),
+                "service",
+                f"running · {passes} {noun}",
+                str(record.pid),
+                str(record.port) if record.port is not None else "—",
+                record.started_at or "?",
+                *cells(attribution),
+            )
+            continue
+        terminal, attribution = done[0]
+        table.add_row(
+            styled(
+                "{} [dim](monitor)[/dim]",
+                terminal.workflow_name or Path(terminal.workflow_path or "").stem or name,
+            ),
+            "service",
+            f"{_terminal_status_label(terminal.status)} · {passes} {noun}",
+            "—",
+            "—",
+            terminal.started_at or "?",
+            *cells(attribution),
+        )
 
 
 def _resolve_completed_keep_last() -> int:
@@ -227,7 +352,8 @@ def prune(
         typer.Option(
             "--keep-last",
             help=(
-                "Number of most-recent event logs to retain, overriding "
+                "Number of most-recent runs to retain per service monitor and for "
+                "ordinary runs, overriding "
                 r"\[fleet.retention].keep_last from ~/.conductor/config.toml."
             ),
         ),
@@ -249,6 +375,11 @@ def prune(
     ~/.conductor/config.toml. Never deletes checkpoints or a live run's
     event log. Pruning an event log makes that run unavailable to
     `conductor replay`.
+
+    The keep-last allowance applies separately to each `conductor service`
+    monitor's passes and to ordinary runs, so a frequently scheduled monitor
+    never prunes ordinary runs. A run's event logs, background logs and
+    terminal record are kept or pruned together.
 
     \b
     Examples:

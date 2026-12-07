@@ -106,6 +106,24 @@ records, and retention are in [CLI and runs](cli-and-runs.md); user-facing behav
   `TestHiddenRunsSummaryAndStates`, `TestHiddenRunsNotifications`, `TestHiddenRunIdentity`) and
   `tests/test_fleet/test_tui_actions.py::TestKillAllWithHiddenRuns`.
 
+### Service monitors are grouped in presentation only (#704)
+
+- Monitor attribution comes from `RunSummary.service_monitor` / `HistoryEntry.service_monitor`
+  (first root `workflow_started` metadata, or the terminal record's `service` snapshot via
+  `src/conductor/fleet/grouping.py`), never from workflow names or nested events.
+- Runs: `RunsScreen._project` folds a monitor's visible passes into one `group:<monitor>` row
+  only when there are two or more; the concrete `_displayed_records` / `_displayed_summaries`,
+  notifications, totals, hidden-run semantics and `K` are untouched. A group key is never in
+  `_displayed_records`, so `check_action` hides `k`, `w`, `g` and `x` on it and the actions
+  resolve no process; `enter` toggles expansion. The group badge uses the most urgent member
+  status (gate, then failure) so grouping cannot hide a waiting gate.
+- History: `build_history_view` (ordinary runs plus one `HistoryGroup` per monitor, scanning only
+  the newest pass) is the default load; expanding a group calls
+  `build_history_entries(monitor=...)` in a worker thread. Replay and Resume use
+  `_displayed_entries`, which never contains a group row.
+- Pinned by `tests/test_fleet/test_tui_runs.py::TestServiceMonitorGrouping` and
+  `tests/test_fleet/test_tui_history.py::TestHistoryMonitorGroups`.
+
 ### Frame timer repaints only what moves (#462)
 
 - The ~10 fps frame timer (`src/conductor/fleet/tui/screens/runs.py::RunsScreen._tick`) may repaint

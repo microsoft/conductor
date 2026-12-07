@@ -15,6 +15,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from click import unstyle
 from typer.testing import CliRunner
 
 from conductor.cli.app import app
@@ -1078,3 +1079,147 @@ output:
         combined = (result.output or "") + (result.stderr or "")
         assert "human_gate" in combined
         assert "gate respond" in combined
+
+
+_GATED_YAML = """\
+workflow:
+  name: gated
+  entry_point: approve
+agents:
+  - name: approve
+    type: human_gate
+    prompt: "Ship?"
+    options:
+      - label: Yes
+        value: yes
+        route: $end
+"""
+
+
+class TestGatePolicyAndCompletionFlags:
+    """``--gates`` and ``--exit-on-completion`` parity between ``run`` and ``resume``."""
+
+    def _launch(self) -> Any:
+        from conductor.cli.bg_runner import BackgroundLaunch
+
+        return BackgroundLaunch(
+            url="http://127.0.0.1:9999",
+            stderr_log=Path("/tmp/conductor-g-deadbeef.bg.stderr.log"),
+            stdout_log=Path("/tmp/conductor-g-deadbeef.bg.stdout.log"),
+            run_id="deadbeef",
+        )
+
+    def test_run_forwards_both_options(self, workflow_file: Path) -> None:
+        with patch("conductor.cli.run.run_workflow_async") as mock_run:
+            mock_run.return_value = {"result": "done"}
+            result = runner.invoke(
+                app, ["run", str(workflow_file), "--gates", "fail", "--exit-on-completion"]
+            )
+        assert result.exit_code == 0, result.output
+        kwargs = mock_run.call_args.kwargs
+        assert kwargs["gates"] == "fail" and kwargs["exit_on_completion"] is True
+
+    def test_run_defaults_forward_nothing_new(self, workflow_file: Path) -> None:
+        with patch("conductor.cli.run.run_workflow_async") as mock_run:
+            mock_run.return_value = {"result": "done"}
+            runner.invoke(app, ["run", str(workflow_file)])
+        kwargs = mock_run.call_args.kwargs
+        assert "gates" not in kwargs and "exit_on_completion" not in kwargs
+
+    def test_resume_forwards_both_options(self, workflow_file: Path, tmp_path: Path) -> None:
+        checkpoint = tmp_path / "cp.json"
+        checkpoint.write_text("{}")
+        with patch("conductor.cli.run.resume_workflow_async") as mock_resume:
+            mock_resume.return_value = {"result": "done"}
+            result = runner.invoke(
+                app,
+                [
+                    "resume",
+                    "--from",
+                    str(checkpoint),
+                    "--gates",
+                    "skip",
+                    "--exit-on-completion",
+                ],
+            )
+        assert result.exit_code == 0, result.output
+        kwargs = mock_resume.call_args.kwargs
+        assert kwargs["gates"] == "skip" and kwargs["exit_on_completion"] is True
+
+    @pytest.mark.parametrize("command", ["run", "resume"])
+    @pytest.mark.parametrize("gates", ["fail", "wait"])
+    @pytest.mark.parametrize("force_color", [False, True])
+    def test_skip_gates_conflicts_with_another_policy(
+        self,
+        workflow_file: Path,
+        command: str,
+        gates: str,
+        force_color: bool,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.delenv("NO_COLOR", raising=False)
+        if force_color:
+            monkeypatch.setenv("FORCE_COLOR", "1")
+        else:
+            monkeypatch.delenv("FORCE_COLOR", raising=False)
+        with (
+            patch("conductor.cli.run.run_workflow_async") as mock_run,
+            patch("conductor.cli.run.resume_workflow_async") as mock_resume,
+        ):
+            result = runner.invoke(
+                app, [command, str(workflow_file), "--skip-gates", "--gates", gates]
+            )
+        assert result.exit_code == 2
+        output = unstyle(result.output)
+        assert "Invalid value for --gates" in output
+        assert f"--skip-gates conflicts with gate policy {gates!r}" in output
+        mock_run.assert_not_called()
+        mock_resume.assert_not_called()
+
+    @pytest.mark.parametrize("command", ["run", "resume"])
+    def test_unknown_policy_is_rejected(self, workflow_file: Path, command: str) -> None:
+        result = runner.invoke(app, [command, str(workflow_file), "--gates", "maybe"])
+        assert result.exit_code != 0
+        assert "gate policy" in result.output
+
+    def test_web_bg_forwards_both_options(self, workflow_file: Path) -> None:
+        with patch("conductor.cli.bg_runner.launch_background") as mock_launch:
+            mock_launch.return_value = self._launch()
+            result = runner.invoke(
+                app,
+                ["run", str(workflow_file), "--web-bg", "--gates", "fail", "--exit-on-completion"],
+            )
+        assert result.exit_code == 0, result.output
+        kwargs = mock_launch.call_args.kwargs
+        assert kwargs["gates"] == "fail" and kwargs["exit_on_completion"] is True
+
+    def test_resume_web_bg_forwards_both_options(self, workflow_file: Path) -> None:
+        with patch("conductor.cli.bg_runner.launch_background_resume") as mock_launch:
+            mock_launch.return_value = self._launch()
+            result = runner.invoke(
+                app,
+                ["resume", str(workflow_file), "--web-bg", "--gates", "wait"],
+            )
+        assert result.exit_code == 0, result.output
+        kwargs = mock_launch.call_args.kwargs
+        assert kwargs["gates"] == "wait" and "exit_on_completion" not in kwargs
+
+    @pytest.mark.parametrize(
+        ("flags", "notice"),
+        [
+            ([], True),
+            (["--gates", "wait"], True),
+            (["--gates", "fail"], False),
+            (["--skip-gates"], False),
+        ],
+    )
+    def test_gate_notice_only_when_waiting(
+        self, tmp_path: Path, flags: list[str], notice: bool
+    ) -> None:
+        gated = tmp_path / "gated.yaml"
+        gated.write_text(_GATED_YAML)
+        with patch("conductor.cli.bg_runner.launch_background") as mock_launch:
+            mock_launch.return_value = self._launch()
+            result = runner.invoke(app, ["run", str(gated), "--web-bg", *flags])
+        assert result.exit_code == 0, result.output
+        assert ("conductor gate respond" in result.output) is notice

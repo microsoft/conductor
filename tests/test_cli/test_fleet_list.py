@@ -295,3 +295,156 @@ class TestFleetBareInvocation:
         assert result.exit_code == 0
         assert "Monitor and manage running Conductor workflows." in result.output
         assert "list" in result.output
+
+
+def _service(monitor: str, *, due: str = "2026-12-07T02:00:00-05:00") -> dict[str, str]:
+    return {
+        "conductor_service": "true",
+        "conductor_service_monitor": monitor,
+        "conductor_service_spec": "s",
+        "conductor_service_due_at": due,
+        "conductor_service_missed": "false",
+    }
+
+
+def _write_pass(run_id: str, monitor: str, *, ended: str, status: str = "success") -> None:
+    from conductor.fleet.records import write_terminal_record
+
+    write_terminal_record(
+        TerminalRunRecord(
+            run_id=run_id,
+            workflow_path="/tmp/triage.yaml",
+            workflow_name="triage",
+            started_at=ended,
+            ended_at=ended,
+            status=status,
+            output={},
+            error_type=None,
+            error_message=None,
+            total_tokens=None,
+            total_cost_usd=None,
+            unpriced_agent_count=0,
+            event_log_path="",
+            bg_stderr_log=None,
+            bg_stdout_log=None,
+            service=_service(monitor),
+        )
+    )
+
+
+_WIDE = {"COLUMNS": "250"}
+
+
+class TestFleetListServiceGrouping:
+    @pytest.mark.parametrize(
+        ("first_started", "second_started", "expected_pid"),
+        [
+            ("2026-03-03T00:00:00Z", "2026-03-03T01:00:00Z", "222"),
+            ("invalid", "2026-03-03T01:00:00", "222"),
+            (None, "invalid", "222"),
+            ("2026-03-03T00:00:00-05:00", "2026-03-03T01:00:00Z", "111"),
+        ],
+    )
+    def test_live_group_uses_newest_start(
+        self, first_started: str | None, second_started: str, expected_pid: str
+    ) -> None:
+        from rich.table import Table
+
+        from conductor.cli.fleet import _add_monitor_rows
+        from conductor.fleet.grouping import Attribution
+
+        first = RunRecord(
+            run_id="a",
+            pid=111,
+            port=8111,
+            started_at=first_started,
+            workflow_path="a.yaml",
+            workflow_name="a",
+            event_log_path="",
+            mode="bg",
+            checkpoint_dir="",
+        )
+        second = RunRecord(
+            run_id="b",
+            pid=222,
+            port=8222,
+            started_at=second_started,
+            workflow_path="b.yaml",
+            workflow_name="b",
+            event_log_path="",
+            mode="bg",
+            checkpoint_dir="",
+        )
+        table = Table("workflow", "mode", "status", "pid", "port", "started", "due")
+        _add_monitor_rows(
+            table,
+            [
+                (first, Attribution(monitor="m", due_at="first")),
+                (second, Attribution(monitor="m", due_at="second")),
+            ],
+            [],
+            lambda attribution: [attribution.due_at or ""],
+        )
+        assert table.columns[3]._cells == [expected_pid]
+        assert table.columns[4]._cells == ["8111" if expected_pid == "111" else "8222"]
+        assert table.columns[6]._cells == ["first" if expected_pid == "111" else "second"]
+
+    def _passes(self, count: int, monitor: str = "nightly") -> None:
+        for i in range(count):
+            _write_pass(
+                f"pass{i:02d}",
+                monitor,
+                ended=f"2026-03-03T00:{59 - i:02d}:00+00:00",
+                status="failed" if i == 0 else "success",
+            )
+
+    def test_passes_are_grouped_by_default(self, fleet_env: Path) -> None:
+        self._passes(4)
+        _write_terminal("ordinary-run", workflow="/tmp/handrun.yaml")
+        result = runner.invoke(app, ["fleet", "list"], env=_WIDE)
+        assert result.exit_code == 0, result.output
+        assert "triage (monitor)" in result.output
+        assert "failed · 4 passes" in result.output
+        assert result.output.count("triage") == 1
+        assert "handrun" in result.output
+
+    def test_all_passes_lists_each_pass(self, fleet_env: Path) -> None:
+        self._passes(3)
+        result = runner.invoke(app, ["fleet", "list", "--all-passes"], env=_WIDE)
+        assert result.exit_code == 0, result.output
+        assert result.output.count("nightly") == 3
+        assert "2026-12-07T02:00:00-05:00" in result.output
+
+    def test_monitor_filter(self, fleet_env: Path) -> None:
+        self._passes(2, "nightly")
+        _write_pass("other1", "hourly", ended="2026-03-03T01:00:00+00:00")
+        _write_terminal("ordinary-run", workflow="/tmp/handrun.yaml")
+        result = runner.invoke(app, ["fleet", "list", "--monitor", "hourly"], env=_WIDE)
+        assert result.exit_code == 0, result.output
+        assert "hourly" in result.output
+        assert "nightly" not in result.output and "handrun" not in result.output
+
+    def test_keep_last_applies_per_monitor_and_to_ordinary_runs(self, fleet_env: Path) -> None:
+        self._passes(6)
+        for i in range(2):
+            _write_terminal(f"ord-{i}", workflow=f"/tmp/ordinary{i}.yaml")
+        with patch("conductor.cli.fleet._resolve_completed_keep_last", return_value=2):
+            result = runner.invoke(app, ["fleet", "list", "--all-passes"], env=_WIDE)
+        assert result.exit_code == 0, result.output
+        assert "ordinary0" in result.output and "ordinary1" in result.output
+        assert result.output.count("nightly") == 2
+
+    def test_live_scope_is_preserved(self, fleet_env: Path) -> None:
+        self._passes(2)
+        _write_record("live-1", workflow="/tmp/liverun.yaml")
+        result = runner.invoke(app, ["fleet", "list", "--live"], env=_WIDE)
+        assert result.exit_code == 0, result.output
+        assert "liverun" in result.output
+        assert "triage" not in result.output
+
+    def test_listing_never_prunes_records(self, fleet_env: Path) -> None:
+        from conductor.fleet.records import run_records_dir
+
+        _write_record("run-dead", pid=2**30 - 1, workflow="/tmp/deadrun.yaml")
+        runner.invoke(app, ["fleet", "list"], env=_WIDE)
+        assert (run_records_dir() / "run-dead.json").exists()

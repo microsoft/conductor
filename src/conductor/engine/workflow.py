@@ -84,6 +84,7 @@ from conductor.exceptions import (
     ConductorError,
     ConfigurationError,
     ExecutionError,
+    HumanGatePolicyError,
     InterruptError,
     MaxGenerationsError,
     MaxIterationsError,
@@ -92,6 +93,7 @@ from conductor.exceptions import (
     ValidationError,
     WorkflowTerminated,
     failure_kind_of,
+    find_gate_policy_error,
 )
 from conductor.exceptions import (
     TimeoutError as ConductorTimeoutError,
@@ -847,6 +849,7 @@ class WorkflowEngine:
         oci_files: OciWorkflowFiles | None = None,
         oci_provider_override: str | None = None,
         _inherited_oci_marketplaces: frozenset[str] = frozenset(),
+        gates: str | None = None,
     ) -> None:
         """Initialize the WorkflowEngine.
 
@@ -923,6 +926,11 @@ class WorkflowEngine:
                 to ``$continue``: the child must run on ordinary local execution
                 with resettable providers. Callers should not set this directly.
             oci_files: Verified source shared by the root and packed file children.
+            gates: Gate policy for human decision points: ``wait`` (the default),
+                ``skip`` (same as ``skip_gates``) or ``fail`` (raise
+                :class:`HumanGatePolicyError` with the rendered prompt instead of
+                waiting). ``skip_gates`` with a policy other than ``skip`` is
+                rejected. Inherited by sub-workflows.
 
         Note:
             If both provider and registry are provided, registry takes precedence.
@@ -934,6 +942,13 @@ class WorkflowEngine:
             raise ConfigurationError(
                 "Sub-workflows cannot declare workflow.workspace; the root policy applies."
             )
+        from conductor.gate_policy import normalize_gate_policy
+
+        try:
+            self.gate_policy = normalize_gate_policy(gates, skip_gates=skip_gates)
+        except ValueError as exc:
+            raise ConfigurationError(str(exc)) from None
+        skip_gates = self.gate_policy == "skip"
         self.skip_gates = skip_gates
         self.workflow_path = workflow_path
         self._oci_files = oci_files
@@ -4029,6 +4044,7 @@ class WorkflowEngine:
             provider=self._single_provider,
             registry=self._registry,
             skip_gates=self.skip_gates,
+            gates=self.gate_policy,
             workflow_path=sub_path,
             interrupt_event=self._interrupt_event,
             event_emitter=self._event_emitter,
@@ -4156,6 +4172,7 @@ class WorkflowEngine:
             "provider": self._single_provider,
             "registry": self._registry,
             "skip_gates": self.skip_gates,
+            "gates": self.gate_policy,
             "workflow_path": sub_path,
             "interrupt_event": self._interrupt_event,
             "event_emitter": self._event_emitter,
@@ -5560,6 +5577,7 @@ class WorkflowEngine:
             copilot_session_ids=copilot_session_ids,
             copilot_session_cwds=copilot_session_cwds,
             system_metadata=self._system_metadata,
+            service_metadata=self.config.workflow.metadata,
             instructions_preamble=self._instructions_preamble,
             run_id=self._run_id,
             event_log_path=self._run_context.log_file,
@@ -6349,6 +6367,15 @@ class WorkflowEngine:
             if isinstance(prior, dict):
                 records = self._restore_question_records(prior, order)
 
+        # Under the `fail` policy a non-empty question set is refused before it is
+        # presented; an empty one needs no human and completes normally below.
+        if order and self.gate_policy == "fail":
+            raise HumanGatePolicyError(
+                f"Questions node '{agent.name}' needs answers from a human",
+                gate_name=agent.name,
+                prompt="\n".join(([intro] if intro else []) + [f"- {q.text}" for q in order]),
+            )
+
         # The timed activation exists (and its fallback is checked against
         # the questions still unresolved after restore) before anything is
         # published. --skip-gates and an empty set never wait, so they never
@@ -6394,7 +6421,7 @@ class WorkflowEngine:
         # --skip-gates must not auto-select a suggested answer: those come from
         # the upstream agent, so recording one would feed invented human input
         # back as real. Skipping honestly is the only safe automation.
-        if self.gate_handler.skip_gates:
+        if self.gate_policy == "skip":
             for question in order:
                 records.setdefault(
                     question.id,
@@ -7412,7 +7439,17 @@ class WorkflowEngine:
         Raises:
             HumanGateError: If bg mode is active and no web dashboard is
                 attached (the dashboard failed to start in ``--web-bg``).
+            HumanGatePolicyError: Under the ``fail`` gate policy, always.
+
+        The gate policy is applied first: ``fail`` never waits, and ``skip``
+        auto-selects before any (web-only, background) wait path is chosen.
         """
+        if self.gate_policy == "fail":
+            raise HumanGatePolicyError(
+                f"Human prompt '{gate_prompt.name}' needs a human decision",
+                gate_name=gate_prompt.name,
+                prompt=gate_prompt.prompt,
+            )
         if self.gate_handler.skip_gates and gate_prompt.auto_select is not None:
             return self.gate_handler.auto_select_response(gate_prompt)
 
@@ -8123,6 +8160,12 @@ class WorkflowEngine:
                 return output
 
             logger.info("Dialog triggered for '%s': %s", agent.name, evaluation.reason)
+            if self.gate_policy == "fail":
+                raise HumanGatePolicyError(
+                    f"Agent '{agent.name}' asked for a dialog with a human",
+                    gate_name=agent.name,
+                    prompt=evaluation.question,
+                )
 
             dialog_result = await self._execution_session.invoke(
                 self._dialog_handler.handle_dialog(
@@ -8169,6 +8212,9 @@ class WorkflowEngine:
             )
             return new_output
 
+        except HumanGatePolicyError:
+            # An operator's refusal to wait, not a dialog failure: never fail open.
+            raise
         except Exception:
             logger.warning(
                 "Dialog handling failed for '%s', using original output",
@@ -9139,6 +9185,17 @@ class WorkflowEngine:
                         if isinstance(agent, HumanGateStepDef):
                             # Build context for the gate prompt
                             agent_context = self.context.get_for_template()
+
+                            if self.gate_policy == "fail":
+                                rendered_prompt = self.renderer.render(agent.prompt, agent_context)
+                                rendered_prompt = linkify_markdown(
+                                    rendered_prompt, base_dir=self._workflow_dir
+                                )
+                                raise HumanGatePolicyError(
+                                    f"Human gate '{agent.name}' needs a human decision",
+                                    gate_name=agent.name,
+                                    prompt=rendered_prompt,
+                                )
 
                             # --skip-gates never waits, so it never renders a
                             # timeout either. Otherwise the activation (and its
@@ -10612,6 +10669,18 @@ class WorkflowEngine:
         maxim = self.limits.max_iterations
         history = self.limits.execution_history
 
+        # 0. `fail` policy → never wait for a human to raise the limit.
+        if self.gate_policy == "fail":
+            recent = ", ".join(history[-5:]) or "none"
+            raise HumanGatePolicyError(
+                "The iteration limit was reached and raising it needs a human decision",
+                gate_name="max_iterations",
+                prompt=(
+                    f"Iteration limit reached ({current}/{maxim}). Allow more iterations? "
+                    f"Recent steps: {recent}"
+                ),
+            )
+
         # 1. skip_gates → handler auto-stops; no UI.
         if handler.skip_gates:
             return await handler.handle_limit_reached(
@@ -11361,6 +11430,10 @@ class WorkflowEngine:
                 # engine's cancellation handling upstream.
                 if isinstance(e, ValidatorInterrupted) or not isinstance(e, Exception):
                     raise
+                # A gate-policy refusal is the run's outcome, not a member failure.
+                policy_error = find_gate_policy_error(e)
+                if policy_error is not None:
+                    raise policy_error from None
 
                 # Extract agent name and exception type from wrapped exception
                 agent_name = getattr(e, "_parallel_agent_name", "unknown")
@@ -11409,6 +11482,12 @@ class WorkflowEngine:
 
                 if isinstance(result, (asyncio.CancelledError, ValidatorInterrupted)):
                     raise result
+                if (
+                    isinstance(result, BaseException)
+                    and (policy_error := find_gate_policy_error(result)) is not None
+                ):
+                    # A gate-policy refusal fails the run even under continue_on_error.
+                    raise policy_error
                 if isinstance(result, Exception):
                     # Agent failed - store error
                     parallel_output.errors[agent_name] = ParallelAgentError(
@@ -11466,6 +11545,12 @@ class WorkflowEngine:
 
                 if isinstance(result, (asyncio.CancelledError, ValidatorInterrupted)):
                     raise result
+                if (
+                    isinstance(result, BaseException)
+                    and (policy_error := find_gate_policy_error(result)) is not None
+                ):
+                    # A gate-policy refusal fails the run even under continue_on_error.
+                    raise policy_error
                 if isinstance(result, Exception):
                     # Agent failed - store error
                     parallel_output.errors[agent_name] = ParallelAgentError(
@@ -12033,6 +12118,9 @@ class WorkflowEngine:
                     # fail_fast branch).
                     if isinstance(e, ValidatorInterrupted) or not isinstance(e, Exception):
                         raise
+                    policy_error = find_gate_policy_error(e)
+                    if policy_error is not None:
+                        raise policy_error from None
 
                     # Extract item key from wrapped exception
                     item_key = getattr(e, "_for_each_item_key", "unknown")
@@ -12065,6 +12153,12 @@ class WorkflowEngine:
 
                     if isinstance(result, (asyncio.CancelledError, ValidatorInterrupted)):
                         raise result
+                    if (
+                        isinstance(result, BaseException)
+                        and (policy_error := find_gate_policy_error(result)) is not None
+                    ):
+                        # A gate-policy refusal fails the run even under continue_on_error.
+                        raise policy_error
                     if isinstance(result, Exception):
                         # Item failed - store error
                         for_each_output.errors[item_key] = ForEachError(
@@ -12099,6 +12193,12 @@ class WorkflowEngine:
 
                     if isinstance(result, (asyncio.CancelledError, ValidatorInterrupted)):
                         raise result
+                    if (
+                        isinstance(result, BaseException)
+                        and (policy_error := find_gate_policy_error(result)) is not None
+                    ):
+                        # A gate-policy refusal fails the run even under continue_on_error.
+                        raise policy_error
                     if isinstance(result, Exception):
                         # Item failed - store error
                         for_each_output.errors[item_key] = ForEachError(

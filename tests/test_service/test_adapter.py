@@ -573,6 +573,187 @@ class TestLaunch:
         assert mock.call_args.kwargs["workflow_path"] == Path("/c/wf.yaml")
 
 
+class TestScheduledLaunch:
+    def _monitor(self, tmp_path: Path, extra: str = ""):
+        return load(
+            tmp_path,
+            "monitors:\n  mon:\n    workflow: ./wf.yaml\n    schedule: 15m\n" + extra,
+        ).monitors["mon"]
+
+    def _launch(self) -> SimpleNamespace:
+        return SimpleNamespace(url="u", still_running=True, run_record_written=True)
+
+    def test_stamps_the_occurrence_and_forwards_policies(self, tmp_path: Path) -> None:
+        from conductor.service.metadata import parse_due_at
+        from conductor.service.supervisor import Occurrence
+
+        monitor = self._monitor(tmp_path)
+        with patch(
+            "conductor.cli.bg_runner.launch_background", return_value=self._launch()
+        ) as mock:
+            CliServiceAdapter(interpreter="py").launch(
+                monitor, "run0001", 45001, Occurrence(due_at=NOW, missed=True)
+            )
+        kwargs = mock.call_args.kwargs
+        metadata = kwargs["metadata"]
+        assert metadata["conductor_service_missed"] == "true"
+        assert parse_due_at(metadata["conductor_service_due_at"]) == NOW
+        assert all(isinstance(v, str) for v in metadata.values())
+        assert kwargs["gates"] == "fail"
+        assert kwargs["exit_on_completion"] is True
+        assert kwargs["skip_gates"] is False
+
+    def test_skip_policy_is_forwarded(self, tmp_path: Path) -> None:
+        from conductor.service.supervisor import Occurrence
+
+        monitor = self._monitor(tmp_path, "    gates: skip\n")
+        with patch(
+            "conductor.cli.bg_runner.launch_background", return_value=self._launch()
+        ) as mock:
+            CliServiceAdapter(interpreter="py").launch(monitor, "r", 1, Occurrence(due_at=NOW))
+        assert mock.call_args.kwargs["gates"] == "skip"
+        assert mock.call_args.kwargs["skip_gates"] is True
+        assert mock.call_args.kwargs["metadata"]["conductor_service_missed"] == "false"
+
+    def test_long_lived_launch_is_unchanged(self, tmp_path: Path) -> None:
+        monitor = load(tmp_path, "monitors:\n  mon:\n    workflow: ./wf.yaml\n").monitors["mon"]
+        with patch(
+            "conductor.cli.bg_runner.launch_background", return_value=self._launch()
+        ) as mock:
+            CliServiceAdapter(interpreter="py").launch(monitor, "r", 1)
+        kwargs = mock.call_args.kwargs
+        assert "gates" not in kwargs and "exit_on_completion" not in kwargs
+        assert not any(k.startswith("conductor_service_due") for k in kwargs["metadata"])
+
+    def test_each_pass_resolves_the_registry_reference_afresh(self, tmp_path: Path) -> None:
+        from conductor.service.supervisor import Occurrence
+
+        monitor = load(
+            tmp_path, "monitors:\n  mon:\n    workflow: wf@team\n    schedule: 15m\n"
+        ).monitors["mon"]
+        with (
+            patch("conductor.registry.resolver.resolve_ref", return_value="ref") as resolve,
+            patch(
+                "conductor.registry.cache.resolve_and_fetch",
+                side_effect=[Path("/c/v1/wf.yaml"), Path("/c/v2/wf.yaml")],
+            ),
+            patch("conductor.cli.bg_runner.launch_background", return_value=self._launch()) as mock,
+        ):
+            adapter = CliServiceAdapter(interpreter="py")
+            adapter.launch(monitor, "r1", 1, Occurrence(due_at=NOW))
+            adapter.launch(monitor, "r2", 2, Occurrence(due_at=NOW + 900))
+        assert resolve.call_count == 2
+        paths = [c.kwargs["workflow_path"] for c in mock.call_args_list]
+        assert paths == [Path("/c/v1/wf.yaml"), Path("/c/v2/wf.yaml")]
+
+    def test_quick_failure_reports_the_terminal_error(self, tmp_path: Path) -> None:
+        from conductor.fleet.records import TerminalRunRecord, write_terminal_record
+        from conductor.service.supervisor import Occurrence
+
+        write_terminal_record(
+            TerminalRunRecord(
+                run_id="run0001",
+                workflow_path="/w/wf.yaml",
+                workflow_name="wf",
+                started_at=iso(NOW),
+                ended_at=iso(NOW + 1),
+                status="failed",
+                output={},
+                error_type="HumanGatePolicyError",
+                error_message="Human gate 'approve' needs a human decision",
+                total_tokens=None,
+                total_cost_usd=None,
+                unpriced_agent_count=0,
+                event_log_path="/tmp/x.events.jsonl",
+                bg_stderr_log=None,
+                bg_stdout_log=None,
+            )
+        )
+        with patch(
+            "conductor.cli.bg_runner.launch_background",
+            side_effect=RuntimeError("process exited with code 1"),
+        ):
+            outcome = CliServiceAdapter(interpreter="py").launch(
+                self._monitor(tmp_path), "run0001", 1, Occurrence(due_at=NOW)
+            )
+        assert outcome.kind == "failed"
+        assert outcome.error == "process exited with code 1"
+        assert outcome.terminal is not None
+        assert outcome.terminal.status == "failed"
+        assert outcome.terminal.error == (
+            "HumanGatePolicyError: Human gate 'approve' needs a human decision"
+        )
+
+    def test_unconfirmed_survivor_is_not_read_as_completed(self, tmp_path: Path) -> None:
+        from conductor.service.supervisor import Occurrence
+
+        error = BackgroundLaunchUnconfirmedError(
+            run_id="run0001",
+            web_port=1,
+            reason="survived",
+            log_pattern="x",
+            surviving_pids=(5,),
+            child_pid=7,
+            helper_pid=None,
+            helper_reaped=True,
+        )
+        with (
+            patch("conductor.cli.bg_runner.launch_background", side_effect=error),
+            patch.object(CliServiceAdapter, "terminal") as terminal,
+        ):
+            outcome = CliServiceAdapter(interpreter="py").launch(
+                self._monitor(tmp_path), "run0001", 1, Occurrence(due_at=NOW)
+            )
+        assert outcome.kind == "unconfirmed"
+        terminal.assert_not_called()
+
+    def test_unreadable_terminal_keeps_a_failed_launch_unconfirmed(self, tmp_path: Path) -> None:
+        with (
+            patch(
+                "conductor.cli.bg_runner.launch_background",
+                side_effect=RuntimeError("readiness failed"),
+            ),
+            patch.object(
+                CliServiceAdapter, "terminal", side_effect=DiscoveryError("permission denied")
+            ),
+        ):
+            outcome = CliServiceAdapter(interpreter="py").launch(self._monitor(tmp_path), "r", 1)
+        assert outcome.kind == "unconfirmed"
+        assert outcome.error is not None
+        assert "terminal evidence unreadable: permission denied" in outcome.error
+
+
+class TestTimeoutStop:
+    def test_stops_a_confirmed_pass_even_at_a_gate(self) -> None:
+        record = make_record("r1")
+        run = LiveRun(record, Ownership(True, "m", "s"), ProcessIdentity.CONFIRMED, at_gate=True)
+        outcome = SimpleNamespace(stopped=[record], failed=[])
+        with (
+            patch("conductor.cli.app.stop_records", return_value=outcome) as stop,
+            patch.object(CliServiceAdapter, "_at_gate", return_value=True) as gate,
+        ):
+            result = CliServiceAdapter(interpreter="py").stop_timed_out(run)
+        assert (result.run_id, result.stopped) == ("r1", True)
+        assert stop.call_args.kwargs == {"strict_identity": True}
+        gate.assert_not_called()
+
+    @pytest.mark.parametrize("identity", [ProcessIdentity.ALIVE, ProcessIdentity.UNKNOWN])
+    def test_refuses_an_unconfirmed_identity(self, identity: ProcessIdentity) -> None:
+        run = LiveRun(make_record("r1"), Ownership(True, "m", "s"), identity, at_gate=True)
+        with patch("conductor.cli.app.stop_records") as stop:
+            result = CliServiceAdapter(interpreter="py").stop_timed_out(run)
+        assert result.stopped is False
+        stop.assert_not_called()
+
+    def test_reports_an_unconfirmed_death(self) -> None:
+        record = make_record("r1")
+        run = LiveRun(record, Ownership(True, "m", "s"), ProcessIdentity.CONFIRMED)
+        outcome = SimpleNamespace(stopped=[], failed=[(record, "still alive")])
+        with patch("conductor.cli.app.stop_records", return_value=outcome):
+            result = CliServiceAdapter(interpreter="py").stop_timed_out(run)
+        assert (result.stopped, result.outcome) == (False, "still alive")
+
+
 class TestStop:
     def test_delegates_to_the_strict_stop_ladder(self) -> None:
         record = make_record("r1")

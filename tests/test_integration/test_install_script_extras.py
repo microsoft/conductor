@@ -16,6 +16,7 @@ the wiring that is awkward to execute (flag names, the up-to-date gate).
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -74,6 +75,8 @@ entrypoints = [
     { name = "conductor", install-path = "/home/u/.local/bin/conductor", from = "conductor-cli" },
 ]
 """
+
+RECEIPT_SERVICE_TUI = RECEIPT_TUI.replace('extras = ["tui"]', 'extras = ["service", "tui"]')
 
 
 @pytest.fixture()
@@ -298,6 +301,12 @@ class TestInstallShExtras:
         assert run_sh(sh_helpers, "validate_extras pricing", sh_helpers.parent) == ""
         assert run_sh(sh_helpers, "validate_extras tui,pricing", sh_helpers.parent) == ""
 
+    def test_the_service_extra_is_accepted(self, sh_helpers: Path) -> None:
+        """`service` (cron schedules for `conductor service`) is declared in
+        pyproject.toml, so `--extras service` must not be refused as unknown."""
+        assert run_sh(sh_helpers, "validate_extras service", sh_helpers.parent) == ""
+        assert run_sh(sh_helpers, "validate_extras tui,service", sh_helpers.parent) == ""
+
     def test_an_extra_is_accepted_regardless_of_case(self, sh_helpers: Path) -> None:
         """PowerShell's `-notcontains` is case-insensitive; rejecting `TUI`
         only on POSIX would be a new cross-platform divergence."""
@@ -444,13 +453,13 @@ function Get-ConductorToolDir {{ return '{tool_dir}' }}
 """
 
 
-def run_pwsh(snippet: str, tool_dir: Path | str) -> str:
+def run_pwsh(snippet: str, tool_dir: Path | str, helpers: tuple[str, ...] = PS_HELPERS) -> str:
     """Evaluate *snippet* with install.ps1's extras helpers in scope."""
     assert PWSH is not None
     script = PS_HARNESS.format(
         script=str(INSTALL_PS1).replace("'", "''"),
-        wanted=",".join(f"'{name}'" for name in PS_HELPERS),
-        count=len(PS_HELPERS),
+        wanted=",".join(f"'{name}'" for name in helpers),
+        count=len(helpers),
         tool_dir=str(tool_dir).replace("'", "''"),
         snippet=snippet,
     )
@@ -459,6 +468,12 @@ def run_pwsh(snippet: str, tool_dir: Path | str) -> str:
         capture_output=True,
         text=True,
         timeout=120,
+        env={
+            **os.environ,
+            "TMPDIR": str(Path(tool_dir).parent),
+            "TEMP": str(Path(tool_dir).parent),
+            "TMP": str(Path(tool_dir).parent),
+        },
     )
     assert proc.returncode == 0, f"snippet failed:\n{proc.stdout}\n{proc.stderr}"
     return proc.stdout.strip()
@@ -542,6 +557,62 @@ class TestInstallPs1Extras:
 
         assert out == "accepted"
 
+    def test_the_service_extra_is_accepted(self, tool_dir: Path) -> None:
+        out = run_pwsh("Test-ExtrasKnown 'tui,service'; Write-Output 'accepted'", tool_dir)
+
+        assert out == "accepted"
+
+    @pytest.mark.parametrize(
+        ("receipt", "requested", "latest"),
+        [(RECEIPT_SERVICE_TUI, "", "1.2.4"), (RECEIPT_TUI, "service", "1.2.3")],
+        ids=["preserve-service-on-upgrade", "add-service-at-same-version"],
+    )
+    def test_service_reaches_the_final_install_requirement(
+        self, tool_dir: Path, receipt: str, requested: str, latest: str
+    ) -> None:
+        (tool_dir / "uv-receipt.toml").write_text(receipt, encoding="utf-8")
+        helpers = PS_HELPERS + (
+            "Invoke-ConductorInstall",
+            "Reset-ServiceState",
+            "Write-Info",
+            "Write-Ok",
+            "Write-Warn",
+            "Write-Err",
+        )
+        out = run_pwsh(
+            """
+function uv {}
+function conductor { 'Conductor v1.2.3' }
+function Invoke-RestMethod { @{ tag_name = 'v__LATEST__' } }
+function Invoke-WebRequest { throw 'constraints unavailable' }
+function Invoke-ServicePreflight {}
+function Stop-ServiceForUpgrade {}
+function Remove-StaleOldFiles {}
+function Write-IndexOverrideInfo {}
+function Invoke-UvInstall {
+    param($InstallSource, $ConstraintsFile, $LogDir)
+    $script:Requirement = $InstallSource
+    @{ ExitCode = 0; Stdout = ''; Stderr = '' }
+}
+function Get-NewShellConductorVersion { '1.2.3' }
+function Invoke-ServiceFinalize {}
+function Wait-InstallChild {}
+function Restore-RenamedToolDir {}
+function Invoke-ServiceRecovery {}
+Invoke-ConductorInstall -Force -SkipPathUpdate -Extras '__REQUESTED__'
+Write-Output "REQUIREMENT=$script:Requirement"
+""".replace("__LATEST__", latest).replace("__REQUESTED__", requested),
+            tool_dir,
+            helpers,
+        )
+
+        assert "already installed and up to date" not in out
+        assert "Including extras: service,tui" in out
+        assert (
+            f"REQUIREMENT=conductor-cli[service,tui] @ "
+            f"git+https://github.com/microsoft/conductor.git@v{latest}"
+        ) in out
+
     def test_an_unknown_extra_is_refused(self, tool_dir: Path) -> None:
         out = run_pwsh(
             'function Write-Err { param([string]$Msg) Write-Output "refused: $Msg" }; '
@@ -550,7 +621,7 @@ class TestInstallPs1Extras:
         )
 
         assert out.startswith("refused: unknown extra 'pricingg'")
-        assert "pricing)" in out
+        assert "pricing, service)" in out
 
     def test_merge_sorts_and_deduplicates(self, tool_dir: Path) -> None:
         out = run_pwsh("Write-Output (Merge-Extras 'tui,aca' ' tui ')", tool_dir)
@@ -731,6 +802,23 @@ class TestExtrasDecisionEndToEnd:
 
         assert "Including extras: tui" in out
         assert spec.startswith("conductor-cli[tui] @ ")
+
+    def test_an_upgrade_preserves_service_and_tui(self, tmp_path: Path) -> None:
+        out, spec = self.run_installer(tmp_path, RECEIPT_SERVICE_TUI)
+
+        assert "Including extras: service,tui" in out
+        assert spec == f"conductor-cli[service,tui] @ {tmp_path / 'src'}"
+
+    def test_requesting_service_at_the_same_version_preserves_tui(self, tmp_path: Path) -> None:
+        out, spec = self.run_installer(
+            tmp_path, RECEIPT_TUI, "--extras", "service", installed_version="1.2.3"
+        )
+
+        assert "already installed and up to date" not in out
+        assert "Including extras: service,tui" in out
+        assert spec == (
+            "conductor-cli[service,tui] @ git+https://github.com/microsoft/conductor.git@v1.2.3"
+        )
 
     def test_native_unit_absence_allows_a_linux_upgrade(self, tmp_path: Path) -> None:
         out, spec = self.run_installer(tmp_path, RECEIPT_TUI, system="Linux")

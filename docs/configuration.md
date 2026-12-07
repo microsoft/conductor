@@ -1542,17 +1542,17 @@ keep_last = 200
 | Key | Default | Description |
 |-----|---------|--------------|
 | `enabled` | `true` | Whether `conductor run` / `conductor resume` opportunistically prune old event logs at startup. |
-| `keep_last` | `200` | Number of most-recent event logs to retain. A value of `0` or negative is treated as "prune nothing," not "delete everything" — mirroring the same `keep_last` semantics used by periodic checkpoint rotation (see [Periodic Checkpoints](workflow-syntax.md#periodic-checkpoints)). |
+| `keep_last` | `200` | Number of most-recent runs to retain **per bucket**: each `conductor service` monitor keeps its own newest `keep_last` passes, and ordinary runs keep their own newest `keep_last` (so storage is about `(monitors + 1) × keep_last` runs plus live ones). A value of `0` or negative is treated as "prune nothing," not "delete everything" — mirroring the same `keep_last` semantics used by periodic checkpoint rotation (see [Periodic Checkpoints](workflow-syntax.md#periodic-checkpoints)). |
 
 Retention never deletes:
 
 - The `checkpoints/` subdirectory (also under `$TMPDIR/conductor/`) or
   anything inside it.
-- An event log still referenced by a currently-running (or currently
-  resuming) workflow.
-- The `.bg.stderr.log` / `.bg.stdout.log` companion files of a retained
-  `--web-bg` run's event log — the three artefacts of one run are always
-  kept or removed together.
+- Anything belonging to a currently-running (or currently resuming)
+  workflow's run id, whatever its age.
+- Part of a retained run: a run's event logs (a resumed run can have
+  several), its `.bg.stderr.log` / `.bg.stdout.log` companions and its
+  terminal record count once and are always kept or removed together.
 
 `keep_last` also bounds a run's **terminal record** — the small JSON
 tombstone at `~/.conductor/runs/terminal/<run_id>.json` that lets a
@@ -1561,8 +1561,11 @@ has exited (see [Fleet Manager: Terminal records](fleet.md#terminal-records)).
 A terminal record is pruned or kept in the same sweep pass as its event
 log, matched by `run_id`, so the two never drift apart — a record can't
 outlive the log it points at. A terminal record whose event log has
-already disappeared is bounded separately, by the same `keep_last`,
-newest-first by when its run actually ended.
+already disappeared spends from its bucket's same allowance (not a separate
+one), newest-first by when its run actually ended. A run's bucket is its
+service monitor, read from the terminal record's service snapshot or the
+first root `workflow_started` event of its log, never from `service.yaml`;
+see [Fleet Manager: Service monitors](fleet.md#service-monitors).
 
 > **Consequence:** pruning an event log makes that run's history
 > unavailable to `conductor replay` — `replay` reads the JSONL event log
@@ -1581,8 +1584,10 @@ actually deleting anything.
 `conductor service` (background monitors) reads its own YAML file,
 `$CONDUCTOR_HOME/service.yaml` (`~/.conductor/service.yaml` by default). It
 is not part of `config.toml` and does not extend the `[fleet.retention]`
-schema: it declares which workflows to keep running, with what inputs,
-working directory and restart policy. `conductor service install` creates an
+schema: it declares which workflows to keep running (or to run on a
+duration or cron schedule), with what inputs, working directory, restart
+policy and, for scheduled monitors, overlap, missed-occurrence, gate and
+timeout policies. `conductor service install` creates an
 empty one if none exists. The supervisor keeps its state, lock and logs
 under `$CONDUCTOR_HOME/service/`.
 
@@ -1592,7 +1597,8 @@ the supervisor sets `CONDUCTOR_HOME` from it; runs it launches inherit it,
 so their records land where the supervisor looks. A monitor cannot override
 `CONDUCTOR_HOME` in its `env:` block.
 
-See [Conductor Service](service.md) for the full reference.
+See [Conductor Service](service.md) for the full reference, including
+[scheduled monitors](service.md#scheduled-monitors).
 
 ## Bundle Cache Directory (`~/.conductor/cache/bundles/`)
 

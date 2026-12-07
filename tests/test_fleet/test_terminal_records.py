@@ -467,3 +467,38 @@ class TestStrictTerminalLookup:
         with pytest.raises(ValueError):
             read_terminal_record("../x", strict=True)
         assert read_terminal_record("../x") is None
+
+
+class TestServiceSnapshot:
+    SERVICE = {
+        "conductor_service": "true",
+        "conductor_service_monitor": "nightly",
+        "conductor_service_spec": "abc",
+        "conductor_service_due_at": "2026-12-07T02:00:00-05:00",
+        "conductor_service_missed": "true",
+    }
+
+    def test_round_trip(self, fleet_env: Path) -> None:
+        record = _make_terminal_record(service=dict(self.SERVICE))
+        write_terminal_record(record)
+        assert read_terminal_record(record.run_id) == record
+        assert read_terminal_record(record.run_id, strict=True).service == self.SERVICE
+
+    def test_older_records_have_none(self) -> None:
+        data = _make_terminal_record().to_dict()
+        assert "service" not in data
+        assert TerminalRunRecord.from_dict(data).service is None
+
+    @pytest.mark.parametrize("bad", [["x"], "true", {"conductor_service": 1}, {"k": None}])
+    def test_malformed_enrichment_keeps_the_outcome_readable(
+        self, fleet_env: Path, bad: object, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        record = _make_terminal_record(status="failed", error_type="X")
+        payload = record.to_dict()
+        payload["service"] = bad
+        path = terminal_records_dir() / f"{record.run_id}.json"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        parsed = read_terminal_record(record.run_id, strict=True)
+        assert parsed is not None
+        assert parsed.status == "failed" and parsed.service is None
+        assert "malformed service metadata" in caplog.text

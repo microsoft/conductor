@@ -3841,3 +3841,85 @@ class TestSurvivingChildIsUnconfirmed:
                 proc, 9691, "deadbeef", tmp_path / "err.log", self._launched_at()
             )
         assert not isinstance(excinfo.value, BackgroundLaunchUnconfirmedError)
+
+
+class TestLifecycleArgvForwarding:
+    """``gates``/``exit_on_completion`` reach the child argv only when given."""
+
+    def _cmd(self, launch: Any, **kwargs: Any) -> list[str]:
+        with patch.object(bg_runner, "_spawn_bg_child") as spawn:
+            launch(**kwargs)
+        return list(spawn.call_args.kwargs["cmd"])
+
+    @pytest.mark.parametrize("reparent", [False, True])
+    def test_run_argv(self, tmp_path: Path, reparent: bool) -> None:
+        wf = tmp_path / "wf.yaml"
+        wf.write_text("workflow: {name: x, entry_point: a}\nagents: []\n")
+        cmd = self._cmd(
+            bg_runner.launch_background,
+            workflow_path=wf,
+            inputs={},
+            web_port=9401,
+            gates="fail",
+            exit_on_completion=True,
+            reparent=reparent,
+        )
+        assert cmd[cmd.index("--gates") + 1] == "fail"
+        assert "--exit-on-completion" in cmd
+
+    def test_resume_argv(self, tmp_path: Path) -> None:
+        wf = tmp_path / "wf.yaml"
+        wf.write_text("workflow: {name: x, entry_point: a}\nagents: []\n")
+        cmd = self._cmd(
+            bg_runner.launch_background_resume,
+            workflow_path=wf,
+            checkpoint_path=None,
+            web_port=9401,
+            gates="skip",
+            exit_on_completion=True,
+        )
+        assert cmd[cmd.index("--gates") + 1] == "skip"
+        assert "--exit-on-completion" in cmd
+
+    def test_defaults_are_unchanged(self, tmp_path: Path) -> None:
+        wf = tmp_path / "wf.yaml"
+        wf.write_text("workflow: {name: x, entry_point: a}\nagents: []\n")
+        for launch, extra in (
+            (bg_runner.launch_background, {"inputs": {}}),
+            (bg_runner.launch_background_resume, {"checkpoint_path": None}),
+        ):
+            cmd = self._cmd(launch, workflow_path=wf, web_port=9401, **extra)
+            assert "--gates" not in cmd and "--exit-on-completion" not in cmd
+
+    def test_invalid_policy_is_refused_before_spawning(self, tmp_path: Path) -> None:
+        wf = tmp_path / "wf.yaml"
+        with (
+            patch.object(bg_runner, "_spawn_bg_child") as spawn,
+            pytest.raises(ValueError, match="gate policy"),
+        ):
+            bg_runner.launch_background(workflow_path=wf, inputs={}, web_port=1, gates="ask")
+        spawn.assert_not_called()
+
+    def test_child_argv_round_trips_through_the_cli(self, tmp_path: Path) -> None:
+        from typer.testing import CliRunner
+
+        from conductor.cli.app import app
+
+        wf = tmp_path / "wf.yaml"
+        wf.write_text(
+            "workflow: {name: x, entry_point: a}\n"
+            "agents:\n  - name: a\n    prompt: hi\n    routes: [{to: $end}]\n"
+        )
+        cmd = self._cmd(
+            bg_runner.launch_background,
+            workflow_path=wf,
+            inputs={},
+            web_port=9401,
+            gates="fail",
+            exit_on_completion=True,
+        )
+        with patch("conductor.cli.run.run_workflow_async", return_value={}) as execute:
+            result = CliRunner().invoke(app, cmd[4:])
+        assert result.exit_code == 0, result.output
+        assert execute.call_args.kwargs["gates"] == "fail"
+        assert execute.call_args.kwargs["exit_on_completion"] is True

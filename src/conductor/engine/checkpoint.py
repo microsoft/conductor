@@ -22,6 +22,7 @@ from conductor.engine.context import WorkflowContext, load_agent_errors
 from conductor.engine.limits import LimitEnforcer
 from conductor.exceptions import CheckpointError
 from conductor.redaction import RunRedactor
+from conductor.service.metadata import service_metadata_snapshot
 
 if TYPE_CHECKING:
     from conductor.bundle.oci_source import OciWorkflowIdentity
@@ -58,6 +59,7 @@ _CHECKPOINT_PROTOCOL_KEYS: frozenset[str] = frozenset(
         "instructions_preamble",
         "run_id",
         "event_log_path",
+        "service_metadata",
         "workspace",
         "resume_contract",
         "interrupted_step",
@@ -143,6 +145,7 @@ _PRESERVE_ALL_KEYS_PATHS: frozenset[tuple[str, ...]] = frozenset(
         ("resume_contract",),
         ("interrupted_step",),
         ("accounting",),
+        ("service_metadata",),
     }
 )
 
@@ -351,6 +354,8 @@ class CheckpointData:
     fallback_choose, fallback_input, selected}``. ``None`` when no timed gate
     was waiting (and for legacy checkpoints). Validated when resumed, not here.
     """
+    service_metadata: dict[str, str] = field(default_factory=dict)
+    """Reserved service ownership and occurrence tags, independent of the event log."""
 
     @property
     def original_inputs(self) -> dict[str, Any] | None:
@@ -567,6 +572,7 @@ class CheckpointManager:
         accounting: dict[str, Any] | None = None,
         workflow_source: OciWorkflowIdentity | None = None,
         active_gate: dict[str, Any] | None = None,
+        service_metadata: dict[str, Any] | None = None,
     ) -> Path | None:
         """Serialize workflow state to a checkpoint file.
 
@@ -624,6 +630,7 @@ class CheckpointManager:
             workflow_source: Portable identity of a root OCI workflow.
             active_gate: State of a timed gate activation that is waiting (or
                 whose winner is not yet committed); omitted when ``None``.
+            service_metadata: Metadata whose reserved service string tags are persisted.
 
         Returns:
             Path to the saved checkpoint file, or ``None`` if saving failed.
@@ -694,6 +701,9 @@ class CheckpointManager:
                 checkpoint["accounting"] = _make_json_serializable(accounting)
             if active_gate is not None:
                 checkpoint["active_gate"] = _make_json_serializable(active_gate)
+            service_snapshot = service_metadata_snapshot(service_metadata)
+            if service_snapshot:
+                checkpoint["service_metadata"] = service_snapshot
 
             # Scrub registered secrets from the payload as a copy before
             # serialization — fixed protocol keys keep their names (only
@@ -857,6 +867,7 @@ class CheckpointManager:
             instructions_preamble=data.get("instructions_preamble"),
             run_id=data.get("run_id", "") or "",
             event_log_path=data.get("event_log_path", "") or "",
+            service_metadata=service_metadata_snapshot(data.get("service_metadata")),
             trigger=trigger,
             workspace=data.get("workspace"),
             resume_contract=data.get("resume_contract"),

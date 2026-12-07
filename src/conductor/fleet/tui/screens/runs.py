@@ -6,6 +6,16 @@ prior art*: "operators triage by which run needs attention, not by which
 file it came from." A dedicated empty state renders the launch affordance
 when nothing is running, rather than an empty table (E7-T5).
 
+**Service monitors are the one grouping** (issue #704): a ``conductor
+service`` monitor's live passes share a single row when more than one is
+running, and ``enter`` on that row expands or collapses it into its passes.
+Grouping is presentation only, projected over the complete scan: every
+concrete run keeps its own maps, notifications and totals, and a group row
+is never itself a target for ``k``, ``w``, ``g`` or ``x`` -- those act only
+on a concrete pass row, so a group can never implicitly target an arbitrary
+process. The group row shows the most urgent member status (a gate first,
+then a failure), so grouping can never hide a waiting gate.
+
 Runs can be hidden from the table for the rest of the session (``x``,
 issue #684). Hiding is purely presentational: every scan still collects the
 whole fleet, and the summary totals, gate/failure notifications and ``K``
@@ -280,12 +290,61 @@ def _workflow_cell(
     cell = _animated_badge(summary.status, frame)
     cell.append(" ")
     cell.append(summary.workflow_name, style="bold")
+    if summary.service_monitor:
+        cell.append(f"  {summary.service_monitor}", style="dim")
     if summary.status == "at-gate" and not summary.gate_resolvable:
         cell.append(f"  terminal · PID {record.pid}", style="dim")
     if hidden:
         cell.append(f"  {_HIDDEN_TAG}", style="italic")
         cell.stylize("dim")
     return cell
+
+
+_GROUP_KEY_PREFIX = "group:"
+
+#: Member statuses in the order a group row reports them: a waiting gate
+#: first, then a failure, so grouping can never hide either.
+_GROUP_STATUS_PRIORITY = ("at-gate", "failed", "paused", "running", "completed")
+
+
+def _group_key(monitor: str) -> str:
+    return f"{_GROUP_KEY_PREFIX}{monitor}"
+
+
+def _group_status(members: list[RunSummary]) -> str:
+    statuses = {member.status for member in members}
+    for status in _GROUP_STATUS_PRIORITY:
+        if status in statuses:
+            return status
+    return members[0].status if members else "running"
+
+
+def _group_workflow_cell(monitor: str, members: list[RunSummary], *, expanded: bool) -> Text:
+    """The Workflow cell of a monitor's group row."""
+    cell = status_badge(_group_status(members))
+    cell.append(" ")
+    cell.append("▾ " if expanded else "▸ ", style="dim")
+    cell.append(monitor, style="bold")
+    cell.append(f"  monitor · {len(members)} passes", style="dim")
+    gates = sum(1 for m in members if m.status == "at-gate")
+    if gates:
+        cell.append(f" · {gates} at gate", style="bold yellow")
+    return cell
+
+
+def _service_line(summary: RunSummary) -> Text:
+    """The preview's service line: owning monitor and scheduled occurrence."""
+    text = Text()
+    if not summary.service_monitor:
+        return text
+    text.append("Monitor ", style="dim")
+    text.append(summary.service_monitor, style="bold")
+    if summary.service_due_at:
+        text.append("  ·  due ", style="dim")
+        text.append(summary.service_due_at)
+    if summary.service_missed:
+        text.append("  ·  recovering a missed occurrence", style="yellow")
+    return text
 
 
 def _dim_cells(cells: list[Text]) -> list[Text]:
@@ -560,6 +619,12 @@ def _preview_text(
         if main.plain:
             main.append("\n\n")
         main.append_text(cost_basis)
+
+    service = _service_line(summary)
+    if service.plain:
+        if main.plain:
+            main.append("\n\n")
+        main.append_text(service)
 
     if header.plain:
         if main.plain:
@@ -1026,6 +1091,12 @@ class RunsScreen(Screen):
         directory-picker modal while one is already in flight (issue #477),
         matching the ``_resolving_gate``/``_opening_dashboard`` "first one
         wins" convention."""
+        self._expanded_monitors: set[str] = set()
+        """Service monitors whose group row is expanded into its passes."""
+        self._group_members: dict[str, list[str]] = {}
+        """Group row key -> the concrete keys it stands for, for the current
+        projection. A group key is never in :attr:`_displayed_records`, so no
+        run-scoped action can resolve one to a process."""
 
     @property
     def _fleet_app(self) -> FleetApp:
@@ -1718,7 +1789,17 @@ class RunsScreen(Screen):
 
         table.clear()
         added: list[str] = []
-        for key in visible:
+        for key in self._project(visible):
+            members = self._group_members.get(key)
+            if members is not None:
+                monitor = key.removeprefix(_GROUP_KEY_PREFIX)
+                try:
+                    self._add_group_row(table, monitor, members, key)
+                except Exception:
+                    logger.warning("Failed to add group row for %s", monitor, exc_info=True)
+                    continue
+                added.append(key)
+                continue
             summary = self._displayed_summaries[key]
             record = self._displayed_records[key]
             try:
@@ -1743,6 +1824,62 @@ class RunsScreen(Screen):
         # cursor that lands on the same row index posts no message, and a
         # visibility change can swap the run under it.
         self._update_gate_detail()
+
+    def _project(self, visible: list[str]) -> list[str]:
+        """Order the table's rows, folding a monitor's concurrent passes into a group.
+
+        A monitor with a single visible pass keeps an ordinary row (with
+        every action available); two or more share a group row at the
+        position of the newest one, followed by the passes themselves when
+        expanded. Ordinary runs are never grouped.
+        """
+        by_monitor: dict[str, list[str]] = {}
+        for key in visible:
+            monitor = self._displayed_summaries[key].service_monitor
+            if monitor:
+                by_monitor.setdefault(monitor, []).append(key)
+        grouped = {m: keys for m, keys in by_monitor.items() if len(keys) > 1}
+        self._group_members = {_group_key(m): keys for m, keys in grouped.items()}
+        rows: list[str] = []
+        emitted: set[str] = set()
+        for key in visible:
+            monitor = self._displayed_summaries[key].service_monitor
+            if not monitor or monitor not in grouped:
+                rows.append(key)
+                continue
+            if monitor in emitted:
+                continue
+            emitted.add(monitor)
+            rows.append(_group_key(monitor))
+            if monitor in self._expanded_monitors:
+                rows.extend(grouped[monitor])
+        return rows
+
+    def _add_group_row(self, table: DataTable, monitor: str, members: list[str], key: str) -> None:
+        """Add a monitor's group row; its other columns stay blank on purpose."""
+        summaries = [self._displayed_summaries[k] for k in members]
+        newest = summaries[0]
+        hint = "enter: collapse" if monitor in self._expanded_monitors else "enter: show passes"
+        cells = [
+            _group_workflow_cell(monitor, summaries, expanded=monitor in self._expanded_monitors),
+            Text(hint, style="dim"),
+            # Elapsed .. Port: per-process figures, meaningless for a group.
+            *[empty_cell() for _ in range(8)],
+            _started_cell(newest.started_at),
+            _directory_cell(newest.cwd),
+        ]
+        table.add_row(*cells, key=key)
+
+    def _toggle_group(self, key: str) -> None:
+        monitor = key.removeprefix(_GROUP_KEY_PREFIX)
+        if monitor in self._expanded_monitors:
+            self._expanded_monitors.discard(monitor)
+        else:
+            self._expanded_monitors.add(monitor)
+        try:
+            self._rebuild_view(follow_selection=True)
+        except Exception:  # noqa: BLE001 - a render bug must not exit the app
+            logger.warning("Failed to re-render runs after toggling a group", exc_info=True)
 
     @staticmethod
     def _all_hidden_text(hidden: int, failed: int) -> Text:
@@ -1951,8 +2088,12 @@ class RunsScreen(Screen):
         if action == "resolve_gate":
             summary = self._selected_summary()
             return summary is not None and summary.gate is not None
-        if action in self._ROW_SCOPED_ACTIONS:
+        if action == "open_detail":
             return self._selected_key() is not None
+        if action in self._ROW_SCOPED_ACTIONS:
+            # A group row stands for several processes, so it is never a
+            # target for a process action: only a concrete pass row is.
+            return self._selected_record() is not None
         return True
 
     def _refresh_row_bindings(self) -> None:
@@ -2030,6 +2171,9 @@ class RunsScreen(Screen):
         ``x`` would otherwise open the run that was just hidden.
         """
         if key not in self._row_keys:
+            return
+        if key in self._group_members:
+            self._toggle_group(key)
             return
         record = self._displayed_records.get(key)
         if record is None:

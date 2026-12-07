@@ -75,11 +75,21 @@ For an OCI source, see [Running workflows from OCI bundles](#running-workflows-f
 | `--environment <name\|PATH>` | | Execution environment: a name resolved via `.conductor/environments/` (project then user level) or a path to an environment document. |
 | `--dry-run` | | Show execution plan without running |
 | `--skip-gates` | | Auto-select first option at human gates |
+| `--gates <wait\|skip\|fail>` | | How human decision points (gates, questions, dialogs, the iteration-limit prompt) are handled: `wait` for a human (default), `skip` to take each default (same as `--skip-gates`), or `fail` to fail the run with the rendered prompt. Cannot be combined with `--skip-gates` unless it is `skip`. |
+| `--exit-on-completion` | | Exit as soon as the workflow ends instead of keeping its dashboard open, even with a browser connected. The terminal record is written immediately. |
 | `--log-file <auto\|PATH>` | `-l` | Write full debug output to a file |
 | `--web` | | Start a real-time web dashboard |
 | `--web-bg` | | Run in background, print dashboard URL, exit |
 | `--web-port PORT` | | Port for web dashboard (0 = auto-select) |
 | `--no-interactive` | | Disable Esc-to-interrupt capability |
+
+Both `--gates` and `--exit-on-completion` are forwarded to the background
+child by `--web-bg`. With `--gates fail` (or `skip`) the `--web-bg` launch
+does not print the "resolve gates in the dashboard" hint, since no gate will
+wait. Under `--gates fail` the failure is never absorbed by a dialog's
+fail-open handling or by a `continue_on_error` group. Scheduled
+[`conductor service`](service.md#scheduled-monitors) passes use `--gates
+fail` by default and always `--exit-on-completion`.
 
 > **Note:** Output verbosity (`--quiet`/`-q`, `--silent`/`-s`) is controlled by
 > [root-level options](#root-level-options), which must appear *before* the
@@ -424,6 +434,8 @@ the environment configuration, start a fresh run with `conductor run`.
 | `--environment <name\|PATH>` | | Execution environment: a name resolved via `.conductor/environments/` (project then user level) or a path to an environment document. |
 | `--guidance TEXT` | | Mid-run guidance to apply to the restored context before execution resumes (repeatable) |
 | `--skip-gates` | | Auto-select first option at human gates |
+| `--gates <wait\|skip\|fail>` | | Gate policy for the resumed run, as for `conductor run` |
+| `--exit-on-completion` | | Exit as soon as the workflow ends, as for `conductor run` |
 | `--log-file <auto\|PATH>` | `-l` | Write full debug output to a file |
 | `--web` | | Start a real-time web dashboard |
 | `--web-bg` | | Run in background, print dashboard URL, exit |
@@ -975,6 +987,15 @@ conductor fleet list [OPTIONS]
 | Option | Description |
 |--------|-------------|
 | `--live` | List only currently-running workflows (the pre-completed-runs scope) |
+| `--all-passes` | List every retained pass of every `conductor service` monitor individually |
+| `--monitor NAME` | List only this service monitor's passes, one row per pass |
+
+Runs launched by a [`conductor service`](service.md) monitor are grouped by
+default into one row per monitor, showing its newest pass's status and how
+many passes are listed; ordinary runs are never grouped. With `--all-passes`
+or `--monitor`, the table gains `Monitor` and `Due` columns (the scheduled
+occurrence a pass ran for, marked `(missed)` for a recovery pass). Listing
+never modifies or prunes a record.
 
 Each row shows the workflow name, mode (`fg`, `fg-web`, or `bg` for a live
 run, `—` for a completed one), status, PID, dashboard port (`—` for a
@@ -982,7 +1003,8 @@ foreground run with no dashboard, or a completed one), and start time. A
 live row's status is the coarse `running` (a live run can still be blocked
 at a human gate; use the TUI or `--web` for the finer-grained status); a
 completed row carries its real terminal status, `completed` or `failed`.
-The completed set is bounded by `[fleet.retention].keep_last` (see
+The completed set is bounded by `[fleet.retention].keep_last`, applied to
+each service monitor and to ordinary runs separately (see
 [`~/.conductor/config.toml`](configuration.md#machine-wide-settings-conductorconfigtoml)).
 When there is nothing to show, it prints a dim "No runs found." line and
 exits `0` — an empty fleet is a normal state, not an error.
@@ -999,12 +1021,17 @@ conductor fleet list
 
 # Only what's running right now (the pre-completed-runs scope)
 conductor fleet list --live
+
+# Every pass of one scheduled monitor
+conductor fleet list --monitor nightly-triage
 ```
 
 ## `conductor fleet prune`
 
 Prune old event logs under `$TMPDIR/conductor/`, keeping only the
-most-recent `keep_last` (see
+most-recent `keep_last` runs of each bucket: every `conductor service`
+monitor keeps its own `keep_last` passes and ordinary runs keep their own
+`keep_last`, so a busy monitor never prunes ordinary runs (see
 [`~/.conductor/config.toml`](configuration.md#machine-wide-settings-conductorconfigtoml)'s
 `[fleet.retention]` table). This is the explicit manual entry point for
 retention and always works — regardless of whether the opportunistic
@@ -1018,13 +1045,14 @@ conductor fleet prune [OPTIONS]
 
 | Option | Description |
 |--------|-------------|
-| `--keep-last N` | Number of most-recent event logs to retain, overriding `[fleet.retention].keep_last` from the settings file for this invocation only |
+| `--keep-last N` | Number of most-recent runs to retain per service monitor and for ordinary runs, overriding `[fleet.retention].keep_last` from the settings file for this invocation only |
 | `--dry-run` | List what would be pruned without deleting anything |
 
-Never deletes the `checkpoints/` subdirectory or an event log still
-referenced by a live (or currently-resuming) run. A retained or live run's
-`.bg.stderr.log` / `.bg.stdout.log` companion files are always kept
-alongside its event log.
+Never deletes the `checkpoints/` subdirectory or anything belonging to a
+live (or currently-resuming) run. A run's event logs (a resumed run can have
+several), `.bg.stderr.log` / `.bg.stdout.log` companions and terminal record
+count as one run and are kept or pruned together; a terminal record whose
+event log is already gone spends from the same bucket's allowance.
 
 > **Warning:** pruning an event log makes that run's history unavailable to
 > `conductor replay` — `replay` reads the JSONL event log
@@ -1054,10 +1082,26 @@ conductor fleet prune --keep-last 50
 Keep monitor workflows running in the background under a per-user
 supervisor (launchd on macOS, a systemd user unit on Linux, a Task Scheduler
 logon task on Windows). Monitors are declared in
-`$CONDUCTOR_HOME/service.yaml`; each enabled monitor gets exactly one
+`$CONDUCTOR_HOME/service.yaml`. A long-lived monitor gets exactly one
 `--web-bg` run, which is restarted with capped exponential backoff when it
-ends. The configuration reference, restart and backoff semantics, path rules
-and platform notes are in [`docs/service.md`](service.md).
+ends; a monitor with a `schedule` instead gets a fresh single-pass run at each
+occurrence of its duration or cron schedule. The configuration reference,
+scheduling, restart and backoff semantics, path rules and platform notes are
+in [`docs/service.md`](service.md).
+
+Scheduled monitors need the optional `service` extra (`croniter`, `tzlocal`);
+long-lived monitors do not. Without it, `validate` and `install` refuse a
+configuration with a `schedule` and print the install command for this
+installation, in the same form as `conductor fleet`'s `tui` hint (for example
+`uv tool install --force 'conductor-cli[tui,service] @ git+https://github.com/microsoft/conductor.git@v<version>'`,
+`uv sync --inexact --extra service`, or
+`/path/to/conductor/python -m pip install 'conductor-cli[service]'`), and a
+running supervisor reports each such monitor as an `error`. See
+[The `service` extra](service.md#the-service-extra).
+Manual forced tool installation must include all existing extras and retain
+the recorded source. Pip commands must use Conductor's interpreter and,
+for URL installs, the recorded source in the requirement; the detected hint
+includes these safeguards.
 
 ```bash
 conductor service COMMAND [OPTIONS]
@@ -1066,7 +1110,7 @@ conductor service COMMAND [OPTIONS]
 | Command | Description |
 |---------|-------------|
 | `install [--force]` | Create `service.yaml` if it is missing (never overwritten), validate it, register the supervisor and start it. `--force` replaces a registration that supervises a different Conductor home. |
-| `status [--json]` | Read-only view of the service manager, the supervisor heartbeat, configuration errors, and each monitor's run, uptime, dashboard, failures, backoff and pending launches. Never prunes records. |
+| `status [--json]` | Read-only view of the service manager, the supervisor heartbeat, configuration errors, and each monitor's run, uptime, dashboard, failures, backoff and pending launches. A scheduled monitor's status is `idle`, `running`, `queued`, `backoff`, `pending`, `degraded` or `stop-unconfirmed`, with its next occurrence, last success, last outcome and error, skipped occurrences and pass timeout (`--json`: the monitor's `scheduled` object and `health`). Never prunes records. |
 | `validate [PATH]` | Check a service configuration offline; nothing is launched or fetched. |
 | `stop` | Stop and persistently disable the supervisor. Monitor runs keep running. |
 | `start` | Re-enable and start the supervisor. |
@@ -1076,8 +1120,10 @@ conductor service COMMAND [OPTIONS]
 Runs launched by the service are ordinary background runs: they appear in
 `conductor status` and the Fleet TUI and carry the metadata
 `conductor_service=true`, `conductor_service_monitor` and
-`conductor_service_spec`. Stopping one with `conductor stop` normally causes
-a restart; disable its monitor or stop the service to keep it stopped.
+`conductor_service_spec`; a scheduled pass also carries
+`conductor_service_due_at` and `conductor_service_missed`. Stopping a
+long-lived monitor's run with `conductor stop` normally causes a restart;
+disable its monitor or stop the service to keep it stopped.
 
 `status` is a reporting command, not a health probe: it exits `0` when it
 produces a report, even if the service is unhealthy. Automation should inspect
