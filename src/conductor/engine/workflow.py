@@ -27,6 +27,7 @@ from conductor.billing import BillingMode, aggregate_label
 from conductor.config.environment import ResolvedEnvironment, builtin_local_environment
 from conductor.config.schema import (
     CONTINUE_TARGET,
+    ON_FAILURE_ROUTE_LABEL,
     RESERVED_ROUTE_TARGETS,
     AgentDef,
     DecisionStepDef,
@@ -39,6 +40,7 @@ from conductor.config.schema import (
     TerminateStepDef,
     WaitStepDef,
     WorkflowStepDef,
+    on_failure_errors,
 )
 from conductor.duration import parse_duration
 from conductor.engine.bundle_prep import (
@@ -87,6 +89,7 @@ from conductor.exceptions import (
     TemplateError,
     ValidationError,
     WorkflowTerminated,
+    failure_kind_of,
 )
 from conductor.exceptions import (
     TimeoutError as ConductorTimeoutError,
@@ -484,6 +487,22 @@ _ANSWER_SOURCES = frozenset({"choice", "free_text", "default", "skipped"})
 """Legal ``AnswerRecord.source`` values, for validating restored checkpoints."""
 
 _MCP_STEP_POOL_MAX = 16
+
+# Bound on a handled failure's ``<agent>.error.message`` in workflow context.
+_FAILURE_MESSAGE_MAX_CHARS = 2000
+
+
+def _failure_route_edges(config: WorkflowConfig) -> list[dict[str, Any]]:
+    """Topology edges for ``on_failure`` routes, labelled for display only.
+
+    The ``when`` label is never passed to the router as an expression.
+    """
+    return [
+        {"from": name, "to": target, "when": ON_FAILURE_ROUTE_LABEL, "on_failure": True}
+        for name, target in config.failure_routes.items()
+    ]
+
+
 """Upper bound on engine-owned MCP managers pooled for ``type: mcp`` steps.
 
 One pool entry is a live server process keyed by ``(server_name, cwd)``; a
@@ -813,6 +832,7 @@ class WorkflowEngine:
             workflow_dir=str(Path(workflow_path).resolve().parent) if workflow_path else "",
             workflow_file=str(Path(workflow_path).resolve()) if workflow_path else "",
             workflow_name=config.workflow.name,
+            error_sources=frozenset(config.failure_routes),
         )
         self.renderer = TemplateRenderer(oci_files=oci_files)
         self.router = Router()
@@ -2056,7 +2076,8 @@ class WorkflowEngine:
                     {"from": f.name, "to": r.to, "when": r.when}
                     for f in sub_config.for_each
                     for r in f.routes
-                ],
+                ]
+                + _failure_route_edges(sub_config),
             }
         except Exception:  # noqa: BLE001 — defensive preview, see docstring
             logger.debug(
@@ -2282,7 +2303,8 @@ class WorkflowEngine:
                 }
                 for f in self.config.for_each
                 for r in f.routes
-            ],
+            ]
+            + _failure_route_edges(self.config),
             **self._yaml_source_field(),
             "metadata": self.config.workflow.metadata,
             # The values this run was launched with. Recorded so a reader
@@ -4788,6 +4810,7 @@ class WorkflowEngine:
                 oci_backends = self._refresh_root_inventories()
             self._enforce_continuation_scope()
             self._enforce_decision_eligibility()
+            self._enforce_failure_routes()
             persistence = self._workspace_persistence()
             if self._subworkflow_depth == 0 and persistence is not None:
                 if not self._run_id:
@@ -4959,6 +4982,7 @@ class WorkflowEngine:
                 oci_backends = self._refresh_root_inventories()
             self._enforce_continuation_scope()
             self._enforce_decision_eligibility()
+            self._enforce_failure_routes()
             persistence = self._workspace_persistence()
             root_spec = self._execution_session._root_run_spec
             if persistence is not None or (
@@ -5240,6 +5264,7 @@ class WorkflowEngine:
             context: A WorkflowContext restored via ``WorkflowContext.from_dict()``.
         """
         self.context = context
+        self.context.bind_error_sources(self.config.failure_routes)
         if self.workflow_path is not None:
             self.context.workflow_dir = str(Path(self.workflow_path).resolve().parent)
             self.context.workflow_file = str(Path(self.workflow_path).resolve())
@@ -5720,6 +5745,26 @@ class WorkflowEngine:
         errors.extend(self._active_provider_reset_refusals())
         return errors
 
+    def _enforce_failure_routes(self) -> None:
+        """Refuse invalid ``on_failure`` targets and placements before dispatch.
+
+        ``conductor run`` never calls the static validator, and a configuration
+        built with ``model_copy`` skips the schema's own check, so the shared
+        rules are enforced here too.
+
+        Raises:
+            ConfigurationError: If any ``on_failure`` declaration is invalid.
+        """
+        errors = on_failure_errors(self.config)
+        if errors:
+            raise ConfigurationError(
+                "Invalid on_failure configuration:\n  - " + "\n  - ".join(errors),
+                suggestion=(
+                    "Declare on_failure only on sequential agents and route it to a "
+                    "defined step, parallel group, for-each group, or '$end'."
+                ),
+            )
+
     def _enforce_continuation_scope(self) -> None:
         """Refuse an unsupported continue-as-new configuration before dispatch.
 
@@ -5963,6 +6008,7 @@ class WorkflowEngine:
 
         # Commit: synchronous from here to the marker so no await can observe
         # a half-installed generation.
+        candidate_context.bind_error_sources(self.config.failure_routes)
         self.context = candidate_context
         self.limits = candidate_limits
         self.usage_tracker.compact_generation()
@@ -7722,6 +7768,108 @@ class WorkflowEngine:
             f"{bullets}\n"
         )
 
+    def _routable_failure_kind(self, agent: AgentDef, error: BaseException) -> str | None:
+        """Return the failure kind when ``error`` may take ``agent``'s ``on_failure`` route.
+
+        Only an explicit classification set by the provider or executor counts;
+        the exception type, message text and retryability are never inspected.
+        A sealed execution session (unconfirmed teardown) keeps every failure
+        fatal.
+        """
+        if agent.on_failure is None or self._execution_session.sealed:
+            return None
+        return failure_kind_of(error)
+
+    @staticmethod
+    def _failure_message(error: BaseException) -> str:
+        """Bound and redact a failure message before it enters workflow context."""
+        text = Exception.__str__(error) if isinstance(error, ConductorError) else str(error)
+        text = text or type(error).__name__
+        if (redactor := redaction.current()) is not None:
+            text = redactor.scrub(text)
+        if len(text) > _FAILURE_MESSAGE_MAX_CHARS:
+            text = text[:_FAILURE_MESSAGE_MAX_CHARS] + "… (truncated)"
+        return text
+
+    def _record_agent_failure(
+        self, agent: AgentDef, error: BaseException, elapsed: float
+    ) -> str | None:
+        """Close a failed agent's lifecycle and, when routable, record the failure.
+
+        Emits exactly one ``agent_failed``. When the failure is routable it is
+        stored in context in place of an output, counted once as a logical
+        execution, and the handler becomes the cursor before any further
+        await, so a checkpoint written from here resumes at the handler.
+
+        Args:
+            agent: The failed sequential agent.
+            error: The exception that escaped primary dispatch.
+            elapsed: Seconds since the agent started.
+
+        Returns:
+            The ``on_failure`` target, or ``None`` when the failure stays fatal.
+        """
+        payload: dict[str, Any] = {
+            "agent_name": agent.name,
+            "elapsed": elapsed,
+            "error_type": type(error).__name__,
+            "message": str(error),
+        }
+        kind = self._routable_failure_kind(agent, error)
+        if kind is None or agent.on_failure is None:
+            self._emit("agent_failed", payload)
+            return None
+        target = agent.on_failure.to
+        payload.update({"handled": True, "error_kind": kind, "on_failure": target})
+        self._emit("agent_failed", payload)
+        logger.warning(
+            "Agent '%s' failed (%s: %s); routing to its on_failure handler '%s'",
+            agent.name,
+            kind,
+            self._failure_message(error),
+            target,
+        )
+        self.context.store_failure(agent.name, kind, self._failure_message(error))
+        self.limits.record_execution(agent.name)
+        self._in_flight_attempts.pop(agent.name, None)
+        if target != "$end":
+            self._current_agent_name = target
+        return target
+
+    async def _take_failure_route(self, source: str, target: str) -> str | None:
+        """Follow a recorded ``on_failure`` route without evaluating success routes.
+
+        Enforces the timeout and budget safeguards, emits ``route_taken`` and
+        honors a pending between-step interrupt before the handler starts, so
+        a pause racing the failed call never reaches the handler's provider.
+
+        Args:
+            source: The failed agent.
+            target: Its ``on_failure`` target.
+
+        Returns:
+            The next step to run, or ``None`` when the target is ``$end``.
+        """
+        self.limits.check_timeout()
+        self._check_budget()
+        self._emit(
+            "route_taken",
+            {"from_agent": source, "to_agent": target, "on_failure": True},
+        )
+        if target == "$end":
+            return None
+        next_step = target
+        if (
+            self._web_dashboard is not None
+            and self._interrupt_event is not None
+            and self._interrupt_event.is_set()
+        ):
+            return await self._resume_interrupted_step(next_step)
+        interrupt_result = await self._check_interrupt(next_step)
+        if interrupt_result is not None:
+            next_step = await self._handle_interrupt_result(interrupt_result, next_step)
+        return next_step
+
     async def _execute_loop(self, current_agent_name: str) -> dict[str, Any]:
         """Core execution loop shared by :meth:`run` and :meth:`resume`.
 
@@ -8925,10 +9073,13 @@ class WorkflowEngine:
                                 "executed as a provider-backed agent"
                             )
                         _agent_start = _time.time()
+                        failure_target: str | None = None
                         # Close the lifecycle opened by agent_started when
                         # primary dispatch fails (e.g. a prompt TemplateError).
                         # Post-completion failures (routing, final output) stay
                         # outside so a completed agent is never marked failed.
+                        # A classified failure of an agent declaring
+                        # on_failure is routed to its handler instead.
                         try:
                             executor = await self._get_executor_for_agent(
                                 resolved_agent, agent_realm
@@ -8949,16 +9100,25 @@ class WorkflowEngine:
                             current_agent_name = await self._resume_interrupted_step(agent.name)
                             continue
                         except Exception as exc:
-                            self._emit(
-                                "agent_failed",
-                                {
-                                    "agent_name": agent.name,
-                                    "elapsed": _time.time() - _agent_start,
-                                    "error_type": type(exc).__name__,
-                                    "message": str(exc),
-                                },
+                            failure_target = self._record_agent_failure(
+                                agent, exc, _time.time() - _agent_start
                             )
-                            raise
+                            if failure_target is None:
+                                raise
+                        if failure_target is not None:
+                            next_step = await self._take_failure_route(agent.name, failure_target)
+                            if next_step is None:
+                                result = self._build_final_output()
+                                self._emit(
+                                    "workflow_completed",
+                                    {
+                                        "elapsed": _time.time() - _workflow_start,
+                                        "output": result,
+                                    },
+                                )
+                                return result
+                            current_agent_name = next_step
+                            continue
                         _agent_elapsed = _time.time() - _agent_start
 
                         if output.partial and not output.content:
@@ -8988,10 +9148,20 @@ class WorkflowEngine:
                                 followup = None
                                 if pause_outcome.guidance:
                                     combined_guidance = "\n".join(pause_outcome.guidance)
-                                    followup = await self._send_guidance_followup(
-                                        resolved_agent, executor, combined_guidance, agent_realm
-                                    )
-                                if followup is None:
+                                    try:
+                                        followup = await self._send_guidance_followup(
+                                            resolved_agent,
+                                            executor,
+                                            combined_guidance,
+                                            agent_realm,
+                                        )
+                                    except Exception as exc:
+                                        if self._routable_failure_kind(agent, exc) is None:
+                                            raise
+                                        failure_target = self._record_agent_failure(
+                                            agent, exc, _time.time() - _agent_start
+                                        )
+                                if followup is None and failure_target is None:
                                     # Plain Resume, or guidance with no
                                     # resumable session — fall through to the
                                     # loop-top re-execution, which picks up any
@@ -9000,7 +9170,8 @@ class WorkflowEngine:
                                 # Copilot follow-up resumed the same session in
                                 # place — fall through to dialog/validator/
                                 # usage/routing below with no re-run.
-                                output = followup
+                                if followup is not None:
+                                    output = followup
                                 _agent_elapsed = _time.time() - _agent_start
                             elif self._web_dashboard is not None:
                                 # In web mode with no connections, auto-resume rather than
@@ -9014,16 +9185,43 @@ class WorkflowEngine:
                                     self._interrupt_event.clear()
                                 continue
                             else:
-                                output, validated = await self._handle_partial_output(
-                                    resolved_agent,
-                                    output,
-                                    agent_context,
-                                    guidance_section,
-                                    executor,
-                                    _agent_start,
-                                    agent_realm,
-                                )
+                                try:
+                                    output, validated = await self._handle_partial_output(
+                                        resolved_agent,
+                                        output,
+                                        agent_context,
+                                        guidance_section,
+                                        executor,
+                                        _agent_start,
+                                        agent_realm,
+                                    )
+                                except Exception as exc:
+                                    # Only a routable failure of the primary's
+                                    # re-execution is recorded; anything else
+                                    # propagates exactly as before.
+                                    if self._routable_failure_kind(agent, exc) is None:
+                                        raise
+                                    failure_target = self._record_agent_failure(
+                                        agent, exc, _time.time() - _agent_start
+                                    )
                                 _agent_elapsed = _time.time() - _agent_start
+
+                            if failure_target is not None:
+                                next_step = await self._take_failure_route(
+                                    agent.name, failure_target
+                                )
+                                if next_step is None:
+                                    result = self._build_final_output()
+                                    self._emit(
+                                        "workflow_completed",
+                                        {
+                                            "elapsed": _time.time() - _workflow_start,
+                                            "output": result,
+                                        },
+                                    )
+                                    return result
+                                current_agent_name = next_step
+                                continue
 
                         # Dialog mode: evaluate whether agent should enter dialog
                         if agent.dialog and not output.partial:
@@ -9986,6 +10184,17 @@ class WorkflowEngine:
                 - all_or_nothing: If any agent fails after all complete
                 - continue_on_error: If all agents fail
         """
+        # Failure routing is sequential-only; refuse a member that declares it
+        # before any member is dispatched (a model_copy skips schema checks).
+        for name in parallel_group.agents:
+            member = self._find_agent(name)
+            if getattr(member, "on_failure", None) is not None:
+                raise ConfigurationError(
+                    f"Agent '{name}' in parallel group '{parallel_group.name}' cannot "
+                    "declare on_failure; failures of parallel members are handled by the "
+                    "group's failure_mode"
+                )
+
         # Verbose: Log parallel group start
         self._emit(
             "parallel_started",
@@ -10521,6 +10730,12 @@ class WorkflowEngine:
             raise ExecutionError(
                 f"Step of type {inline_agent.type!r} cannot execute "
                 f"as the inline agent of for-each group '{for_each_group.name}'"
+            )
+        if getattr(inline_agent, "on_failure", None) is not None:
+            raise ConfigurationError(
+                f"For-each group '{for_each_group.name}' inline agent "
+                f"'{inline_agent.name}' cannot declare on_failure; item failures are "
+                "handled by the group's failure_mode"
             )
 
         # Handle empty arrays gracefully
@@ -11592,6 +11807,17 @@ class WorkflowEngine:
                         }
                     )
                     route_targets.append(option.route)
+            if isinstance(agent, AgentDef) and agent.on_failure is not None:
+                # Display-only label; failure edges are never evaluated as routes.
+                routes_info.append(
+                    {
+                        "to": agent.on_failure.to,
+                        "when": ON_FAILURE_ROUTE_LABEL,
+                        "is_conditional": True,
+                        "on_failure": True,
+                    }
+                )
+                route_targets.append(agent.on_failure.to)
 
             # Build step
             step = ExecutionStep(

@@ -1621,3 +1621,123 @@ class TestGenerationContext:
         assert (restored.generation, restored.original_inputs) == (3, {"a": 1})
         with pytest.raises(ValueError):
             WorkflowContext.from_dict({"generation": 0})
+
+
+class TestHandledFailures:
+    """Handled ``on_failure`` failures in every context mode (issue #698)."""
+
+    @staticmethod
+    def _failed() -> WorkflowContext:
+        ctx = WorkflowContext(error_sources=frozenset({"analyzer"}))
+        ctx.set_workflow_inputs({"topic": "x"})
+        ctx.store("planner", {"plan": "p"})
+        ctx.store("analyzer", {"summary": "stale"})
+        ctx.store_failure("analyzer", "provider_error", "HTTP 503")
+        return ctx
+
+    def test_store_failure_replaces_output_and_counts_visit(self) -> None:
+        ctx = self._failed()
+        assert "analyzer" not in ctx.agent_outputs
+        assert ctx.agent_errors == {"analyzer": {"kind": "provider_error", "message": "HTTP 503"}}
+        assert ctx.execution_history == ["planner", "analyzer", "analyzer"]
+        assert ctx.current_iteration == 3
+
+    def test_success_clears_error(self) -> None:
+        ctx = self._failed()
+        ctx.store("analyzer", {"summary": "fresh"})
+        assert ctx.agent_errors == {}
+        assert ctx.agent_outputs["analyzer"] == {"summary": "fresh"}
+
+    def test_accumulate_exposes_error_without_output(self) -> None:
+        agent_ctx = self._failed().build_for_agent("fallback", [], mode="accumulate")
+        assert agent_ctx["analyzer"] == {"error": {"kind": "provider_error", "message": "HTTP 503"}}
+        assert agent_ctx["planner"] == {"output": {"plan": "p"}}
+
+    def test_last_only_exposes_error_not_empty_output(self) -> None:
+        agent_ctx = self._failed().build_for_agent("fallback", [], mode="last_only")
+        assert agent_ctx["analyzer"] == {"error": {"kind": "provider_error", "message": "HTTP 503"}}
+        assert "planner" not in agent_ctx
+
+    def test_template_context_includes_error(self) -> None:
+        assert self._failed().get_for_template()["analyzer"]["error"]["kind"] == "provider_error"
+
+    @pytest.mark.parametrize(
+        "ref,expected",
+        [
+            ("analyzer.error", {"kind": "provider_error", "message": "HTTP 503"}),
+            ("analyzer.error.kind", {"kind": "provider_error"}),
+            ("analyzer.error.message?", {"message": "HTTP 503"}),
+        ],
+    )
+    def test_explicit_projections(self, ref: str, expected: dict[str, str]) -> None:
+        agent_ctx = self._failed().build_for_agent("fallback", [ref], mode="explicit")
+        assert agent_ctx["analyzer"] == {"error": expected}
+
+    def test_explicit_projection_is_a_copy(self) -> None:
+        ctx = self._failed()
+        agent_ctx = ctx.build_for_agent("fallback", ["analyzer.error"], mode="explicit")
+        agent_ctx["analyzer"]["error"]["kind"] = "mutated"
+        assert ctx.agent_errors["analyzer"]["kind"] == "provider_error"
+
+    def test_explicit_missing_error_required_vs_optional(self) -> None:
+        ctx = WorkflowContext(error_sources=frozenset({"analyzer"}))
+        ctx.store("analyzer", {"summary": "ok"})
+        with pytest.raises(KeyError, match="no handled failure"):
+            ctx.build_for_agent("fallback", ["analyzer.error"], mode="explicit")
+        agent_ctx = ctx.build_for_agent("fallback", ["analyzer.error?"], mode="explicit")
+        assert "analyzer" not in agent_ctx
+
+    def test_explicit_optional_output_of_failed_source_is_absent(self) -> None:
+        agent_ctx = self._failed().build_for_agent(
+            "fallback", ["analyzer.output?", "analyzer.error"], mode="explicit"
+        )
+        assert agent_ctx["analyzer"] == {"error": {"kind": "provider_error", "message": "HTTP 503"}}
+        with pytest.raises(KeyError):
+            self._failed().build_for_agent("fallback", ["analyzer.output"], mode="explicit")
+
+    def test_explicit_invalid_error_field(self) -> None:
+        with pytest.raises(KeyError, match="exposes only"):
+            self._failed().build_for_agent("fallback", ["analyzer.error.detail?"], mode="explicit")
+
+    def test_shorthand_unchanged_for_non_sources(self) -> None:
+        # Without on_failure, `a.error` keeps meaning the output field `a.output.error`.
+        ctx = WorkflowContext()
+        ctx.store("checker", {"error": "bad input"})
+        agent_ctx = ctx.build_for_agent("next", ["checker.error"], mode="explicit")
+        assert agent_ctx["checker"] == {"output": {"error": "bad input"}}
+        # And the canonical form is always available, even for sources.
+        ctx = WorkflowContext(error_sources=frozenset({"checker"}))
+        ctx.store("checker", {"error": "bad input"})
+        agent_ctx = ctx.build_for_agent("next", ["checker.output.error"], mode="explicit")
+        assert agent_ctx["checker"] == {"output": {"error": "bad input"}}
+
+    def test_drop_oldest_preserves_immediately_preceding_failure(self) -> None:
+        ctx = WorkflowContext(error_sources=frozenset({"old", "analyzer"}))
+        ctx.store_failure("old", "timeout", "x" * 4000)
+        ctx.store("big", {"text": "y" * 4000})
+        ctx.store_failure("analyzer", "provider_error", "z" * 4000)
+        ctx.trim_context(max_tokens=1200, strategy="drop_oldest")
+        assert "old" not in ctx.agent_errors
+        assert "analyzer" in ctx.agent_errors
+
+    def test_summarize_preserves_immediately_preceding_failure(self) -> None:
+        ctx = WorkflowContext(error_sources=frozenset({"a1", "analyzer"}))
+        ctx.store_failure("a1", "timeout", "x" * 4000)
+        ctx.store("a2", {"text": "y" * 4000})
+        ctx.store("a3", {"text": "y" * 4000})
+        ctx.store_failure("analyzer", "provider_error", "z" * 4000)
+        ctx.trim_context(max_tokens=100, strategy="summarize", provider=object())  # type: ignore[arg-type]
+        assert "a1" not in ctx.agent_errors
+        assert "analyzer" in ctx.agent_errors
+
+    def test_errors_count_toward_token_estimate(self) -> None:
+        ctx = WorkflowContext(error_sources=frozenset({"analyzer"}))
+        before = ctx.estimate_context_tokens()
+        ctx.store_failure("analyzer", "parse_error", "m" * 4000)
+        assert ctx.estimate_context_tokens() >= before + 900
+
+    def test_next_generation_keeps_sources_but_clears_errors(self) -> None:
+        ctx = self._failed()
+        nxt = ctx.for_next_generation({})
+        assert nxt.agent_errors == {}
+        assert nxt.error_sources == frozenset({"analyzer"})

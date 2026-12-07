@@ -167,7 +167,8 @@ export interface StaticSubworkflowTopology {
     /** Present only for nested `type: workflow` agents. */
     subworkflow?: StaticSubworkflowTopology | null;
   }>;
-  routes: Array<{ from: string; to: string; when?: string }>;
+  /** `on_failure` edges carry `when: 'on_failure'` (display only) and `on_failure: true`. */
+  routes: Array<{ from: string; to: string; when?: string; on_failure?: boolean }>;
   parallel_groups?: Array<{ name: string; agents: string[] }>;
   for_each_groups?: Array<{ name: string }>;
 }
@@ -185,7 +186,8 @@ export interface WorkflowStartedData extends GenerationAnnotation {
     /** Present only for `type: workflow` agents; see `StaticSubworkflowTopology`. */
     subworkflow?: StaticSubworkflowTopology | null;
   }>;
-  routes: Array<{ from: string; to: string; when?: string }>;
+  /** `on_failure` edges carry `when: 'on_failure'` (display only) and `on_failure: true`. */
+  routes: Array<{ from: string; to: string; when?: string; on_failure?: boolean }>;
   parallel_groups?: Array<{ name: string; agents: string[] }>;
   for_each_groups?: Array<{ name: string }>;
   /** Per-provider tier/capability metadata keyed by provider name (#241). */
@@ -261,11 +263,24 @@ export interface AgentCompletedData {
   billing_mode?: string | null;
 }
 
+/** Classification of an agent failure routed to its `on_failure` handler. */
+export type AgentFailureKind = 'provider_error' | 'timeout' | 'parse_error' | 'schema_error';
+
 export interface AgentFailedData {
   agent_name: string;
   elapsed?: number;
   error_type?: string;
   message?: string;
+  /**
+   * True when the failure was routed to the agent's `on_failure` handler.
+   * The node still failed, but the workflow continues; a `route_taken` with
+   * `on_failure: true` follows.
+   */
+  handled?: boolean;
+  /** Failure classification; present only when `handled`. */
+  error_kind?: AgentFailureKind;
+  /** The `on_failure` target; present only when `handled`. */
+  on_failure?: string;
 }
 
 // --- Streaming events ---
@@ -504,6 +519,8 @@ export interface GateResolvedData {
 export interface RouteTakenData {
   from_agent: string;
   to_agent: string;
+  /** True when this is an `on_failure` route taken after a handled failure. */
+  on_failure?: boolean;
 }
 
 // --- Parallel group ---

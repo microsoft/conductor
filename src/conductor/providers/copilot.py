@@ -29,7 +29,13 @@ from uuid import uuid4
 
 from conductor import redaction
 from conductor.config.schema import ProviderSettings, ToolOutputConfig
-from conductor.exceptions import ProviderError, ValidationError
+from conductor.exceptions import (
+    ProviderError,
+    ValidationError,
+    classify_failure,
+    failure_kind_of,
+    suppress_failure_routing,
+)
 from conductor.execution.errors import ExecutionSpecError
 from conductor.execution.types import ManagedWorkspaceContext, ProcessLaunchSpec
 from conductor.executor.output import validate_output
@@ -1538,9 +1544,13 @@ class CopilotProvider(AgentProvider):
                     )
                 return await execute_attempt()
             except ProviderError as e:
+                if getattr(e, "_copilot_disconnect_unconfirmed", False):
+                    raise
                 if managed_workspace is not None and (
                     not attempt_started or managed_workspace.root in self._managed_sealed_roots
                 ):
+                    if managed_workspace.root in self._managed_sealed_roots:
+                        suppress_failure_routing(e)
                     raise
                 last_error = e
                 self._retry_history.append(
@@ -1603,6 +1613,8 @@ class CopilotProvider(AgentProvider):
                 # the workflow engine can present the original message.
                 raise
             except Exception as e:
+                if getattr(e, "_copilot_disconnect_unconfirmed", False):
+                    raise
                 if managed_workspace is not None and (
                     not attempt_started or managed_workspace.root in self._managed_sealed_roots
                 ):
@@ -1649,6 +1661,7 @@ class CopilotProvider(AgentProvider):
             suggestion=f"Check provider configuration and connectivity. Last error: {last_error}",
             status_code=last_error.status_code if isinstance(last_error, ProviderError) else None,
             is_retryable=False,
+            failure_kind=failure_kind_of(last_error),
         ) from last_error
 
     async def _execute_sdk_call(
@@ -1726,6 +1739,9 @@ class CopilotProvider(AgentProvider):
                 f"Return ONLY the JSON object, no other text."
             )
 
+        # Set when the session could not be confirmed disconnected; such a
+        # failure must never become a routable workflow transition.
+        disconnect_unconfirmed = False
         try:
             # Resolve the session working directory: the engine resolves
             # ``agent.working_dir`` (Jinja render, absolutize, is_dir check)
@@ -2160,7 +2176,7 @@ class CopilotProvider(AgentProvider):
                         expected_fields,
                         response_content[:500],
                     )
-                    raise last_failure
+                    raise classify_failure(last_failure, "schema_error")
 
                 raise ProviderError(
                     f"Failed to parse structured output from agent response: {last_failure}",
@@ -2171,6 +2187,7 @@ class CopilotProvider(AgentProvider):
                         "add 'output_mode: raw' to skip JSON extraction."
                     ),
                     is_retryable=False,
+                    failure_kind="parse_error",
                 )
 
             finally:
@@ -2183,6 +2200,7 @@ class CopilotProvider(AgentProvider):
                     except asyncio.CancelledError:
                         raise
                     except Exception as error:
+                        disconnect_unconfirmed = True
                         if invocation is not None:
                             logger.warning(
                                 "Failed to disconnect managed Copilot session during cleanup: %s",
@@ -2198,21 +2216,19 @@ class CopilotProvider(AgentProvider):
                                 exc_info=True,
                             )
 
-        except ProviderError as e:
-            if e.is_retryable and self._runtime_is_dead():
-                raise self._runtime_unavailable_error(e) from e
-            raise
-        except ValidationError:
-            # Deterministic failures: a configuration error (e.g. unsupported
-            # reasoning_effort) or a schema-shape failure that already
-            # exhausted its recovery budget. Neither is fixed by re-running
-            # the agent, so surface unwrapped rather than letting the retry
-            # loop mask it.
-            raise
-        except (BrokenPipeError, ConnectionResetError) as e:
-            raise self._runtime_unavailable_error(e) from e
         except Exception as e:
-            if _is_broken_pipe_error(e):
+            if disconnect_unconfirmed:
+                suppress_failure_routing(e)
+                e._copilot_disconnect_unconfirmed = True
+                raise
+            if isinstance(e, ProviderError):
+                if e.is_retryable and self._runtime_is_dead():
+                    raise self._runtime_unavailable_error(e) from e
+                raise
+            if isinstance(e, ValidationError):
+                # Configuration and exhausted schema recovery cannot improve on retry.
+                raise
+            if isinstance(e, (BrokenPipeError, ConnectionResetError)) or _is_broken_pipe_error(e):
                 raise self._runtime_unavailable_error(e) from e
             raise ProviderError(
                 f"Copilot SDK call failed: {e}",
@@ -2239,6 +2255,9 @@ class CopilotProvider(AgentProvider):
             if status == 429
             else None,
             is_retryable=retryable,
+            failure_kind=("timeout" if status == 408 else "provider_error")
+            if status is not None and 400 <= status <= 599
+            else None,
         )
 
     async def _send_and_wait(
@@ -3885,15 +3904,20 @@ class CopilotProvider(AgentProvider):
         try:
             await self._join_managed(invocation)
         except ProviderError:
-            # Preserve the primary error, but never retry over an unconfirmed join.
+            # Preserve the primary error, but never retry over an unconfirmed join
+            # and never let it become a routable failure.
             self._managed_sealed_roots.add(workspace.root)
             if owner.done():
+                if not owner.cancelled():
+                    suppress_failure_routing(owner.exception())
                 owner.result()
             raise
         try:
             scopes.check_admission()
         except ExecutionSpecError:
             self._managed_sealed_roots.add(workspace.root)
+            if owner.done() and not owner.cancelled():
+                suppress_failure_routing(owner.exception())
             owner.result()
             raise
         return owner.result()

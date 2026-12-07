@@ -13,6 +13,7 @@ Tests cover:
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 from unittest.mock import patch
 
 import pytest
@@ -1197,3 +1198,93 @@ class TestRestoreAccounting:
         assert engine.usage_tracker is tracker
         assert engine.limits.accounting_state() == {"budget_last_emitted_usd": 2.0}
         assert engine._accounting_restored is False
+
+
+class TestHandledFailureResume:
+    """A handled source failure survives a handler failure and resume (issue #698)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("context_mode", ["accumulate", "explicit"])
+    async def test_handler_failure_checkpoints_handler_with_source_error(
+        self, tmp_path: Path, context_mode: Literal["accumulate", "explicit"]
+    ) -> None:
+        from conductor.config.schema import OnFailureDef
+
+        wf_path = _write_workflow(tmp_path, "name: failure-resume\n")
+        config = WorkflowConfig(
+            workflow=WorkflowDef(
+                name="failure-resume",
+                entry_point="analyzer",
+                runtime=RuntimeConfig(provider="copilot"),
+                context=ContextConfig(mode=context_mode),
+                limits=LimitsConfig(max_iterations=10),
+            ),
+            agents=[
+                AgentDef(
+                    name="analyzer",
+                    model="gpt-4",
+                    prompt="Analyze",
+                    output={"summary": OutputField(type="string")},
+                    on_failure=OnFailureDef(to="fallback"),
+                    routes=[RouteDef(to="$end")],
+                ),
+                AgentDef(
+                    name="fallback",
+                    model="gpt-4",
+                    prompt="Recover from {{ analyzer.error.kind }}: {{ analyzer.error.message }}",
+                    input=["analyzer.error.kind", "analyzer.error.message"],
+                    output={"summary": OutputField(type="string")},
+                    routes=[RouteDef(to="$end")],
+                ),
+            ],
+            output={"summary": "{{ fallback.output.summary }}"},
+        )
+        calls: list[str] = []
+        prompts: list[str] = []
+        fallback_ok = {"value": False}
+
+        def handler(agent, prompt, context):
+            calls.append(agent.name)
+            if agent.name == "analyzer":
+                raise ProviderError(
+                    "HTTP 503 from model", is_retryable=False, failure_kind="provider_error"
+                )
+            prompts.append(prompt)
+            if not fallback_ok["value"]:
+                raise ProviderError("fallback unavailable", is_retryable=False)
+            return {"summary": "recovered"}
+
+        provider = CopilotProvider(mock_handler=handler)
+        engine = WorkflowEngine(config, provider, workflow_path=wf_path)
+        with (
+            patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path),
+            pytest.raises(ProviderError, match="fallback unavailable"),
+        ):
+            await engine.run({})
+
+        assert engine._last_checkpoint_path is not None
+        cp = CheckpointManager.load_checkpoint(engine._last_checkpoint_path)
+        assert cp.current_agent == "fallback"
+        assert cp.context["agent_errors"] == {
+            "analyzer": {"kind": "provider_error", "message": "HTTP 503 from model"}
+        }
+        assert "analyzer" not in cp.context["agent_outputs"]
+
+        fallback_ok["value"] = True
+        calls.clear()
+        engine2 = WorkflowEngine(config, provider, workflow_path=wf_path)
+        engine2.set_context(WorkflowContext.from_dict(cp.context))
+        engine2.set_limits(
+            LimitEnforcer.from_dict(
+                cp.limits,
+                timeout_seconds=config.workflow.limits.timeout_seconds,
+                budget_usd=config.workflow.limits.budget_usd,
+                budget_mode=config.workflow.limits.budget_mode,
+            )
+        )
+        with patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path):
+            result = await engine2.resume(cp.current_agent)
+
+        assert result == {"summary": "recovered"}
+        assert calls == ["fallback"]  # the source is not re-executed
+        assert prompts == ["Recover from provider_error: HTTP 503 from model"] * 2

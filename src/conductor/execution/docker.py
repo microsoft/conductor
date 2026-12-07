@@ -29,7 +29,7 @@ from typing import Final, cast
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 
-from conductor.exceptions import ConfigurationError
+from conductor.exceptions import ConfigurationError, suppress_failure_routing
 from conductor.execution.agent_wire import RUNNER_CONTINUATION_FEATURE, RUNNER_ROUTING_FEATURE
 from conductor.execution.backend import AgentValidationCycle
 from conductor.execution.docker_agent import InterruptOutcome, stream_agent
@@ -264,6 +264,11 @@ async def _await_task_cleanup(task: asyncio.Task[object]) -> bool:
     if task.done() and not task.cancelled():
         task.exception()
     return absorbed_cancel
+
+
+def _task_succeeded(task: asyncio.Task[object]) -> bool:
+    """Whether a cleanup task finished without cancellation or an exception."""
+    return task.done() and not task.cancelled() and task.exception() is None
 
 
 def _remove_tree_with_retry(path: Path) -> None:
@@ -638,12 +643,20 @@ class DockerRunnerBackend:
             )
         except ContinuationUnavailable:
             raise
-        except BaseException:
+        except BaseException as primary:
+            # Dropping the cycle's reservation and continuation handle only
+            # expires an unused handle; the active invocation is joined by
+            # retiring its runner below.
             if _cycle is not None:
                 _cycle.reservation = None
                 _cycle.handle = None
             cleanup = self._retire_runner(lease, key, task)
-            if await _await_task_cleanup(cast(asyncio.Task[object], cleanup)):
+            absorbed_cancel = await _await_task_cleanup(cast(asyncio.Task[object], cleanup))
+            if not _task_succeeded(cast(asyncio.Task[object], cleanup)):
+                # The runner may still be executing: the failure stays primary
+                # but must never become a routable workflow transition.
+                suppress_failure_routing(primary)
+            if absorbed_cancel:
                 raise asyncio.CancelledError from None
             raise
         else:

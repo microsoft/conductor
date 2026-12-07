@@ -370,16 +370,39 @@ class RunnerAgentResult(BaseModel):
 class RunnerErrorData(BaseModel):
     """Payload of a terminal ``error`` frame, or a non-2xx HTTP error body.
 
-    The neutral runner error shape: a human-readable ``message`` only.
+    The neutral runner error shape: a human-readable ``message``, plus an
+    optional ``failure_kind`` when the runner's provider classified the
+    terminal failure (see :data:`conductor.exceptions.FailureKind`).
     Backend-specific adapters may extend this model with their platform's
     diagnostic identifiers (e.g. an error ``code`` / ``traceId`` from a cloud
     front-end) — the ``extra="ignore"`` config keeps this base model
     parseable against such richer bodies.
+
+    ``failure_kind`` is additive and omitted when absent, so older hosts and
+    runners interoperate unchanged. It is kept as a plain string: a value this
+    host does not recognize still parses (preserving ``message``) and is
+    treated as unclassified, never as routable. Only a terminal ``error``
+    frame proves the remote invocation stopped; a gateway HTTP body never
+    carries routable classification.
     """
 
     model_config = ConfigDict(extra="ignore", populate_by_name=True)
 
     message: str = "runner reported an error"
+    failure_kind: str | None = None
+
+    @field_validator("failure_kind", mode="before")
+    @classmethod
+    def _tolerate_malformed_kind(cls, value: Any) -> str | None:
+        """Keep the message parseable when a runner sends a non-string kind."""
+        return value if isinstance(value, str) else None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_kind(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = handler(self)
+        if self.failure_kind is None:
+            data.pop("failure_kind", None)
+        return data
 
 
 class RunnerHealthResponse(BaseModel):

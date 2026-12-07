@@ -21,9 +21,10 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from conductor.exceptions import ProviderError, ValidationError
+from conductor.exceptions import ProviderError, ValidationError, classify_failure
 from conductor.executor.output import parse_json_output, validate_output
 from conductor.providers._event_format import emit_parse_recovery_event
+from conductor.providers._failure import api_failure_kind
 from conductor.providers._output_shape import normalize_agent_output
 from conductor.providers._recovery_prompt import build_parse_recovery_prompt
 from conductor.providers._schema import (
@@ -490,6 +491,8 @@ class HermesProvider(AgentProvider):
             raise ProviderError(
                 f"Hermes agent execution failed (model='{resolved_model}'): {e}",
                 suggestion="Check the hermes-agent logs and verify base_url/api_key.",
+                # Routable only when the cause is an identifiable API error.
+                failure_kind=api_failure_kind(e),
             ) from e
 
         # Surface library-level failures as ProviderError
@@ -706,9 +709,6 @@ class HermesProvider(AgentProvider):
 
             try:
                 recovery_result = await loop.run_in_executor(None, _run_recovery)
-                response = recovery_result.get("final_response") or ""
-                messages = recovery_result.get("messages", [])
-                recovered = True
             except ValueError:
                 # A bad model name or kwargs surfaces as ValueError from the
                 # SDK. Left unwrapped: it is a caller error, not a transport
@@ -718,7 +718,26 @@ class HermesProvider(AgentProvider):
                 raise ProviderError(
                     f"Hermes recovery call failed for agent '{agent.name}': {e}",
                     suggestion="Check hermes-agent logs and verify base_url/api_key.",
+                    failure_kind=api_failure_kind(e),
                 ) from e
+
+            if recovery_result.get("failed"):
+                error_msg = recovery_result.get("error") or "hermes agent run failed"
+                raise ProviderError(
+                    f"Hermes recovery call failed for agent '{agent.name}': {error_msg}",
+                )
+
+            final_response = recovery_result.get("final_response")
+            if final_response is None:
+                partial_error = recovery_result.get("error") or "no final response returned"
+                raise ProviderError(
+                    f"Hermes recovery call returned no final response "
+                    f"for agent '{agent.name}': {partial_error}",
+                )
+
+            response = final_response
+            messages = recovery_result.get("messages", [])
+            recovered = True
 
         # A schema-shape failure keeps its own error: it names the offending
         # field and type, which the generic parse error would discard.
@@ -732,7 +751,7 @@ class HermesProvider(AgentProvider):
                 expected_fields,
                 response[:500],
             )
-            raise last_schema_failure
+            raise classify_failure(last_schema_failure, "schema_error")
 
         raise ProviderError(
             f"Failed to parse structured output after {max_recovery} "
@@ -741,6 +760,7 @@ class HermesProvider(AgentProvider):
                 f"Agent was expected to return JSON with fields: {expected_fields}. "
                 "Consider simplifying the output schema or making the prompt more explicit."
             ),
+            failure_kind="parse_error",
         )
 
     def _parse_and_validate(
