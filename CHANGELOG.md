@@ -11,6 +11,71 @@ Pending changes are collected as fragment files in [`changelog.d/`](changelog.d/
 and compiled into this file at release time.
 
 <!-- towncrier release notes start -->
+## [0.1.51] - 2026-12-07
+
+### Added
+
+- Sequential agents can now declare `on_failure: {to: <step>}` to hand a terminal
+  failure to a handler instead of failing the workflow. Only classified failures
+  are routed: a provider/API error or request timeout that remains after the
+  provider's retries, or a final response that cannot be parsed or does not match
+  the `output:` schema. The handler reads `<agent>.error.kind` and
+  `<agent>.error.message`; configuration errors, `timeout_seconds` and workflow
+  deadlines, watchdogs and cancellation still fail the run. The dashboard shows
+  the failed agent and the failure route without marking the workflow failed,
+  and checkpoints saved at the handler boundary resume there with the error
+  intact. Resuming an older checkpoint may re-run the failed agent. (#698)
+- **Gate timeouts**: `human_gate` and `questions` steps can now fall back to an
+  author-declared choice when nobody answers in time. Add
+  `timeout: {after: 30m, choose: ...}` to a gate (with `additional_input` when
+  the chosen option asks for text), or use the same timeout block with
+  `choose: recommended` or `choose: skip_all` on a questions step. The deadline
+  is fixed when the gate opens and shown in the terminal, dashboard,
+  `conductor gate respond` and MCP run status. Resuming a checkpoint saved
+  while the gate was waiting preserves its original deadline. Only a fully
+  submitted answer received before the deadline counts, and outputs record
+  `resolved_by: timeout` when the fallback decided. An empty or zero `after`
+  disables the timeout. Run-level `--gates fail` or `--gates skip` takes
+  priority over gate timeouts. See `docs/workflow-syntax.md#gate-timeouts`. (#700)
+- `conductor service` monitors can now run on a schedule (with the new
+  optional `service` extra, `--extras service`): give a monitor a
+  `schedule` (a duration such as `15m`, or cron expressions such as
+  `0 9 * * 1-5`) and the supervisor launches a fresh single-pass run at each
+  occurrence instead of keeping one run alive. Failed passes retry with
+  backoff, an occurrence that arrives while a pass is still running is
+  skipped or queued (`overlap`), occurrences missed while the machine was off
+  run once or are skipped (`missed`), and `pass_timeout` stops a pass that
+  runs too long. Human gates fail a scheduled pass by default (`gates: fail`),
+  and `conductor run`/`resume` gain the same `--gates fail|skip|wait` option
+  plus `--exit-on-completion`. `conductor service status` reports each
+  scheduled monitor's next occurrence, last outcome, skips and health.
+  `conductor fleet` groups a monitor's passes into one row (with
+  `fleet list --all-passes` and `--monitor` for individual passes), and event
+  log retention now keeps `keep_last` runs per monitor plus `keep_last`
+  ordinary runs, so a busy monitor never prunes ordinary runs. (#704)
+
+### Fixed
+
+- Upgrading with the install scripts (or `conductor update --apply`) now stops
+  the registered `conductor service` supervisor before replacing Conductor and
+  re-registers it with the new environment afterwards, instead of requiring a
+  manual stop and reinstall. A service you stopped stays stopped. A failed
+  upgrade attempts to restore the previous registration, without restarting
+  an unusable environment; recovery can leave the service disabled and retain
+  a snapshot for manual repair. `conductor service install --no-start`
+  refreshes a registration without starting it. (#694)
+- Interrupted runs using the `claude` and `openai` providers now report cache
+  read and cache write tokens, so their cost estimates no longer bill cached
+  input at the full rate. (#701)
+- **MCP tool discovery follows `tools/list` pagination**: servers that return
+  their tools over several pages no longer expose only the first page to
+  workflows. (#702)
+- The Fleet Manager now shows a resumed run as `running` as soon as its paused
+  agent resumes, including when it resumes with guidance, instead of leaving it
+  `paused` until another step starts. See
+  [Status vocabulary](docs/fleet.md#status-vocabulary). (#706)
+
+
 ## [0.1.50] - 2026-12-04
 
 ### Added
