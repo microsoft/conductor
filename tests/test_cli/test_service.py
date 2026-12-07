@@ -683,6 +683,24 @@ class TestWithoutTheServiceExtra:
         assert result.exit_code == 1
 
 
+class TestUnimportableServiceExtra(TestWithoutTheServiceExtra):
+    @pytest.fixture(autouse=True, params=["croniter", "tzlocal"])
+    def _no_extra(self, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+        import builtins
+
+        from conductor.service.schedule import missing_dependencies
+
+        assert missing_dependencies() == []
+        original_import = builtins.__import__
+
+        def guarded_import(name: str, *args: Any, **kwargs: Any) -> Any:
+            if name == request.param:
+                raise ImportError(f"{name} dependency is unavailable")
+            return original_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", guarded_import)
+
+
 class TestRun:
     def test_relative_home_is_absolute_in_child_with_different_cwd(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_inventory: None

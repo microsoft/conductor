@@ -58,6 +58,7 @@ from conductor.service.metadata import (
 from conductor.service.schedule import (
     SERVICE_EXTRA,
     Schedule,
+    ScheduleDependencyError,
     ScheduleError,
     missing_dependencies,
     parse_schedule,
@@ -629,6 +630,9 @@ def _resolve_monitor(
             )
         try:
             schedule = parse_schedule(model.schedule, syntax_only=bool(missing))
+        except ScheduleDependencyError as exc:
+            unavailable = f"monitor {name!r}: {exc}"
+            schedule = parse_schedule(model.schedule, syntax_only=True)
         except ScheduleError as exc:
             raise ValueError(str(exc)) from None
         scheduled = ScheduleConfig(

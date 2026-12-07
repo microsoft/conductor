@@ -15,6 +15,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from click import unstyle
 from typer.testing import CliRunner
 
 from conductor.cli.app import app
@@ -1147,9 +1148,20 @@ class TestGatePolicyAndCompletionFlags:
 
     @pytest.mark.parametrize("command", ["run", "resume"])
     @pytest.mark.parametrize("gates", ["fail", "wait"])
+    @pytest.mark.parametrize("force_color", [False, True])
     def test_skip_gates_conflicts_with_another_policy(
-        self, workflow_file: Path, command: str, gates: str
+        self,
+        workflow_file: Path,
+        command: str,
+        gates: str,
+        force_color: bool,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        monkeypatch.delenv("NO_COLOR", raising=False)
+        if force_color:
+            monkeypatch.setenv("FORCE_COLOR", "1")
+        else:
+            monkeypatch.delenv("FORCE_COLOR", raising=False)
         with (
             patch("conductor.cli.run.run_workflow_async") as mock_run,
             patch("conductor.cli.run.resume_workflow_async") as mock_resume,
@@ -1157,8 +1169,10 @@ class TestGatePolicyAndCompletionFlags:
             result = runner.invoke(
                 app, [command, str(workflow_file), "--skip-gates", "--gates", gates]
             )
-        assert result.exit_code != 0
-        assert "--skip-gates" in result.output
+        assert result.exit_code == 2
+        output = unstyle(result.output)
+        assert "Invalid value for --gates" in output
+        assert f"--skip-gates conflicts with gate policy {gates!r}" in output
         mock_run.assert_not_called()
         mock_resume.assert_not_called()
 
