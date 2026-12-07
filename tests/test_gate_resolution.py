@@ -111,6 +111,31 @@ class TestWallClock:
 
 
 class TestSingleWinner:
+    @pytest.mark.parametrize("restored", [False, True])
+    async def test_winner_input_is_defensively_copied_and_immutable(self, restored: bool) -> None:
+        inputs = {"feedback": "accepted"}
+        submission = GateSubmission(
+            channel="restored" if restored else "web", additional_input=inputs, prompt_id="g:1"
+        )
+        inputs["feedback"] = "changed before claim"
+        resolver = GateResolver(prompt_id="g:1", clock=_Clock())
+        if restored:
+            resolver.resolve_restored(submission)
+        else:
+            assert resolver.claim(submission).accepted
+        inputs["feedback"] = "changed after claim"
+
+        winner = resolver.winner
+        assert winner is not None
+        assert winner.additional_input == {"feedback": "accepted"}
+        with pytest.raises(TypeError):
+            winner.additional_input["feedback"] = "changed through winner"  # type: ignore[index]
+        returned = await resolver.wait()
+        with pytest.raises(TypeError):
+            returned.additional_input["feedback"] = "changed through wait"  # type: ignore[index]
+        assert resolver.winner is winner
+        assert winner.additional_input == {"feedback": "accepted"}
+
     def test_duplicate_claim_is_refused(self) -> None:
         resolver = GateResolver(prompt_id="g:1", clock=_Clock())
 

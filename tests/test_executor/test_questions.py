@@ -298,6 +298,47 @@ class TestBuildOutput:
 class TestTimeoutFallbackHelpers:
     """``apply_timeout_fallback`` / ``build_output`` provenance (issue #700)."""
 
+    @pytest.mark.parametrize("has_pending", [False, True])
+    def test_unknown_policy_is_rejected_without_changing_records(self, has_pending: bool) -> None:
+        from typing import cast
+
+        from conductor.executor.questions import (
+            TimeoutChoice,
+            apply_timeout_fallback,
+            describe_timeout_fallback,
+            timeout_fallback_blockers,
+            timeout_fallback_error,
+        )
+
+        order = self._order() if has_pending else []
+        records: dict[str, AnswerRecord] = {}
+        choose = cast(TimeoutChoice, "first")
+        for operation in (
+            lambda: apply_timeout_fallback(choose, order, records, agent_name="ask"),
+            lambda: timeout_fallback_blockers(choose, order, records),
+            lambda: describe_timeout_fallback(choose),
+            lambda: timeout_fallback_error(choose, [], agent_name="ask"),
+        ):
+            with pytest.raises(ExecutionError, match="Unknown.*'first'"):
+                operation()
+            assert records == {}
+
+    @pytest.mark.parametrize("choose", ["recommended", "skip_all"])
+    def test_fallback_preserves_committed_answers_and_records_defaults(self, choose) -> None:
+        from conductor.executor.questions import apply_timeout_fallback
+
+        order = self._order()
+        answered = AnswerRecord(id="b", question="B?", answer="mine", source="free_text")
+        records = {"b": answered}
+
+        outcome = apply_timeout_fallback(choose, order, records, agent_name="ask")
+
+        assert records["b"] is answered
+        assert records["a"] == AnswerRecord(
+            id="a", question="A?", answer="da", source="default", timed_out=True
+        )
+        assert outcome == ("completed" if choose == "recommended" else "skipped_remaining")
+
     @staticmethod
     def _order():
         from conductor.config.schema import QuestionDef

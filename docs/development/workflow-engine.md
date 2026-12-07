@@ -482,8 +482,12 @@ User contract: [gate timeouts](../workflow-syntax.md#gate-timeouts) and
   activation is cleared only after `context.store` (and at a continue-as-new boundary), never in
   cancellation cleanup. `resume()` validates `checkpoint.active_gate` before anything runs
   (`_validate_restored_gate`, `CheckpointError` on malformed or incompatible state) and the exact
-  resumed step consumes it once. Child engines share only the clock; their activations never
-  enter the parent checkpoint, and re-running a `type: workflow` step opens a new activation.
+  resumed step consumes it once; a loop-top save preserves an unconsumed restored activation.
+  Pending human question answers retain the resolved question and navigation identity and must
+  match the reconstructed prompt before replay. Timeout winners retain the saved policy and use
+  current question defaults. Restored human-gate input fields must match the current option's
+  `prompt_for`. Child engines share only the clock; their activations never enter the parent
+  checkpoint, and re-running a `type: workflow` step opens a new activation.
 - **Events.** One `gate_timed_out` per activation, then the usual `gate_resolved` (with
   `resolved_by`, `prompt_id`) and, for questions, `questions_completed` (with `resolved_by`).
   Timed outputs carry `resolved_by` (`timeout`/`human`); questions items created by the fallback

@@ -1214,6 +1214,11 @@ activation with a new deadline. A gate inside a sub-workflow is never restored
 through its parent's checkpoint: re-running a `type: workflow` step re-runs the
 child, whose gate opens a new activation. A checkpoint whose recorded
 activation is malformed or no longer matches the workflow is refused.
+Recovery preserves a human gate's fallback option and rendered
+`additional_input` text; templates are not re-rendered for that activation.
+A questions activation preserves its fallback policy, while unresolved
+questions use their currently resolved defaults on resume. A fresh activation
+renders durations and fallback text again against its current context.
 
 Timeouts apply only to `human_gate` and [`questions`](#questions) steps. The
 max-iterations prompt, [dialog mode](#dialog-mode) and the Esc/Ctrl+G interrupt
@@ -1361,14 +1366,16 @@ fixed when the step opens.
   as "(Recommended)" never counts. `outcome` is `completed`.
 - `skip_all` skips unresolved questions with the usual skip rules (a
   question's `default` is recorded; a `required` question without a `default`
-  cannot be skipped). `outcome` is `skipped_remaining`.
+  cannot be skipped). `outcome` is `skipped_remaining` when unresolved
+  questions remain.
 - The fallback is checked **before anyone waits**, after partial progress has
   been restored on resume, and again whenever Back reopens an answered
   question. If it could not settle every unresolved question the step fails
   instead of waiting. `conductor validate` reports the same problem for
   inline questions with a literal `after` (a warning when `after` is
   templated); `source:` questions are checked at run time.
-- Expiring at the closing review finishes the step with the answers unchanged.
+- Expiring at the closing review finishes with `outcome: completed` and
+  `resolved_by: timeout`, including for `skip_all`, with all answers unchanged.
 - `answered_any`/`answered_count` keep their meaning (defaults count as
   answered), so check `resolved_by` or `items[].timed_out` when a human's
   engagement matters.

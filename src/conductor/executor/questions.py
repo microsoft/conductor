@@ -424,6 +424,14 @@ TimeoutChoice = Literal["recommended", "skip_all"]
 """Fallback a questions step applies when its timeout fires."""
 
 
+def _validate_timeout_choice(choose: TimeoutChoice) -> None:
+    if choose not in ("recommended", "skip_all"):
+        raise ExecutionError(
+            f"Unknown questions timeout fallback policy {choose!r}; "
+            "expected 'recommended' or 'skip_all'."
+        )
+
+
 def unresolved_questions(
     order: list[ResolvedQuestion], records: dict[str, AnswerRecord]
 ) -> list[ResolvedQuestion]:
@@ -451,6 +459,7 @@ def timeout_fallback_blockers(
     Returns:
         Blocking question ids; empty when the fallback is viable.
     """
+    _validate_timeout_choice(choose)
     pending = unresolved_questions(order, records)
     if choose == "recommended":
         return [q.id for q in pending if q.default is None]
@@ -459,6 +468,7 @@ def timeout_fallback_blockers(
 
 def describe_timeout_fallback(choose: TimeoutChoice) -> str:
     """Short human-readable description of a questions fallback."""
+    _validate_timeout_choice(choose)
     if choose == "recommended":
         return "answers the remaining questions with their declared defaults"
     return "skips the remaining questions"
@@ -499,21 +509,13 @@ def apply_timeout_fallback(
     if not pending:
         return OUTCOME_COMPLETED
     for question in pending:
-        if choose == "recommended":
-            records[question.id] = AnswerRecord(
-                id=question.id,
-                question=question.text,
-                answer=question.default,
-                source="default",
-                timed_out=True,
-            )
-        else:
-            records[question.id] = AnswerRecord.for_skip(question, timed_out=True)
+        records[question.id] = AnswerRecord.for_skip(question, timed_out=True)
     return OUTCOME_COMPLETED if choose == "recommended" else OUTCOME_SKIPPED_REMAINING
 
 
 def timeout_fallback_error(choose: TimeoutChoice, blockers: list[str], *, agent_name: str) -> str:
     """Explain why a questions timeout fallback cannot apply."""
+    _validate_timeout_choice(choose)
     if choose == "recommended":
         return (
             f"Questions step '{agent_name}' times out with 'recommended', but unresolved "

@@ -38,6 +38,14 @@ POLL_INTERVAL = 0.05
 SHUTDOWN_TIMEOUT = 2.0
 """Upper bound on waiting for a cancelled reader thread to exit."""
 
+_failed_reader: threading.Thread | None = None
+
+
+def ensure_stdin_available() -> None:
+    """Reject new consumers while a reader has failed to release stdin."""
+    if _failed_reader is not None and _failed_reader.is_alive():
+        raise RuntimeError("The previous terminal reader has not stopped; stdin is unavailable.")
+
 
 class InputCancelled(Exception):  # noqa: N818 — a control signal, not an error
     """Raised inside a reader thread when its read was cancelled."""
@@ -108,6 +116,28 @@ def _wait_readable_posix(fd: int, timeout: float) -> bool:
 
 
 def _read_line_posix(
+    stream: Any,
+    cancel: _CancelToken,
+    *,
+    poll_interval: float,
+    wait_readable: Callable[[int, float], bool] = _wait_readable_posix,
+) -> str:
+    import fcntl
+
+    fd = _fileno(stream)
+    if fd is None:
+        raise OSError("stream has no file descriptor")
+    flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+    try:
+        fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+        return _read_line_posix_nonblocking(
+            stream, cancel, poll_interval=poll_interval, wait_readable=wait_readable
+        )
+    finally:
+        fcntl.fcntl(fd, fcntl.F_SETFL, flags)
+
+
+def _read_line_posix_nonblocking(
     stream: Any,
     cancel: _CancelToken,
     *,
@@ -302,6 +332,7 @@ def read_line(
         InputCancelled: If ``cancel`` was set before a full line arrived.
         EOFError: At end of input.
     """
+    ensure_stdin_available()
     stream = stream if stream is not None else _stdin()
     if sys.platform == "win32":
         backend = _windows_backend()
@@ -352,10 +383,9 @@ async def run_cancellable[T](
 ) -> T:
     """Run a cooperative blocking read on a dedicated thread and await it.
 
-    On cancellation of the awaiting task the reader is told to stop and is
-    joined (bounded by ``shutdown_timeout``), and the abandoned partial input
-    is discarded, before ``CancelledError`` propagates. When this returns or
-    raises, no reader thread is left consuming stdin.
+    Cancellation stops the reader and discards abandoned input before propagating.
+    If shutdown exceeds ``shutdown_timeout``, raise ``RuntimeError`` and reject
+    new stdin consumers until the reader exits.
 
     Args:
         fn: Blocking read; receives the cancellation flag it must honor.
@@ -367,6 +397,7 @@ async def run_cancellable[T](
     Returns:
         Whatever ``fn`` returns.
     """
+    ensure_stdin_available()
     loop = asyncio.get_running_loop()
     future: asyncio.Future[T] = loop.create_future()
     cancel = cancel_event if cancel_event is not None else threading.Event()
@@ -390,8 +421,14 @@ async def run_cancellable[T](
     try:
         return await future
     except asyncio.CancelledError:
+        global _failed_reader
+
         cancel.set()
-        await _join_bounded(thread, shutdown_timeout)
+        try:
+            await _join_bounded(thread, shutdown_timeout)
+        except RuntimeError:
+            _failed_reader = thread
+            raise
         discard_pending_input(stream)
         raise
     finally:
@@ -411,7 +448,7 @@ async def _join_bounded(thread: threading.Thread, timeout: float) -> None:
             thread.join(max(0.0, deadline - time.monotonic()))
             break
     if thread.is_alive():
-        thread.join(0)
+        raise RuntimeError("Terminal reader failed to stop before the shutdown timeout.")
 
 
 __all__ = [

@@ -192,7 +192,9 @@ _GATE_STEP_KINDS = frozenset({"human_gate", "questions"})
 _GATE_WINNER_CHANNELS = frozenset({"terminal", "web", "timeout", "restored"})
 
 
-def _selected_state(winner: GateSubmission, target: str | None) -> dict[str, Any]:
+def _selected_state(
+    winner: GateSubmission, target: str | None, question_identity: str | None = None
+) -> dict[str, Any]:
     """Checkpoint form of a gate winner that has not yet been committed."""
     return {
         "resolved_by": winner.channel,
@@ -200,6 +202,7 @@ def _selected_state(winner: GateSubmission, target: str | None) -> dict[str, Any
         "selected_label": winner.label,
         "selected_input": dict(winner.additional_input),
         "selected_target": target,
+        **({"selected_question": question_identity} if question_identity is not None else {}),
         "accepted_at": winner.accepted_at,
     }
 
@@ -225,6 +228,7 @@ class _GateActivation:
     fallback_label: str | None = None
     target: str | None = None
     """Question id (or the review marker) the current presentation asks about."""
+    question_identity: str | None = None
     resolver: GateResolver | None = None
     """Resolver of the presentation currently open, if any."""
     selected: dict[str, Any] | None = None
@@ -259,7 +263,7 @@ class _GateActivation:
         if self.resolver is not None:
             winner = self.resolver.winner
             if winner is not None and winner.channel != "restored":
-                selected = _selected_state(winner, self.target)
+                selected = _selected_state(winner, self.target, self.question_identity)
         if selected is None:
             selected = self.restored_selected
         return {
@@ -5542,15 +5546,10 @@ class WorkflowEngine:
             if snapshot is not None
             else (self._current_agent_name or "unknown")
         )
-        # Only a checkpoint that resumes the waiting gate itself keeps its
-        # deadline; any other checkpoint starts a new activation.
-        active_gate = None
-        if (
-            snapshot is None
-            and self._gate_activation is not None
-            and self._gate_activation.step_name == current_agent
-        ):
-            active_gate = self._active_gate_state()
+        # A loop-top save can precede consumption of a resumed activation.
+        active_gate = self._active_gate_state() if snapshot is None else None
+        if active_gate is not None and active_gate["step_name"] != current_agent:
+            active_gate = None
         return CheckpointManager.save_checkpoint(
             workflow_path=self.workflow_path,
             context=context,
@@ -6461,9 +6460,8 @@ class WorkflowEngine:
         presentation = 0
         rejection: str | None = None
 
-        # Unique per presentation, across activations and resumes, so a late
-        # click from an earlier pass can never answer a later prompt.
-        token = activation.activation_id[:12] if activation is not None else uuid.uuid4().hex[:12]
+        # A resumed activation keeps its deadline, never its presentation identities.
+        token = uuid.uuid4().hex[:12]
 
         def _next_prompt_id() -> str:
             return f"{agent.name}:{token}:{presentation}"
@@ -6498,10 +6496,45 @@ class WorkflowEngine:
                     intro=intro,
                     rejection=rejection,
                 )
+
+                def _validate_question_response(
+                    response: GateResponse,
+                    question: questions_mod.ResolvedQuestion = order[cursor],
+                    pending: tuple[questions_mod.ResolvedQuestion, ...] = tuple(order[cursor:]),
+                ) -> str | None:
+                    if response.value == questions_mod.NAV_SKIP_ALL:
+                        blocking = [q for q in pending if q.required and q.default is None]
+                        if blocking:
+                            return (
+                                f"{len(blocking)} required question(s) still need an answer "
+                                "and cannot be skipped."
+                            )
+                    elif response.value == questions_mod.NAV_SKIP:
+                        if question.required and question.default is None:
+                            return "This question is required and cannot be skipped."
+                    elif response.value == questions_mod.FREE_TEXT:
+                        text = response.additional_input.get(questions_mod.FREE_TEXT_FIELD, "")
+                        if question.required and not text.strip():
+                            return "This question is required; please provide an answer."
+                    return None
+
+                gate_prompt = replace(gate_prompt, validate_response=_validate_question_response)
             rejection = None
             if activation is not None:
                 gate_prompt = replace(gate_prompt, timeout=activation.gate_timeout())
                 activation.target = _GATE_REVIEW_TARGET if at_review else order[cursor].id
+                activation.question_identity = json.dumps(
+                    {
+                        "questions": [asdict(question) for question in order],
+                        "navigation": asdict(nav),
+                        "choices": [asdict(choice) for choice in gate_prompt.choices],
+                        "intro": intro,
+                    },
+                    sort_keys=True,
+                )
+                self._validate_restored_question_selection(
+                    activation, gate_prompt, order[cursor:] if not at_review else []
+                )
 
             await self._suspend_listener()
             prepared = self._prepare_gate_channels(gate_prompt, step_type="questions")
@@ -7019,6 +7052,51 @@ class WorkflowEngine:
         return activation
 
     @staticmethod
+    def _validate_restored_question_selection(
+        activation: _GateActivation,
+        gate_prompt: GatePrompt,
+        remaining: list[questions_mod.ResolvedQuestion],
+    ) -> None:
+        selected = activation.restored_selected
+        if selected is None:
+            return
+        if selected["resolved_by"] == "timeout":
+            return
+
+        def incompatible(detail: str) -> CheckpointError:
+            return CheckpointError(
+                f"Checkpoint active_gate selected answer is incompatible with questions "
+                f"step '{activation.step_name}': {detail}",
+                suggestion="Resume from another checkpoint, or start a fresh run.",
+            )
+
+        if (
+            selected.get("selected_target") != activation.target
+            or selected.get("selected_question") != activation.question_identity
+        ):
+            raise incompatible("the question text, choices or navigation changed")
+        value = selected["selected_value"]
+        choice = next((choice for choice in gate_prompt.choices if choice.value == value), None)
+        if choice is None:
+            raise incompatible(f"{value!r} is not offered by the restored prompt")
+        expected_input = {choice.prompt_for} if choice.prompt_for else set()
+        if set(selected["selected_input"]) != expected_input:
+            raise incompatible("the selected option's input fields do not match")
+        if remaining:
+            question = remaining[0]
+            if (
+                value == questions_mod.FREE_TEXT
+                and question.required
+                and not selected["selected_input"][questions_mod.FREE_TEXT_FIELD].strip()
+            ):
+                raise incompatible("the required question has no answer")
+            skipped = remaining if value == questions_mod.NAV_SKIP_ALL else [question]
+            if value in (questions_mod.NAV_SKIP, questions_mod.NAV_SKIP_ALL) and any(
+                question.required and question.default is None for question in skipped
+            ):
+                raise incompatible("a required question cannot be skipped")
+
+    @staticmethod
     def _check_questions_fallback(
         agent: QuestionsStepDef,
         activation: _GateActivation,
@@ -7063,7 +7141,9 @@ class WorkflowEngine:
     def _active_gate_state(self) -> dict[str, Any] | None:
         """Checkpoint form of the open timed activation, if any."""
         activation = self._gate_activation
-        return activation.to_state() if activation is not None else None
+        if activation is not None:
+            return activation.to_state()
+        return copy.deepcopy(self._restored_gate_state)
 
     def _validate_restored_gate(self, raw: Any, current_agent_name: str) -> dict[str, Any]:
         """Validate a checkpoint's ``active_gate`` before it is trusted.
@@ -7102,7 +7182,7 @@ class WorkflowEngine:
         if not isinstance(raw.get("activation_id"), str) or not raw["activation_id"]:
             raise _bad("missing activation_id")
         kind = raw.get("step_kind")
-        if kind not in _GATE_STEP_KINDS:
+        if not isinstance(kind, str) or kind not in _GATE_STEP_KINDS:
             raise _bad(f"unknown step_kind {kind!r}")
         name = raw.get("step_name")
         if name != current_agent_name:
@@ -7121,8 +7201,9 @@ class WorkflowEngine:
         if selected is not None:
             if not isinstance(selected, dict):
                 raise _bad("selected must be an object")
-            if selected.get("resolved_by") not in _GATE_WINNER_CHANNELS:
-                raise _bad(f"unknown selected.resolved_by {selected.get('resolved_by')!r}")
+            resolved_by = selected.get("resolved_by")
+            if not isinstance(resolved_by, str) or resolved_by not in _GATE_WINNER_CHANNELS:
+                raise _bad(f"unknown selected.resolved_by {resolved_by!r}")
             if not isinstance(selected.get("selected_value"), str):
                 raise _bad("selected.selected_value must be text")
             if not isinstance(selected.get("selected_label"), str):
@@ -7134,6 +7215,17 @@ class WorkflowEngine:
                 raise _bad("selected.selected_target must be text")
             if not _number(selected.get("accepted_at")):
                 raise _bad("selected.accepted_at must be a finite number")
+            if resolved_by == "timeout":
+                if selected["accepted_at"] != raw["deadline"]:
+                    raise _bad("a timeout must be accepted exactly at the deadline")
+            elif selected["accepted_at"] >= raw["deadline"]:
+                raise _bad("a human answer must be accepted before the deadline")
+            if (
+                kind == "questions"
+                and resolved_by != "timeout"
+                and not isinstance(selected.get("selected_question"), str)
+            ):
+                raise _bad("selected.selected_question must identify the question")
 
         step = next((a for a in self.config.agents if a.name == name), None)
         if kind == "human_gate":
@@ -7142,12 +7234,17 @@ class WorkflowEngine:
             values = {o.value for o in step.options or []}
             if raw["fallback_choose"] not in values:
                 raise _bad(f"fallback {raw['fallback_choose']!r} is no longer an option")
-            if (
-                selected is not None
-                and selected["resolved_by"] != "timeout"
-                and selected["selected_value"] not in values
-            ):
-                raise _bad(f"selected {selected['selected_value']!r} is no longer an option")
+            fallback = option_for_value(step, raw["fallback_choose"])
+            fallback_fields = {fallback.prompt_for} if fallback.prompt_for else set()
+            if set(raw["fallback_input"]) != fallback_fields:
+                raise _bad("fallback_input does not match the fallback option's input fields")
+            if selected is not None and selected["resolved_by"] != "timeout":
+                if selected["selected_value"] not in values:
+                    raise _bad(f"selected {selected['selected_value']!r} is no longer an option")
+                option = option_for_value(step, selected["selected_value"])
+                selected_fields = {option.prompt_for} if option.prompt_for else set()
+                if set(selected["selected_input"]) != selected_fields:
+                    raise _bad("selected_input does not match the selected option's input fields")
         else:
             if not isinstance(step, QuestionsStepDef):
                 raise _bad(f"step {name!r} is no longer a questions step")
@@ -7229,7 +7326,9 @@ class WorkflowEngine:
         if activation is not None and activation.resolver is prepared.resolver:
             winner = prepared.resolver.winner
             if winner is not None and winner.channel != "restored":
-                activation.selected = _selected_state(winner, activation.target)
+                activation.selected = _selected_state(
+                    winner, activation.target, activation.question_identity
+                )
             activation.resolver = None
         if self._prepared_gate is prepared:
             self._prepared_gate = None
@@ -7413,7 +7512,12 @@ class WorkflowEngine:
                 task.cancel()
             if leftovers:
                 # Waits for the terminal reader to stop and release stdin.
-                await asyncio.gather(*leftovers, return_exceptions=True)
+                cleanup_results = await asyncio.gather(*leftovers, return_exceptions=True)
+                for result in cleanup_results:
+                    if isinstance(result, BaseException) and not isinstance(
+                        result, asyncio.CancelledError
+                    ):
+                        raise result
 
         if winner.channel == "timeout":
             if cli_usable:
@@ -7436,18 +7540,31 @@ class WorkflowEngine:
 
     async def _terminal_gate_arm(self, gate_prompt: GatePrompt, resolver: GateResolver) -> None:
         """Ask on the terminal and claim the answer once it is complete."""
-        response = await self.gate_handler.prompt(gate_prompt)
-        result = resolver.claim(
-            GateSubmission(
-                channel="terminal",
-                value=response.value,
-                label=response.label,
-                additional_input=response.additional_input,
-                prompt_id=gate_prompt.prompt_id,
+        claimed = False
+
+        def _claim(response: GateResponse) -> None:
+            nonlocal claimed
+            if (
+                gate_prompt.validate_response is not None
+                and gate_prompt.validate_response(response) is not None
+            ):
+                return
+            result = resolver.claim(
+                GateSubmission(
+                    channel="terminal",
+                    value=response.value,
+                    label=response.label,
+                    additional_input=response.additional_input,
+                    prompt_id=gate_prompt.prompt_id,
+                )
             )
-        )
-        if not result.accepted and result.reason != "expired":
-            self.gate_handler.announce_rejected(gate_prompt, result.message)
+            claimed = True
+            if not result.accepted and result.reason != "expired":
+                self.gate_handler.announce_rejected(gate_prompt, result.message)
+
+        response = await self.gate_handler.prompt(replace(gate_prompt, on_submit=_claim))
+        if not claimed:
+            _claim(response)
 
     @staticmethod
     def _coerce_additional_input(raw: Any, choice: GateChoice) -> dict[str, str]:

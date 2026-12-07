@@ -484,8 +484,9 @@ For a timed gate, `conductor_run_status` adds `deadline` (Unix seconds), a
 freshly computed, never-negative `remaining_seconds`, the gate's `prompt_id`
 and its declared `timeout` fallback to the `gate` block. The status still
 comes from the run's events: `remaining_seconds: 0` with `status: "at-gate"`
-means the engine has not yet recorded the timeout. To let a caller choose the
-timeout, author it as an ordinary workflow input, for example
+means a recorded resolution is pending; a human answer may already have won
+before the deadline, so zero remaining time does not establish a timeout.
+To let a caller choose the timeout, author it as an ordinary workflow input, for example
 `timeout: {after: "{{ workflow.input.gate_timeout }}", choose: reject}` with
 `gate_timeout` declared `default: ""` (empty disables it); the caller passes
 it like any other input. This never skips the gate: until the deadline a

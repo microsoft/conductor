@@ -49,6 +49,50 @@ def _never() -> threading.Event:
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor polling")
 class TestPosixReader:
+    def test_readiness_lost_before_read_remains_cancellable(self, pipe) -> None:
+        import fcntl
+
+        stream, write_fd = pipe
+        fd = stream.fileno()
+        flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+        cancel = threading.Event()
+        attempted_read = threading.Event()
+        outcome: list[BaseException] = []
+        os.write(write_fd, b"flushed\n")
+
+        def _flush_after_readiness(read_fd: int, timeout: float) -> bool:
+            if not attempted_read.is_set():
+                assert gate_input._wait_readable_posix(read_fd, timeout)
+                os.read(read_fd, 100)
+                attempted_read.set()
+                return True
+            return gate_input._wait_readable_posix(read_fd, timeout)
+
+        def _read() -> None:
+            try:
+                gate_input._read_line_posix(
+                    stream, cancel, poll_interval=0.01, wait_readable=_flush_after_readiness
+                )
+            except BaseException as exc:  # noqa: BLE001
+                outcome.append(exc)
+
+        thread = threading.Thread(target=_read, daemon=True)
+        thread.start()
+        try:
+            assert attempted_read.wait(1)
+            cancel.set()
+            thread.join(1)
+            assert not thread.is_alive()
+            assert isinstance(outcome[0], gate_input.InputCancelled)
+            assert fcntl.fcntl(fd, fcntl.F_GETFL) == flags
+        finally:
+            cancel.set()
+            if thread.is_alive():
+                os.write(write_fd, b"release\n")
+                thread.join(1)
+        os.write(write_fd, b"next\n")
+        assert gate_input.read_line(_never(), stream=stream) == "next"
+
     def test_reads_one_line_and_leaves_the_rest_unread(self, pipe) -> None:
         stream, write_fd = pipe
         os.write(write_fd, b"one\ntwo\n")
@@ -119,6 +163,39 @@ class TestPosixReader:
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor polling")
 class TestRunCancellable:
+    async def test_failed_shutdown_is_visible_and_blocks_new_consumers(self, monkeypatch) -> None:
+        release = threading.Event()
+        started = threading.Event()
+        monkeypatch.setattr(gate_input, "_failed_reader", None)
+
+        def _uncooperative(cancel: threading.Event) -> str:
+            started.set()
+            release.wait(5)
+            return "late"
+
+        task = asyncio.create_task(
+            gate_input.run_cancellable(_uncooperative, shutdown_timeout=0.01)
+        )
+        while not started.is_set():
+            await asyncio.sleep(0.001)
+        try:
+            task.cancel()
+            with pytest.raises(RuntimeError, match="failed to stop"):
+                await task
+            with pytest.raises(RuntimeError, match="previous terminal reader"):
+                await gate_input.run_cancellable(lambda cancel: "must not run")
+            from conductor.interrupt.listener import KeyboardListener
+
+            listener = KeyboardListener(interrupt_event=asyncio.Event())
+            monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+            with pytest.raises(RuntimeError, match="previous terminal reader"):
+                await listener.start()
+        finally:
+            release.set()
+            failed = gate_input._failed_reader
+            if failed is not None:
+                failed.join(1)
+
     async def test_returns_the_line(self, pipe) -> None:
         stream, write_fd = pipe
         os.write(write_fd, b"answer\n")

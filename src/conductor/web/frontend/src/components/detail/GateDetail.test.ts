@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NodeData } from '@/stores/workflow-store';
 import { useWorkflowStore } from '@/stores/workflow-store';
+import type { WorkflowEvent } from '@/types/events';
 import { GateDetail } from './GateDetail';
 import { QuestionsDetail } from './QuestionsDetail';
 
@@ -41,6 +42,7 @@ function setRenderState(partial: Record<string, unknown>) {
 }
 
 beforeEach(() => {
+  useWorkflowStore.setState(useWorkflowStore.getInitialState(), true);
   setRenderState({ wsStatus: 'connected' });
   vi.useFakeTimers();
   vi.setSystemTime(NOW * 1000);
@@ -62,10 +64,32 @@ describe('GateDetail — timed gates (issue #700)', () => {
     expect(html).toContain('does not extend the deadline');
   });
 
-  it('says when the deadline has passed but the server has not decided yet', () => {
-    const html = render(gate({ gate_deadline: NOW - 5 }));
+  it('does not infer a fallback while a human resolution publication is delayed', () => {
+    const { processEvent } = useWorkflowStore.getState();
+    processEvent({
+      type: 'gate_presented',
+      timestamp: NOW - 10,
+      data: { agent_name: 'review', prompt_id: 'review:1', deadline: NOW - 5 },
+    });
+    const html = render(useWorkflowStore.getState().nodes.review!);
 
-    expect(html).toContain('Deadline passed');
+    expect(html).toContain('Deadline passed — recorded resolution pending');
+    expect(html).not.toContain('waiting for the engine to apply the fallback');
+    expect(html).not.toContain('Resolved automatically');
+
+    processEvent({
+      type: 'gate_resolved',
+      timestamp: NOW,
+      data: {
+        agent_name: 'review',
+        prompt_id: 'review:1',
+        resolved_by: 'web',
+        selected_option: 'approve',
+      },
+    });
+    const resolved = useWorkflowStore.getState().nodes.review!;
+    expect(render(resolved)).toContain('Decision Completed');
+    expect(render(resolved)).not.toContain('timed out');
   });
 
   it('renders no countdown for an untimed gate', () => {
@@ -103,15 +127,86 @@ describe('GateDetail — timed gates (issue #700)', () => {
     expect(render(gate())).not.toContain('Your response was not accepted');
   });
 
-  it('is non-interactive in replay mode and shows a static deadline', () => {
-    setRenderState({ replayMode: true });
+  it.each([NOW + 245, NOW - 245])(
+    'is non-interactive in replay mode and shows a static deadline (%s)',
+    (deadline) => {
+      setRenderState({ replayMode: true });
 
-    const html = render(gate());
+      const html = render(gate({ gate_deadline: deadline }));
 
-    expect(html).toContain('Replay — this gate cannot be answered here');
-    expect(html).not.toContain('Select an option to continue the workflow');
-    expect(html).toContain('Times out at');
-    expect(html).not.toContain('Times out in');
+      expect(html).toContain('Replay — this gate cannot be answered here');
+      expect(html).not.toContain('Select an option to continue the workflow');
+      expect(html).toContain('Times out at');
+      expect(html).not.toContain('Times out in');
+      expect(html).not.toContain('Deadline passed');
+      expect(html).not.toContain('recorded resolution pending');
+    },
+  );
+});
+
+describe('checkpoint completion provenance', () => {
+  it.each([
+    ['human_gate', 'timeout'],
+    ['human_gate', 'human'],
+    ['questions', 'timeout'],
+    ['questions', 'human'],
+  ] as const)('renders synthetic %s completion resolved by %s', (type, resolvedBy) => {
+    const output = type === 'human_gate'
+      ? { selected_option: 'changes', resolved_by: resolvedBy }
+      : { outcome: 'completed', answered_count: 2, skipped_count: 0, resolved_by: resolvedBy };
+    const events: WorkflowEvent[] = [
+      {
+        type: 'workflow_started',
+        timestamp: NOW,
+        data: {
+          name: 'root',
+          agents: [{ name: 'review', type }],
+          routes: [],
+          parallel_groups: [],
+          for_each_groups: [],
+          entry_point: 'review',
+        },
+      },
+      {
+        type: 'agent_started',
+        timestamp: NOW,
+        data: { agent_name: 'review', iteration: 1, agent_type: type, synthetic: true },
+      },
+      {
+        type: 'agent_completed',
+        timestamp: NOW,
+        data: {
+          agent_name: 'review',
+          elapsed: 0,
+          model: '',
+          tokens: 0,
+          input_tokens: 0,
+          output_tokens: 0,
+          cost_usd: 0,
+          output,
+          output_keys: Object.keys(output),
+          synthetic: true,
+          resolved_by: resolvedBy,
+        },
+      },
+    ];
+    useWorkflowStore.getState().replayState(events);
+
+    const node = useWorkflowStore.getState().nodes.review!;
+    expect(node.status).toBe('completed');
+    expect(node.completion_resolved_by).toBe(resolvedBy);
+    expect(node.resolved_by).toBeUndefined();
+    expect(useWorkflowStore.getState().agentsCompleted).toBe(1);
+    const html = render(node, type === 'questions' ? QuestionsDetail : GateDetail);
+    if (resolvedBy === 'timeout') {
+      expect(html).toContain(type === 'questions'
+        ? 'remaining questions were completed automatically'
+        : 'Resolved automatically — timed out');
+    } else {
+      expect(html).toContain(type === 'questions' ? 'Questions Completed' : 'Decision Completed');
+      expect(html).not.toContain('timed out');
+      expect(html).toContain('human');
+    }
   });
 });
 

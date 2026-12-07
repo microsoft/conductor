@@ -59,7 +59,10 @@ export function QuestionsDetail({ node }: QuestionsDetailProps) {
   const skipped = node.questions_skipped_count ?? 0;
   const outcome = node.questions_outcome ?? 'completed';
   const aborted = outcome === 'aborted';
-  const timedOut = node.resolved_by === 'timeout' || Boolean(node.gate_timed_out);
+  const timedOut =
+    node.completion_resolved_by === 'timeout' ||
+    node.resolved_by === 'timeout' ||
+    Boolean(node.gate_timed_out);
 
   return (
     <div className="space-y-3">
@@ -96,7 +99,10 @@ export function QuestionsDetail({ node }: QuestionsDetailProps) {
           <Clock className="w-3 h-3 flex-shrink-0" />
           <span>
             Timed out — remaining questions were completed automatically
-            {node.gate_timeout?.choose === 'skip_all' ? ' (skipped)' : ' with their defaults'};
+            {node.gate_timeout?.choose === 'skip_all'
+              ? ' (skipped)'
+              : node.gate_timeout?.choose === 'recommended'
+                ? ' with their defaults' : ''};
             earlier answers were kept.
           </span>
         </div>
@@ -108,6 +114,9 @@ export function QuestionsDetail({ node }: QuestionsDetailProps) {
           { label: 'Skipped', value: skipped },
           { label: 'Outcome', value: outcome },
           ...(timedOut ? [{ label: 'Resolved by', value: 'timeout' }] : []),
+          ...(!timedOut && node.completion_resolved_by
+            ? [{ label: 'Resolved by', value: node.completion_resolved_by }]
+            : []),
         ]}
       />
     </div>

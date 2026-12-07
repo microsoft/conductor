@@ -77,6 +77,7 @@ _CHECKPOINT_PROTOCOL_KEYS: frozenset[str] = frozenset(
         "selected_label",
         "selected_input",
         "selected_target",
+        "selected_question",
         "resolved_by",
         "accepted_at",
         # ``WorkflowContext.to_dict()`` continuation keys

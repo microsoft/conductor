@@ -20,10 +20,7 @@ function useNow(live: boolean): number {
   return now;
 }
 
-/**
- * Deadline banner for a timed gate (issue #700). Advisory only: the server
- * decides whether a response arrived in time.
- */
+/** Advisory deadline; only recorded events establish the resolution. */
 export function GateDeadlineNotice({ node, live }: { node: NodeData; live: boolean }) {
   const now = useNow(live);
   const countdown = gateCountdown(node.gate_deadline, now);
@@ -36,19 +33,24 @@ export function GateDeadlineNotice({ node, live }: { node: NodeData; live: boole
     >
       <div className="flex items-center gap-2 text-[11px] text-amber-400 font-medium">
         <Clock className="w-3 h-3 flex-shrink-0" />
-        {countdown.expired ? (
-          <span>Deadline passed — waiting for the engine to apply the fallback</span>
-        ) : live ? (
+        {!live ? (
+          <span>Times out at {formatDeadlineClock(node.gate_deadline)}</span>
+        ) : countdown.expired ? (
+          <span>Deadline passed — recorded resolution pending</span>
+        ) : (
           <span>
             Times out in {countdown.label} (at {formatDeadlineClock(node.gate_deadline)})
           </span>
-        ) : (
-          <span>Times out at {formatDeadlineClock(node.gate_deadline)}</span>
         )}
       </div>
       <p className="text-[10px] text-[var(--text-muted)]">
-        If no answer is submitted in time, the gate {fallback}. Only a fully submitted answer
-        counts: selecting an option or typing feedback does not extend the deadline.
+        If no answer is submitted in time, the gate {fallback}.
+        {live && !countdown.expired && (
+          <>
+            {' '}Only a fully submitted answer counts: selecting an option or typing feedback
+            does not extend the deadline.
+          </>
+        )}
       </p>
     </div>
   );
@@ -144,7 +146,10 @@ export function GateDetail({ node }: GateDetailProps) {
     setPendingMultiline(false);
   };
 
-  const resolvedByTimeout = node.resolved_by === 'timeout' || Boolean(node.gate_timed_out);
+  const resolvedByTimeout =
+    node.completion_resolved_by === 'timeout' ||
+    node.resolved_by === 'timeout' ||
+    Boolean(node.gate_timed_out);
 
   // Use option_details for interactive buttons if available
   const optionDetails = node.option_details;
@@ -598,10 +603,16 @@ function CompletedMetadata({ node }: { node: NodeData }) {
   const items: Array<{ label: string; value: string | number | null | undefined }> = [];
 
   if (node.route) items.push({ label: 'Route', value: `→ ${node.route}` });
-  if (node.resolved_by === 'timeout' || node.gate_timed_out) {
+  if (
+    node.completion_resolved_by === 'timeout' ||
+    node.resolved_by === 'timeout' ||
+    node.gate_timed_out
+  ) {
     items.push({ label: 'Resolved by', value: 'timeout (no answer before the deadline)' });
   } else if (node.resolved_by) {
     items.push({ label: 'Resolved by', value: node.resolved_by });
+  } else if (node.completion_resolved_by) {
+    items.push({ label: 'Resolved by', value: node.completion_resolved_by });
   }
   if (node.additional_input) {
     const inputStr =

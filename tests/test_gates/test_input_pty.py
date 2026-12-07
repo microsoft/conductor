@@ -103,6 +103,39 @@ async def _next_line() -> str:
         cancel.set()
 
 
+async def test_flushed_ready_line_cancellation_releases_reader(monkeypatch) -> None:
+    with _replace_stdin_with_pty() as master:
+        original_read = os.read
+        flushed = threading.Event()
+        flags = os.get_blocking(0)
+
+        def _read(fd: int, size: int) -> bytes:
+            if fd == 0 and not flushed.is_set():
+                termios.tcflush(fd, termios.TCIFLUSH)
+                flushed.set()
+            return original_read(fd, size)
+
+        monkeypatch.setattr(os, "read", _read)
+        task = asyncio.create_task(
+            gate_input.run_cancellable(
+                lambda cancel: gate_input.read_line(cancel, poll_interval=0.01)
+            )
+        )
+        os.write(master, b"discard\n")
+        for _ in range(100):
+            if flushed.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert flushed.is_set()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert _gate_readers() == []
+        assert os.get_blocking(0) == flags
+        os.write(master, b"fresh\n")
+        assert await _next_line() == "fresh"
+
+
 async def test_cancelled_prompt_releases_stdin_and_discards_partial_line() -> None:
     with _replace_stdin_with_pty() as master:
         baseline = _tty_flags()

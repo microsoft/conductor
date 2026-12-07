@@ -2225,6 +2225,54 @@ describe('workflow-store — decision steps reuse agent lifecycle events (#682)'
 });
 
 describe('workflow-store — timed human gates (issue #700)', () => {
+  it.each(['gate_presented', 'questions_presented'] as const)(
+    '%s resets timeout provenance without changing completion accounting',
+    (presentation) => {
+      const { processEvent } = useWorkflowStore.getState();
+      processEvent(event('workflow_started', {
+        name: 'root',
+        agents: [{ name: 'review', type: presentation === 'gate_presented' ? 'human_gate' : 'questions' }],
+        routes: [],
+        parallel_groups: [],
+        for_each_groups: [],
+        entry_point: 'review',
+      }));
+      processEvent(event('agent_completed', { agent_name: 'review', resolved_by: 'timeout' }));
+      processEvent(event('gate_timed_out', { agent_name: 'review' }));
+      const completed = useWorkflowStore.getState().agentsCompleted;
+
+      processEvent(event(presentation, {
+        agent_name: 'review',
+        prompt_id: 'fresh-prompt',
+        activation_id: 'fresh-activation',
+        deadline: 2_000_000_000,
+        timeout: { choose: 'skip_all' },
+        total: 3,
+      }));
+      const node = useWorkflowStore.getState().nodes.review!;
+      expect(node.status).toBe('waiting');
+      expect(node.completion_resolved_by).toBeNull();
+      expect(node.resolved_by).toBeNull();
+      expect(node.gate_timed_out).toBe(false);
+      expect(node.gate_deadline).toBe(2_000_000_000);
+      expect(node.gate_timeout).toEqual({ choose: 'skip_all' });
+      expect(node.gate_activation_id).toBe('fresh-activation');
+      expect(useWorkflowStore.getState().agentsCompleted).toBe(completed);
+      if (presentation === 'gate_presented') {
+        expect(node.gate_prompt_id).toBe('fresh-prompt');
+      } else {
+        expect(node.questions_total).toBe(3);
+        expect(node.questions_answered_count).toBe(0);
+      }
+
+      processEvent(event(presentation, { agent_name: 'review', total: 1 }));
+      const untimed = useWorkflowStore.getState().nodes.review!;
+      expect(untimed.gate_deadline).toBeNull();
+      expect(untimed.gate_timeout).toBeNull();
+      expect(untimed.gate_activation_id).toBeNull();
+    },
+  );
+
   function gateNode() {
     return useWorkflowStore.getState().nodes['review'];
   }

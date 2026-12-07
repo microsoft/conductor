@@ -192,6 +192,8 @@ export interface NodeData {
   gate_timed_out?: boolean;
   /** Which channel resolved the gate: `web`, `terminal`, `timeout`, ...; absent in older logs. */
   resolved_by?: string | null;
+  /** Checkpoint completion provenance, independent of the submission channel. */
+  completion_resolved_by?: 'human' | 'timeout' | null;
   /** Progress + results for a `type: questions` node. */
   questions_total?: number;
   questions_answered_count?: number;
@@ -594,6 +596,17 @@ function ensureNode(nodes: Record<string, NodeData>, name: string, type: NodeTyp
     nodes[name]!.activity = [];
   }
   return nodes[name]!;
+}
+
+function resetGateTimeout(
+  node: NodeData,
+  data: Pick<GatePresentedData, 'deadline' | 'timeout'>,
+): void {
+  node.gate_deadline = data.deadline ?? null;
+  node.gate_timeout = data.timeout ?? null;
+  node.gate_timed_out = false;
+  node.resolved_by = null;
+  node.completion_resolved_by = null;
 }
 
 function addActivity(nodes: Record<string, NodeData>, agentName: string, entry: ActivityEntry) {
@@ -1850,6 +1863,9 @@ const eventHandlers: Record<string, (state: MutableState, data: Record<string, u
     nd.billing_mode = coerceBillingMode(data.billing_mode);
     nd.output = data.output;
     nd.output_keys = data.output_keys;
+    if (nd.type === 'human_gate' || nd.type === 'questions') {
+      nd.completion_resolved_by = data.resolved_by ?? null;
+    }
     nd.context_window_used = data.context_window_used;
     nd.context_window_max = data.context_window_max;
     if (data.context_window_used != null && data.context_window_max != null && data.context_window_max > 0) {
@@ -2249,12 +2265,8 @@ const eventHandlers: Record<string, (state: MutableState, data: Record<string, u
     nd.option_details = data.option_details;
     nd.prompt = data.prompt;
     nd.gate_prompt_id = data.prompt_id ?? null;
-    // A fresh presentation (or a new activation on re-entry) starts clean.
-    nd.gate_deadline = data.deadline ?? null;
+    resetGateTimeout(nd, data);
     nd.gate_activation_id = data.activation_id ?? null;
-    nd.gate_timeout = data.timeout ?? null;
-    nd.gate_timed_out = false;
-    nd.resolved_by = null;
     if (state.gateSubmissionError?.agent_name === data.agent_name) {
       state.gateSubmissionError = null;
     }
@@ -2314,11 +2326,8 @@ const eventHandlers: Record<string, (state: MutableState, data: Record<string, u
     nd.questions_skipped_count = 0;
     nd.questions_outcomes = {};
     nd.questions_outcome = undefined;
-    nd.gate_deadline = data.deadline ?? null;
+    resetGateTimeout(nd, data);
     nd.gate_activation_id = data.activation_id ?? null;
-    nd.gate_timeout = data.timeout ?? null;
-    nd.gate_timed_out = false;
-    nd.resolved_by = null;
     replaceNode(t.nodes, data.agent_name);
   },
 

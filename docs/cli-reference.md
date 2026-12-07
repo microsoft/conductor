@@ -1167,6 +1167,9 @@ reached again through a loop-back) presents several prompts under one name, so
 the token makes sure the answer lands on the prompt that was open when you ran
 the command; if the run has moved on, the response is refused instead of being
 applied to a later prompt.
+If status discovery fails, the command exits 1 with the original error and
+retry guidance, even with `--agent`; it never sends a response without
+discovering the waiting prompt.
 
 ### Gate timeouts
 

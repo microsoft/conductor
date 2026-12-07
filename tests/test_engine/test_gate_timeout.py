@@ -681,7 +681,8 @@ class TestQuestionsTimeout:
         assert output["timed_out"] is False
         assert all("timed_out" not in item for item in output["items"])
 
-    async def test_expiry_at_review_keeps_answers(self) -> None:
+    @pytest.mark.parametrize("choose", ["recommended", "skip_all"])
+    async def test_expiry_at_review_keeps_answers(self, choose) -> None:
         clock = _Clock()
         answers = iter(["x", "__skip__", "__skip__"])
 
@@ -695,16 +696,36 @@ class TestQuestionsTimeout:
             )
 
         engine, _ = _engine(
-            _questions_config(self._questions()), dashboard=_dashboard(_react), clock=clock
+            _questions_config(self._questions(), choose=choose),
+            dashboard=_dashboard(_react),
+            clock=clock,
         )
 
         await engine.run({})
 
         output = engine.context.agent_outputs["ask"]
-        assert output["answers"]["a"] == "x"
+        assert output["answers"] == {"a": "x", "b": "later", "c": ""}
         assert output["outcome"] == "completed"
         assert not any(item.get("timed_out") for item in output["items"])
         assert output["resolved_by"] == "timeout"
+
+    async def test_copied_unknown_policy_fails_before_waiting(self) -> None:
+        config = _questions_config(self._questions())
+        agent = config.agents[0]
+        assert isinstance(agent, QuestionsStepDef)
+        assert agent.timeout is not None
+        copied = agent.model_copy(
+            update={"timeout": agent.timeout.model_copy(update={"choose": "first"})}
+        )
+        config = config.model_copy(update={"agents": [copied, *config.agents[1:]]})
+        dash = _dashboard()
+        engine, events = _engine(config, dashboard=dash)
+
+        with pytest.raises(ExecutionError, match="Unknown.*'first'"):
+            await engine.run({})
+
+        assert dash.registrations == []
+        assert _of(events, "questions_presented") == []
 
     async def test_missing_default_fails_before_waiting(self) -> None:
         questions = [QuestionDef(id="a", text="A? (Recommended: yes)", choices=["yes", "no"])]

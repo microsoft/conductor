@@ -129,24 +129,23 @@ def _gate_respond_impl(
             resp = httpx.get(f"{base_url}/api/gate-status", timeout=5)
             resp.raise_for_status()
             status = resp.json()
-        except httpx.ConnectError:
+        except httpx.ConnectError as exc:
             console.print(
                 styled(
                     "[bold red]Error:[/bold red] Cannot connect to dashboard on "
-                    "port {}. Is the workflow running with --web or --web-bg?",
+                    "port {}: {}. Check the workflow is running with --web or --web-bg "
+                    "and retry; no response was sent.",
                     port,
+                    exc,
                 )
             )
             raise typer.Exit(code=1) from None
         except (httpx.HTTPError, ValueError) as exc:
-            if agent is None:
-                console.print(
-                    styled("[bold red]Error:[/bold red] Failed to query gate status: {}", exc)
-                )
-                raise typer.Exit(code=1) from None
-            # An explicit --agent can still be answered without a token
-            # (an untimed gate accepts that); the server decides.
-            status = {}
+            console.print(
+                styled("[bold red]Error:[/bold red] Failed to query gate status: {}", exc)
+            )
+            console.print("Retry when gate status is available; no response was sent.")
+            raise typer.Exit(code=1) from None
         if status and not status.get("waiting"):
             console.print(styled("[yellow]No gate is currently waiting on port {}.[/yellow]", port))
             raise typer.Exit(code=1)

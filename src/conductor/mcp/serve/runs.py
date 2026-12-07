@@ -202,13 +202,11 @@ def _dashboard_url(port: int | None) -> str | None:
 
 
 def _gate_payload(gate: GateInfo, *, now: float | None = None) -> dict[str, Any]:
-    """Shape an open gate for ``conductor_run_status``.
+    """Report an open gate with advisory, never-negative remaining seconds.
 
-    A timed gate adds its absolute ``deadline`` (Unix seconds), a freshly
-    computed, never-negative ``remaining_seconds`` and the declared
-    ``timeout`` fallback. The server owns no timer: the gate's status still
-    comes from the run's events, so ``remaining_seconds == 0`` with status
-    ``at-gate`` means the engine has not yet recorded the timeout.
+    Zero remaining time with status ``at-gate`` means a recorded resolution is
+    pending, not necessarily a timeout: a human answer may already have won.
+    The server owns no timer; only the run's events establish the resolution.
     """
     payload: dict[str, Any] = {
         "agent_name": gate.agent_name,

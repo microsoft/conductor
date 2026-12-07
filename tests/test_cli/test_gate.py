@@ -481,6 +481,35 @@ class TestGateRespondDeprecatedAlias:
 class TestGateRespondPromptToken:
     """The presentation token is echoed so an answer cannot be retargeted."""
 
+    @pytest.mark.parametrize(
+        "error",
+        [
+            httpx.ConnectError("connection refused [detail]"),
+            httpx.ReadTimeout("status request timed out [detail]"),
+            httpx.HTTPStatusError(
+                "status unavailable [detail]",
+                request=httpx.Request("GET", "http://127.0.0.1:8080/api/gate-status"),
+                response=httpx.Response(503),
+            ),
+            ValueError("invalid JSON [detail]"),
+        ],
+    )
+    @patch("httpx.post")
+    @patch("httpx.get")
+    def test_explicit_agent_discovery_error_never_posts(
+        self, mock_get: MagicMock, mock_post: MagicMock, error: Exception
+    ) -> None:
+        mock_get.side_effect = error
+
+        result = runner.invoke(
+            app, ["gate", "respond", "-p", "8080", "-c", "approve", "-a", "review"]
+        )
+
+        assert result.exit_code == 1
+        assert str(error) in result.output
+        assert "retry" in result.output.lower()
+        mock_post.assert_not_called()
+
     @patch("httpx.post")
     @patch("httpx.get")
     def test_token_forwarded_with_explicit_agent(

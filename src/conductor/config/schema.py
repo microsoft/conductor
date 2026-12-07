@@ -709,6 +709,8 @@ class QuestionsTimeout(BaseModel):
     @model_validator(mode="after")
     def revalidate_after(self) -> QuestionsTimeout:
         _check_gate_timeout_after(self.after)
+        if self.choose not in ("recommended", "skip_all"):
+            raise ValueError("timeout 'choose' must be 'recommended' or 'skip_all'")
         return self
 
 
@@ -1759,6 +1761,8 @@ class QuestionsStepDef(RoutableStepBase):
 
     @model_validator(mode="after")
     def validate_source(self) -> QuestionsStepDef:
+        if self.timeout is not None:
+            QuestionsTimeout.model_validate(self.timeout)
         if not self.questions and not self.source:
             raise ValueError("questions agents require either 'questions' or 'source'")
         if self.questions and self.source:

@@ -27,6 +27,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Literal
 
 Clock = Callable[[], float]
@@ -53,6 +54,9 @@ class GateSubmission:
     prompt_id: str | None = None
     accepted_at: float = 0.0
     """Wall-clock instant the submission was claimed (set by the resolver)."""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "additional_input", MappingProxyType(dict(self.additional_input)))
 
 
 @dataclass(frozen=True)

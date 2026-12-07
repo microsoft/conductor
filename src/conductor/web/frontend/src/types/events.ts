@@ -247,6 +247,8 @@ export interface AgentStartedData {
 
 export interface AgentCompletedData {
   agent_name: string;
+  /** Checkpoint completion provenance, not the live submission channel. */
+  resolved_by?: 'human' | 'timeout';
   elapsed?: number;
   model?: string;
   tokens?: number;

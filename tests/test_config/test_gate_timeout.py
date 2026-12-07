@@ -10,6 +10,7 @@ from pydantic import ValidationError as PydanticValidationError
 from conductor.config.schema import (
     HumanGateStepDef,
     QuestionsStepDef,
+    QuestionsTimeout,
     WorkflowConfig,
     resolve_gate_timeout_seconds,
 )
@@ -140,6 +141,25 @@ class TestHumanGateSchema:
 
 
 class TestQuestionsSchema:
+    @pytest.mark.parametrize("nested_step", [False, True])
+    def test_copied_unknown_choice_rejected_on_nested_revalidation(self, nested_step: bool) -> None:
+        timeout = QuestionsTimeout(after="1m", choose="recommended").model_copy(
+            update={"choose": "first"}
+        )
+        step = QuestionsStepDef.model_validate(
+            _questions([{"text": "Q?", "default": "a"}], after="1m", choose="recommended")
+        )
+        agent = (
+            step.model_copy(update={"timeout": timeout})
+            if nested_step
+            else {**step.model_dump(), "timeout": timeout}
+        )
+
+        with pytest.raises(PydanticValidationError, match="choose"):
+            WorkflowConfig.model_validate(
+                {"workflow": {"name": "wf", "entry_point": "ask"}, "agents": [agent]}
+            )
+
     def test_valid_choices(self) -> None:
         for choose in ("recommended", "skip_all"):
             step = QuestionsStepDef.model_validate(
