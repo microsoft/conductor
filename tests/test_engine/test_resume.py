@@ -13,6 +13,7 @@ Tests cover:
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 from unittest.mock import patch
 
 import pytest
@@ -1203,8 +1204,9 @@ class TestHandledFailureResume:
     """A handled source failure survives a handler failure and resume (issue #698)."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("context_mode", ["accumulate", "explicit"])
     async def test_handler_failure_checkpoints_handler_with_source_error(
-        self, tmp_path: Path
+        self, tmp_path: Path, context_mode: Literal["accumulate", "explicit"]
     ) -> None:
         from conductor.config.schema import OnFailureDef
 
@@ -1214,7 +1216,7 @@ class TestHandledFailureResume:
                 name="failure-resume",
                 entry_point="analyzer",
                 runtime=RuntimeConfig(provider="copilot"),
-                context=ContextConfig(mode="accumulate"),
+                context=ContextConfig(mode=context_mode),
                 limits=LimitsConfig(max_iterations=10),
             ),
             agents=[
@@ -1230,6 +1232,7 @@ class TestHandledFailureResume:
                     name="fallback",
                     model="gpt-4",
                     prompt="Recover from {{ analyzer.error.kind }}: {{ analyzer.error.message }}",
+                    input=["analyzer.error.kind", "analyzer.error.message"],
                     output={"summary": OutputField(type="string")},
                     routes=[RouteDef(to="$end")],
                 ),
@@ -1284,4 +1287,4 @@ class TestHandledFailureResume:
 
         assert result == {"summary": "recovered"}
         assert calls == ["fallback"]  # the source is not re-executed
-        assert prompts[-1] == "Recover from provider_error: HTTP 503 from model"
+        assert prompts == ["Recover from provider_error: HTTP 503 from model"] * 2

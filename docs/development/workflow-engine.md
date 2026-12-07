@@ -177,7 +177,8 @@ human-in-the-loop surfaces (gates and the Esc/Ctrl+G interrupt listener).
   propagation. `WorkflowEngine._execute_loop` wraps primary dispatch (executor acquisition,
   guidance/callback preparation and `_execute_primary_agent`) in a narrow `except Exception` that
   emits `agent_failed` (`agent_name`, `elapsed`, `error_type`, `message`) through `_emit`, then
-  re-raises with a bare `raise`. The original exception (type, traceback, `TemplateError`
+  re-raises with a bare `raise` when no applicable `on_failure` route exists. In that case, the
+  original exception (type, traceback, `TemplateError`
   metadata, suggestion and cause) reaches the outer handlers unchanged, and they still own
   `workflow_failed` and the failure checkpoint.
 - This boundary excludes cancellation and subsequent processing, including dialog and local

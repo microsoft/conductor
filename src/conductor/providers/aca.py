@@ -1023,6 +1023,7 @@ class AcaRuntimeProvider(AgentProvider):
         """
         interrupted = False
         result_data: dict[str, Any] | None = None
+        pending_error: ProviderError | None = None
         line_iter = response.aiter_lines()
         next_line_task: asyncio.Task[Any] | None = None
         try:
@@ -1030,7 +1031,7 @@ class AcaRuntimeProvider(AgentProvider):
                 if next_line_task is None:
                     next_line_task = asyncio.create_task(line_iter.__anext__())
 
-                if interrupt_signal is not None and not interrupted:
+                if interrupt_signal is not None and not interrupted and pending_error is None:
                     interrupt_task = asyncio.create_task(interrupt_signal.wait())
                     done, _pending = await asyncio.wait(
                         {next_line_task, interrupt_task}, return_when=asyncio.FIRST_COMPLETED
@@ -1070,6 +1071,12 @@ class AcaRuntimeProvider(AgentProvider):
                 line = line.strip()
                 if not line:
                     continue
+                if pending_error is not None:
+                    raise ProviderError(
+                        "aca: runner sent a trailing frame after a terminal error frame",
+                        provider_name="aca",
+                        is_retryable=False,
+                    )
                 frame = json.loads(line)
                 frame_type = frame.get("type")
                 data = frame.get("data") or {}
@@ -1077,7 +1084,10 @@ class AcaRuntimeProvider(AgentProvider):
                     result_data = data
                     break
                 if frame_type == "error":
-                    raise self._error_from_frame(data)
+                    pending_error = self._error_from_frame(data)
+                    if pending_error.failure_kind is None:
+                        raise pending_error
+                    continue
                 if event_callback is not None:
                     with contextlib.suppress(Exception):
                         event_callback(frame_type, data)
@@ -1086,6 +1096,8 @@ class AcaRuntimeProvider(AgentProvider):
                 next_line_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await next_line_task
+        if pending_error is not None:
+            raise pending_error
         return result_data, interrupted
 
     async def execute(

@@ -7859,6 +7859,12 @@ class WorkflowEngine:
         if target == "$end":
             return None
         next_step = target
+        if (
+            self._web_dashboard is not None
+            and self._interrupt_event is not None
+            and self._interrupt_event.is_set()
+        ):
+            return await self._resume_interrupted_step(next_step)
         interrupt_result = await self._check_interrupt(next_step)
         if interrupt_result is not None:
             next_step = await self._handle_interrupt_result(interrupt_result, next_step)
@@ -9142,10 +9148,20 @@ class WorkflowEngine:
                                 followup = None
                                 if pause_outcome.guidance:
                                     combined_guidance = "\n".join(pause_outcome.guidance)
-                                    followup = await self._send_guidance_followup(
-                                        resolved_agent, executor, combined_guidance, agent_realm
-                                    )
-                                if followup is None:
+                                    try:
+                                        followup = await self._send_guidance_followup(
+                                            resolved_agent,
+                                            executor,
+                                            combined_guidance,
+                                            agent_realm,
+                                        )
+                                    except Exception as exc:
+                                        if self._routable_failure_kind(agent, exc) is None:
+                                            raise
+                                        failure_target = self._record_agent_failure(
+                                            agent, exc, _time.time() - _agent_start
+                                        )
+                                if followup is None and failure_target is None:
                                     # Plain Resume, or guidance with no
                                     # resumable session — fall through to the
                                     # loop-top re-execution, which picks up any
@@ -9154,7 +9170,8 @@ class WorkflowEngine:
                                 # Copilot follow-up resumed the same session in
                                 # place — fall through to dialog/validator/
                                 # usage/routing below with no re-run.
-                                output = followup
+                                if followup is not None:
+                                    output = followup
                                 _agent_elapsed = _time.time() - _agent_start
                             elif self._web_dashboard is not None:
                                 # In web mode with no connections, auto-resume rather than
@@ -9187,23 +9204,24 @@ class WorkflowEngine:
                                     failure_target = self._record_agent_failure(
                                         agent, exc, _time.time() - _agent_start
                                     )
-                                if failure_target is not None:
-                                    next_step = await self._take_failure_route(
-                                        agent.name, failure_target
-                                    )
-                                    if next_step is None:
-                                        result = self._build_final_output()
-                                        self._emit(
-                                            "workflow_completed",
-                                            {
-                                                "elapsed": _time.time() - _workflow_start,
-                                                "output": result,
-                                            },
-                                        )
-                                        return result
-                                    current_agent_name = next_step
-                                    continue
                                 _agent_elapsed = _time.time() - _agent_start
+
+                            if failure_target is not None:
+                                next_step = await self._take_failure_route(
+                                    agent.name, failure_target
+                                )
+                                if next_step is None:
+                                    result = self._build_final_output()
+                                    self._emit(
+                                        "workflow_completed",
+                                        {
+                                            "elapsed": _time.time() - _workflow_start,
+                                            "output": result,
+                                        },
+                                    )
+                                    return result
+                                current_agent_name = next_step
+                                continue
 
                         # Dialog mode: evaluate whether agent should enter dialog
                         if agent.dialog and not output.partial:

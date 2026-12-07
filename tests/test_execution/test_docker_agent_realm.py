@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -1428,6 +1429,54 @@ async def test_unconfirmed_classified_error_stays_fatal(
     backend._cli_env["FAKE_DOCKER_SCENARIO"] = ""
     with contextlib.suppress(Exception):
         await backend.finalize_run(lease, "failed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "trailing_frame",
+    [
+        pytest.param({"type": "bridge_ready", "data": {}}, id="bridge-ready"),
+        pytest.param(
+            {"type": "error", "data": {"message": "slow", "failure_kind": "timeout"}},
+            id="duplicate-error",
+        ),
+        pytest.param({"type": "result", "data": {"content": {}}}, id="result"),
+        pytest.param({"type": "message", "data": {"content": "late"}}, id="ordinary-event"),
+    ],
+)
+async def test_frame_after_classified_error_is_not_routable(
+    monkeypatch: pytest.MonkeyPatch, trailing_frame: dict[str, Any]
+) -> None:
+    from conductor.exceptions import failure_kind_of
+
+    frames = [
+        {"type": "error", "data": {"message": "slow", "failure_kind": "timeout"}},
+        trailing_frame,
+    ]
+    stdout = asyncio.StreamReader()
+    stdout.feed_data(b"".join(json.dumps(frame).encode() + b"\n" for frame in frames))
+    stdout.feed_eof()
+    stderr = asyncio.StreamReader()
+    stderr.feed_eof()
+    process = MagicMock(
+        stdout=stdout,
+        stderr=stderr,
+        returncode=0,
+        wait=AsyncMock(return_value=0),
+    )
+    process.stdin.drain = AsyncMock()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    on_event = MagicMock()
+    send_interrupt = AsyncMock()
+
+    with pytest.raises(ConfigurationError, match="frame after its terminal error") as failure:
+        await docker_agent.stream_agent(
+            "docker", {}, "c", _spec(), on_event, None, False, send_interrupt
+        )
+
+    assert failure_kind_of(failure.value) is None
+    on_event.assert_not_called()
+    process.wait.assert_awaited_once()
 
 
 @pytest.mark.asyncio

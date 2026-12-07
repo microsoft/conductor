@@ -212,6 +212,8 @@ async def stream_agent(
                 raise ConfigurationError("Docker runner emitted an invalid frame")
             frame_type = frame.get("type")
             data: dict[str, Any] = frame["data"]
+            if terminal_error is not None:
+                raise ConfigurationError("Docker runner emitted a frame after its terminal error")
             if refused_continuation or (
                 frame_type == CONTINUATION_UNAVAILABLE
                 and (received_frame or continuation_handle is None or data)
@@ -230,8 +232,6 @@ async def stream_agent(
                 interrupt_task = asyncio.create_task(interrupt())
             if frame_type == "bridge_ready":
                 continue
-            if terminal_error is not None:
-                raise ConfigurationError("Docker runner emitted a frame after its terminal error")
             if frame_type == "result":
                 if terminal is not None:
                     raise ConfigurationError("Docker runner emitted multiple terminal frames")

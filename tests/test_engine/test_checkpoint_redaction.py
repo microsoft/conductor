@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import pytest
+
 from conductor.engine.checkpoint import CheckpointManager
 from conductor.engine.context import WorkflowContext
 from conductor.engine.limits import LimitEnforcer
@@ -635,3 +637,40 @@ class TestHandledFailureRedaction:
         path.write_text(json.dumps(data))
         with pytest.raises(CheckpointError, match="agent_errors"):
             CheckpointManager.load_checkpoint(path)
+
+    @pytest.mark.parametrize(
+        ("kind", "secret"),
+        [("timeout", "timeout"), ("provider_error", "error")],
+    )
+    def test_kind_redaction_refuses_save_and_preserves_previous_checkpoint(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, kind: str, secret: str
+    ) -> None:
+        ctx = _make_context({"q": "hi"})
+        ctx.store_failure("agent_a", kind, "upstream failure")
+        previous = _save(tmp_path, context=ctx)
+        previous_bytes = previous.read_bytes()
+        checkpoint_files = set(tmp_path.glob("*.json"))
+        redactor = RunRedactor()
+        redactor.register([secret])
+
+        with patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path):
+            saved = CheckpointManager.save_checkpoint(
+                tmp_path / "workflow.yaml",
+                ctx,
+                _make_limits(),
+                "handler",
+                None,
+                {},
+                redactor=redactor,
+            )
+
+        assert saved is None
+        assert "Failed to save checkpoint" in caplog.text
+        assert "agent_errors is malformed" in caplog.text
+        assert set(tmp_path.glob("*.json")) == checkpoint_files
+        assert not list(tmp_path.glob("*.tmp"))
+        assert previous.read_bytes() == previous_bytes
+        loaded = CheckpointManager.load_checkpoint(previous)
+        restored = WorkflowContext.from_dict(loaded.context)
+        assert restored.agent_errors["agent_a"]["kind"] == kind
+        assert ctx.agent_errors["agent_a"]["kind"] == kind

@@ -682,6 +682,8 @@ class CheckpointManager:
                     return None
                 checkpoint = scrubbed
 
+            _validate_agent_errors(checkpoint)
+
             # Serialize to JSON
             json_data = json.dumps(checkpoint, indent=2)
 

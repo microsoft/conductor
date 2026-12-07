@@ -9,10 +9,12 @@ attempt counts are unchanged.
 
 from __future__ import annotations
 
+import asyncio
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import openai
@@ -307,11 +309,27 @@ class TestCopilotClassification:
         error = CopilotProvider._session_error(data, label="Copilot SDK error", retryable=True)
         assert error.failure_kind == expected
 
-    def test_session_error_without_status_is_provider_error(self) -> None:
+    @pytest.mark.parametrize(
+        "data",
+        [
+            {"errorType": "notification", "message": "request failed"},
+            {"errorType": "unknown", "message": "API Error: HTTP 503"},
+            {"errorType": "timeout", "message": "request timed out"},
+        ],
+    )
+    def test_statusless_sdk_session_errors_stay_unclassified(self, data: dict[str, Any]) -> None:
+        from copilot.session_events import SessionErrorData
+
         error = CopilotProvider._session_error(
-            SimpleNamespace(message="x"), label="Copilot SDK error", retryable=True
+            SessionErrorData.from_dict(data), label="Copilot SDK error", retryable=True
         )
-        assert error.failure_kind == "provider_error"
+        assert failure_kind_of(error) is None
+
+    def test_message_only_session_error_stays_unclassified(self) -> None:
+        error = CopilotProvider._session_error(
+            SimpleNamespace(message="HTTP 503"), label="Copilot SDK error", retryable=True
+        )
+        assert failure_kind_of(error) is None
 
     @pytest.mark.asyncio
     async def test_exhausted_parse_is_parse_error(self) -> None:
@@ -342,6 +360,36 @@ class TestCopilotClassification:
             await provider.execute(_schema_agent(), {}, "review")
         assert "Failed to parse structured output" in str(exc_info.value)
         assert failure_kind_of(exc_info.value) is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "primary",
+        [
+            ProviderError("HTTP 503", status_code=503, failure_kind="provider_error"),
+            RuntimeError("opaque SDK failure"),
+            BrokenPipeError("runtime pipe closed"),
+        ],
+    )
+    async def test_first_unconfirmed_disconnect_aborts_retry(self, primary: Exception) -> None:
+        session = _FakeSession()
+        disconnect = AsyncMock(side_effect=[RuntimeError("disconnect failed"), None])
+        provider = _copilot([], session)
+        provider._retry_config = CopilotRetryConfig(max_attempts=2, base_delay=0, jitter=0)
+        send = AsyncMock(side_effect=[primary, SDKResponse(content='{"decision": "ok"}')])
+        agent = _schema_agent()
+        agent.retry = RetryPolicy(max_attempts=2, delay_seconds=0)
+
+        with (
+            patch.object(session, "disconnect", disconnect),
+            patch.object(provider, "_send_and_wait", send),
+            pytest.raises(type(primary)) as exc_info,
+        ):
+            await provider.execute(agent, {}, "review")
+
+        assert exc_info.value is primary
+        assert failure_kind_of(exc_info.value) is None
+        assert send.await_count == 1
+        assert disconnect.await_count == 1
 
     @pytest.mark.asyncio
     async def test_exhausted_retries_preserve_classification(self) -> None:
@@ -504,6 +552,83 @@ class TestHermesClassification:
 
 
 class TestClaudeAgentSdkClassification:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("join_confirmed", [False, True])
+    async def test_managed_schema_failure_preserves_identity_after_disconnect(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, join_confirmed: bool
+    ) -> None:
+        pytest.importorskip("claude_agent_sdk")
+        from conductor.execution.types import ManagedWorkspaceContext
+        from conductor.providers import claude_agent_sdk as adapter
+        from tests.test_providers.claude_sdk_harness import (
+            FakeTransport,
+            assistant_frame,
+            result_frame,
+        )
+
+        primary = ValidationError("Invalid final output", failure_kind="schema_error")
+        transport = FakeTransport()
+        transport.reply_with(assistant_frame('{"answer": "wrong"}'), result_frame())
+        scopes = Mock()
+        provider = adapter.ClaudeAgentSdkProvider()
+        workspace = ManagedWorkspaceContext(str(tmp_path), "schema-test", scopes)
+        releases: list[str] = []
+
+        async def observe(_invocation: str, owner: asyncio.Future[Any]) -> bool:
+            await asyncio.wait({owner})
+            return True
+
+        async def wait_terminal(_invocation: str) -> Any:
+            await asyncio.Event().wait()
+
+        async def wrap_stdio(_invocation: str, launch: Any) -> Any:
+            return launch
+
+        async def await_release(invocation: str) -> Any:
+            releases.append(invocation)
+            call, session, _auth = provider._managed_workspaces[workspace.root].resources
+            if invocation in (call.invocation, session.invocation):
+                assert transport.close_calls == 1
+            status = (
+                "released" if join_confirmed or invocation != call.invocation else "unconfirmed"
+            )
+            return SimpleNamespace(status=status)
+
+        scopes.owners.observe = AsyncMock(side_effect=observe)
+        scopes.owners.wait_terminal = AsyncMock(side_effect=wait_terminal)
+        scopes.wrap_stdio = AsyncMock(side_effect=wrap_stdio)
+        scopes.await_release = AsyncMock(side_effect=await_release)
+        monkeypatch.setattr(adapter, "_find_claude_cli", lambda: tmp_path / "claude")
+        managed_client_type = adapter._managed_client_type
+        assert managed_client_type is not None
+        monkeypatch.setattr(
+            adapter,
+            "_managed_client_type",
+            lambda options: managed_client_type(options, transport=transport),
+        )
+        build_output = Mock(side_effect=primary)
+        monkeypatch.setattr(provider, "_build_output", build_output)
+
+        with pytest.raises(ValidationError) as exc_info:
+            await provider.execute(
+                AgentDef(
+                    name="schema",
+                    prompt="answer",
+                    working_dir=str(tmp_path),
+                    retry=RetryPolicy(max_attempts=3),
+                ),
+                {},
+                "answer",
+                managed_workspace=workspace,
+            )
+
+        assert exc_info.value is primary
+        assert failure_kind_of(primary) == ("schema_error" if join_confirmed else None)
+        assert len(transport.user_messages) == 1
+        assert transport.close_calls == 1
+        assert len(releases) == 3
+        build_output.assert_called_once()
+
     @pytest.mark.parametrize(
         "status,stop_reason,expected",
         [

@@ -1544,6 +1544,8 @@ class CopilotProvider(AgentProvider):
                     )
                 return await execute_attempt()
             except ProviderError as e:
+                if getattr(e, "_copilot_disconnect_unconfirmed", False):
+                    raise
                 if managed_workspace is not None and (
                     not attempt_started or managed_workspace.root in self._managed_sealed_roots
                 ):
@@ -1611,6 +1613,8 @@ class CopilotProvider(AgentProvider):
                 # the workflow engine can present the original message.
                 raise
             except Exception as e:
+                if getattr(e, "_copilot_disconnect_unconfirmed", False):
+                    raise
                 if managed_workspace is not None and (
                     not attempt_started or managed_workspace.root in self._managed_sealed_roots
                 ):
@@ -2212,25 +2216,19 @@ class CopilotProvider(AgentProvider):
                                 exc_info=True,
                             )
 
-        except ProviderError as e:
-            if disconnect_unconfirmed:
-                suppress_failure_routing(e)
-            if e.is_retryable and self._runtime_is_dead():
-                raise self._runtime_unavailable_error(e) from e
-            raise
-        except ValidationError as e:
-            # Deterministic failures: a configuration error (e.g. unsupported
-            # reasoning_effort) or a schema-shape failure that already
-            # exhausted its recovery budget. Neither is fixed by re-running
-            # the agent, so surface unwrapped rather than letting the retry
-            # loop mask it.
-            if disconnect_unconfirmed:
-                suppress_failure_routing(e)
-            raise
-        except (BrokenPipeError, ConnectionResetError) as e:
-            raise self._runtime_unavailable_error(e) from e
         except Exception as e:
-            if _is_broken_pipe_error(e):
+            if disconnect_unconfirmed:
+                suppress_failure_routing(e)
+                e._copilot_disconnect_unconfirmed = True
+                raise
+            if isinstance(e, ProviderError):
+                if e.is_retryable and self._runtime_is_dead():
+                    raise self._runtime_unavailable_error(e) from e
+                raise
+            if isinstance(e, ValidationError):
+                # Configuration and exhausted schema recovery cannot improve on retry.
+                raise
+            if isinstance(e, (BrokenPipeError, ConnectionResetError)) or _is_broken_pipe_error(e):
                 raise self._runtime_unavailable_error(e) from e
             raise ProviderError(
                 f"Copilot SDK call failed: {e}",
@@ -2257,8 +2255,9 @@ class CopilotProvider(AgentProvider):
             if status == 429
             else None,
             is_retryable=retryable,
-            # An error the model provider reported for this request.
-            failure_kind="timeout" if status == 408 else "provider_error",
+            failure_kind=("timeout" if status == 408 else "provider_error")
+            if status is not None and 400 <= status <= 599
+            else None,
         )
 
     async def _send_and_wait(

@@ -217,7 +217,7 @@ agents:
 
 ## Failures and Retries
 
-Conductor does not run a transient-retry loop for Hermes: each agent execution makes a single `run_conversation` call, so `retry.max_attempts` and `retry_on` are not applied. Hermes's own library behavior is unchanged.
+Conductor does not run a transient-failure retry loop for Hermes, so `retry.max_attempts` and `retry_on` are not applied. Structured-output correction can make additional `run_conversation` calls, controlled by `retry.max_parse_recovery_attempts`. Hermes's own library behavior is unchanged.
 
 A terminal failure can be handed to a handler step with [`on_failure`](../workflow-syntax.md#failure-routing-on_failure) when it is one of:
 

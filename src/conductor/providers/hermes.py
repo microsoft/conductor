@@ -709,9 +709,6 @@ class HermesProvider(AgentProvider):
 
             try:
                 recovery_result = await loop.run_in_executor(None, _run_recovery)
-                response = recovery_result.get("final_response") or ""
-                messages = recovery_result.get("messages", [])
-                recovered = True
             except ValueError:
                 # A bad model name or kwargs surfaces as ValueError from the
                 # SDK. Left unwrapped: it is a caller error, not a transport
@@ -723,6 +720,24 @@ class HermesProvider(AgentProvider):
                     suggestion="Check hermes-agent logs and verify base_url/api_key.",
                     failure_kind=api_failure_kind(e),
                 ) from e
+
+            if recovery_result.get("failed"):
+                error_msg = recovery_result.get("error") or "hermes agent run failed"
+                raise ProviderError(
+                    f"Hermes recovery call failed for agent '{agent.name}': {error_msg}",
+                )
+
+            final_response = recovery_result.get("final_response")
+            if final_response is None:
+                partial_error = recovery_result.get("error") or "no final response returned"
+                raise ProviderError(
+                    f"Hermes recovery call returned no final response "
+                    f"for agent '{agent.name}': {partial_error}",
+                )
+
+            response = final_response
+            messages = recovery_result.get("messages", [])
+            recovered = True
 
         # A schema-shape failure keeps its own error: it names the offending
         # field and type, which the generic parse error would discard.

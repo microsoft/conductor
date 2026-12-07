@@ -12,8 +12,9 @@ import asyncio
 import textwrap
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -39,6 +40,7 @@ from conductor.events import WorkflowEvent, WorkflowEventEmitter
 from conductor.exceptions import (
     AgentTimeoutError,
     ConfigurationError,
+    InterruptError,
     MaxIterationsError,
     ProviderError,
 )
@@ -526,6 +528,133 @@ class TestRuntimeRefusals:
 
 
 class TestInterrupts:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("decision", ["resume", "kill"])
+    async def test_dashboard_pause_racing_failure_waits_before_handler(self, decision: str) -> None:
+        interrupt = asyncio.Event()
+        paused = asyncio.Event()
+        dashboard = SimpleNamespace(
+            has_connections=lambda: True,
+            resume_event=asyncio.Event(),
+            kill_event=asyncio.Event(),
+            disconnect_event=asyncio.Event(),
+        )
+        emitter, collector = _emitter()
+        emitter.subscribe(lambda event: paused.set() if event.type == "agent_paused" else None)
+        calls: list[str] = []
+
+        async def racing(agent: AgentDef, kwargs: dict[str, Any]) -> AgentOutput:
+            calls.append(agent.name)
+            if agent.name == "analyzer":
+                interrupt.set()
+                raise _api_error()
+            assert not interrupt.is_set()
+            return AgentOutput(content={"summary": "fb"}, raw_response="")
+
+        engine = WorkflowEngine(
+            _config(),
+            _FakeProvider(racing),
+            interrupt_event=interrupt,
+            web_dashboard=dashboard,  # type: ignore[arg-type]
+            event_emitter=emitter,
+        )
+        task = asyncio.create_task(engine.run({"topic": "x"}))
+        try:
+            await asyncio.wait_for(paused.wait(), timeout=5)
+            assert calls == ["analyzer"]
+            assert not task.done()
+            assert engine._current_agent_name == "fallback"
+            assert engine.context.agent_errors["analyzer"]["kind"] == "provider_error"
+            assert engine.limits.get_agent_execution_count("analyzer") == 1
+            assert "analyzer" not in engine._in_flight_attempts
+            assert collector.of_type("agent_paused")[0].data["agent_name"] == "fallback"
+
+            if decision == "resume":
+                dashboard.resume_event.set()
+                assert await asyncio.wait_for(task, timeout=5) == {"summary": "fb"}
+                assert calls == ["analyzer", "fallback"]
+                assert len(collector.of_type("agent_resumed")) == 1
+            else:
+                dashboard.kill_event.set()
+                with pytest.raises(InterruptError):
+                    await asyncio.wait_for(task, timeout=5)
+                assert calls == ["analyzer"]
+                assert not collector.of_type("agent_resumed")
+                assert engine._current_agent_name == "fallback"
+            assert len(collector.of_type("agent_failed")) == 1
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("target", ["fallback", "$end"])
+    async def test_dashboard_guidance_followup_failure_routes(self, target: str) -> None:
+        interrupt = asyncio.Event()
+        paused = asyncio.Event()
+        dashboard = SimpleNamespace(
+            has_connections=lambda: True,
+            resume_event=asyncio.Event(),
+            kill_event=asyncio.Event(),
+            disconnect_event=asyncio.Event(),
+        )
+        emitter, collector = _emitter()
+        emitter.subscribe(lambda event: paused.set() if event.type == "agent_paused" else None)
+        calls: list[str] = []
+
+        async def execute(agent: AgentDef, *args: Any, **kwargs: Any) -> AgentOutput:
+            calls.append(agent.name)
+            if agent.name == "analyzer":
+                interrupt.set()
+                return AgentOutput(content={"summary": "half"}, raw_response="", partial=True)
+            assert not interrupt.is_set()
+            return AgentOutput(content={"summary": "fb"}, raw_response="")
+
+        provider = _copilot(lambda a, p, c: {"summary": "unused"})
+        provider._interrupted_session = object()  # type: ignore[assignment]
+        config = _config(
+            on_failure=target,
+            output={"kind": "{{ analyzer.error.kind }}"},
+        )
+        engine = WorkflowEngine(
+            config,
+            provider,
+            interrupt_event=interrupt,
+            web_dashboard=dashboard,  # type: ignore[arg-type]
+            event_emitter=emitter,
+        )
+        with (
+            patch.object(provider, "execute", side_effect=execute),
+            patch.object(
+                provider, "send_followup", new=AsyncMock(side_effect=_api_error())
+            ) as send,
+        ):
+            task = asyncio.create_task(engine.run({"topic": "x"}))
+            try:
+                await asyncio.wait_for(paused.wait(), timeout=5)
+                assert calls == ["analyzer"]
+                engine.submit_guidance("be brief")
+                assert await asyncio.wait_for(task, timeout=5) == {"kind": "provider_error"}
+            finally:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        send.assert_awaited_once()
+        assert send.call_args.args[1] == "be brief"
+        assert calls == (["analyzer", "fallback"] if target == "fallback" else ["analyzer"])
+        failed = collector.of_type("agent_failed")
+        assert len(failed) == 1
+        assert failed[0].data["handled"] is True
+        assert failed[0].data["on_failure"] == target
+        assert engine.limits.get_agent_execution_count("analyzer") == 1
+        assert "analyzer" not in engine._in_flight_attempts
+        assert "analyzer" not in engine.context.agent_outputs
+        assert not collector.of_type("workflow_failed")
+        assert [e.data["agent_name"] for e in collector.of_type("agent_completed")] == (
+            ["fallback"] if target == "fallback" else []
+        )
+        assert len(collector.of_type("guidance_applied")) == 1
+
     @pytest.mark.asyncio
     async def test_racing_pause_is_handled_before_the_handler_starts(self) -> None:
         interrupt = asyncio.Event()
