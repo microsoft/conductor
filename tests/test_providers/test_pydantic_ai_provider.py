@@ -193,6 +193,36 @@ class TestExecuteInterrupt:
         assert output.output_tokens == 7
         assert output.tokens_used == 18
 
+    async def test_execute_with_interrupt_reports_partial_cache_usage(
+        self, provider: ClaudeProvider, no_mcp_manager: Any
+    ) -> None:
+        """Interrupted runs keep the cache breakdown used for cost estimates."""
+
+        def respond(messages: list[Any], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[TextPart("partial")],
+                usage=RequestUsage(
+                    input_tokens=100,
+                    output_tokens=7,
+                    cache_read_tokens=60,
+                    cache_write_tokens=30,
+                ),
+            )
+
+        agent = AgentDef(name="interrupted", model="test", prompt="do work")
+        signal = asyncio.Event()
+        signal.set()
+
+        with patch(
+            "conductor.providers._pydantic_ai.agent_builder.build_agent",
+            return_value=Agent(model=FunctionModel(respond), output_type=str),
+        ):
+            output = await provider.execute(agent, {}, "do work", interrupt_signal=signal)
+
+        assert output.partial is True
+        assert output.cache_read_tokens == 60
+        assert output.cache_write_tokens == 30
+
 
 class TestRetryHistory:
     """Tests for retry-history capture."""

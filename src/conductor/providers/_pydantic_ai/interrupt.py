@@ -43,7 +43,10 @@ from conductor.providers._pydantic_ai.events import (
     emit_output_recovery_event,
     emit_pydantic_event,
 )
-from conductor.providers._pydantic_ai.usage import last_request_input_tokens
+from conductor.providers._pydantic_ai.usage import (
+    last_request_input_tokens,
+    run_usage_to_agent_output_fields,
+)
 from conductor.telemetry import guards
 
 logger = logging.getLogger(__name__)
@@ -451,11 +454,14 @@ def _usage_from_result(result: AgentRunResult[Any] | None) -> dict[str, Any] | N
     if result is None or not hasattr(result, "usage"):
         return None
     usage = result.usage
+    fields = run_usage_to_agent_output_fields(usage)
     return {
         "requests": getattr(usage, "requests", None),
         "input_tokens": getattr(usage, "input_tokens", None),
         "output_tokens": getattr(usage, "output_tokens", None),
         "total_tokens": getattr(usage, "total_tokens", None),
+        "cache_read_tokens": fields["cache_read_tokens"],
+        "cache_write_tokens": fields["cache_write_tokens"],
     }
 
 

@@ -223,6 +223,8 @@ async def run_agent_pipeline(
             tokens_used=total_usage.get("total_tokens"),
             input_tokens=total_usage.get("input_tokens"),
             output_tokens=total_usage.get("output_tokens"),
+            cache_read_tokens=total_usage.get("cache_read_tokens"),
+            cache_write_tokens=total_usage.get("cache_write_tokens"),
             last_call_input_tokens=outcome.last_call_input_tokens,
             partial=True,
             model=model_name,
