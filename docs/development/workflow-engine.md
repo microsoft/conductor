@@ -177,7 +177,8 @@ human-in-the-loop surfaces (gates and the Esc/Ctrl+G interrupt listener).
   propagation. `WorkflowEngine._execute_loop` wraps primary dispatch (executor acquisition,
   guidance/callback preparation and `_execute_primary_agent`) in a narrow `except Exception` that
   emits `agent_failed` (`agent_name`, `elapsed`, `error_type`, `message`) through `_emit`, then
-  re-raises with a bare `raise`. The original exception (type, traceback, `TemplateError`
+  re-raises with a bare `raise` when no applicable `on_failure` route exists. In that case, the
+  original exception (type, traceback, `TemplateError`
   metadata, suggestion and cause) reaches the outer handlers unchanged, and they still own
   `workflow_failed` and the failure checkpoint.
 - This boundary excludes cancellation and subsequent processing, including dialog and local
@@ -188,6 +189,37 @@ human-in-the-loop surfaces (gates and the Esc/Ctrl+G interrupt listener).
   dispatch boundary. `asyncio.CancelledError` and other `BaseException`s bypass it.
 - Executor-level code (`AgentExecutor.execute`) does not emit lifecycle events: parallel,
   for-each, script, terminate and retry callers own their own `*_failed` events.
+
+### Failure routing (`on_failure`, #698)
+
+- `AgentDef.on_failure` (`OnFailureDef`, one literal `to`) is sequential-only. Targets and
+  placement are checked by one shared helper, `src/conductor/config/schema.py::on_failure_errors`,
+  used by `WorkflowConfig.validate_references`, `validate_workflow_config` and the engine's
+  `_enforce_failure_routes` in both `run()` and `resume()`; `_execute_parallel_group` and
+  `_execute_for_each_group` (before its empty-array return) refuse members that declare it, so a
+  `model_copy` cannot bypass the rule. `$continue` is never a failure target.
+- The transition lives at the primary dispatch boundary (and the CLI interactive re-execution in
+  the partial-output path) via `_record_agent_failure` and `_take_failure_route`. A failure is
+  routed only when `failure_kind_of(exc)` is set and the execution session is not sealed;
+  everything else keeps the existing `agent_failed` + re-raise behavior, byte for byte. Never wrap
+  success routing, final-output rendering, dialog or the validator's fail-open processing.
+- A handled failure emits exactly one `agent_failed` (plus `handled`, `error_kind`, `on_failure`),
+  stores `{kind, message}` with `WorkflowContext.store_failure` (removing any stale output),
+  counts one `LimitEnforcer.record_execution`, clears its in-flight attempt, and sets
+  `_current_agent_name` to the handler synchronously before any await. Then
+  `_take_failure_route` checks timeout and budget, emits `route_taken` (`on_failure: true`) and
+  runs the between-step interrupt check. It never evaluates success routes and never fabricates
+  `agent_completed` or usage.
+- Topology (`build_workflow_started_data`, `_build_static_subworkflow_topology`) and dry-run plans
+  (`_trace_path`) include failure edges with the display-only `when: on_failure`
+  (`ON_FAILURE_ROUTE_LABEL`); it is never passed to `Router`.
+- Context: `WorkflowContext.agent_errors` is serialized only when non-empty (additive, protected in
+  `_CHECKPOINT_PROTOCOL_KEYS`, validated on load) and reset at a generation boundary.
+  `error_sources` is bound from configuration (construction, `set_context`, generation install)
+  so `input: a.error` keeps its legacy `a.output.error` meaning for agents without `on_failure`.
+  Trimming never drops the failure the handler is about to read.
+- No checkpoint is written for a handled failure; the loop-top periodic save or a later failure
+  checkpoint persists it (at-least-once recovery).
 
 ### Checkpoints
 
@@ -429,6 +461,59 @@ A root route to `$continue` starts a new generation of the same run
 - Gate UI goes through `src/conductor/console.py` primitives; see
   [console output](console-output.md).
 
+### Gate timeouts and response arbitration
+
+User contract: [gate timeouts](../workflow-syntax.md#gate-timeouts) and
+[questions timeouts](../workflow-syntax.md#questions-timeouts) (#700).
+
+- **Scope.** Only `HumanGateStepDef.timeout` and `QuestionsStepDef.timeout`. The max-iterations
+  prompt, dialogs and the interrupt prompt never time out. `conductor run` does not validate, so
+  `WorkflowEngine._open_human_gate_activation` / `_open_questions_activation` render `after` and
+  fallback text and check the fallback (`questions_mod.timeout_fallback_blockers`) before
+  `gate_presented`/`questions_presented`; the static checks in
+  `src/conductor/config/validator.py::_validate_questions_timeout` are the advisory half.
+  `resolve_gate_timeout_seconds` is the one parser: empty or `0` disables, malformed, negative
+  or non-finite raises. `--skip-gates` returns before any activation is opened.
+- **Activation identity.** One `_GateActivation` per gate execution (a `questions` step keeps one
+  across answers, Back, rejections and the review). Its `deadline` is absolute Unix time from the
+  injectable `_gate_clock`; every presentation gets a fresh `prompt_id` (`_new_prompt_id`, or the
+  activation token plus a counter), including ordinary gates and resumed prompts.
+- **Arbitration.** `src/conductor/gate_resolution.py::GateResolver` (a stdlib leaf) is the single
+  winner per presentation. `_prepare_gate_channels` creates it and registers a
+  `GateRegistration` with the dashboard BEFORE the prompt is published; dashboard/HTTP responses
+  are validated and claimed at ingress (`_accept_web_submission`), the terminal arm claims once a
+  complete answer is read, and `GateResolver.wait` claims the timeout using bounded polls
+  (`_gate_poll_interval`) that re-read the wall clock, never one long monotonic wait. An accepted
+  answer is never displaced; a claim at or after the deadline loses. Never pick a winner from
+  `asyncio.wait`'s `done` set.
+- **Cooperative stdin.** A terminal arm that races the dashboard or a deadline reads through
+  `src/conductor/gates/input.py` (bounded descriptor polling and one-byte reads on POSIX,
+  `msvcrt`/`PeekNamedPipe` on Windows) via `read_on_daemon_thread(..., cancel_event=...)`.
+  Cancelling it stops and joins the reader and discards the abandoned partial line (`tcflush`)
+  before `_resume_listener` restarts the keyboard listener, so no reader competes for stdin
+  (`tests/test_gates/test_input_pty.py`). The plain terminal-only, untimed prompt keeps the
+  blocking `Prompt.ask` path.
+- **Checkpoint lifetime.** `_write_checkpoint` adds `active_gate` (`_GateActivation.to_state`)
+  only when the open activation belongs to `current_agent`. `_release_gate_channels` runs
+  synchronously before any cleanup `await`, copying an accepted winner into `selected`, so a
+  cancellation (dashboard Stop/Kill) between acceptance and commit keeps the human's answer. The
+  activation is cleared only after `context.store` (and at a continue-as-new boundary), never in
+  cancellation cleanup. `resume()` validates `checkpoint.active_gate` before anything runs
+  (`_validate_restored_gate`, `CheckpointError` on malformed or incompatible state) and the exact
+  resumed step consumes it once; a loop-top save preserves an unconsumed restored activation.
+  Pending human question answers retain the resolved question and navigation identity and must
+  match the reconstructed prompt before replay. Timeout winners retain the saved policy and use
+  current question defaults. Restored human-gate input fields must match the current option's
+  `prompt_for`. Child engines share only the clock; their activations never enter the parent
+  checkpoint, and re-running a `type: workflow` step opens a new activation.
+- **Events.** One `gate_timed_out` per activation, then the usual `gate_resolved` (with
+  `resolved_by`, `prompt_id`) and, for questions, `questions_completed` (with `resolved_by`).
+  Timed outputs carry `resolved_by` (`timeout`/`human`); questions items created by the fallback
+  carry `timed_out: true`. `active_gate` keys are in `_CHECKPOINT_PROTOCOL_KEYS`; their values are
+  still scrubbed. Tests: `tests/test_engine/test_gate_timeout.py`,
+  `tests/test_gate_resolution.py`, `tests/test_cli/test_web_kill_checkpoint.py`,
+  `tests/test_engine/test_subworkflow.py::TestSubWorkflowGateTimeoutBoundary`.
+
 ## Change checklist
 
 - [ ] New config restriction: added to `src/conductor/config/validator.py` AND enforced at run
@@ -452,6 +537,8 @@ A root route to `$continue` starts a new generation of the same run
 - [ ] Decision-step change keeps the three dispatch sites, run/resume eligibility, the routable
       failure boundary and the refusal invariant in sync
       (`tests/test_engine/test_decision_workflow.py`).
+- [ ] Gate interaction change keeps one resolver per presentation, registration before
+      publication, cooperative terminal shutdown and the `active_gate` lifetime rules above.
 - [ ] Run `uv run pytest tests/test_engine tests/test_executor tests/test_config tests/test_gates`.
 
 ## Rationale and evidence

@@ -81,6 +81,8 @@ class AnswerRecord:
     question: str
     answer: str | None
     source: AnswerSource
+    timed_out: bool = False
+    """Created by the step's timeout fallback rather than by a human."""
 
     @property
     def skipped(self) -> bool:
@@ -94,7 +96,7 @@ class AnswerRecord:
         return self.source == "skipped"
 
     @classmethod
-    def for_skip(cls, question: ResolvedQuestion) -> AnswerRecord:
+    def for_skip(cls, question: ResolvedQuestion, *, timed_out: bool = False) -> AnswerRecord:
         """Build the record for a skipped question, applying its default.
 
         A declared default is a real answer, so it is recorded as one. Three
@@ -102,6 +104,7 @@ class AnswerRecord:
 
         Args:
             question: The question being skipped.
+            timed_out: Whether the step's timeout fallback is skipping it.
 
         Returns:
             The answer record.
@@ -111,6 +114,7 @@ class AnswerRecord:
             question=question.text,
             answer=question.default,
             source="default" if question.default is not None else "skipped",
+            timed_out=timed_out,
         )
 
 
@@ -416,10 +420,119 @@ def build_review_prompt(
     )
 
 
+TimeoutChoice = Literal["recommended", "skip_all"]
+"""Fallback a questions step applies when its timeout fires."""
+
+
+def _validate_timeout_choice(choose: TimeoutChoice) -> None:
+    if choose not in ("recommended", "skip_all"):
+        raise ExecutionError(
+            f"Unknown questions timeout fallback policy {choose!r}; "
+            "expected 'recommended' or 'skip_all'."
+        )
+
+
+def unresolved_questions(
+    order: list[ResolvedQuestion], records: dict[str, AnswerRecord]
+) -> list[ResolvedQuestion]:
+    """Questions with no committed answer or explicit skip, in order."""
+    return [q for q in order if q.id not in records]
+
+
+def timeout_fallback_blockers(
+    choose: TimeoutChoice,
+    order: list[ResolvedQuestion],
+    records: dict[str, AnswerRecord],
+) -> list[str]:
+    """Ids of unresolved questions the fallback cannot settle.
+
+    ``recommended`` needs an explicit ``default`` on every unresolved question
+    (choice order and labels such as "Recommended" never count as one).
+    ``skip_all`` keeps the ordinary skip rule: a required question without a
+    default cannot be skipped.
+
+    Args:
+        choose: The configured fallback.
+        order: All questions, in presentation order.
+        records: Answers committed so far.
+
+    Returns:
+        Blocking question ids; empty when the fallback is viable.
+    """
+    _validate_timeout_choice(choose)
+    pending = unresolved_questions(order, records)
+    if choose == "recommended":
+        return [q.id for q in pending if q.default is None]
+    return [q.id for q in pending if q.required and q.default is None]
+
+
+def describe_timeout_fallback(choose: TimeoutChoice) -> str:
+    """Short human-readable description of a questions fallback."""
+    _validate_timeout_choice(choose)
+    if choose == "recommended":
+        return "answers the remaining questions with their declared defaults"
+    return "skips the remaining questions"
+
+
+def apply_timeout_fallback(
+    choose: TimeoutChoice,
+    order: list[ResolvedQuestion],
+    records: dict[str, AnswerRecord],
+    *,
+    agent_name: str,
+) -> QuestionsOutcome:
+    """Settle every unresolved question with the timeout fallback, in place.
+
+    Committed answers and explicit skips are kept. Records created here are
+    marked ``timed_out`` so they cannot be mistaken for human answers.
+
+    Args:
+        choose: The configured fallback.
+        order: All questions, in presentation order.
+        records: Answer store, mutated in place.
+        agent_name: Node name, for error messages.
+
+    Returns:
+        ``completed`` when nothing was left or defaults were recorded,
+        ``skipped_remaining`` when the fallback skipped questions.
+
+    Raises:
+        ExecutionError: If the fallback cannot settle a question.
+    """
+    blockers = timeout_fallback_blockers(choose, order, records)
+    if blockers:
+        raise ExecutionError(
+            timeout_fallback_error(choose, blockers, agent_name=agent_name),
+            suggestion="Give every such question an explicit 'default', or change timeout.choose.",
+        )
+    pending = unresolved_questions(order, records)
+    if not pending:
+        return OUTCOME_COMPLETED
+    for question in pending:
+        records[question.id] = AnswerRecord.for_skip(question, timed_out=True)
+    return OUTCOME_COMPLETED if choose == "recommended" else OUTCOME_SKIPPED_REMAINING
+
+
+def timeout_fallback_error(choose: TimeoutChoice, blockers: list[str], *, agent_name: str) -> str:
+    """Explain why a questions timeout fallback cannot apply."""
+    _validate_timeout_choice(choose)
+    if choose == "recommended":
+        return (
+            f"Questions step '{agent_name}' times out with 'recommended', but unresolved "
+            f"question(s) {blockers} declare no explicit 'default'"
+        )
+    return (
+        f"Questions step '{agent_name}' times out with 'skip_all', but unresolved required "
+        f"question(s) {blockers} have no 'default' and cannot be skipped"
+    )
+
+
 def build_output(
     records: dict[str, AnswerRecord],
     order: list[ResolvedQuestion],
     outcome: QuestionsOutcome,
+    *,
+    timed_out: bool | None = None,
 ) -> dict[str, Any]:
     """Assemble the node's output from the answers collected so far.
 
@@ -428,6 +541,9 @@ def build_output(
         order: All questions, in presentation order.
         outcome: Terminal state; ``in_progress`` only in a mid-node
             checkpoint.
+        timed_out: For a step with an active timeout, whether the timeout
+            finished it. ``None`` (no timeout) omits the key, keeping the
+            output of untimed steps unchanged.
 
     Returns:
         The node output dict.
@@ -440,15 +556,16 @@ def build_output(
         record = records.get(question.id)
         if record is None:
             continue
-        items.append(
-            {
-                "id": record.id,
-                "question": record.question,
-                "answer": record.answer,
-                "source": record.source,
-                "skipped": record.skipped,
-            }
-        )
+        item: dict[str, Any] = {
+            "id": record.id,
+            "question": record.question,
+            "answer": record.answer,
+            "source": record.source,
+            "skipped": record.skipped,
+        }
+        if record.timed_out:
+            item["timed_out"] = True
+        items.append(item)
         if not record.skipped and record.answer is not None:
             answers[record.id] = record.answer
         if record.answer is not None:
@@ -456,7 +573,7 @@ def build_output(
 
     answered_count = len(answers)
     skipped_count = sum(1 for r in records.values() if r.skipped)
-    return {
+    output: dict[str, Any] = {
         "answers": answers,
         "items": items,
         "transcript": "\n\n".join(transcript_parts),
@@ -465,6 +582,10 @@ def build_output(
         "answered_any": answered_count > 0,
         "outcome": outcome,
     }
+    if timed_out is not None:
+        output["timed_out"] = timed_out
+        output["resolved_by"] = "timeout" if timed_out else "human"
+    return output
 
 
 __all__ = [
@@ -484,9 +605,15 @@ __all__ = [
     "NavFlags",
     "QuestionsOutcome",
     "ResolvedQuestion",
+    "TimeoutChoice",
+    "apply_timeout_fallback",
     "build_output",
     "build_review_prompt",
     "build_prompt",
     "coerce_questions",
+    "describe_timeout_fallback",
     "resolve_questions",
+    "timeout_fallback_blockers",
+    "timeout_fallback_error",
+    "unresolved_questions",
 ]

@@ -1,0 +1,99 @@
+# Human gate and questions timeouts
+#
+# A `human_gate` or `questions` step can fall back to an author-declared
+# choice when nobody answers in time. The timeout is opt-in and per gate:
+# without `--input gate_timeout=...` this workflow waits for you as usual,
+# because an empty `after` disables the timeout.
+#
+# No provider is called (gates, questions and a set step only).
+#
+# Usage:
+#   # Attended (no timeout):
+#   conductor run examples/human-gate-timeout.yaml
+#
+#   # Let each gate fall back after 20 seconds:
+#   conductor run examples/human-gate-timeout.yaml --input gate_timeout=20s
+#
+#   # Answer from the dashboard instead (same deadline, shown as a countdown):
+#   conductor run examples/human-gate-timeout.yaml --web --input gate_timeout=2m
+#
+# Only a fully submitted answer counts. Selecting an option, opening the
+# feedback editor or typing does not extend the deadline, and there is no
+# snooze. The step output records `resolved_by: timeout` when the fallback
+# decided, so downstream steps can tell it from a human answer.
+
+workflow:
+  name: human-gate-timeout
+  description: Gates that fall back to a declared default after a timeout.
+  version: "1.0.0"
+  entry_point: review
+
+  input:
+    gate_timeout:
+      type: string
+      default: ""
+      description: >-
+        How long each gate waits before its fallback applies, e.g. 30s, 5m or
+        1h. Empty (the default) waits indefinitely.
+
+  limits:
+    max_iterations: 10
+
+agents:
+  - name: review
+    type: human_gate
+    prompt: |
+      **Release review**
+
+      Approve the release, or request changes with feedback.
+    options:
+      - label: Approve
+        value: approve
+        route: settings
+      - label: Request changes
+        value: changes
+        route: $end
+        prompt_for: feedback
+        multiline: true
+    # Fallback: when the deadline passes with no complete answer, select
+    # "Request changes" with this text (required because that option asks
+    # for `feedback`).
+    timeout:
+      after: "{{ workflow.input.gate_timeout }}"
+      choose: changes
+      additional_input:
+        feedback: "No reviewer responded before the deadline."
+
+  - name: settings
+    type: questions
+    prompt: Confirm the release settings.
+    questions:
+      - id: channel
+        text: Which channel should receive the release?
+        choices: [stable, beta]
+        default: beta
+      - id: notes
+        text: Anything to add to the release notes?
+        default: ""
+    # One deadline covers the whole step, including the review screen.
+    # `recommended` records each unresolved question's explicit `default`
+    # (every question must declare one); answers already given are kept.
+    timeout:
+      after: "{{ workflow.input.gate_timeout }}"
+      choose: recommended
+    routes:
+      - to: summary
+
+  - name: summary
+    type: set
+    values:
+      channel: "{{ settings.output.answers.channel | default('') }}"
+      decided_by: "{{ settings.output.resolved_by | default('human') }}"
+    routes:
+      - to: $end
+
+output:
+  review: "{{ review.output.selected }}"
+  review_resolved_by: "{{ review.output.resolved_by | default('human') }}"
+  feedback: "{{ review.output.additional_input.feedback | default('') }}"
+  channel: "{{ summary.output.channel | default('') if summary is defined else '' }}"

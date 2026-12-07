@@ -7,7 +7,62 @@ to help users resolve issues.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal, get_args
+
+FailureKind = Literal["provider_error", "timeout", "parse_error", "schema_error"]
+"""Stable kinds of agent failure an ``on_failure`` handler may receive.
+
+- ``provider_error``: a terminal provider/API failure reported by the provider.
+- ``timeout``: a provider/API request timeout (never an agent or workflow deadline).
+- ``parse_error``: the final model response could not be parsed as structured output.
+- ``schema_error``: the final model response did not match the declared output schema.
+"""
+
+FAILURE_KINDS: frozenset[str] = frozenset(get_args(FailureKind))
+
+
+def normalize_failure_kind(value: object) -> FailureKind | None:
+    """Return ``value`` when it names a supported failure kind, else ``None``.
+
+    Unknown or malformed values (for example from a newer runner) are treated
+    as unclassified, so they never make a failure routable.
+    """
+    if isinstance(value, str) and value in FAILURE_KINDS:
+        return value  # type: ignore[return-value]
+    return None
+
+
+def failure_kind_of(error: BaseException | None) -> FailureKind | None:
+    """Return the explicit failure classification carried by ``error``.
+
+    Only ``ProviderError`` and ``ValidationError`` carry a classification, and
+    only when the code that raised them set one. Retryability, exception type
+    and message text are never consulted.
+    """
+    if isinstance(error, (ProviderError, ValidationError)):
+        return normalize_failure_kind(error.failure_kind)
+    return None
+
+
+def classify_failure[E: BaseException](error: E, kind: FailureKind) -> E:
+    """Mark ``error`` with a failure classification and return it.
+
+    Has no effect on exception types that cannot carry a classification.
+    """
+    if isinstance(error, (ProviderError, ValidationError)):
+        error.failure_kind = kind
+    return error
+
+
+def suppress_failure_routing(error: BaseException | None) -> None:
+    """Remove any failure classification from ``error``.
+
+    Used when cleanup or ownership of the failed invocation cannot be
+    confirmed: such a failure must stay fatal even though its original
+    exception remains the one reported.
+    """
+    if isinstance(error, (ProviderError, ValidationError)):
+        error.failure_kind = None
 
 
 class ConductorError(Exception):
@@ -159,6 +214,8 @@ class ValidationError(ConductorError):
         field_name: str | None = None,
         expected_type: str | None = None,
         actual_value: str | None = None,
+        *,
+        failure_kind: FailureKind | None = None,
     ) -> None:
         """Initialize a ValidationError.
 
@@ -170,7 +227,11 @@ class ValidationError(ConductorError):
             field_name: Optional name of the field that failed validation.
             expected_type: Optional expected type for the field.
             actual_value: Optional string representation of the actual value.
+            failure_kind: Optional explicit classification of a final model
+                response failure (``parse_error`` or ``schema_error``).
+                ``None`` (the default) keeps the failure non-routable.
         """
+        self.failure_kind: FailureKind | None = failure_kind
         self.field_name = field_name
         self.expected_type = expected_type
         self.actual_value = actual_value
@@ -251,6 +312,8 @@ class ProviderError(ConductorError):
         status_code: int | None = None,
         provider_name: str | None = None,
         is_retryable: bool | None = None,
+        *,
+        failure_kind: FailureKind | None = None,
     ) -> None:
         """Initialize a ProviderError.
 
@@ -262,7 +325,11 @@ class ProviderError(ConductorError):
             status_code: Optional HTTP status code from the provider.
             provider_name: Optional name of the provider.
             is_retryable: Optional override for retryability. If None, determined by status_code.
+            failure_kind: Optional explicit classification that makes a terminal
+                failure eligible for an agent's ``on_failure`` route. Independent
+                of retryability. ``None`` (the default) keeps the failure fatal.
         """
+        self.failure_kind: FailureKind | None = failure_kind
         self.status_code = status_code
         self.provider_name = provider_name
 

@@ -205,6 +205,14 @@ records, and retention are in [CLI and runs](cli-and-runs.md); user-facing behav
   (`tests/test_fleet/test_tui_actions.py::TestGateInputCollection`,
   `tests/test_fleet/test_tui_runs.py::TestChainedGateResolution`,
   `tests/test_engine/test_workflow.py::TestWorkflowEngineHumanGates::test_human_gate_web_response_nests_additional_input`).
+- Captured prompt token (#700): `resolve_gate` forwards the `GateInfo.prompt_id` of the prompt the
+  operator was shown through `_resolve_gate_sync` to `_gate_respond_impl(prompt_id=...,
+  discover=False)`, on the first submission and on every retry. It MUST NOT rediscover the
+  token from `/api/gate-status` after text was composed: a newer prompt opened meanwhile would
+  receive an answer written for the old one; the server refuses the stale token instead. A timed
+  gate's `GateInputModal` shows the fixed deadline and that composing does not extend it; there
+  is no snooze action
+  (`tests/test_fleet/test_tui_actions.py::TestGatePromptTokenIsCaptured`).
 
 ### Event-log derived state
 

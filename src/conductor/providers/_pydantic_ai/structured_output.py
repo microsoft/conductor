@@ -16,7 +16,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from conductor.config.schema import OutputField
-from conductor.exceptions import ProviderError, ValidationError
+from conductor.exceptions import ProviderError, ValidationError, classify_failure
 from conductor.executor.output import parse_json_output, validate_output
 from conductor.providers._output_shape import normalize_agent_output
 
@@ -56,9 +56,7 @@ def extract_content(
 
     if isinstance(output, BaseModel):
         content = output.model_dump(exclude_unset=True)
-        content = normalize_agent_output(content, output_schema)
-        validate_output(content, output_schema, warn_undeclared_keys=True)
-        return content
+        return _validate_final_shape(content, output_schema)
 
     if isinstance(output, str):
         return parse_text_fallback(output, output_schema, agent_name)
@@ -66,7 +64,23 @@ def extract_content(
     raise ProviderError(
         f"Agent '{agent_name}' produced non-structured output for a structured schema",
         suggestion="Ensure the model calls the output tool or returns valid JSON",
+        failure_kind="parse_error",
     )
+
+
+def _validate_final_shape(content: Any, output_schema: dict[str, OutputField]) -> Any:
+    """Normalize and validate a final response, classifying a rejection as ``schema_error``.
+
+    Returns:
+        The normalized content.
+    """
+    try:
+        content = normalize_agent_output(content, output_schema)
+        validate_output(content, output_schema, warn_undeclared_keys=True)
+    except ValidationError as exc:
+        classify_failure(exc, "schema_error")
+        raise
+    return content
 
 
 def _wrap_text_output(output: Any) -> dict[str, Any]:
@@ -108,11 +122,10 @@ def parse_text_fallback(
         raise ProviderError(
             f"Agent '{agent_name}' returned text that could not be parsed as JSON",
             suggestion=f"{e.suggestion} Ensure the model uses the structured output tool.",
+            failure_kind="parse_error",
         ) from e
 
     # Provider parity: apply the same shape normalization (e.g. single-field
     # {"value": ...} wrappers) that copilot.py and hermes.py apply before
     # validating, so this fallback path honors the issue #343 contract.
-    content = normalize_agent_output(content, output_schema)
-    validate_output(content, output_schema, warn_undeclared_keys=True)
-    return content
+    return _validate_final_shape(content, output_schema)

@@ -62,7 +62,13 @@ except ImportError:
 from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError
 
 from conductor.config.schema import RetryPolicy
-from conductor.exceptions import ProviderError, ValidationError
+from conductor.exceptions import (
+    FailureKind,
+    ProviderError,
+    ValidationError,
+    failure_kind_of,
+)
+from conductor.providers._failure import api_failure_kind
 
 logger = logging.getLogger(__name__)
 
@@ -267,6 +273,50 @@ def _is_retryable_error(exception: Exception) -> bool:
                 return True
 
     return False
+
+
+# Message pydantic-ai gives the ``UnexpectedModelBehavior`` it raises once the
+# output-retry budget is exhausted (``_agent_graph.consume_output_retry`` and
+# ``_tool_execution``). Other ``UnexpectedModelBehavior`` instances, such as a
+# function tool exceeding its retries, carry different text. Pinned by
+# ``tests/test_providers/test_failure_classification.py``.
+_OUTPUT_EXHAUSTED_PREFIX = "Exceeded maximum output retries ("
+
+
+def _output_exhaustion_kind(exception: BaseException) -> FailureKind | None:
+    """Classify pydantic-ai's exhausted structured-output budget, else ``None``.
+
+    Neither the ``UnexpectedModelBehavior`` type alone nor a validation cause
+    proves that the final output failed: only the output-retry exhaustion
+    raised by pydantic-ai does. Its cause then separates malformed JSON (or a
+    missing output-tool call) from a schema rejection.
+    """
+    if type(exception).__name__ != "UnexpectedModelBehavior":
+        return None
+    message = getattr(exception, "message", None)
+    if not isinstance(message, str) or not message.startswith(_OUTPUT_EXHAUSTED_PREFIX):
+        return None
+    from pydantic import ValidationError as PydanticValidationError
+
+    cause = exception.__cause__
+    if isinstance(cause, PydanticValidationError):
+        if any(error.get("type") == "json_invalid" for error in cause.errors()):
+            return "parse_error"
+        return "schema_error"
+    return "parse_error"
+
+
+def _terminal_failure_kind(exception: BaseException | None) -> FailureKind | None:
+    """Failure classification carried onto a terminal ``ProviderError``/``ValidationError``.
+
+    Conductor exceptions keep their own explicit classification (none when
+    unclassified); SDK exceptions are classified only by type.
+    """
+    if exception is None:
+        return None
+    if isinstance(exception, (ProviderError, ValidationError)):
+        return failure_kind_of(exception)
+    return _output_exhaustion_kind(exception) or api_failure_kind(exception)
 
 
 def _parse_retry_after(value: Any) -> Decimal | None:
@@ -535,11 +585,13 @@ async def execute_with_retry[T](
                         suggestion="Check API key, model name, and request parameters",
                         status_code=status_code,
                         is_retryable=False,
+                        failure_kind=_terminal_failure_kind(e),
                     ) from e
                 raise ProviderError(
                     f"Pydantic AI call failed: {_describe_stream_error(e)}",
                     suggestion="Check API key, model name, and request parameters",
                     is_retryable=False,
+                    failure_kind=_terminal_failure_kind(e),
                 ) from e
 
             if retry_config.retry_on is not None:
@@ -558,6 +610,7 @@ async def execute_with_retry[T](
                         ),
                         status_code=_extract_status_code(e),
                         is_retryable=False,
+                        failure_kind=_terminal_failure_kind(e),
                     ) from e
 
             if attempt >= retry_config.max_attempts:
@@ -576,6 +629,7 @@ async def execute_with_retry[T](
                         suggestion="Wait for the provider's rate limit to reset before rerunning.",
                         status_code=status_code,
                         is_retryable=False,
+                        failure_kind=_terminal_failure_kind(e),
                     ) from e
                 delay = max(delay, _calculate_delay(attempt, retry_config))
                 logger.warning(
@@ -644,6 +698,7 @@ async def execute_with_retry[T](
                     "Fix the model's output to match the declared schema; "
                     "retrying will not resolve a shape mismatch."
                 ),
+                failure_kind=_output_exhaustion_kind(last_error),
             ) from cause
         suggestion = (
             "Model repeatedly failed to produce valid structured output (output tool not called); "
@@ -673,4 +728,5 @@ async def execute_with_retry[T](
         suggestion=suggestion,
         status_code=_extract_status_code(last_error) if last_error is not None else None,
         is_retryable=False,
+        failure_kind=_terminal_failure_kind(last_error),
     ) from last_error

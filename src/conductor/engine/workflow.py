@@ -11,6 +11,7 @@ import contextlib
 import copy
 import json
 import logging
+import math
 import os
 import sys
 import tempfile
@@ -20,13 +21,14 @@ import uuid
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
 
 from conductor import redaction
 from conductor.billing import BillingMode, aggregate_label
 from conductor.config.environment import ResolvedEnvironment, builtin_local_environment
 from conductor.config.schema import (
     CONTINUE_TARGET,
+    ON_FAILURE_ROUTE_LABEL,
     RESERVED_ROUTE_TARGETS,
     AgentDef,
     DecisionStepDef,
@@ -39,6 +41,8 @@ from conductor.config.schema import (
     TerminateStepDef,
     WaitStepDef,
     WorkflowStepDef,
+    on_failure_errors,
+    resolve_gate_timeout_seconds,
 )
 from conductor.duration import parse_duration
 from conductor.engine.bundle_prep import (
@@ -88,6 +92,7 @@ from conductor.exceptions import (
     TemplateError,
     ValidationError,
     WorkflowTerminated,
+    failure_kind_of,
     find_gate_policy_error,
 )
 from conductor.exceptions import (
@@ -126,11 +131,21 @@ from conductor.executor.set_step import (
 )
 from conductor.executor.template import TemplateRenderer
 from conductor.executor.wait import WaitExecutor, WaitOutput
+from conductor.gate_resolution import (
+    DEFAULT_POLL_INTERVAL as GATE_POLL_INTERVAL,
+)
+from conductor.gate_resolution import (
+    GateRegistration,
+    GateResolver,
+    GateSubmission,
+    GateSubmitOutcome,
+)
 from conductor.gates.human import (
     GateChoice,
     GatePrompt,
     GateResponse,
     GateResult,
+    GateTimeout,
     HumanGateHandler,
     MaxIterationsHandler,
     MaxIterationsPromptResult,
@@ -170,6 +185,109 @@ class _CheckpointSnapshot:
     limits: LimitEnforcer
     current_agent: str
     accounting: dict[str, Any] | None
+
+
+_GATE_REVIEW_TARGET = "__review__"
+"""``selected_target`` of a questions step's closing review prompt."""
+
+_GATE_STEP_KINDS = frozenset({"human_gate", "questions"})
+_GATE_WINNER_CHANNELS = frozenset({"terminal", "web", "timeout", "restored"})
+
+
+def _selected_state(
+    winner: GateSubmission, target: str | None, question_identity: str | None = None
+) -> dict[str, Any]:
+    """Checkpoint form of a gate winner that has not yet been committed."""
+    return {
+        "resolved_by": winner.channel,
+        "selected_value": winner.value,
+        "selected_label": winner.label,
+        "selected_input": dict(winner.additional_input),
+        "selected_target": target,
+        **({"selected_question": question_identity} if question_identity is not None else {}),
+        "accepted_at": winner.accepted_at,
+    }
+
+
+@dataclass
+class _GateActivation:
+    """One timed gate activation: a single deadline and fallback.
+
+    A ``human_gate`` step presents once per activation; a ``questions`` step
+    presents many prompts (answers, Back, review) under one activation. The
+    state is captured by checkpoints until the step's output is committed, so
+    a resumed run keeps the original deadline rather than starting a new one.
+    """
+
+    step_kind: Literal["human_gate", "questions"]
+    step_name: str
+    activation_id: str
+    deadline: float
+    after_seconds: float
+    fallback_choose: str
+    fallback_input: dict[str, str]
+    description: str
+    fallback_label: str | None = None
+    target: str | None = None
+    """Question id (or the review marker) the current presentation asks about."""
+    question_identity: str | None = None
+    resolver: GateResolver | None = None
+    """Resolver of the presentation currently open, if any."""
+    selected: dict[str, Any] | None = None
+    """Winner observed but not yet committed to context."""
+    restored_selected: dict[str, Any] | None = None
+    """Winner recovered from a checkpoint, applied to the matching prompt."""
+
+    def gate_timeout(self) -> GateTimeout:
+        return GateTimeout(
+            deadline=self.deadline,
+            activation_id=self.activation_id,
+            description=self.description,
+            fallback_value=self.fallback_choose if self.step_kind == "human_gate" else None,
+            fallback_label=self.fallback_label,
+            fallback_input=dict(self.fallback_input),
+        )
+
+    def event_fields(self) -> dict[str, Any]:
+        return {
+            "activation_id": self.activation_id,
+            "deadline": self.deadline,
+            "timeout": {
+                "after_seconds": self.after_seconds,
+                "choose": self.fallback_choose,
+                "choose_label": self.fallback_label,
+                "description": self.description,
+            },
+        }
+
+    def to_state(self) -> dict[str, Any]:
+        selected = self.selected
+        if self.resolver is not None:
+            winner = self.resolver.winner
+            if winner is not None and winner.channel != "restored":
+                selected = _selected_state(winner, self.target, self.question_identity)
+        if selected is None:
+            selected = self.restored_selected
+        return {
+            "activation_id": self.activation_id,
+            "step_kind": self.step_kind,
+            "step_name": self.step_name,
+            "deadline": self.deadline,
+            "after_seconds": self.after_seconds,
+            "fallback_choose": self.fallback_choose,
+            "fallback_input": dict(self.fallback_input),
+            "selected": selected,
+        }
+
+
+@dataclass
+class _PreparedGate:
+    """Channels opened for one presentation before it is published."""
+
+    prompt_id: str | None
+    resolver: GateResolver
+    registration: GateRegistration | None
+    activation: _GateActivation | None
 
 
 def _release_workspace_claim(claim: WorkspaceClaim) -> None:
@@ -486,6 +604,22 @@ _ANSWER_SOURCES = frozenset({"choice", "free_text", "default", "skipped"})
 """Legal ``AnswerRecord.source`` values, for validating restored checkpoints."""
 
 _MCP_STEP_POOL_MAX = 16
+
+# Bound on a handled failure's ``<agent>.error.message`` in workflow context.
+_FAILURE_MESSAGE_MAX_CHARS = 2000
+
+
+def _failure_route_edges(config: WorkflowConfig) -> list[dict[str, Any]]:
+    """Topology edges for ``on_failure`` routes, labelled for display only.
+
+    The ``when`` label is never passed to the router as an expression.
+    """
+    return [
+        {"from": name, "to": target, "when": ON_FAILURE_ROUTE_LABEL, "on_failure": True}
+        for name, target in config.failure_routes.items()
+    ]
+
+
 """Upper bound on engine-owned MCP managers pooled for ``type: mcp`` steps.
 
 One pool entry is a live server process keyed by ``(server_name, cwd)``; a
@@ -828,6 +962,7 @@ class WorkflowEngine:
             workflow_dir=str(Path(workflow_path).resolve().parent) if workflow_path else "",
             workflow_file=str(Path(workflow_path).resolve()) if workflow_path else "",
             workflow_name=config.workflow.name,
+            error_sources=frozenset(config.failure_routes),
         )
         self.renderer = TemplateRenderer(oci_files=oci_files)
         self.router = Router()
@@ -1063,6 +1198,16 @@ class WorkflowEngine:
         # True only for the first questions node reached via resume(), so a
         # loop-back re-asks rather than replaying the prior pass's answers.
         self._resuming_questions: bool = False
+        # Timed gate activation open on this engine (never a child's), and a
+        # validated activation from the resumed checkpoint, consumed once by
+        # the exact step it belongs to.
+        self._gate_activation: _GateActivation | None = None
+        self._restored_gate_state: dict[str, Any] | None = None
+        self._prepared_gate: _PreparedGate | None = None
+        # Wall clock for gate deadlines and the bound on how long a waiter
+        # sleeps before re-reading it; injectable for tests.
+        self._gate_clock: Callable[[], float] = _time.time
+        self._gate_poll_interval: float = GATE_POLL_INTERVAL
         # Monotonic timestamp of the last periodic checkpoint (issue #244),
         # used to evaluate the runtime.checkpoint.every_seconds throttle at
         # step boundaries. None until the first periodic checkpoint is saved.
@@ -2071,7 +2216,8 @@ class WorkflowEngine:
                     {"from": f.name, "to": r.to, "when": r.when}
                     for f in sub_config.for_each
                     for r in f.routes
-                ],
+                ]
+                + _failure_route_edges(sub_config),
             }
         except Exception:  # noqa: BLE001 — defensive preview, see docstring
             logger.debug(
@@ -2297,7 +2443,8 @@ class WorkflowEngine:
                 }
                 for f in self.config.for_each
                 for r in f.routes
-            ],
+            ]
+            + _failure_route_edges(self.config),
             **self._yaml_source_field(),
             "metadata": self.config.workflow.metadata,
             # The values this run was launched with. Recorded so a reader
@@ -3918,6 +4065,7 @@ class WorkflowEngine:
             oci_files=child_files,
             _inherited_oci_marketplaces=self._oci_marketplace_names,
         )
+        self._inherit_gate_timing(child_engine)
 
         output = await self._run_child_engine(child_engine, sub_inputs, agent)
         # Roll the child's spend up into the parent tracker so a parent-level
@@ -4074,6 +4222,7 @@ class WorkflowEngine:
         child_engine_kwargs["instructions_preamble"] = child_preamble
 
         child_engine = WorkflowEngine(**child_engine_kwargs)
+        self._inherit_gate_timing(child_engine)
 
         output = await self._run_child_engine(child_engine, sub_inputs, agent)
         usage = child_engine.usage_tracker.get_summary()
@@ -4805,6 +4954,7 @@ class WorkflowEngine:
                 oci_backends = self._refresh_root_inventories()
             self._enforce_continuation_scope()
             self._enforce_decision_eligibility()
+            self._enforce_failure_routes()
             persistence = self._workspace_persistence()
             if self._subworkflow_depth == 0 and persistence is not None:
                 if not self._run_id:
@@ -4936,6 +5086,11 @@ class WorkflowEngine:
             source is not None and (checkpoint is None or checkpoint.resume_contract is None)
         ):
             raise CheckpointError("OCI resume requires a checkpoint for the verified source.")
+        restored_gate = (
+            self._validate_restored_gate(checkpoint.active_gate, current_agent_name)
+            if checkpoint is not None and checkpoint.active_gate is not None
+            else None
+        )
 
         if self._subworkflow_depth == 0:
             self._execution_session.begin_generation()
@@ -4951,6 +5106,12 @@ class WorkflowEngine:
         # ordinary loop-back the node must ask its new questions, not replay
         # the previous pass's answers under the same positional ids.
         self._resuming_questions = True
+
+        # A timed gate keeps its original deadline only when this checkpoint
+        # captured that activation. Validated before anything runs: malformed
+        # state must fail visibly, never reset to an unbounded wait.
+        self._gate_activation = None
+        self._restored_gate_state = restored_gate
 
         # Fresh timeout window for resumed execution
         self.limits.start_time = _time.monotonic()
@@ -4976,6 +5137,7 @@ class WorkflowEngine:
                 oci_backends = self._refresh_root_inventories()
             self._enforce_continuation_scope()
             self._enforce_decision_eligibility()
+            self._enforce_failure_routes()
             persistence = self._workspace_persistence()
             root_spec = self._execution_session._root_run_spec
             if persistence is not None or (
@@ -5257,6 +5419,7 @@ class WorkflowEngine:
             context: A WorkflowContext restored via ``WorkflowContext.from_dict()``.
         """
         self.context = context
+        self.context.bind_error_sources(self.config.failure_routes)
         if self.workflow_path is not None:
             self.context.workflow_dir = str(Path(self.workflow_path).resolve().parent)
             self.context.workflow_file = str(Path(self.workflow_path).resolve())
@@ -5400,6 +5563,10 @@ class WorkflowEngine:
             if snapshot is not None
             else (self._current_agent_name or "unknown")
         )
+        # A loop-top save can precede consumption of a resumed activation.
+        active_gate = self._active_gate_state() if snapshot is None else None
+        if active_gate is not None and active_gate["step_name"] != current_agent:
+            active_gate = None
         return CheckpointManager.save_checkpoint(
             workflow_path=self.workflow_path,
             context=context,
@@ -5435,6 +5602,7 @@ class WorkflowEngine:
                 snapshot.accounting if snapshot is not None else self._accounting_payload()
             ),
             workflow_source=self.oci_identity,
+            active_gate=active_gate,
         )
 
     def _save_checkpoint_on_failure(self, error: BaseException) -> Path | None:
@@ -5737,6 +5905,26 @@ class WorkflowEngine:
         errors.extend(self._active_provider_reset_refusals())
         return errors
 
+    def _enforce_failure_routes(self) -> None:
+        """Refuse invalid ``on_failure`` targets and placements before dispatch.
+
+        ``conductor run`` never calls the static validator, and a configuration
+        built with ``model_copy`` skips the schema's own check, so the shared
+        rules are enforced here too.
+
+        Raises:
+            ConfigurationError: If any ``on_failure`` declaration is invalid.
+        """
+        errors = on_failure_errors(self.config)
+        if errors:
+            raise ConfigurationError(
+                "Invalid on_failure configuration:\n  - " + "\n  - ".join(errors),
+                suggestion=(
+                    "Declare on_failure only on sequential agents and route it to a "
+                    "defined step, parallel group, for-each group, or '$end'."
+                ),
+            )
+
     def _enforce_continuation_scope(self) -> None:
         """Refuse an unsupported continue-as-new configuration before dispatch.
 
@@ -5980,10 +6168,13 @@ class WorkflowEngine:
 
         # Commit: synchronous from here to the marker so no await can observe
         # a half-installed generation.
+        candidate_context.bind_error_sources(self.config.failure_routes)
         self.context = candidate_context
         self.limits = candidate_limits
         self.usage_tracker.compact_generation()
         self._resuming_questions = False
+        self._gate_activation = None
+        self._restored_gate_state = None
         self._current_agent_name = entry_point
         if checkpoint_path is not None:
             self._last_checkpoint_path = checkpoint_path
@@ -6184,6 +6375,19 @@ class WorkflowEngine:
                 prompt="\n".join(([intro] if intro else []) + [f"- {q.text}" for q in order]),
             )
 
+        # The timed activation exists (and its fallback is checked against
+        # the questions still unresolved after restore) before anything is
+        # published. --skip-gates and an empty set never wait, so they never
+        # render a timeout either.
+        activation: _GateActivation | None = None
+        self._gate_activation = None
+        if order and not self.gate_handler.skip_gates:
+            activation = self._open_questions_activation(agent, order, records, agent_context)
+        else:
+            # Nothing will wait, so a resumed activation for this step is spent.
+            self._take_restored_gate("questions", agent.name)
+        self._gate_activation = activation
+
         # Emitted before the empty-set early return below, so a node whose
         # source resolved to [] still completes on the dashboard instead of
         # sitting at 'pending' forever.
@@ -6197,6 +6401,7 @@ class WorkflowEngine:
                     {"id": q.id, "text": q.text, "hint": q.hint, "choices": q.choices}
                     for q in order
                 ],
+                **(activation.event_fields() if activation is not None else {}),
             },
         )
 
@@ -6230,12 +6435,21 @@ class WorkflowEngine:
             )
             return output
 
-        outcome = await self._run_questions_loop(agent, order, records, intro)
-        output = questions_mod.build_output(records, order, outcome)
-        self._emit(
-            "questions_completed",
-            {"agent_name": agent.name, "outcome": outcome, **_answer_counts(output)},
+        outcome, timed_out = await self._run_questions_loop(
+            agent, order, records, intro, activation=activation
         )
+        output = questions_mod.build_output(
+            records, order, outcome, timed_out=timed_out if activation is not None else None
+        )
+        completed: dict[str, Any] = {
+            "agent_name": agent.name,
+            "outcome": outcome,
+            **_answer_counts(output),
+        }
+        if activation is not None:
+            completed["activation_id"] = activation.activation_id
+            completed["resolved_by"] = output["resolved_by"]
+        self._emit("questions_completed", completed)
         return output
 
     async def _run_questions_loop(
@@ -6244,8 +6458,13 @@ class WorkflowEngine:
         order: list[questions_mod.ResolvedQuestion],
         records: dict[str, questions_mod.AnswerRecord],
         intro: str | None,
-    ) -> questions_mod.QuestionsOutcome:
+        *,
+        activation: _GateActivation | None = None,
+    ) -> tuple[questions_mod.QuestionsOutcome, bool]:
         """Drive the question cursor until the user finishes, skips, or aborts.
+
+        One deadline covers the whole step: every presentation (answers,
+        Back, rejected input, the review) shares ``activation``.
 
         Args:
             agent: The questions node definition.
@@ -6253,9 +6472,10 @@ class WorkflowEngine:
             records: Answer store, mutated in place so partial progress
                 survives even if this raises.
             intro: Optional rendered node-level intro.
+            activation: The timed activation, when the step has a timeout.
 
         Returns:
-            The terminal outcome string.
+            The terminal outcome and whether the timeout produced it.
         """
         cursor = 0
         # Resume at the first unanswered question rather than restarting.
@@ -6266,8 +6486,11 @@ class WorkflowEngine:
         presentation = 0
         rejection: str | None = None
 
+        # A resumed activation keeps its deadline, never its presentation identities.
+        token = uuid.uuid4().hex[:12]
+
         def _next_prompt_id() -> str:
-            return f"{agent.name}:{self._run_id}:{presentation}"
+            return f"{agent.name}:{token}:{presentation}"
 
         while True:
             answered = sum(1 for r in records.values() if not r.skipped)
@@ -6282,7 +6505,7 @@ class WorkflowEngine:
                 # question; with Back disabled it would be a pointless extra
                 # click, so finish immediately.
                 if not nav.back:
-                    return questions_mod.OUTCOME_COMPLETED
+                    return questions_mod.OUTCOME_COMPLETED, False
                 gate_prompt = questions_mod.build_review_prompt(
                     agent, records, order, nav=nav, prompt_id=_next_prompt_id()
                 )
@@ -6299,9 +6522,48 @@ class WorkflowEngine:
                     intro=intro,
                     rejection=rejection,
                 )
+
+                def _validate_question_response(
+                    response: GateResponse,
+                    question: questions_mod.ResolvedQuestion = order[cursor],
+                    pending: tuple[questions_mod.ResolvedQuestion, ...] = tuple(order[cursor:]),
+                ) -> str | None:
+                    if response.value == questions_mod.NAV_SKIP_ALL:
+                        blocking = [q for q in pending if q.required and q.default is None]
+                        if blocking:
+                            return (
+                                f"{len(blocking)} required question(s) still need an answer "
+                                "and cannot be skipped."
+                            )
+                    elif response.value == questions_mod.NAV_SKIP:
+                        if question.required and question.default is None:
+                            return "This question is required and cannot be skipped."
+                    elif response.value == questions_mod.FREE_TEXT:
+                        text = response.additional_input.get(questions_mod.FREE_TEXT_FIELD, "")
+                        if question.required and not text.strip():
+                            return "This question is required; please provide an answer."
+                    return None
+
+                gate_prompt = replace(gate_prompt, validate_response=_validate_question_response)
             rejection = None
+            if activation is not None:
+                gate_prompt = replace(gate_prompt, timeout=activation.gate_timeout())
+                activation.target = _GATE_REVIEW_TARGET if at_review else order[cursor].id
+                activation.question_identity = json.dumps(
+                    {
+                        "questions": [asdict(question) for question in order],
+                        "navigation": asdict(nav),
+                        "choices": [asdict(choice) for choice in gate_prompt.choices],
+                        "intro": intro,
+                    },
+                    sort_keys=True,
+                )
+                self._validate_restored_question_selection(
+                    activation, gate_prompt, order[cursor:] if not at_review else []
+                )
 
             await self._suspend_listener()
+            prepared = self._prepare_gate_channels(gate_prompt, step_type="questions")
             try:
                 # Reuse the gate response channel rather than adding a second
                 # one: the progress header and nav controls travel inside the
@@ -6325,11 +6587,17 @@ class WorkflowEngine:
                         "prompt": gate_prompt.prompt,
                         "prompt_id": gate_prompt.prompt_id,
                         "step_type": "questions",
+                        **(activation.event_fields() if activation is not None else {}),
                     },
                 )
                 response = await self._resolve_human_prompt(gate_prompt)
             finally:
+                # Synchronous, before the await below, so an accepted answer is
+                # kept for the checkpoint even if cancellation lands there.
+                self._release_gate_channels(prepared)
                 await self._resume_listener()
+
+            timed_out = response.resolved_by == "timeout"
 
             # Close the gate the emit above opened. A questions node reuses
             # `gate_presented` (see the comment on that emit) but used to
@@ -6340,6 +6608,17 @@ class WorkflowEngine:
             # Fleet Manager's run summary, the dashboard) showed the run as
             # parked at a question it had already answered, for the rest of
             # the run.
+            if timed_out:
+                assert activation is not None  # noqa: S101 — only timed prompts time out
+                choose = cast("questions_mod.TimeoutChoice", activation.fallback_choose)
+                # The review screen already holds an answer or skip for every
+                # question, so expiring there finishes with them unchanged.
+                outcome = questions_mod.apply_timeout_fallback(
+                    choose, order, records, agent_name=agent.name
+                )
+                self._store_questions_progress(agent, records, order)
+                self._emit_gate_timed_out(gate_prompt, activation, step_type="questions")
+
             self._emit(
                 "gate_resolved",
                 {
@@ -6349,11 +6628,18 @@ class WorkflowEngine:
                     "additional_input": response.additional_input,
                     "prompt_id": gate_prompt.prompt_id,
                     "step_type": "questions",
+                    "resolved_by": response.resolved_by,
                 },
             )
+            if activation is not None:
+                # This presentation's answer is processed below, synchronously.
+                activation.selected = None
+
+            if timed_out:
+                return outcome, True
 
             if response.value == questions_mod.NAV_FINISH:
-                return questions_mod.OUTCOME_COMPLETED
+                return questions_mod.OUTCOME_COMPLETED, False
 
             if response.value == questions_mod.NAV_BACK:
                 # Back is only offered from question 2 onward and at the review;
@@ -6367,10 +6653,14 @@ class WorkflowEngine:
                 cursor -= 1
                 records.pop(order[cursor].id, None)
                 self._store_questions_progress(agent, records, order)
+                if activation is not None:
+                    # The revisited question is unresolved again, so the
+                    # fallback must still be able to settle it.
+                    self._check_questions_fallback(agent, activation, order, records)
                 continue
 
             if response.value == questions_mod.NAV_ABORT:
-                return questions_mod.OUTCOME_ABORTED
+                return questions_mod.OUTCOME_ABORTED, False
 
             if response.value == questions_mod.NAV_SKIP_ALL:
                 # Skip-all must honour `required` too, or it is a one-click
@@ -6397,7 +6687,7 @@ class WorkflowEngine:
                         questions_mod.AnswerRecord.for_skip(remaining),
                     )
                 self._store_questions_progress(agent, records, order)
-                return questions_mod.OUTCOME_SKIPPED_REMAINING
+                return questions_mod.OUTCOME_SKIPPED_REMAINING, False
 
             if at_review:
                 # build_review_prompt offers only Finish/Back/Abort, all handled
@@ -6545,6 +6835,7 @@ class WorkflowEngine:
                 question=item.get("question", ""),
                 answer=None if source == "skipped" else item.get("answer"),
                 source=source,
+                timed_out=item.get("timed_out") is True,
             )
         return restored
 
@@ -6552,6 +6843,9 @@ class WorkflowEngine:
         self,
         agent: HumanGateStepDef,
         agent_context: dict[str, Any],
+        *,
+        activation: _GateActivation | None = None,
+        on_present: Callable[[GatePrompt], None] | None = None,
     ) -> GateResult:
         """Handle a ``human_gate``, mapping the shared prompt back onto routes.
 
@@ -6563,6 +6857,10 @@ class WorkflowEngine:
         Args:
             agent: The human_gate agent definition.
             agent_context: Current workflow context for template rendering.
+            activation: The timed activation, when the gate has a timeout.
+            on_present: Publishes the prompt (``gate_presented``). Called
+                after the response channels are open, so no response can
+                arrive for a prompt the dashboard does not know about yet.
 
         Returns:
             GateResult with the selected option, route, and any additional
@@ -6584,14 +6882,528 @@ class WorkflowEngine:
         gate_prompt = self.gate_handler.build_gate_prompt(
             agent, agent_context, base_dir=self._workflow_dir
         )
-        response = await self._resolve_human_prompt(gate_prompt)
+        gate_prompt = replace(
+            gate_prompt,
+            prompt_id=self._new_prompt_id(agent.name),
+            timeout=activation.gate_timeout() if activation is not None else None,
+        )
+        prepared = self._prepare_gate_channels(gate_prompt, step_type="human_gate")
+        try:
+            if on_present is not None:
+                on_present(gate_prompt)
+            response = await self._resolve_human_prompt(gate_prompt)
+        finally:
+            self._release_gate_channels(prepared)
+
+        if response.resolved_by == "timeout":
+            self._emit_gate_timed_out(
+                gate_prompt,
+                activation,
+                step_type="human_gate",
+                extra={
+                    "selected_option": response.value,
+                    "additional_input": response.additional_input,
+                },
+            )
 
         selected = option_for_value(agent, response.value)
         return GateResult(
             selected_option=selected,
             route=selected.route,
             additional_input=response.additional_input,
+            resolved_by=response.resolved_by,
+            prompt_id=gate_prompt.prompt_id,
         )
+
+    # ------------------------------------------------------------------
+    # Gate timeouts and response arbitration
+    # ------------------------------------------------------------------
+
+    def _inherit_gate_timing(self, child: WorkflowEngine) -> None:
+        """Share the gate wall clock with a child engine (one time base per run).
+
+        Only timing is shared: a child's gate activation lives on the child
+        and is never written into this engine's checkpoint.
+        """
+        child._gate_clock = self._gate_clock
+        child._gate_poll_interval = self._gate_poll_interval
+
+    @staticmethod
+    def _new_prompt_id(name: str) -> str:
+        """Return a fresh presentation token, unique across runs and resumes."""
+        return f"{name}:{uuid.uuid4().hex[:12]}"
+
+    def _render_gate_after(
+        self, after: Any, context: dict[str, Any], step_name: str
+    ) -> float | None:
+        """Render and parse a gate's ``timeout.after`` (``None`` = disabled).
+
+        Raises:
+            ExecutionError: If the rendered value is malformed, negative or
+                not finite.
+        """
+        raw = after
+        if isinstance(after, str) and is_jinja_template(after):
+            raw = self.renderer.render(after, context)
+        try:
+            return resolve_gate_timeout_seconds(raw)
+        except ValueError as exc:
+            raise ExecutionError(
+                f"Gate '{step_name}' has an invalid timeout: {exc}",
+                suggestion=(
+                    "Use seconds or a duration such as '90s', '30m' or '2h'; an empty "
+                    "value or 0 disables the timeout."
+                ),
+            ) from exc
+
+    def _take_restored_gate(self, step_kind: str, step_name: str) -> dict[str, Any] | None:
+        """Consume the resumed activation if it belongs to this exact step."""
+        state = self._restored_gate_state
+        self._restored_gate_state = None
+        if state is None:
+            return None
+        if state["step_kind"] == step_kind and state["step_name"] == step_name:
+            return state
+        logger.info(
+            "Not restoring the timed activation of '%s' at '%s'.",
+            state["step_name"],
+            step_name,
+        )
+        return None
+
+    @staticmethod
+    def _activation_from_state(
+        state: dict[str, Any], *, description: str, fallback_label: str | None
+    ) -> _GateActivation:
+        return _GateActivation(
+            step_kind=state["step_kind"],
+            step_name=state["step_name"],
+            activation_id=state["activation_id"],
+            deadline=float(state["deadline"]),
+            after_seconds=float(state["after_seconds"]),
+            fallback_choose=state["fallback_choose"],
+            fallback_input=dict(state["fallback_input"]),
+            description=description,
+            fallback_label=fallback_label,
+            restored_selected=state.get("selected"),
+        )
+
+    def _open_human_gate_activation(
+        self, agent: HumanGateStepDef, context: dict[str, Any]
+    ) -> _GateActivation | None:
+        """Create (or restore) the timed activation of a ``human_gate``.
+
+        Renders ``after`` and the fallback text now, before the gate is
+        published, so a bad value fails the step instead of a later timeout.
+        """
+        restored = self._take_restored_gate("human_gate", agent.name)
+        if restored is not None:
+            option = option_for_value(agent, restored["fallback_choose"])
+            return self._activation_from_state(
+                restored,
+                description=f'selects "{option.label}"',
+                fallback_label=option.label,
+            )
+        policy = agent.timeout
+        if policy is None:
+            return None
+        seconds = self._render_gate_after(policy.after, context, agent.name)
+        if seconds is None:
+            return None
+        option = option_for_value(agent, policy.choose)
+        fallback_input = {
+            key: self.renderer.render(text, context)
+            for key, text in (policy.additional_input or {}).items()
+        }
+        if option.prompt_for and set(fallback_input) != {option.prompt_for}:
+            raise ExecutionError(
+                f"Gate '{agent.name}' times out to option {option.value!r}, which asks for "
+                f"'{option.prompt_for}', but timeout.additional_input does not supply it",
+                suggestion=f"Set timeout.additional_input.{option.prompt_for}.",
+            )
+        return _GateActivation(
+            step_kind="human_gate",
+            step_name=agent.name,
+            activation_id=uuid.uuid4().hex,
+            deadline=self._gate_clock() + seconds,
+            after_seconds=seconds,
+            fallback_choose=policy.choose,
+            fallback_input=fallback_input,
+            description=f'selects "{option.label}"',
+            fallback_label=option.label,
+        )
+
+    def _open_questions_activation(
+        self,
+        agent: QuestionsStepDef,
+        order: list[questions_mod.ResolvedQuestion],
+        records: dict[str, questions_mod.AnswerRecord],
+        context: dict[str, Any],
+    ) -> _GateActivation | None:
+        """Create (or restore) the single timed activation of a ``questions`` step.
+
+        The fallback must be viable for the questions still unresolved after
+        partial progress was restored, before anyone is asked to wait.
+
+        Raises:
+            ExecutionError: If the timeout is invalid or its fallback cannot
+                settle an unresolved question.
+        """
+        restored = self._take_restored_gate("questions", agent.name)
+        if restored is not None:
+            choose = restored["fallback_choose"]
+            activation = self._activation_from_state(
+                restored,
+                description=questions_mod.describe_timeout_fallback(choose),
+                fallback_label=None,
+            )
+        else:
+            policy = agent.timeout
+            if policy is None:
+                return None
+            seconds = self._render_gate_after(policy.after, context, agent.name)
+            if seconds is None:
+                return None
+            activation = _GateActivation(
+                step_kind="questions",
+                step_name=agent.name,
+                activation_id=uuid.uuid4().hex,
+                deadline=self._gate_clock() + seconds,
+                after_seconds=seconds,
+                fallback_choose=policy.choose,
+                fallback_input={},
+                description=questions_mod.describe_timeout_fallback(policy.choose),
+            )
+        self._check_questions_fallback(agent, activation, order, records)
+        return activation
+
+    @staticmethod
+    def _validate_restored_question_selection(
+        activation: _GateActivation,
+        gate_prompt: GatePrompt,
+        remaining: list[questions_mod.ResolvedQuestion],
+    ) -> None:
+        selected = activation.restored_selected
+        if selected is None:
+            return
+        if selected["resolved_by"] == "timeout":
+            return
+
+        def incompatible(detail: str) -> CheckpointError:
+            return CheckpointError(
+                f"Checkpoint active_gate selected answer is incompatible with questions "
+                f"step '{activation.step_name}': {detail}",
+                suggestion="Resume from another checkpoint, or start a fresh run.",
+            )
+
+        if (
+            selected.get("selected_target") != activation.target
+            or selected.get("selected_question") != activation.question_identity
+        ):
+            raise incompatible("the question text, choices or navigation changed")
+        value = selected["selected_value"]
+        choice = next((choice for choice in gate_prompt.choices if choice.value == value), None)
+        if choice is None:
+            raise incompatible(f"{value!r} is not offered by the restored prompt")
+        expected_input = {choice.prompt_for} if choice.prompt_for else set()
+        if set(selected["selected_input"]) != expected_input:
+            raise incompatible("the selected option's input fields do not match")
+        if remaining:
+            question = remaining[0]
+            if (
+                value == questions_mod.FREE_TEXT
+                and question.required
+                and not selected["selected_input"][questions_mod.FREE_TEXT_FIELD].strip()
+            ):
+                raise incompatible("the required question has no answer")
+            skipped = remaining if value == questions_mod.NAV_SKIP_ALL else [question]
+            if value in (questions_mod.NAV_SKIP, questions_mod.NAV_SKIP_ALL) and any(
+                question.required and question.default is None for question in skipped
+            ):
+                raise incompatible("a required question cannot be skipped")
+
+    @staticmethod
+    def _check_questions_fallback(
+        agent: QuestionsStepDef,
+        activation: _GateActivation,
+        order: list[questions_mod.ResolvedQuestion],
+        records: dict[str, questions_mod.AnswerRecord],
+    ) -> None:
+        choose = cast("questions_mod.TimeoutChoice", activation.fallback_choose)
+        blockers = questions_mod.timeout_fallback_blockers(choose, order, records)
+        if blockers:
+            raise ExecutionError(
+                questions_mod.timeout_fallback_error(choose, blockers, agent_name=agent.name),
+                suggestion=(
+                    "Give every such question an explicit 'default' (option order and "
+                    "labels never count as one), or change timeout.choose."
+                ),
+            )
+
+    def _emit_gate_timed_out(
+        self,
+        gate_prompt: GatePrompt,
+        activation: _GateActivation | None,
+        *,
+        step_type: str,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        """Emit the one ``gate_timed_out`` event of an activation."""
+        timeout = gate_prompt.timeout
+        self._emit(
+            "gate_timed_out",
+            {
+                "agent_name": gate_prompt.name,
+                "step_type": step_type,
+                "prompt_id": gate_prompt.prompt_id,
+                "activation_id": timeout.activation_id if timeout is not None else None,
+                "deadline": timeout.deadline if timeout is not None else None,
+                "choose": activation.fallback_choose if activation is not None else None,
+                "description": timeout.description if timeout is not None else None,
+                **(extra or {}),
+            },
+        )
+
+    def _active_gate_state(self) -> dict[str, Any] | None:
+        """Checkpoint form of the open timed activation, if any."""
+        activation = self._gate_activation
+        if activation is not None:
+            return activation.to_state()
+        return copy.deepcopy(self._restored_gate_state)
+
+    def _validate_restored_gate(self, raw: Any, current_agent_name: str) -> dict[str, Any]:
+        """Validate a checkpoint's ``active_gate`` before it is trusted.
+
+        Malformed or incompatible state is rejected rather than silently
+        treated as "no deadline", which would turn a timed gate into an
+        unbounded wait.
+
+        Raises:
+            CheckpointError: If the state is malformed or does not match the
+                resumed step.
+        """
+
+        def _bad(detail: str) -> CheckpointError:
+            return CheckpointError(
+                f"Checkpoint active_gate is invalid: {detail}",
+                suggestion=(
+                    "Resume from another checkpoint, or start a fresh run of the workflow."
+                ),
+            )
+
+        def _number(value: Any) -> bool:
+            return (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(value)
+            )
+
+        def _str_map(value: Any) -> bool:
+            return isinstance(value, dict) and all(
+                isinstance(k, str) and isinstance(v, str) for k, v in value.items()
+            )
+
+        if not isinstance(raw, dict):
+            raise _bad("expected an object")
+        if not isinstance(raw.get("activation_id"), str) or not raw["activation_id"]:
+            raise _bad("missing activation_id")
+        kind = raw.get("step_kind")
+        if not isinstance(kind, str) or kind not in _GATE_STEP_KINDS:
+            raise _bad(f"unknown step_kind {kind!r}")
+        name = raw.get("step_name")
+        if name != current_agent_name:
+            raise _bad(
+                f"it belongs to step {name!r} but the checkpoint resumes at {current_agent_name!r}"
+            )
+        if not _number(raw.get("deadline")):
+            raise _bad("deadline must be a finite number")
+        if not _number(raw.get("after_seconds")) or raw["after_seconds"] <= 0:
+            raise _bad("after_seconds must be a positive number")
+        if not isinstance(raw.get("fallback_choose"), str):
+            raise _bad("missing fallback_choose")
+        if not _str_map(raw.get("fallback_input")):
+            raise _bad("fallback_input must map field names to text")
+        selected = raw.get("selected")
+        if selected is not None:
+            if not isinstance(selected, dict):
+                raise _bad("selected must be an object")
+            resolved_by = selected.get("resolved_by")
+            if not isinstance(resolved_by, str) or resolved_by not in _GATE_WINNER_CHANNELS:
+                raise _bad(f"unknown selected.resolved_by {resolved_by!r}")
+            if not isinstance(selected.get("selected_value"), str):
+                raise _bad("selected.selected_value must be text")
+            if not isinstance(selected.get("selected_label"), str):
+                raise _bad("selected.selected_label must be text")
+            if not _str_map(selected.get("selected_input")):
+                raise _bad("selected.selected_input must map field names to text")
+            target = selected.get("selected_target")
+            if target is not None and not isinstance(target, str):
+                raise _bad("selected.selected_target must be text")
+            if not _number(selected.get("accepted_at")):
+                raise _bad("selected.accepted_at must be a finite number")
+            if resolved_by == "timeout":
+                if selected["accepted_at"] != raw["deadline"]:
+                    raise _bad("a timeout must be accepted exactly at the deadline")
+            elif selected["accepted_at"] >= raw["deadline"]:
+                raise _bad("a human answer must be accepted before the deadline")
+            if (
+                kind == "questions"
+                and resolved_by != "timeout"
+                and not isinstance(selected.get("selected_question"), str)
+            ):
+                raise _bad("selected.selected_question must identify the question")
+
+        step = next((a for a in self.config.agents if a.name == name), None)
+        if kind == "human_gate":
+            if not isinstance(step, HumanGateStepDef):
+                raise _bad(f"step {name!r} is no longer a human_gate")
+            values = {o.value for o in step.options or []}
+            if raw["fallback_choose"] not in values:
+                raise _bad(f"fallback {raw['fallback_choose']!r} is no longer an option")
+            fallback = option_for_value(step, raw["fallback_choose"])
+            fallback_fields = {fallback.prompt_for} if fallback.prompt_for else set()
+            if set(raw["fallback_input"]) != fallback_fields:
+                raise _bad("fallback_input does not match the fallback option's input fields")
+            if selected is not None and selected["resolved_by"] != "timeout":
+                if selected["selected_value"] not in values:
+                    raise _bad(f"selected {selected['selected_value']!r} is no longer an option")
+                option = option_for_value(step, selected["selected_value"])
+                selected_fields = {option.prompt_for} if option.prompt_for else set()
+                if set(selected["selected_input"]) != selected_fields:
+                    raise _bad("selected_input does not match the selected option's input fields")
+        else:
+            if not isinstance(step, QuestionsStepDef):
+                raise _bad(f"step {name!r} is no longer a questions step")
+            if raw["fallback_choose"] not in ("recommended", "skip_all"):
+                raise _bad(f"unknown questions fallback {raw['fallback_choose']!r}")
+        return raw
+
+    def _prepare_gate_channels(
+        self, gate_prompt: GatePrompt, *, step_type: str
+    ) -> _PreparedGate | None:
+        """Open the response channels for one presentation before publishing it.
+
+        Creates the single-winner resolver and registers it with the web
+        dashboard, so a dashboard or HTTP response can only target a prompt
+        that already accepts it. ``--skip-gates`` opens nothing.
+        """
+        if self.gate_handler.skip_gates and gate_prompt.auto_select is not None:
+            return None
+        activation = self._gate_activation
+        if activation is not None and activation.step_name != gate_prompt.name:
+            activation = None
+        timeout = gate_prompt.timeout
+        resolver = GateResolver(
+            prompt_id=gate_prompt.prompt_id,
+            deadline=timeout.deadline if timeout is not None else None,
+            activation_id=timeout.activation_id if timeout is not None else None,
+            clock=self._gate_clock,
+            poll_interval=self._gate_poll_interval,
+        )
+        registration: GateRegistration | None = None
+        if self._web_dashboard is not None:
+
+            def _submit(msg: Mapping[str, object]) -> GateSubmitOutcome:
+                return self._accept_web_submission(gate_prompt, resolver, msg)
+
+            registration = GateRegistration(
+                agent_name=gate_prompt.name,
+                prompt_id=gate_prompt.prompt_id,
+                submit=_submit,
+                timed=timeout is not None,
+                deadline=timeout.deadline if timeout is not None else None,
+                activation_id=timeout.activation_id if timeout is not None else None,
+                step_type=step_type,
+                timeout=(
+                    {
+                        "choose": activation.fallback_choose if activation else None,
+                        "choose_label": timeout.fallback_label,
+                        "description": timeout.description,
+                        "after_seconds": activation.after_seconds if activation else None,
+                    }
+                    if timeout is not None
+                    else None
+                ),
+            )
+            self._web_dashboard.register_gate(registration)
+        prepared = _PreparedGate(
+            prompt_id=gate_prompt.prompt_id,
+            resolver=resolver,
+            registration=registration,
+            activation=activation,
+        )
+        if activation is not None:
+            activation.resolver = resolver
+        self._prepared_gate = prepared
+        return prepared
+
+    def _release_gate_channels(self, prepared: _PreparedGate | None) -> None:
+        """Close a presentation's channels, keeping any winner for the checkpoint.
+
+        Synchronous on purpose: it runs before any ``await`` in the caller's
+        cleanup, so a cancellation there cannot lose an accepted response.
+        """
+        if prepared is None:
+            return
+        prepared.resolver.close()
+        if self._web_dashboard is not None and prepared.registration is not None:
+            self._web_dashboard.unregister_gate(prepared.registration)
+        activation = prepared.activation
+        if activation is not None and activation.resolver is prepared.resolver:
+            winner = prepared.resolver.winner
+            if winner is not None and winner.channel != "restored":
+                activation.selected = _selected_state(
+                    winner, activation.target, activation.question_identity
+                )
+            activation.resolver = None
+        if self._prepared_gate is prepared:
+            self._prepared_gate = None
+
+    def _accept_web_submission(
+        self,
+        gate_prompt: GatePrompt,
+        resolver: GateResolver,
+        msg: Mapping[str, object],
+    ) -> GateSubmitOutcome:
+        """Validate a dashboard/HTTP response and claim it at ingress.
+
+        Never raises: an invalid response is refused with a reason instead of
+        failing the workflow, and the gate stays open.
+        """
+        selected_value = msg.get("selected_value")
+        choice = next((c for c in gate_prompt.choices if c.value == selected_value), None)
+        if choice is None:
+            return GateSubmitOutcome(
+                False,
+                422,
+                f"Gate response value {selected_value!r} does not match any option "
+                f"for gate '{gate_prompt.name}'",
+            )
+        additional_input = self._coerce_additional_input(msg.get("additional_input"), choice)
+        if (
+            gate_prompt.timeout is not None
+            and choice.prompt_for
+            and choice.prompt_for not in additional_input
+        ):
+            return GateSubmitOutcome(
+                False,
+                422,
+                f"Option {choice.value!r} needs '{choice.prompt_for}' text. Submit the choice "
+                "together with its text; only a complete submission counts before the deadline.",
+            )
+        prompt_id = msg.get("prompt_id")
+        result = resolver.claim(
+            GateSubmission(
+                channel="web",
+                value=choice.value,
+                label=choice.label,
+                additional_input=additional_input,
+                prompt_id=prompt_id if isinstance(prompt_id, str) else gate_prompt.prompt_id,
+            )
+        )
+        if result.accepted:
+            return GateSubmitOutcome(True, 200)
+        return GateSubmitOutcome(False, 409, result.message)
 
     async def _resolve_human_prompt(self, gate_prompt: GatePrompt) -> GateResponse:
         """Resolve one human prompt, choosing CLI / web / race per environment.
@@ -6599,32 +7411,29 @@ class WorkflowEngine:
         Resolution policy (issue #286, extending the #198/#202 max-iterations
         gate fix in ``_resolve_max_iterations_gate``):
 
-        - No web dashboard + not bg mode: existing CLI-only prompt path,
+        - ``--skip-gates`` with an ``auto_select``: resolved immediately,
+          before any input channel is chosen (web-only/background included).
+        - No web dashboard + not bg mode + no timeout: the plain CLI prompt,
           unchanged. This covers plain foreground runs and non-TTY stdin
-          without a dashboard (e.g. piped input, tests) — a pre-existing,
-          already-safe combination that must not be newly restricted here.
+          without a dashboard (e.g. piped input, tests).
         - No web dashboard + bg mode (the dashboard failed to start in a
-          ``--web-bg`` child): neither input source can be used safely — the
-          CLI prompt would still hit the ``EOFError`` crash below. Raise
-          ``HumanGateError`` instead of falling through to it.
-        - Web dashboard attached + CLI usable (foreground TTY, not bg mode):
-          race the CLI prompt against the web response; first wins.
-        - Web dashboard attached + CLI NOT usable (bg mode or non-TTY
-          stdin): **web-only** wait. The CLI prompt is deliberately NOT
-          invoked because ``Prompt.ask`` would synchronously raise
-          ``EOFError`` (stdin=DEVNULL in ``--web-bg``), race-win
-          ``FIRST_COMPLETED``, cancel the web arm, and crash the workflow —
-          the original ``--web-bg`` + ``human_gate`` bug. A parked web-only
-          gate is ended by the outer ``_execute_with_stop_signal`` kill path
-          (which cancels this await and checkpoints via
-          ``handle_dashboard_stop``, issue #245), so no inner
-          ``wait_for_stop()`` race is needed here.
+          ``--web-bg`` child): neither input source can be used safely, so
+          raise ``HumanGateError``.
+        - Otherwise every available channel races through one
+          :class:`~conductor.gate_resolution.GateResolver`: the terminal (when
+          stdin is a usable TTY, or there is no dashboard), the dashboard and
+          HTTP responses (claimed at ingress by the web server), and the
+          deadline when the prompt is timed. The first complete submission
+          wins; a terminal read that loses is stopped cooperatively so no
+          reader is left competing for stdin. A parked web-only gate is
+          ended by the outer ``_execute_with_stop_signal`` kill path (issue
+          #245).
 
         Args:
             gate_prompt: The prompt to resolve.
 
         Returns:
-            GateResponse from whichever input source responded first.
+            GateResponse from whichever channel won; ``resolved_by`` names it.
 
         Raises:
             HumanGateError: If bg mode is active and no web dashboard is
@@ -6640,61 +7449,158 @@ class WorkflowEngine:
                 gate_name=gate_prompt.name,
                 prompt=gate_prompt.prompt,
             )
-        if self.gate_policy == "skip" and gate_prompt.auto_select is not None:
-            return await self.gate_handler.prompt(gate_prompt)
-        if self._web_dashboard is None:
-            if self._bg_mode:
-                from conductor.exceptions import HumanGateError
+        if self.gate_handler.skip_gates and gate_prompt.auto_select is not None:
+            return self.gate_handler.auto_select_response(gate_prompt)
 
-                raise HumanGateError(
-                    f"Cannot resolve human_gate '{gate_prompt.name}': no web dashboard is "
-                    "available and stdin cannot be prompted in background mode.",
-                    suggestion=(
-                        "Restart with --web in the foreground, or resolve the gate "
-                        "with `conductor gate respond` once the dashboard is reachable."
-                    ),
-                    gate_name=gate_prompt.name,
+        if self._web_dashboard is None and self._bg_mode:
+            from conductor.exceptions import HumanGateError
+
+            raise HumanGateError(
+                f"Cannot resolve human_gate '{gate_prompt.name}': no web dashboard is "
+                "available and stdin cannot be prompted in background mode.",
+                suggestion=(
+                    "Restart with --web in the foreground, or resolve the gate "
+                    "with `conductor gate respond` once the dashboard is reachable."
+                ),
+                gate_name=gate_prompt.name,
+            )
+
+        if self._web_dashboard is None and gate_prompt.timeout is None:
+            # Foreground (or non-TTY without a dashboard): the only channel.
+            response = await self.gate_handler.prompt(gate_prompt)
+            return replace(response, resolved_by=response.resolved_by or "terminal")
+
+        prepared = self._prepared_gate
+        owned = prepared is None or prepared.prompt_id != gate_prompt.prompt_id
+        if owned:
+            prepared = self._prepare_gate_channels(gate_prompt, step_type="human_gate")
+        assert prepared is not None  # noqa: S101 — skip-gates returned above
+        try:
+            return await self._await_gate_winner(gate_prompt, prepared)
+        finally:
+            if owned:
+                self._release_gate_channels(prepared)
+
+    async def _await_gate_winner(
+        self, gate_prompt: GatePrompt, prepared: _PreparedGate
+    ) -> GateResponse:
+        """Race the terminal, the dashboard and the deadline for one prompt."""
+        resolver = prepared.resolver
+        activation = prepared.activation
+        if activation is not None and activation.restored_selected is not None:
+            selected = activation.restored_selected
+            activation.restored_selected = None
+            if selected.get("selected_target") == activation.target:
+                activation.selected = selected
+                resolver.resolve_restored(
+                    GateSubmission(
+                        channel="timeout" if selected["resolved_by"] == "timeout" else "restored",
+                        value=selected["selected_value"],
+                        label=selected["selected_label"],
+                        additional_input=dict(selected["selected_input"]),
+                        prompt_id=gate_prompt.prompt_id,
+                        accepted_at=float(selected["accepted_at"]),
+                    )
                 )
-            # Not bg mode: use CLI only (foreground, or non-TTY without a
-            # dashboard — e.g. piped stdin, tests).
-            return await self.gate_handler.prompt(gate_prompt)
+            else:
+                logger.info(
+                    "Discarding the restored answer for '%s': it was for a different prompt.",
+                    gate_prompt.name,
+                )
 
-        # Web dashboard + bg or non-TTY → web-only wait (skip the CLI arm; it
-        # would EOFError-and-crash on a DEVNULL stdin, cancelling the web arm
-        # before a dashboard user could respond).
-        cli_usable = not self._bg_mode and sys.stdin.isatty()
-        if not cli_usable:
-            return await self._wait_for_web_gate(gate_prompt)
+        dashboard = self._web_dashboard
+        cli_usable = not self._bg_mode and (dashboard is None or sys.stdin.isatty())
+        terminal_task: asyncio.Task[None] | None = None
+        if cli_usable and resolver.winner is None:
+            terminal_task = asyncio.create_task(
+                self._terminal_gate_arm(replace(gate_prompt, cooperative_input=True), resolver),
+                name="gate_cli",
+            )
+        waiter = asyncio.create_task(resolver.wait(), name="gate_wait")
+        pending: set[asyncio.Task[Any]] = {waiter}
+        if terminal_task is not None:
+            pending.add(terminal_task)
+        try:
+            while True:
+                done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                if waiter in done:
+                    winner = waiter.result()
+                    break
+                assert terminal_task is not None  # noqa: S101
+                pending.discard(terminal_task)
+                error = terminal_task.exception()
+                if error is not None:
+                    if isinstance(error, EOFError) and (
+                        dashboard is not None or gate_prompt.timeout is not None
+                    ):
+                        self.gate_handler.console.print(
+                            "Terminal input closed; waiting for the dashboard or the timeout."
+                            if dashboard is not None
+                            else "Terminal input closed; waiting for the timeout."
+                        )
+                    else:
+                        raise error
+                terminal_task = None
+        finally:
+            resolver.close()
+            leftovers = [t for t in (waiter, terminal_task) if t is not None and not t.done()]
+            for task in leftovers:
+                task.cancel()
+            if leftovers:
+                # Waits for the terminal reader to stop and release stdin.
+                cleanup_results = await asyncio.gather(*leftovers, return_exceptions=True)
+                for result in cleanup_results:
+                    if isinstance(result, BaseException) and not isinstance(
+                        result, asyncio.CancelledError
+                    ):
+                        raise result
 
-        # Race CLI vs web input. We start the web task unconditionally (not only
-        # when a client is currently connected), because the human often opens
-        # the per-run dashboard AFTER seeing the gate-waiting notification.
-        # If we bail early when ``has_connections()`` is False, a later click
-        # in the dashboard pushes a message to ``_gate_response_queue`` that
-        # nobody is awaiting, and the workflow hangs forever.
-        cli_task = asyncio.create_task(
-            self.gate_handler.prompt(gate_prompt),
-            name="gate_cli",
+        if winner.channel == "timeout":
+            if cli_usable:
+                self.gate_handler.announce_timeout(gate_prompt)
+            timeout = gate_prompt.timeout
+            return GateResponse(
+                value=(timeout.fallback_value or "") if timeout is not None else "",
+                label=(timeout.fallback_label or "") if timeout is not None else "",
+                additional_input=dict(timeout.fallback_input) if timeout is not None else {},
+                prompt_id=gate_prompt.prompt_id,
+                resolved_by="timeout",
+            )
+        return GateResponse(
+            value=winner.value,
+            label=winner.label,
+            additional_input=dict(winner.additional_input),
+            prompt_id=gate_prompt.prompt_id,
+            resolved_by=winner.channel,
         )
-        web_task = asyncio.create_task(
-            self._wait_for_web_gate(gate_prompt),
-            name="gate_web",
-        )
 
-        done, pending = await asyncio.wait(
-            {cli_task, web_task},
-            return_when=asyncio.FIRST_COMPLETED,
-        )
+    async def _terminal_gate_arm(self, gate_prompt: GatePrompt, resolver: GateResolver) -> None:
+        """Ask on the terminal and claim the answer once it is complete."""
+        claimed = False
 
-        # Cancel the loser
-        for task in pending:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+        def _claim(response: GateResponse) -> None:
+            nonlocal claimed
+            if (
+                gate_prompt.validate_response is not None
+                and gate_prompt.validate_response(response) is not None
+            ):
+                return
+            result = resolver.claim(
+                GateSubmission(
+                    channel="terminal",
+                    value=response.value,
+                    label=response.label,
+                    additional_input=response.additional_input,
+                    prompt_id=gate_prompt.prompt_id,
+                )
+            )
+            claimed = True
+            if not result.accepted and result.reason != "expired":
+                self.gate_handler.announce_rejected(gate_prompt, result.message)
 
-        # Get the result from the winner
-        winner = done.pop()
-        return winner.result()
+        response = await self.gate_handler.prompt(replace(gate_prompt, on_submit=_claim))
+        if not claimed:
+            _claim(response)
 
     @staticmethod
     def _coerce_additional_input(raw: Any, choice: GateChoice) -> dict[str, str]:
@@ -6726,51 +7632,6 @@ class WorkflowEngine:
                 choice.value,
             )
         return {}
-
-    async def _wait_for_web_gate(self, gate_prompt: GatePrompt) -> GateResponse:
-        """Wait for a gate response from the web dashboard.
-
-        Translates the raw JSON message from the web client into a
-        ``GateResponse`` by matching ``selected_value`` against the
-        prompt's choices.
-
-        Args:
-            gate_prompt: The prompt awaiting a response.
-
-        Returns:
-            GateResponse with the selected choice and any additional input
-            from the web client.
-
-        Raises:
-            HumanGateError: If the selected value doesn't match any choice.
-        """
-        from conductor.exceptions import HumanGateError
-
-        assert self._web_dashboard is not None  # noqa: S101
-
-        msg = await self._web_dashboard.wait_for_gate_response(
-            gate_prompt.name, gate_prompt.prompt_id
-        )
-        selected_value = msg.get("selected_value", "")
-
-        # Find matching choice
-        for choice in gate_prompt.choices:
-            if choice.value == selected_value:
-                additional_input = self._coerce_additional_input(
-                    msg.get("additional_input"), choice
-                )
-                return GateResponse(
-                    value=choice.value,
-                    label=choice.label,
-                    additional_input=additional_input,
-                    prompt_id=gate_prompt.prompt_id,
-                )
-
-        raise HumanGateError(
-            f"Web gate response value '{selected_value}' does not match any option "
-            f"for gate '{gate_prompt.name}'",
-            suggestion="Check the option values in the workflow YAML",
-        )
 
     # ------------------------------------------------------------------
     # Interrupt support
@@ -7769,6 +8630,108 @@ class WorkflowEngine:
             f"{bullets}\n"
         )
 
+    def _routable_failure_kind(self, agent: AgentDef, error: BaseException) -> str | None:
+        """Return the failure kind when ``error`` may take ``agent``'s ``on_failure`` route.
+
+        Only an explicit classification set by the provider or executor counts;
+        the exception type, message text and retryability are never inspected.
+        A sealed execution session (unconfirmed teardown) keeps every failure
+        fatal.
+        """
+        if agent.on_failure is None or self._execution_session.sealed:
+            return None
+        return failure_kind_of(error)
+
+    @staticmethod
+    def _failure_message(error: BaseException) -> str:
+        """Bound and redact a failure message before it enters workflow context."""
+        text = Exception.__str__(error) if isinstance(error, ConductorError) else str(error)
+        text = text or type(error).__name__
+        if (redactor := redaction.current()) is not None:
+            text = redactor.scrub(text)
+        if len(text) > _FAILURE_MESSAGE_MAX_CHARS:
+            text = text[:_FAILURE_MESSAGE_MAX_CHARS] + "… (truncated)"
+        return text
+
+    def _record_agent_failure(
+        self, agent: AgentDef, error: BaseException, elapsed: float
+    ) -> str | None:
+        """Close a failed agent's lifecycle and, when routable, record the failure.
+
+        Emits exactly one ``agent_failed``. When the failure is routable it is
+        stored in context in place of an output, counted once as a logical
+        execution, and the handler becomes the cursor before any further
+        await, so a checkpoint written from here resumes at the handler.
+
+        Args:
+            agent: The failed sequential agent.
+            error: The exception that escaped primary dispatch.
+            elapsed: Seconds since the agent started.
+
+        Returns:
+            The ``on_failure`` target, or ``None`` when the failure stays fatal.
+        """
+        payload: dict[str, Any] = {
+            "agent_name": agent.name,
+            "elapsed": elapsed,
+            "error_type": type(error).__name__,
+            "message": str(error),
+        }
+        kind = self._routable_failure_kind(agent, error)
+        if kind is None or agent.on_failure is None:
+            self._emit("agent_failed", payload)
+            return None
+        target = agent.on_failure.to
+        payload.update({"handled": True, "error_kind": kind, "on_failure": target})
+        self._emit("agent_failed", payload)
+        logger.warning(
+            "Agent '%s' failed (%s: %s); routing to its on_failure handler '%s'",
+            agent.name,
+            kind,
+            self._failure_message(error),
+            target,
+        )
+        self.context.store_failure(agent.name, kind, self._failure_message(error))
+        self.limits.record_execution(agent.name)
+        self._in_flight_attempts.pop(agent.name, None)
+        if target != "$end":
+            self._current_agent_name = target
+        return target
+
+    async def _take_failure_route(self, source: str, target: str) -> str | None:
+        """Follow a recorded ``on_failure`` route without evaluating success routes.
+
+        Enforces the timeout and budget safeguards, emits ``route_taken`` and
+        honors a pending between-step interrupt before the handler starts, so
+        a pause racing the failed call never reaches the handler's provider.
+
+        Args:
+            source: The failed agent.
+            target: Its ``on_failure`` target.
+
+        Returns:
+            The next step to run, or ``None`` when the target is ``$end``.
+        """
+        self.limits.check_timeout()
+        self._check_budget()
+        self._emit(
+            "route_taken",
+            {"from_agent": source, "to_agent": target, "on_failure": True},
+        )
+        if target == "$end":
+            return None
+        next_step = target
+        if (
+            self._web_dashboard is not None
+            and self._interrupt_event is not None
+            and self._interrupt_event.is_set()
+        ):
+            return await self._resume_interrupted_step(next_step)
+        interrupt_result = await self._check_interrupt(next_step)
+        if interrupt_result is not None:
+            next_step = await self._handle_interrupt_result(interrupt_result, next_step)
+        return next_step
+
     async def _execute_loop(self, current_agent_name: str) -> dict[str, Any]:
         """Core execution loop shared by :meth:`run` and :meth:`resume`.
 
@@ -8222,45 +9185,71 @@ class WorkflowEngine:
                             # Build context for the gate prompt
                             agent_context = self.context.get_for_template()
 
-                            # Emit gate_presented with full option details for web UI
-                            gate_options_data = [
-                                {
-                                    "label": o.label,
-                                    "value": o.value,
-                                    "route": o.route,
-                                    "prompt_for": o.prompt_for,
-                                    "multiline": o.multiline,
-                                }
-                                for o in (agent.options or [])
-                            ]
-
-                            # Render prompt and auto-linkify paths/URLs for markdown display
-                            rendered_prompt = self.renderer.render(agent.prompt, agent_context)
-                            rendered_prompt = linkify_markdown(
-                                rendered_prompt, base_dir=self._workflow_dir
-                            )
                             if self.gate_policy == "fail":
+                                rendered_prompt = self.renderer.render(agent.prompt, agent_context)
+                                rendered_prompt = linkify_markdown(
+                                    rendered_prompt, base_dir=self._workflow_dir
+                                )
                                 raise HumanGatePolicyError(
                                     f"Human gate '{agent.name}' needs a human decision",
                                     gate_name=agent.name,
                                     prompt=rendered_prompt,
                                 )
 
-                            self._emit(
-                                "gate_presented",
-                                {
-                                    "agent_name": agent.name,
-                                    "options": [o.value for o in (agent.options or [])],
-                                    "option_details": gate_options_data,
-                                    "prompt": rendered_prompt,
-                                },
-                            )
+                            # --skip-gates never waits, so it never renders a
+                            # timeout either. Otherwise the activation (and its
+                            # deadline) exists before the gate is published.
+                            self._gate_activation = None
+                            if self.skip_gates:
+                                # Never restored either: drop a resumed activation.
+                                self._take_restored_gate("human_gate", agent.name)
+                                gate_activation = None
+                            else:
+                                gate_activation = self._open_human_gate_activation(
+                                    agent, agent_context
+                                )
+                            self._gate_activation = gate_activation
+
+                            def _emit_gate_presented(
+                                gate_prompt: GatePrompt,
+                                _agent: HumanGateStepDef = agent,
+                                _activation: _GateActivation | None = gate_activation,
+                            ) -> None:
+                                self._emit(
+                                    "gate_presented",
+                                    {
+                                        "agent_name": _agent.name,
+                                        "options": [o.value for o in (_agent.options or [])],
+                                        "option_details": [
+                                            {
+                                                "label": o.label,
+                                                "value": o.value,
+                                                "route": o.route,
+                                                "prompt_for": o.prompt_for,
+                                                "multiline": o.multiline,
+                                            }
+                                            for o in (_agent.options or [])
+                                        ],
+                                        "prompt": gate_prompt.prompt,
+                                        "prompt_id": gate_prompt.prompt_id,
+                                        **(
+                                            _activation.event_fields()
+                                            if _activation is not None
+                                            else {}
+                                        ),
+                                    },
+                                )
 
                             # Use the gate handler for interaction
                             # Suspend keyboard listener so stdin works normally
                             await self._suspend_listener()
                             try:
-                                gate_result = await self._handle_gate_with_web(agent, agent_context)
+                                gate_result = await self._handle_gate_with_web(
+                                    agent,
+                                    agent_context,
+                                    activation=gate_activation,
+                                    on_present=_emit_gate_presented,
+                                )
                             finally:
                                 await self._resume_listener()
 
@@ -8271,17 +9260,28 @@ class WorkflowEngine:
                                     "selected_option": gate_result.selected_option.value,
                                     "route": gate_result.route,
                                     "additional_input": gate_result.additional_input,
+                                    "prompt_id": gate_result.prompt_id,
+                                    "resolved_by": gate_result.resolved_by,
+                                    **(
+                                        {"activation_id": gate_activation.activation_id}
+                                        if gate_activation is not None
+                                        else {}
+                                    ),
                                 },
                             )
 
                             # Store gate result in context
-                            self.context.store(
-                                agent.name,
-                                {
-                                    "selected": gate_result.selected_option.value,
-                                    "additional_input": gate_result.additional_input,
-                                },
-                            )
+                            gate_output: dict[str, Any] = {
+                                "selected": gate_result.selected_option.value,
+                                "additional_input": gate_result.additional_input,
+                            }
+                            if gate_activation is not None:
+                                gate_output["resolved_by"] = (
+                                    "timeout" if gate_result.resolved_by == "timeout" else "human"
+                                )
+                            self.context.store(agent.name, gate_output)
+                            # Committed: a later checkpoint must not restore it.
+                            self._gate_activation = None
 
                             # Record human gate as executed
                             self.limits.record_execution(agent.name)
@@ -8306,6 +9306,8 @@ class WorkflowEngine:
                         if isinstance(agent, QuestionsStepDef):
                             questions_output = await self._run_questions_step(agent)
                             self.context.store(agent.name, questions_output)
+                            # Committed: a later checkpoint must not restore it.
+                            self._gate_activation = None
                             self.limits.record_execution(agent.name)
                             self._in_flight_attempts.pop(agent.name, None)
                             self.limits.check_timeout()
@@ -8978,10 +9980,13 @@ class WorkflowEngine:
                                 "executed as a provider-backed agent"
                             )
                         _agent_start = _time.time()
+                        failure_target: str | None = None
                         # Close the lifecycle opened by agent_started when
                         # primary dispatch fails (e.g. a prompt TemplateError).
                         # Post-completion failures (routing, final output) stay
                         # outside so a completed agent is never marked failed.
+                        # A classified failure of an agent declaring
+                        # on_failure is routed to its handler instead.
                         try:
                             executor = await self._get_executor_for_agent(
                                 resolved_agent, agent_realm
@@ -9002,16 +10007,25 @@ class WorkflowEngine:
                             current_agent_name = await self._resume_interrupted_step(agent.name)
                             continue
                         except Exception as exc:
-                            self._emit(
-                                "agent_failed",
-                                {
-                                    "agent_name": agent.name,
-                                    "elapsed": _time.time() - _agent_start,
-                                    "error_type": type(exc).__name__,
-                                    "message": str(exc),
-                                },
+                            failure_target = self._record_agent_failure(
+                                agent, exc, _time.time() - _agent_start
                             )
-                            raise
+                            if failure_target is None:
+                                raise
+                        if failure_target is not None:
+                            next_step = await self._take_failure_route(agent.name, failure_target)
+                            if next_step is None:
+                                result = self._build_final_output()
+                                self._emit(
+                                    "workflow_completed",
+                                    {
+                                        "elapsed": _time.time() - _workflow_start,
+                                        "output": result,
+                                    },
+                                )
+                                return result
+                            current_agent_name = next_step
+                            continue
                         _agent_elapsed = _time.time() - _agent_start
 
                         if output.partial and not output.content:
@@ -9041,10 +10055,20 @@ class WorkflowEngine:
                                 followup = None
                                 if pause_outcome.guidance:
                                     combined_guidance = "\n".join(pause_outcome.guidance)
-                                    followup = await self._send_guidance_followup(
-                                        resolved_agent, executor, combined_guidance, agent_realm
-                                    )
-                                if followup is None:
+                                    try:
+                                        followup = await self._send_guidance_followup(
+                                            resolved_agent,
+                                            executor,
+                                            combined_guidance,
+                                            agent_realm,
+                                        )
+                                    except Exception as exc:
+                                        if self._routable_failure_kind(agent, exc) is None:
+                                            raise
+                                        failure_target = self._record_agent_failure(
+                                            agent, exc, _time.time() - _agent_start
+                                        )
+                                if followup is None and failure_target is None:
                                     # Plain Resume, or guidance with no
                                     # resumable session — fall through to the
                                     # loop-top re-execution, which picks up any
@@ -9053,7 +10077,8 @@ class WorkflowEngine:
                                 # Copilot follow-up resumed the same session in
                                 # place — fall through to dialog/validator/
                                 # usage/routing below with no re-run.
-                                output = followup
+                                if followup is not None:
+                                    output = followup
                                 _agent_elapsed = _time.time() - _agent_start
                             elif self._web_dashboard is not None:
                                 # In web mode with no connections, auto-resume rather than
@@ -9067,16 +10092,43 @@ class WorkflowEngine:
                                     self._interrupt_event.clear()
                                 continue
                             else:
-                                output, validated = await self._handle_partial_output(
-                                    resolved_agent,
-                                    output,
-                                    agent_context,
-                                    guidance_section,
-                                    executor,
-                                    _agent_start,
-                                    agent_realm,
-                                )
+                                try:
+                                    output, validated = await self._handle_partial_output(
+                                        resolved_agent,
+                                        output,
+                                        agent_context,
+                                        guidance_section,
+                                        executor,
+                                        _agent_start,
+                                        agent_realm,
+                                    )
+                                except Exception as exc:
+                                    # Only a routable failure of the primary's
+                                    # re-execution is recorded; anything else
+                                    # propagates exactly as before.
+                                    if self._routable_failure_kind(agent, exc) is None:
+                                        raise
+                                    failure_target = self._record_agent_failure(
+                                        agent, exc, _time.time() - _agent_start
+                                    )
                                 _agent_elapsed = _time.time() - _agent_start
+
+                            if failure_target is not None:
+                                next_step = await self._take_failure_route(
+                                    agent.name, failure_target
+                                )
+                                if next_step is None:
+                                    result = self._build_final_output()
+                                    self._emit(
+                                        "workflow_completed",
+                                        {
+                                            "elapsed": _time.time() - _workflow_start,
+                                            "output": result,
+                                        },
+                                    )
+                                    return result
+                                current_agent_name = next_step
+                                continue
 
                         # Dialog mode: evaluate whether agent should enter dialog
                         if agent.dialog and not output.partial:
@@ -10051,6 +11103,17 @@ class WorkflowEngine:
                 - all_or_nothing: If any agent fails after all complete
                 - continue_on_error: If all agents fail
         """
+        # Failure routing is sequential-only; refuse a member that declares it
+        # before any member is dispatched (a model_copy skips schema checks).
+        for name in parallel_group.agents:
+            member = self._find_agent(name)
+            if getattr(member, "on_failure", None) is not None:
+                raise ConfigurationError(
+                    f"Agent '{name}' in parallel group '{parallel_group.name}' cannot "
+                    "declare on_failure; failures of parallel members are handled by the "
+                    "group's failure_mode"
+                )
+
         # Verbose: Log parallel group start
         self._emit(
             "parallel_started",
@@ -10602,6 +11665,12 @@ class WorkflowEngine:
             raise ExecutionError(
                 f"Step of type {inline_agent.type!r} cannot execute "
                 f"as the inline agent of for-each group '{for_each_group.name}'"
+            )
+        if getattr(inline_agent, "on_failure", None) is not None:
+            raise ConfigurationError(
+                f"For-each group '{for_each_group.name}' inline agent "
+                f"'{inline_agent.name}' cannot declare on_failure; item failures are "
+                "handled by the group's failure_mode"
             )
 
         # Handle empty arrays gracefully
@@ -11688,6 +12757,17 @@ class WorkflowEngine:
                         }
                     )
                     route_targets.append(option.route)
+            if isinstance(agent, AgentDef) and agent.on_failure is not None:
+                # Display-only label; failure edges are never evaluated as routes.
+                routes_info.append(
+                    {
+                        "to": agent.on_failure.to,
+                        "when": ON_FAILURE_ROUTE_LABEL,
+                        "is_conditional": True,
+                        "on_failure": True,
+                    }
+                )
+                route_targets.append(agent.on_failure.to)
 
             # Build step
             step = ExecutionStep(

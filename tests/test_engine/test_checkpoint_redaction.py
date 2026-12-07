@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import pytest
+
 from conductor.engine.checkpoint import CheckpointManager
 from conductor.engine.context import WorkflowContext
 from conductor.engine.limits import LimitEnforcer
@@ -578,3 +580,153 @@ class TestContinuationRedaction:
         assert cp.limits["lifetime_iterations"] == 4
         # Live state is never mutated by the scrub.
         assert ctx.original_inputs == {"token": "s3cr3t-value"}
+
+
+class TestActiveGateRedaction:
+    """The timed-gate ``active_gate`` block (issue #700)."""
+
+    @staticmethod
+    def _state(feedback: str) -> dict[str, Any]:
+        return {
+            "activation_id": "abc123",
+            "step_kind": "human_gate",
+            "step_name": "review",
+            "deadline": 1_700_000_300.0,
+            "after_seconds": 300.0,
+            "fallback_choose": "changes",
+            "fallback_input": {"feedback": feedback},
+            "selected": {
+                "resolved_by": "web",
+                "selected_value": "changes",
+                "selected_label": "Request changes",
+                "selected_input": {"feedback": feedback},
+                "selected_target": None,
+                "accepted_at": 1_700_000_100.0,
+            },
+        }
+
+    def test_protocol_keys_survive_and_text_values_are_scrubbed(self, tmp_path: Path) -> None:
+        secret = "hunter2-token"
+        redactor = RunRedactor()
+        # Secrets equal to protocol key names must not rename them.
+        redactor.register(
+            [secret, "active_gate", "deadline", "selected", "fallback_input", "step_name"]
+        )
+
+        path = _save(
+            tmp_path,
+            redactor=redactor,
+            current_agent="review",
+            active_gate=self._state(f"leaked {secret}"),
+        )
+
+        data = json.loads(path.read_text())
+        gate = data["active_gate"]
+        assert set(gate) == set(self._state("x"))
+        assert gate["deadline"] == 1_700_000_300.0
+        assert secret not in json.dumps(gate)
+        assert gate["fallback_input"]["feedback"] != f"leaked {secret}"
+        loaded = CheckpointManager.load_checkpoint(path)
+        assert loaded.active_gate is not None
+        assert loaded.active_gate["selected"]["selected_value"] == "changes"
+
+    def test_inactive_redactor_keeps_values(self, tmp_path: Path) -> None:
+        path = _save(tmp_path, current_agent="review", active_gate=self._state("fine"))
+
+        loaded = CheckpointManager.load_checkpoint(path)
+
+        assert loaded.active_gate == self._state("fine")
+
+
+class TestHandledFailureRedaction:
+    """The additive ``agent_errors`` block is scrubbed but stays loadable (issue #698)."""
+
+    def test_handled_failure_message_is_scrubbed(self, tmp_path: Path) -> None:
+        secret = "err-secret-token"
+        ctx = _make_context({"q": "hi"})
+        ctx.store_failure("agent_a", "provider_error", f"upstream echoed {secret}")
+        redactor = RunRedactor()
+        redactor.register([secret])
+
+        path = _save(tmp_path, context=ctx, redactor=redactor)
+
+        raw = path.read_text()
+        assert secret not in raw
+        data = json.loads(raw)
+        assert data["context"]["agent_errors"]["agent_a"]["message"] == (
+            f"upstream echoed {REDACTED_MARKER}"
+        )
+        assert ctx.agent_errors["agent_a"]["message"] == f"upstream echoed {secret}"
+
+    def test_secret_named_like_block_keys_preserves_them(self, tmp_path: Path) -> None:
+        # Secrets equal to the block's key names (or substrings of them) must
+        # not rename protocol keys and make the checkpoint unloadable.
+        wf = tmp_path.parent / "app-run" / "app.yaml"
+        wf.parent.mkdir(exist_ok=True)
+        wf.write_text("name: app\n", encoding="utf-8")
+        ctx = _make_context({"q": "hi"})
+        ctx.store_failure("agent_a", "timeout", "slow request")
+        redactor = RunRedactor()
+        redactor.register(["errors", "kind"])
+
+        path = _save(tmp_path, workflow_path=wf, context=ctx, redactor=redactor)
+
+        data = json.loads(path.read_text())
+        assert data["context"]["agent_errors"]["agent_a"] == {
+            "kind": "timeout",
+            "message": "slow request",
+        }
+        loaded = CheckpointManager.load_checkpoint(path)
+        restored = WorkflowContext.from_dict(loaded.context)
+        assert restored.agent_errors == {"agent_a": {"kind": "timeout", "message": "slow request"}}
+
+    def test_malformed_block_is_refused_on_load(self, tmp_path: Path) -> None:
+        import pytest
+
+        from conductor.exceptions import CheckpointError
+
+        ctx = _make_context({"q": "hi"})
+        ctx.store_failure("agent_a", "timeout", "slow")
+        path = _save(tmp_path, context=ctx)
+        data = json.loads(path.read_text())
+        data["context"]["agent_errors"]["agent_a"]["kind"] = "bogus"
+        path.write_text(json.dumps(data))
+        with pytest.raises(CheckpointError, match="agent_errors"):
+            CheckpointManager.load_checkpoint(path)
+
+    @pytest.mark.parametrize(
+        ("kind", "secret"),
+        [("timeout", "timeout"), ("provider_error", "error")],
+    )
+    def test_kind_redaction_refuses_save_and_preserves_previous_checkpoint(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, kind: str, secret: str
+    ) -> None:
+        ctx = _make_context({"q": "hi"})
+        ctx.store_failure("agent_a", kind, "upstream failure")
+        previous = _save(tmp_path, context=ctx)
+        previous_bytes = previous.read_bytes()
+        checkpoint_files = set(tmp_path.glob("*.json"))
+        redactor = RunRedactor()
+        redactor.register([secret])
+
+        with patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path):
+            saved = CheckpointManager.save_checkpoint(
+                tmp_path / "workflow.yaml",
+                ctx,
+                _make_limits(),
+                "handler",
+                None,
+                {},
+                redactor=redactor,
+            )
+
+        assert saved is None
+        assert "Failed to save checkpoint" in caplog.text
+        assert "agent_errors is malformed" in caplog.text
+        assert set(tmp_path.glob("*.json")) == checkpoint_files
+        assert not list(tmp_path.glob("*.tmp"))
+        assert previous.read_bytes() == previous_bytes
+        loaded = CheckpointManager.load_checkpoint(previous)
+        restored = WorkflowContext.from_dict(loaded.context)
+        assert restored.agent_errors["agent_a"]["kind"] == kind
+        assert ctx.agent_errors["agent_a"]["kind"] == kind

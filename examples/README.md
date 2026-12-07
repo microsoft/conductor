@@ -17,6 +17,18 @@ conductor run examples/simple-qa.yaml --input question="What is Python?"
 ```
 
 
+### agent-failure-routing.yaml
+
+Falls back to a second provider when an agent fails. Demonstrates:
+- `on_failure: {to: ...}` on a sequential agent
+- Reading `analyzer.error.kind` and `analyzer.error.message` in the handler
+- A workflow output guarded for either successful path
+
+```bash
+conductor run examples/agent-failure-routing.yaml --input topic="Rust async runtimes"
+```
+
+
 ## Parallel Execution Examples
 
 ### for-each-simple.yaml
@@ -524,6 +536,23 @@ conductor run examples/wait-smoke.yaml --web
 
 # Trigger the workflow timeout cancelling an in-flight wait:
 conductor run examples/wait-smoke.yaml --input middle_duration_ms=30000
+```
+
+### human-gate-timeout.yaml
+
+A `human_gate` and a `questions` step that fall back to author-declared
+choices when nobody answers in time. No provider required. Attended by
+default: the timeout is templated from an input whose default is empty.
+Demonstrates:
+- `timeout.after` / `timeout.choose` on a gate, with `additional_input` for
+  an option that asks for feedback
+- `choose: recommended` on questions with explicit defaults
+- `resolved_by: timeout` provenance in the step outputs
+
+```bash
+conductor run examples/human-gate-timeout.yaml
+conductor run examples/human-gate-timeout.yaml --input gate_timeout=20s
+conductor run examples/human-gate-timeout.yaml --web --input gate_timeout=2m
 ```
 
 ## Planning and Implementation

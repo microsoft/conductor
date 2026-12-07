@@ -73,6 +73,36 @@ exists.
   Pinned by `tests/test_web/test_request_guard.py::TestIndexTokenInjection` and
   `tests/test_web/test_request_guard.py::TestTokenFileLifecycle`.
 
+### Gate responses and timed gates (#700)
+
+- The engine registers each presentation (`WebDashboard.register_gate`, a
+  `conductor.gate_resolution.GateRegistration`) before it emits `gate_presented`, and
+  `unregister_gate` clears it only if it is still the current registration, so cleanup from an
+  older waiter can never clear a newer prompt.
+- WebSocket `gate_response` and `POST /api/gate-respond` share `submit_gate_response`: target
+  validation, then the registration's `submit`, which validates the choice (and, for a timed
+  choice with `prompt_for`, its text) and claims it at ingress. HTTP returns 200 only when the
+  response won, 409 when the gate is closed, stale, already answered or past its deadline, and
+  422 for an invalid or incomplete response; a refused WebSocket response gets a
+  `gate_response_rejected` message on that socket only, scoped by `prompt_id`. A timed prompt
+  requires `prompt_id`; an untimed one still accepts token-less legacy responses.
+- `/api/gate-status` adds `step_type`, `timed` and, when timed, `deadline`, a freshly computed
+  `remaining_seconds` and the declared `timeout` fallback.
+- The store keeps `gate_deadline`, `gate_activation_id`, `gate_timeout`, `gate_timed_out` and
+  `resolved_by` per node, resets them on every presentation, and ignores a `gate_resolved` /
+  `gate_timed_out` whose `prompt_id` is not the open prompt. `gate_timed_out` is explanatory and
+  never counts a completion; a questions step's per-question `gate_resolved` never completes the
+  step (`questions_completed` does). `GateDetail` computes the countdown from the absolute
+  deadline with `src/conductor/web/frontend/src/lib/gate-timeout.ts`; it is advisory, the server
+  decides the winner. It sends composed feedback only for the prompt it was composed for and
+  shows a fixed-deadline warning while composing.
+- Replay and resume: historical `gate_presented` events are never registrations, so replay can
+  show but not answer them (`GateDetail` is non-interactive and does not tick in `replayMode`).
+  `gate_timed_out` and `resolved_by` are kept by JSONL replay and by synthetic reconstruction
+  (`_synth_agent_or_script`). A resume of a workflow with timed gates bounds JSONL replay to the
+  checkpoint (`until_timestamp`); the engine then publishes the restored live prompt with its
+  original deadline and a fresh `prompt_id`.
+
 ### Control endpoints
 
 - `/api/stop` pauses the current agent (the user can then Resume or Kill). A stop that arrives

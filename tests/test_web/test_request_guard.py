@@ -40,7 +40,13 @@ from conductor.web.auth import (
 )
 from conductor.web.replay import ReplayDashboard
 from conductor.web.server import WebDashboard
-from tests.test_web.conftest import TEST_PORT, make_client, make_replay_client, ws_connect
+from tests.test_web.conftest import (
+    TEST_PORT,
+    make_client,
+    make_replay_client,
+    park_gate,
+    ws_connect,
+)
 
 
 def _make_dashboard() -> tuple[WorkflowEventEmitter, WebDashboard]:
@@ -172,7 +178,7 @@ class TestMutatingRouteTokenAuth:
     def test_missing_token_rejected_json_routes(self, route: str) -> None:
         _, dashboard = _make_dashboard()
         if route == "/api/gate-respond":
-            dashboard._gate_waiting_agent = "review-gate"
+            park_gate(dashboard, "review-gate")
         else:
             dashboard.set_guidance_sink(lambda text: 1)
         with self._bare_client(dashboard) as client:
@@ -183,7 +189,7 @@ class TestMutatingRouteTokenAuth:
     def test_correct_token_accepted_json_routes(self, route: str) -> None:
         _, dashboard = _make_dashboard()
         if route == "/api/gate-respond":
-            dashboard._gate_waiting_agent = "review-gate"
+            park_gate(dashboard, "review-gate")
         else:
             dashboard.set_guidance_sink(lambda text: 1)
         with self._bare_client(dashboard) as client:
@@ -398,7 +404,7 @@ class TestWebSocketHandshakeTokenAuth:
         ):
             pass
 
-        assert dashboard._gate_response_queue.empty()
+        assert dashboard.gate_status_payload()["waiting"] is False
         assert dashboard._dialog_response_queue.empty()
         assert dashboard._iteration_limit_response_queue.empty()
 

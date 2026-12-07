@@ -101,7 +101,13 @@ user sees them, read the [MCP server user guide](../mcp-server.md). The MCP *cli
 
 - `launch_background` MUST be called with `skip_gates=False`, always (DD11). It is the named
   constant `_NEVER_SKIP_GATES` in `src/conductor/mcp/serve/invoke.py` with an assertion; never
-  replace it with a literal or a parameter. A gate parks and returns an approval URL.
+  replace it with a literal or a parameter. A gate parks and returns an approval URL. An
+  author-configured gate timeout (#700) is enforced by the engine in the launched run; the
+  adapter owns no timer, never synthesizes a resolution, and only reports the gate's
+  `deadline`, freshly computed `remaining_seconds`, `prompt_id` and `timeout` fallback from
+  `GateInfo` (`src/conductor/mcp/serve/runs.py::_gate_payload`). Status stays event-derived
+  (`tests/test_mcp/test_serve_runs.py`). Callers expose a timeout only through declared workflow
+  inputs, never through a launch parameter.
 - Non-blocking is the intended path. The reserved `_wait_seconds` parameter's description MUST
   lead with "leave this unset", say the run is detached either way, and say setting it blocks
   only the caller's own call. `src/conductor/mcp/serve/server.py::_DISCOVERY_TOOLS` hand-writes a

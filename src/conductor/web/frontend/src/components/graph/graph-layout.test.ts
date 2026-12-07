@@ -1087,3 +1087,52 @@ describe('buildGraphElements — decision steps', () => {
     expect(judge!.parentId).toBe(nodeKey([], 'pg'));
   });
 });
+
+describe('buildGraphElements — on_failure edges', () => {
+  function seed(routes: Array<{ from: string; to: string; when?: string; on_failure?: boolean }>) {
+    useWorkflowStore.setState(useWorkflowStore.getInitialState(), true);
+    useWorkflowStore.getState().processEvent(
+      event('workflow_started', {
+        name: 'root',
+        agents: [{ name: 'analyzer' }, { name: 'fallback' }, { name: 'report' }],
+        routes,
+        parallel_groups: [],
+        for_each_groups: [],
+        entry_point: 'analyzer',
+      }),
+    );
+  }
+
+  it('draws a failure-only destination and its labelled edge', () => {
+    seed([
+      { from: 'analyzer', to: 'report' },
+      { from: 'fallback', to: 'report' },
+      { from: 'report', to: '$end' },
+      { from: 'analyzer', to: 'fallback', when: 'on_failure', on_failure: true },
+    ]);
+    const { nodes, edges } = buildGraphElements(rootBase(), [], new Set());
+
+    expect(nodes.some((n) => n.id === nodeKey([], 'fallback'))).toBe(true);
+    const failureEdge = edges.find(
+      (e) => e.source === nodeKey([], 'analyzer') && e.target === nodeKey([], 'fallback'),
+    );
+    expect(failureEdge).toBeDefined();
+    expect((failureEdge!.data as { when?: string }).when).toBe('on_failure');
+  });
+
+  it('collapses a success and a failure edge to the same destination like any duplicate pair', () => {
+    seed([
+      { from: 'analyzer', to: 'report', when: '{{ analyzer.output.ok }}' },
+      { from: 'analyzer', to: 'report', when: 'on_failure', on_failure: true },
+      { from: 'report', to: '$end' },
+    ]);
+    const { edges } = buildGraphElements(rootBase(), [], new Set());
+
+    const pair = edges.filter(
+      (e) => e.source === nodeKey([], 'analyzer') && e.target === nodeKey([], 'report'),
+    );
+    expect(pair).toHaveLength(1);
+    // Differing labels are cleared rather than implying only one applies.
+    expect((pair[0]!.data as { when?: string }).when).toBeUndefined();
+  });
+});

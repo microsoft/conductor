@@ -33,7 +33,7 @@ from pydantic_ai.run import AgentRunResult
 from pydantic_graph.basenode import End
 
 from conductor.config.schema import MCPServerDef, ToolOutputConfig
-from conductor.exceptions import ProviderError
+from conductor.exceptions import ProviderError, suppress_failure_routing
 from conductor.execution.errors import ExecutionSpecError
 from conductor.execution.types import ManagedWorkspaceContext
 from conductor.filesystem import is_dir_strict
@@ -255,7 +255,7 @@ class _ManagedWorkspace:
         owner = invocation.spawn(run, primary=True)
         try:
             result = await invocation.wait(owner)
-        except BaseException:
+        except BaseException as primary:
             try:
                 await invocation.finish()
             except (ProviderError, asyncio.CancelledError) as cleanup_error:
@@ -265,6 +265,10 @@ class _ManagedWorkspace:
                     "Managed Pydantic AI teardown raised %s; preserving the primary failure",
                     type(cleanup_error).__name__,
                 )
+                # An unconfirmed release must never become a routable failure.
+                suppress_failure_routing(primary)
+            if self.failed:
+                suppress_failure_routing(primary)
             raise
         await invocation.finish()
         invocation.check_publish()

@@ -309,6 +309,63 @@ class TestConductorRunStatus:
         assert result["approval_url"] == "http://127.0.0.1:9101"
         assert "http://127.0.0.1:9101" in result["next"]
 
+    def test_timed_gate_reports_a_fresh_countdown_without_new_events(
+        self, conductor_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        write_run_record(_live_record("gate0003"))
+        gate = GateInfo(
+            agent_name="reviewer",
+            prompt="Approve?",
+            options=["approve", "reject"],
+            option_details=[],
+            prompt_id="reviewer:abc",
+            activation_id="act1",
+            deadline=1_000.0,
+            timeout={"choose": "reject", "choose_label": "Reject"},
+        )
+        monkeypatch.setattr(
+            "conductor.mcp.serve.runs.derive_run_summary",
+            lambda record: _summary(record.run_id, status="at-gate", gate=gate),
+        )
+        now = [940.0]
+        monkeypatch.setattr("conductor.mcp.serve.runs.time.time", lambda: now[0])
+
+        first = conductor_run_status("gate0003")["gate"]
+        now[0] = 990.0
+        second = conductor_run_status("gate0003")["gate"]
+        now[0] = 2_000.0
+        expired = conductor_run_status("gate0003")
+
+        assert first["remaining_seconds"] == 60.0
+        assert second["remaining_seconds"] == 10.0
+        assert first["deadline"] == 1_000.0
+        assert first["prompt_id"] == "reviewer:abc"
+        assert first["timeout"] == {"choose": "reject", "choose_label": "Reject"}
+        # Expired but not yet recorded: still at-gate, never negative.
+        assert expired["status"] == "at-gate"
+        assert expired["gate"]["remaining_seconds"] == 0.0
+
+    def test_untimed_gate_has_no_countdown(
+        self, conductor_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        write_run_record(_live_record("gate0004"))
+        gate = GateInfo(
+            agent_name="reviewer",
+            prompt="Approve?",
+            options=["approve"],
+            option_details=[],
+            prompt_id="reviewer:1",
+        )
+        monkeypatch.setattr(
+            "conductor.mcp.serve.runs.derive_run_summary",
+            lambda record: _summary(record.run_id, status="at-gate", gate=gate),
+        )
+
+        result = conductor_run_status("gate0004")["gate"]
+
+        assert result["prompt_id"] == "reviewer:1"
+        assert "deadline" not in result and "remaining_seconds" not in result
+
     def test_status_for_a_cleanly_finished_run_needs_no_process_port_or_log(
         self, conductor_home: Path
     ) -> None:

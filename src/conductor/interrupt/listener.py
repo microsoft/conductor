@@ -28,6 +28,8 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any
 
+from conductor.gates.input import ensure_stdin_available
+
 logger = logging.getLogger(__name__)
 
 # Key codes
@@ -192,6 +194,7 @@ class KeyboardListener:
             logger.debug("stdin is not a TTY, keyboard listener not started")
             return
 
+        ensure_stdin_available()
         try:
             import termios
             import tty
@@ -332,6 +335,7 @@ class KeyboardListener:
         if self._original_settings is None or self._loop is None:
             return
 
+        ensure_stdin_available()
         try:
             import tty
         except ImportError:

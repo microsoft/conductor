@@ -910,7 +910,7 @@ class TestResolveGateSyncConcurrency:
 
         original = gate_module.console
 
-        def _slow_gate_respond(port, choice, agent, input_text, token) -> None:
+        def _slow_gate_respond(port, choice, agent, input_text, token, **_kwargs) -> None:
             time.sleep(0.05)
             gate_module.console.print(f"resolved {choice}")
 
@@ -1528,14 +1528,18 @@ class TestResolveGateSyncInputText:
 
         with patch.object(gate_module, "_gate_respond_impl") as impl:
             tui_actions._resolve_gate_sync(8080, "__free_text__", "ask", "line 1\nline 2")
-        impl.assert_called_once_with(8080, "__free_text__", "ask", "line 1\nline 2", None)
+        impl.assert_called_once_with(
+            8080, "__free_text__", "ask", "line 1\nline 2", None, prompt_id=None, discover=False
+        )
 
     def test_no_input_text_sends_none(self) -> None:
         import conductor.cli.gate as gate_module
 
         with patch.object(gate_module, "_gate_respond_impl") as impl:
             tui_actions._resolve_gate_sync(8080, "yes", "reviewer")
-        impl.assert_called_once_with(8080, "yes", "reviewer", None, None)
+        impl.assert_called_once_with(
+            8080, "yes", "reviewer", None, None, prompt_id=None, discover=False
+        )
 
 
 class TestDashboardOnWsl:
@@ -2482,3 +2486,54 @@ class TestChangeLaunchDirectory:
 
         assert app.launch_dir == original
         assert result_holder["result"] is None
+
+
+class TestGatePromptTokenIsCaptured:
+    """Composed feedback stays bound to the prompt the operator saw (#700)."""
+
+    async def test_token_survives_composition_and_retry_without_rediscovery(
+        self, fleet_env: Path, tmp_path: Path
+    ) -> None:
+        import dataclasses
+        import time
+
+        import httpx
+        from textual.widgets import Input, Static
+
+        from conductor.executor import questions as questions_mod
+
+        record = _write_record(tmp_path, "run-token")
+        gate = dataclasses.replace(
+            _questions_gate(), prompt_id="ask:shown", deadline=time.time() + 600
+        )
+        post = _accepted_post()
+        post.side_effect = [httpx.ConnectError("connection lost"), post.return_value]
+        rediscover = Mock(side_effect=AssertionError("gate-status must not be re-read"))
+
+        with patch("httpx.post", post), patch("httpx.get", rediscover):
+            app = FleetApp()
+            async with app.run_test(size=(80, 24)) as pilot:
+                await settle(pilot)
+                driver = _GateDriver(pilot, app)
+                await driver.start(record, gate)
+                await driver.choose(questions_mod.FREE_TEXT, gate)
+                warning = str(app.screen.query_one("#gate-input-deadline", Static).render())
+                assert "does not extend" in warning
+                editor = app.screen.query_one("#gate-input-editor", Input)
+                editor.value = "composed"
+                await pilot.press("enter")
+                await wait_for(
+                    pilot,
+                    lambda: isinstance(app.screen, tui_actions.GateInputModal)
+                    and app.screen._retry,
+                    message="failed submission did not reopen the draft",
+                )
+                await pilot.press("enter")
+                outcome = await driver.finished()
+
+        assert outcome.success  # type: ignore[attr-defined]
+        assert [c.kwargs["json"]["prompt_id"] for c in post.call_args_list] == [
+            "ask:shown",
+            "ask:shown",
+        ]
+        rediscover.assert_not_called()

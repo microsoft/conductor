@@ -90,3 +90,71 @@ def ws_connect(
     headers = kwargs.pop("headers", {})
     headers.setdefault("host", f"127.0.0.1:{dashboard.port}")
     return client.websocket_connect(path, headers=headers, **kwargs)
+
+
+class ParkedGate:
+    """A prompt registered on a dashboard, standing in for a waiting engine.
+
+    Mirrors the engine's registration: one :class:`GateResolver` per prompt,
+    so the first accepted response wins and later ones are refused. Accepted
+    raw messages are recorded on :attr:`messages`.
+    """
+
+    def __init__(
+        self,
+        dashboard: WebDashboard,
+        agent_name: str,
+        prompt_id: str | None = None,
+        *,
+        deadline: float | None = None,
+        clock: Any = None,
+        choices: tuple[str, ...] | None = None,
+    ) -> None:
+        import time
+
+        from conductor.gate_resolution import (
+            GateRegistration,
+            GateResolver,
+            GateSubmission,
+            GateSubmitOutcome,
+        )
+
+        self.messages: list[dict[str, Any]] = []
+        self.resolver = GateResolver(
+            prompt_id=prompt_id, deadline=deadline, clock=clock or time.time
+        )
+
+        def _submit(msg: Any) -> GateSubmitOutcome:
+            value = str(msg.get("selected_value", ""))
+            if choices is not None and value not in choices:
+                return GateSubmitOutcome(False, 422, f"{value!r} is not an option")
+            result = self.resolver.claim(
+                GateSubmission(channel="web", value=value, prompt_id=msg.get("prompt_id"))
+            )
+            if not result.accepted:
+                return GateSubmitOutcome(False, 409, result.message)
+            self.messages.append(dict(msg))
+            return GateSubmitOutcome(True, 200)
+
+        self.registration = GateRegistration(
+            agent_name=agent_name,
+            prompt_id=prompt_id,
+            submit=_submit,
+            timed=deadline is not None,
+            deadline=deadline,
+            activation_id="act-1" if deadline is not None else None,
+            step_type="human_gate",
+            timeout=(
+                {"choose": "approve", "choose_label": "Approve", "description": "selects"}
+                if deadline is not None
+                else None
+            ),
+        )
+        dashboard.register_gate(self.registration)
+
+
+def park_gate(
+    dashboard: WebDashboard, agent_name: str, prompt_id: str | None = None, **kwargs: Any
+) -> ParkedGate:
+    """Register a waiting prompt on ``dashboard`` (see :class:`ParkedGate`)."""
+    return ParkedGate(dashboard, agent_name, prompt_id, **kwargs)

@@ -201,13 +201,28 @@ def _dashboard_url(port: int | None) -> str | None:
     return f"http://127.0.0.1:{port}" if port is not None else None
 
 
-def _gate_payload(gate: GateInfo) -> dict[str, Any]:
-    return {
+def _gate_payload(gate: GateInfo, *, now: float | None = None) -> dict[str, Any]:
+    """Report an open gate with advisory, never-negative remaining seconds.
+
+    Zero remaining time with status ``at-gate`` means a recorded resolution is
+    pending, not necessarily a timeout: a human answer may already have won.
+    The server owns no timer; only the run's events establish the resolution.
+    """
+    payload: dict[str, Any] = {
         "agent_name": gate.agent_name,
         "prompt": gate.prompt,
         "options": gate.options,
         "option_details": gate.option_details,
     }
+    if gate.prompt_id is not None:
+        payload["prompt_id"] = gate.prompt_id
+    if gate.deadline is not None:
+        current = time.time() if now is None else now
+        payload["activation_id"] = gate.activation_id
+        payload["deadline"] = gate.deadline
+        payload["remaining_seconds"] = max(0.0, gate.deadline - current)
+        payload["timeout"] = dict(gate.timeout or {})
+    return payload
 
 
 def _live_status_payload(lookup: RunLookup) -> dict[str, Any]:

@@ -182,6 +182,11 @@ agents:
         - timeout
       max_parse_recovery_attempts: 3  # 0-10; omit for provider default
 
+    on_failure:                     # Optional: route a classified failure
+      to: fallback_agent            #   to a handler (step, group or $end);
+                                    #   sequential agents only. See
+                                    #   "Failure Routing (on_failure)" below.
+
     context_tier: long_context      # Optional: per-agent context-tier override
                                     # default | long_context (Copilot only)
                                     # Overrides runtime.default_context_tier.
@@ -259,7 +264,11 @@ for requirements, BYOK restrictions and runtime support.
 
 ### Retry Policy
 
-Per-agent retry controls how an agent retries on transient failures. The `retry:` block is optional; when omitted the agent makes a single attempt with no retries.
+Per-agent retry controls how an agent retries on transient failures. The `retry:` block is optional; when omitted the provider's own default applies (`copilot`, `claude` and `openai` make up to 3 attempts). When a `retry:` block is present, its `max_attempts` defaults to `1` (no retry).
+
+`max_attempts` and `retry_on` are applied only by providers whose execution path runs a Conductor retry loop: `copilot`, `claude` and `openai`. `hermes` and `claude-agent-sdk` make a single attempt per agent execution and do not apply `max_attempts` (their in-session structured-output recovery, `max_parse_recovery_attempts`, still applies to Hermes). Use [`on_failure`](#failure-routing-on_failure) to handle their terminal failures.
+
+The `timeout` category means a provider **request** timed out. It is not the agent's `timeout_seconds` deadline: when `timeout_seconds` expires the whole agent execution is cancelled and fails with an agent timeout, which is never retried.
 
 ```yaml
 agents:
@@ -322,6 +331,60 @@ A response that parses as JSON but isn't an object at all (a bare `42` or an arr
 This is useful when you know an agent's output is simple and a single attempt should suffice, or when you want to fail fast instead of burning tokens on recovery loops.
 
 When the budget runs out, a schema-shape failure raises the specific validation error naming the offending field and its expected type, while a syntax failure raises a provider error. Each recovery attempt emits an `agent_parse_recovery` event, visible in the dashboard activity stream and the structured event log.
+
+### Failure Routing (`on_failure`)
+
+By default an agent that still fails after its provider's retries and recovery are exhausted fails the workflow. A sequential agent can instead hand a terminal failure to a handler:
+
+```yaml
+agents:
+  - name: analyzer
+    model: gpt-5.2
+    prompt: "Analyze {{ workflow.input.topic }}"
+    output:
+      summary: {type: string}
+    on_failure:
+      to: fallback_analyzer          # a step, parallel group, for-each group or $end
+    routes:
+      - to: report
+
+  - name: fallback_analyzer
+    model: claude-haiku-4.5
+    prompt: |
+      The primary analysis failed ({{ analyzer.error.kind }}: {{ analyzer.error.message }}).
+      Produce a shorter analysis of {{ workflow.input.topic }}.
+    output:
+      summary: {type: string}
+    routes:
+      - to: report
+```
+
+`on_failure` takes exactly one field, `to`. It has no `when`, `output` or retry settings; the handler's own `routes:` decide what happens next. `routes:` stay success-only: they are never evaluated for a failed agent, so a failure can't be mistaken for an output.
+
+**What is routed.** Only failures the provider or executor explicitly classifies:
+
+| `error.kind` | Meaning |
+|---|---|
+| `provider_error` | The model provider/API reported a terminal error (an error response, rate limit or server error after retries, or a connection failure reported by the SDK). |
+| `timeout` | A provider request timed out (an SDK request timeout or HTTP 408). |
+| `parse_error` | The final model response could not be parsed as the declared structured output, including when parse recovery is disabled or exhausted. |
+| `schema_error` | The final model response parsed but did not match the declared `output:` schema. |
+
+**What stays fatal.** Everything else fails the workflow exactly as before, even with `on_failure` declared: configuration and validation errors (template errors, unknown tools, an unsupported model, credentials refused locally), the agent's `timeout_seconds` deadline, the workflow timeout and budget, session watchdogs (`max_session_seconds`, stuck sessions, `max_agent_iterations`), iteration limits, cancellation, user stops, and any failure whose teardown could not be confirmed (a session or runtime that may still be running). Unrecognized SDK errors are never routed, and a message that merely mentions "timeout" is not treated as one. A `validator:` verdict is not a failure: the validator still fails open, and a failed grading never routes.
+
+**The error in context.** The handler reads `<agent>.error.kind` and `<agent>.error.message` (bounded to about 2,000 characters and redacted like checkpoint values). A failed agent has **no** output: `<agent>.output` is undefined after a failure, and a stale output from an earlier visit is removed. A later success clears the error again.
+
+- `accumulate`: the failed agent appears as `{error: {kind, message}}`.
+- `last_only`: when the failed agent is the previous step, it appears as `{error: {...}}`, never as an empty output.
+- `explicit`: declare `analyzer.error`, `analyzer.error.kind` or `analyzer.error.message` in `input:` (append `?` when the handler can also be reached without a failure). For agents that do **not** declare `on_failure`, `x.error` keeps its existing meaning, shorthand for the output field `x.output.error`; `x.output.error` always refers to the output field.
+
+When a step can be reached both after a success and after a failure, guard the references, for example `{% if analyzer is defined and analyzer.error is defined %}`. The root check is necessary with optional explicit inputs such as `input: [analyzer.error?]`: after a success, `analyzer` itself can be absent from the handler's context.
+
+**Events and limits.** The failed agent emits one `agent_failed` event with `handled: true`, `error_kind` and `on_failure`. This selects a handler subject to timeout, budget and interruption safeguards; it does not guarantee dispatch. If those limit checks pass, a `route_taken` event with `on_failure: true` follows. No `agent_completed` or usage is invented for the failed agent, and a handled failure alone does not mark the workflow failed. The failure counts as one execution toward `limits.max_iterations`, so a handler that loops back to the failed agent is still bounded. A pause requested while the failed call was running is handled before the handler's provider call.
+
+**Resume.** A handled failure does not write a checkpoint by itself. Only a checkpoint successfully saved at the handler boundary preserves that cursor and the source's error, so resuming that checkpoint runs the handler without re-running the failed agent. Periodic checkpointing is optional and may be time-throttled, so that boundary can be skipped. Otherwise recovery uses the last available checkpoint and may re-run the failed agent; resume requires a checkpoint to exist. Recovery is at-least-once. Older Conductor versions can load such checkpoints but cannot resume handlers that depend on `<agent>.error`.
+
+**Where it is allowed.** Only on sequential `type: agent` steps, including agents inside a sub-workflow (which handle their own failures; a parent cannot catch a child's failure). It is rejected on parallel group members, for-each inline agents, `type: workflow` call sites, other step types and groups. `to` may name a step, a parallel group, a for-each group or `$end` (which builds the workflow `output:` as usual); `$continue` is not allowed — route to a handler whose routes continue the run. Remote runners (Docker, ACA) route a failure only when the runner reports its classification in a terminal error frame and completion is confirmed: Docker confirms clean runner shutdown, while ACA confirms invocation/stream completion, not shutdown of its persistent runner. Older runners never trigger routing.
 
 ### Field Constraints
 
@@ -1082,6 +1145,88 @@ on a pipe.
 For asking a *set* of questions rather than collecting one blob of text, see
 [Questions](#questions).
 
+#### Gate timeouts
+
+A gate waits indefinitely unless its author opts in, per gate, to a fallback
+that applies when nobody answers in time:
+
+```yaml
+  - name: review
+    type: human_gate
+    prompt: "Approve the release?"
+    options:
+      - label: Approve
+        value: approve
+        route: ship
+      - label: Request changes
+        value: changes
+        route: $end
+        prompt_for: feedback
+    timeout:
+      after: "{{ workflow.input.gate_timeout }}"   # or a literal: 90, "30m", "2h"
+      choose: changes                              # an option value
+      additional_input:                            # required when that option has prompt_for
+        feedback: "No reviewer responded before the deadline."
+```
+
+- `after` accepts the same syntax as a [wait step](#wait-steps) duration:
+  seconds (`90`, `1.5`) or a number with `ms`, `s`, `m` or `h`. It may be a
+  template. **An empty value or `0` disables the timeout**, so declaring an
+  optional workflow input with `default: ""` keeps the gate attended unless the
+  caller passes a duration.
+- `choose` must name one of the gate's option values. When that option has
+  `prompt_for`, `additional_input` must supply exactly that field; templates in
+  it are rendered when the gate opens. Option order and labels are never used
+  as a fallback.
+- `after` and the fallback text are rendered **when the gate opens**. A
+  malformed, negative or non-finite rendered value fails the step before
+  anyone is asked; it never turns into an unbounded wait.
+- The deadline is an absolute wall-clock time fixed when the gate opens. It is
+  shown in the terminal, in the dashboard (as a countdown) and by
+  `conductor gate respond`, `/api/gate-status` and the MCP
+  `conductor_run_status` tool.
+- **Only a fully submitted answer counts.** Selecting an option, opening the
+  feedback editor, typing, navigating or reconnecting does not extend the
+  deadline, and there is no snooze. A response arriving at or after the
+  deadline is refused (the dashboard shows why; `gate respond` exits 1).
+- When the timeout decides, the run emits `gate_timed_out`, the usual
+  `gate_resolved` carries `resolved_by: timeout`, and the step output records
+  it:
+
+  ```yaml
+  # {{ review.output }} after a timeout
+  selected: changes
+  additional_input: {feedback: "No reviewer responded before the deadline."}
+  resolved_by: timeout        # "human" when someone answered in time
+  ```
+
+  `resolved_by` is present only when a timeout was active for that gate.
+- `--skip-gates` takes priority: it selects the first option immediately
+  (also in `--web-bg`) without rendering or waiting on a timeout.
+
+**Resume.** A checkpoint taken while a timed gate waits (for example the one a
+dashboard Stop/Kill writes) records the activation, so `conductor resume`
+reopens the gate with its **original** deadline; if it has already passed, the
+fallback applies at once. An answer accepted before a stop but not yet
+committed is kept and wins on resume. A checkpoint taken before the gate
+opened does not contain its deadline, so resuming from it starts a new
+activation with a new deadline. A gate inside a sub-workflow is never restored
+through its parent's checkpoint: re-running a `type: workflow` step re-runs the
+child, whose gate opens a new activation. A checkpoint whose recorded
+activation is malformed or no longer matches the workflow is refused.
+Recovery preserves a human gate's fallback option and rendered
+`additional_input` text; templates are not re-rendered for that activation.
+A questions activation preserves its fallback policy, while unresolved
+questions use their currently resolved defaults on resume. A fresh activation
+renders durations and fallback text again against its current context.
+
+Timeouts apply only to `human_gate` and [`questions`](#questions) steps. The
+max-iterations prompt, [dialog mode](#dialog-mode) and the Esc/Ctrl+G interrupt
+prompt always wait. `limits.timeout_seconds` keeps its own meaning and is still
+enforced as before.
+
+See [`examples/human-gate-timeout.yaml`](../examples/human-gate-timeout.yaml).
+
 ### Questions
 
 A `questions` step asks a human a **set** of questions inside one workflow step,
@@ -1169,11 +1314,12 @@ Stored under the node name:
 | Field | Type | Meaning |
 |-------|------|---------|
 | `answers` | `dict` | `{question_id: answer}`, skipped questions omitted. |
-| `items` | `list` | `{id, question, answer, source, skipped}` in presentation order. `source` is `choice` / `free_text` / `default` / `skipped`. |
+| `items` | `list` | `{id, question, answer, source, skipped}` in presentation order. `source` is `choice` / `free_text` / `default` / `skipped`. An item created by a [timeout](#questions-timeouts) also has `timed_out: true`. |
 | `transcript` | `string` | Pre-formatted `Q1. ...\nA: ...` block for prompts. |
 | `answered_count` / `skipped_count` | `int` | Counts. |
 | `answered_any` | `bool` | Cheap check for "did the human engage at all". |
 | `outcome` | `string` | `completed` / `skipped_remaining` / `aborted`. A mid-node checkpoint additionally carries `in_progress`. |
+| `timed_out` / `resolved_by` | `bool` / `string` | Only when a [timeout](#questions-timeouts) was active: whether it finished the step, and `timeout` or `human`. |
 
 `answers` being a keyed dict rather than an appended string is what makes going
 back work: revisiting question 3 overwrites `answers.q3`.
@@ -1200,6 +1346,43 @@ at the first unanswered question. Answers whose questions no longer exist (the
 workflow was edited between the checkpoint and the resume) are dropped rather
 than resurrected.
 
+#### Questions timeouts
+
+A `questions` step can also opt in to a fallback. **One deadline covers the
+whole step**, including Back, rejected answers and the closing review; it is
+fixed when the step opens.
+
+```yaml
+    timeout:
+      after: 15m                # same syntax and rules as a gate's `after`
+      choose: recommended       # or: skip_all
+```
+
+- Answers and explicit skips already given are kept. The fallback applies
+  only to questions with no committed answer, and the records it creates are
+  marked `timed_out: true`; the output gets `resolved_by: timeout`.
+- `recommended` records each unresolved question's explicit `default`. Every
+  unresolved question must declare one: a choice's position or a label such
+  as "(Recommended)" never counts. `outcome` is `completed`.
+- `skip_all` skips unresolved questions with the usual skip rules (a
+  question's `default` is recorded; a `required` question without a `default`
+  cannot be skipped). `outcome` is `skipped_remaining` when unresolved
+  questions remain.
+- The fallback is checked **before anyone waits**, after partial progress has
+  been restored on resume, and again whenever Back reopens an answered
+  question. If it could not settle every unresolved question the step fails
+  instead of waiting. `conductor validate` reports the same problem for
+  inline questions with a literal `after` (a warning when `after` is
+  templated); `source:` questions are checked at run time.
+- Expiring at the closing review finishes with `outcome: completed` and
+  `resolved_by: timeout`, including for `skip_all`, with all answers unchanged.
+- `answered_any`/`answered_count` keep their meaning (defaults count as
+  answered), so check `resolved_by` or `items[].timed_out` when a human's
+  engagement matters.
+
+Resume, `--skip-gates`, the deadline display and the "only a submitted answer
+counts" rule are as for [gate timeouts](#gate-timeouts).
+
 #### `--skip-gates`
 
 `--skip-gates` **never selects a suggested answer.** Those come from the
@@ -1215,8 +1398,8 @@ are skipped, and `outcome` is `skipped_remaining`.
 - Cannot set `options`, `model`, `provider`, `tools`, `output`, `dialog`,
   `validator`, `reasoning`, `skills`, `plugins`, `context_tier`, `fusion_tier`,
   `auto_tier`, `input_mapping`, `sandbox`, `max_depth`, `timeout_seconds`, `session_key`,
-  `output_mode`, or `working_dir` — no provider is invoked. Note `timeout_seconds` in particular: there is no
-  bound on how long a human may take.
+  `output_mode`, or `working_dir` — no provider is invoked. Note `timeout_seconds` in particular:
+  a human's time is bounded only by an opt-in [`timeout:`](#questions-timeouts) fallback.
 - `abort_route` requires `allow_abort: true`.
 
 See [`examples/questions.yaml`](../examples/questions.yaml).
@@ -2290,6 +2473,9 @@ when: "score > 5 and valid"
 ```
 
 ### Special Destinations
+
+Routes are evaluated only after an agent succeeds. To handle an agent's failure, see
+[Failure Routing (`on_failure`)](#failure-routing-on_failure).
 
 - `$end` - Terminate workflow successfully
 - `$continue` - Start a new generation of the same run at `workflow.entry_point`

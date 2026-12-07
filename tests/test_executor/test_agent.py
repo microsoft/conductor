@@ -1374,3 +1374,67 @@ class TestRoutingPreferences:
 
         assert spec.model == "fusion"
         assert spec.fusion_tier == expected
+
+
+class _RawProvider(AgentProvider, abstract=True):
+    """Returns a fixed non-dict response so the executor must parse it."""
+
+    def __init__(self, raw: str, *, partial: bool = False) -> None:
+        super().__init__()
+        self._raw = raw
+        self._partial = partial
+
+    async def execute(self, agent: AgentDef, *args: Any, **kwargs: Any) -> AgentOutput:
+        return AgentOutput(content=None, raw_response=self._raw, partial=self._partial)  # type: ignore[arg-type]
+
+    async def validate_connection(self) -> bool:
+        return True
+
+    async def close(self) -> None:
+        return None
+
+
+class TestFinalResponseFailureClassification:
+    """Final parse/schema failures are classified for ``on_failure`` (issue #698)."""
+
+    @pytest.mark.asyncio
+    async def test_schema_backstop_is_schema_error(self, simple_agent: AgentDef) -> None:
+        from conductor.exceptions import failure_kind_of
+
+        provider = CopilotProvider(mock_handler=lambda *_: {"answer": 42})
+        with pytest.raises(ValidationError) as exc_info:
+            await AgentExecutor(provider).execute(
+                simple_agent, {"workflow": {"input": {"question": "q"}}}
+            )
+        assert failure_kind_of(exc_info.value) == "schema_error"
+        assert "wrong type" in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_unparseable_final_response_is_parse_error(self, simple_agent: AgentDef) -> None:
+        from conductor.exceptions import failure_kind_of
+
+        with pytest.raises(ValidationError) as exc_info:
+            await AgentExecutor(_RawProvider("not json at all")).execute(
+                simple_agent, {"workflow": {"input": {"question": "q"}}}
+            )
+        assert failure_kind_of(exc_info.value) == "parse_error"
+
+    @pytest.mark.asyncio
+    async def test_partial_parse_failure_is_unclassified(self, simple_agent: AgentDef) -> None:
+        from conductor.exceptions import failure_kind_of
+
+        with pytest.raises(ValidationError) as exc_info:
+            await AgentExecutor(_RawProvider("not json", partial=True)).execute(
+                simple_agent, {"workflow": {"input": {"question": "q"}}}
+            )
+        assert failure_kind_of(exc_info.value) is None
+
+    @pytest.mark.asyncio
+    async def test_configuration_error_is_unclassified(self) -> None:
+        from conductor.exceptions import failure_kind_of
+
+        agent = AgentDef(name="t", model="gpt-4", prompt="x", tools=["unknown_tool"])
+        provider = CopilotProvider(mock_handler=lambda *_: {"result": "ok"})
+        with pytest.raises(ValidationError) as exc_info:
+            await AgentExecutor(provider, workflow_tools=[]).execute(agent, {})
+        assert failure_kind_of(exc_info.value) is None

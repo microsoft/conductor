@@ -145,6 +145,45 @@ def conditional_workflow_config() -> WorkflowConfig:
     )
 
 
+def _answering_dashboard(
+    selected_value: str, additional_input: object = None, *, defer: bool = False
+):
+    """A stub dashboard that answers each registered gate as a browser would.
+
+    The engine registers every presentation before publishing it; the stub
+    submits through the registration exactly like the server's WebSocket and
+    HTTP handlers do, and records each outcome on ``.outcomes``.
+    """
+    from unittest.mock import MagicMock
+
+    dashboard = MagicMock()
+    dashboard.registrations = []
+    dashboard.outcomes = []
+
+    def _answer(registration):
+        dashboard.outcomes.append(
+            registration.submit(
+                {
+                    "agent_name": registration.agent_name,
+                    "selected_value": selected_value,
+                    "additional_input": additional_input,
+                    "prompt_id": registration.prompt_id,
+                }
+            )
+        )
+
+    def _register(registration):
+        dashboard.registrations.append(registration)
+        if defer:
+            # Answer after the engine has started waiting (and its CLI arm).
+            asyncio.get_running_loop().call_later(0.05, _answer, registration)
+        else:
+            _answer(registration)
+
+    dashboard.register_gate.side_effect = _register
+    return dashboard
+
+
 class TestWorkflowEngineBasic:
     """Basic WorkflowEngine tests."""
 
@@ -1539,7 +1578,6 @@ class TestWorkflowEngineHumanGates:
         must land under the selected choice's *declared* field -- whatever it
         is named -- with its newlines intact.
         """
-        from unittest.mock import AsyncMock, MagicMock
 
         config = WorkflowConfig(
             workflow=WorkflowDef(name="gate-web", entry_point="approval_gate"),
@@ -1570,13 +1608,7 @@ class TestWorkflowEngineHumanGates:
 
         # Stub the web dashboard so the web task returns immediately with a
         # realistic gate-response payload from a client.
-        mock_dashboard = MagicMock()
-        mock_dashboard.wait_for_gate_response = AsyncMock(
-            return_value={
-                "selected_value": "approved",
-                "additional_input": payload,
-            }
-        )
+        mock_dashboard = _answering_dashboard("approved", payload)
 
         captured_context: dict[str, object] = {}
 
@@ -1676,7 +1708,7 @@ class TestWorkflowEngineHumanGates:
         user could respond. This test asserts the CLI handler is never even
         invoked when ``_bg_mode`` is set — only the web dashboard is awaited.
         """
-        from unittest.mock import AsyncMock, MagicMock, patch
+        from unittest.mock import patch
 
         from conductor.engine.workflow import RunContext
 
@@ -1701,10 +1733,7 @@ class TestWorkflowEngineHumanGates:
             output={"received": "{{ next.output.received }}"},
         )
 
-        mock_dashboard = MagicMock()
-        mock_dashboard.wait_for_gate_response = AsyncMock(
-            return_value={"selected_value": "approved", "additional_input": {}}
-        )
+        mock_dashboard = _answering_dashboard("approved", {})
 
         def mock_handler(agent, prompt, context):
             return {"received": "ok"}
@@ -1722,7 +1751,9 @@ class TestWorkflowEngineHumanGates:
             result = await engine.run({})
 
         assert result["received"] == "ok"
-        mock_dashboard.wait_for_gate_response.assert_awaited_once_with("approval_gate", None)
+        assert [r.agent_name for r in mock_dashboard.registrations] == ["approval_gate"]
+        assert [o.accepted for o in mock_dashboard.outcomes] == [True]
+        mock_dashboard.unregister_gate.assert_called_once_with(mock_dashboard.registrations[0])
         mock_cli_handle.assert_not_called()
 
     @pytest.mark.asyncio
@@ -1733,7 +1764,7 @@ class TestWorkflowEngineHumanGates:
         interactive terminal keeps the pre-existing race behavior, letting
         whichever of the CLI prompt or the dashboard responds first win.
         """
-        from unittest.mock import AsyncMock, MagicMock, patch
+        from unittest.mock import patch
 
         from conductor.engine.workflow import RunContext
 
@@ -1759,10 +1790,7 @@ class TestWorkflowEngineHumanGates:
             output={"received": "{{ next.output.received }}"},
         )
 
-        mock_dashboard = MagicMock()
-        mock_dashboard.wait_for_gate_response = AsyncMock(
-            return_value={"selected_value": "approved", "additional_input": {}}
-        )
+        mock_dashboard = _answering_dashboard("approved", {}, defer=True)
 
         def mock_handler(agent, prompt, context):
             return {"received": "ok"}
@@ -1792,11 +1820,51 @@ class TestWorkflowEngineHumanGates:
             result = await engine.run({})
 
         assert result["received"] == "ok"
-        mock_dashboard.wait_for_gate_response.assert_awaited_once_with("approval_gate", None)
+        assert [r.agent_name for r in mock_dashboard.registrations] == ["approval_gate"]
+        assert [o.accepted for o in mock_dashboard.outcomes] == [True]
+        mock_dashboard.unregister_gate.assert_called_once_with(mock_dashboard.registrations[0])
         # Prove the CLI arm was actually started (not just that the web
         # dashboard eventually won) — this is what distinguishes "raced" from
         # "took the web-only shortcut," which would also produce this result.
         mock_cli_handle.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_skip_gates_wins_over_web_only_waiting(self) -> None:
+        """``--skip-gates`` resolves before any input channel is chosen.
+
+        In ``--web-bg`` the gate used to wait on the dashboard even under
+        ``--skip-gates``; the declared first option must apply immediately,
+        without registering a prompt with the dashboard.
+        """
+        from conductor.engine.workflow import RunContext
+
+        config = WorkflowConfig(
+            workflow=WorkflowDef(name="gate-skip-bg", entry_point="approval_gate"),
+            agents=[
+                HumanGateStepDef(
+                    name="approval_gate",
+                    prompt="Approve?",
+                    options=[
+                        GateOption(label="Approve", value="approved", route="$end"),
+                        GateOption(label="Reject", value="rejected", route="$end"),
+                    ],
+                ),
+            ],
+            output={"selected": "{{ approval_gate.output.selected }}"},
+        )
+        dashboard = _answering_dashboard("rejected")
+        engine = WorkflowEngine(
+            config,
+            CopilotProvider(mock_handler=lambda *a: {}),
+            skip_gates=True,
+            web_dashboard=dashboard,
+            run_context=RunContext(bg_mode=True),
+        )
+
+        result = await asyncio.wait_for(engine.run({}), timeout=5)
+
+        assert result["selected"] == "approved"
+        assert dashboard.registrations == []
 
     @pytest.mark.asyncio
     async def test_human_gate_bg_mode_without_dashboard_raises_clear_error(self) -> None:

@@ -252,6 +252,20 @@ class TestStreamEventLog:
                 ),
                 _event("gate_resolved", {"agent_name": "a"}, ts=3.0),
                 _event(
+                    "gate_presented",
+                    {
+                        "agent_name": "a",
+                        "prompt": "Still OK?",
+                        "options": ["yes"],
+                        "prompt_id": "a:2",
+                        "deadline": 3.6,
+                        "timeout": {"choose": "yes"},
+                    },
+                    ts=3.1,
+                ),
+                _event("gate_timed_out", {"agent_name": "a", "prompt_id": "a:2"}, ts=3.6),
+                _event("gate_resolved", {"agent_name": "a", "resolved_by": "timeout"}, ts=3.7),
+                _event(
                     "agent_completed",
                     {
                         "agent_name": "a",
@@ -3382,3 +3396,71 @@ class TestServiceAttribution:
         _write_jsonl(Path(record.event_log_path), [_event("workflow_started", {"agents": []})])
         summary = derive_run_summary(record)
         assert (summary.service_monitor, summary.service_missed) == (None, None)
+
+
+class TestGateTimeoutMetadata:
+    """Timed gate metadata and timeout closure in the summary scan (#700)."""
+
+    @staticmethod
+    def _scan(*events: dict[str, Any]):
+        return _scan_events(iter(events))
+
+    @staticmethod
+    def _evt(etype: str, data: dict[str, Any], ts: float = 1.0) -> dict[str, Any]:
+        return {"type": etype, "timestamp": ts, "data": data}
+
+    def test_gate_carries_optional_timeout_metadata(self) -> None:
+        scan = self._scan(
+            self._evt(
+                "gate_presented",
+                {
+                    "agent_name": "review",
+                    "prompt": "ok?",
+                    "options": ["approve"],
+                    "prompt_id": "review:1",
+                    "activation_id": "act",
+                    "deadline": 1_500.0,
+                    "timeout": {"choose": "approve"},
+                },
+            )
+        )
+
+        assert scan.status == "at-gate"
+        assert scan.gate is not None
+        assert scan.gate.prompt_id == "review:1"
+        assert scan.gate.activation_id == "act"
+        assert scan.gate.deadline == 1_500.0
+        assert scan.gate.timeout == {"choose": "approve"}
+
+    def test_legacy_gate_has_no_metadata(self) -> None:
+        scan = self._scan(self._evt("gate_presented", {"agent_name": "review"}))
+
+        assert scan.gate is not None
+        assert (scan.gate.prompt_id, scan.gate.deadline, scan.gate.timeout) == (None, None, None)
+
+    def test_timeout_closes_the_gate_idempotently(self) -> None:
+        presented = self._evt("gate_presented", {"agent_name": "review", "prompt_id": "review:1"})
+        timed_out = self._evt("gate_timed_out", {"agent_name": "review", "prompt_id": "review:1"})
+        resolved = self._evt("gate_resolved", {"agent_name": "review", "resolved_by": "timeout"})
+
+        for events in ((presented, timed_out), (presented, timed_out, resolved)):
+            scan = self._scan(*events)
+            assert scan.gate is None
+            assert scan.status == "running"
+
+    def test_timeout_for_an_older_prompt_keeps_the_current_gate(self) -> None:
+        scan = self._scan(
+            self._evt("gate_presented", {"agent_name": "ask", "prompt_id": "ask:2"}),
+            self._evt("gate_timed_out", {"agent_name": "ask", "prompt_id": "ask:1"}),
+        )
+
+        assert scan.gate is not None and scan.gate.prompt_id == "ask:2"
+        assert scan.status == "at-gate"
+
+    def test_new_generation_resets_a_timed_gate(self) -> None:
+        scan = self._scan(
+            self._evt("gate_presented", {"agent_name": "review", "deadline": 5.0}),
+            self._evt("workflow_started", {"name": "wf", "agents": []}, ts=2.0),
+        )
+
+        assert scan.gate is None

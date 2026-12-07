@@ -19,8 +19,21 @@ outside. Read [providers](../providers.md) first for the shared contract.
 ### Retries and errors
 
 - The SDK does NOT retry API failures (429, 5xx, network); its retry covers filesystem operations
-  only. Wrap SDK errors in `ProviderError` with `is_retryable` derived from `stop_reason` / error
-  subtype so workflow `retry:` drives all retries.
+  only, and this provider's execution path runs no Conductor retry loop either: every execution is
+  a single attempt and `retry.max_attempts` is not applied. Wrap SDK errors in `ProviderError` with
+  `is_retryable` derived from `stop_reason` / error subtype (the flag is informational here). Do
+  not add a transient-retry loop without a parity decision across providers.
+- Failure classification (`on_failure`, #698): `_result_failure_kind` classifies a
+  `ResultMessage(is_error=True)` only from `api_error_status` (408 -> `timeout`, otherwise
+  `provider_error`) or an API-failure `stop_reason`; turn limits and free-form error text stay
+  unclassified. `_build_output` marks a non-JSON final answer (text or string `structured_output`)
+  `parse_error`; a `structured_output` of an unexpected type is SDK wire drift and stays
+  unclassified, as do SDK decoding errors (`CLIJSONDecodeError`, message-parse errors) wrapped as
+  `Claude Agent SDK execution error`.
+- An unconfirmed shutdown MUST NEVER become a recoverable workflow transition. When S4 shutdown,
+  a managed session close or the managed call close cannot be confirmed, the primary exception
+  stays primary but `suppress_failure_routing` removes its classification; likewise when managed
+  call ownership is uncertain.
 - A CLI launch failure is deterministic and MUST be non-retryable with a path-oriented hint:
   `_classify_startup_failure` special-cases the SDK's `CLIConnectionError` for a missing working
   directory and for `not a directory` / `permission denied`; otherwise `CLIConnectionError` would

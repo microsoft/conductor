@@ -1803,3 +1803,140 @@ class TestGateEvents:
         assert "gate_presented" in types
         assert "gate_resolved" in types
         assert types.index("gate_presented") < types.index("gate_resolved")
+
+
+def _failure_routing_config() -> WorkflowConfig:
+    from conductor.config.schema import OnFailureDef
+
+    return WorkflowConfig(
+        workflow=WorkflowDef(
+            name="failure-routing",
+            entry_point="analyzer",
+            runtime=RuntimeConfig(provider="copilot"),
+            limits=LimitsConfig(max_iterations=10),
+        ),
+        agents=[
+            AgentDef(
+                name="analyzer",
+                model="gpt-4",
+                prompt="Analyze",
+                output={"summary": OutputField(type="string")},
+                on_failure=OnFailureDef(to="fallback"),
+                routes=[RouteDef(to="$end")],
+            ),
+            AgentDef(
+                name="fallback",
+                model="gpt-4",
+                prompt="Recover from {{ analyzer.error.kind }}",
+                output={"summary": OutputField(type="string")},
+                routes=[RouteDef(to="$end")],
+            ),
+        ],
+        output={"summary": "{{ fallback.output.summary }}"},
+    )
+
+
+class TestHandledFailureEvents:
+    """Events and topology for ``on_failure`` routing (issue #698)."""
+
+    @pytest.mark.asyncio
+    async def test_one_failed_event_failure_route_and_no_workflow_failure(self) -> None:
+        from conductor.exceptions import ProviderError
+
+        emitter, collector = _make_emitter_and_collector()
+
+        def handler(agent, prompt, context):
+            if agent.name == "analyzer":
+                raise ProviderError("HTTP 502", is_retryable=False, failure_kind="provider_error")
+            return {"summary": "fb"}
+
+        engine = WorkflowEngine(
+            _failure_routing_config(), CopilotProvider(mock_handler=handler), event_emitter=emitter
+        )
+        assert await engine.run({}) == {"summary": "fb"}
+
+        lifecycle = [
+            (e.type, e.data.get("agent_name") or e.data.get("from_agent"))
+            for e in collector.events
+            if e.type in {"agent_started", "agent_failed", "agent_completed", "route_taken"}
+        ]
+        assert lifecycle == [
+            ("agent_started", "analyzer"),
+            ("agent_failed", "analyzer"),
+            ("route_taken", "analyzer"),
+            ("agent_started", "fallback"),
+            ("agent_completed", "fallback"),
+            ("route_taken", "fallback"),
+        ]
+        failed = collector.first("agent_failed").data
+        assert failed["handled"] is True
+        assert failed["error_kind"] == "provider_error"
+        assert failed["on_failure"] == "fallback"
+        assert collector.first("route_taken").data == {
+            "from_agent": "analyzer",
+            "to_agent": "fallback",
+            "on_failure": True,
+        }
+        assert not collector.of_type("workflow_failed")
+        assert collector.of_type("workflow_completed")
+
+    @pytest.mark.asyncio
+    async def test_workflow_started_topology_includes_failure_edge(self) -> None:
+        engine = WorkflowEngine(_failure_routing_config(), CopilotProvider(mock_handler=None))
+        data = await engine.build_workflow_started_data()
+        assert {
+            "from": "analyzer",
+            "to": "fallback",
+            "when": "on_failure",
+            "on_failure": True,
+        } in data["routes"]
+        assert {"from": "analyzer", "to": "$end", "when": None} in data["routes"]
+
+    def test_dry_run_plan_includes_failure_route(self) -> None:
+        engine = WorkflowEngine(_failure_routing_config(), CopilotProvider(mock_handler=None))
+        plan = engine.build_execution_plan()
+        steps = {step.agent_name: step for step in plan.steps}
+        assert "fallback" in steps  # reachable only through the failure edge
+        failure = [r for r in steps["analyzer"].routes if r.get("on_failure")]
+        assert failure == [
+            {"to": "fallback", "when": "on_failure", "is_conditional": True, "on_failure": True}
+        ]
+
+    @pytest.mark.asyncio
+    async def test_static_subworkflow_topology_includes_failure_edge(self, tmp_path) -> None:
+        (tmp_path / "child.yaml").write_text(
+            "workflow:\n"
+            "  name: child\n"
+            "  entry_point: inner\n"
+            "agents:\n"
+            "  - name: inner\n"
+            "    prompt: work\n"
+            "    on_failure: {to: inner_fallback}\n"
+            "    routes: [{to: $end}]\n"
+            "  - name: inner_fallback\n"
+            "    prompt: recover\n"
+            "    routes: [{to: $end}]\n",
+            encoding="utf-8",
+        )
+        from conductor.config.schema import WorkflowStepDef
+
+        config = WorkflowConfig(
+            workflow=WorkflowDef(
+                name="parent",
+                entry_point="call",
+                runtime=RuntimeConfig(provider="copilot"),
+            ),
+            agents=[
+                WorkflowStepDef(name="call", workflow="child.yaml", routes=[RouteDef(to="$end")])
+            ],
+        )
+        engine = WorkflowEngine(config, provider=None, workflow_path=tmp_path / "parent.yaml")
+        data = await engine.build_workflow_started_data()
+        sub = data["agents"][0]["subworkflow"]
+        assert sub is not None
+        assert {
+            "from": "inner",
+            "to": "inner_fallback",
+            "when": "on_failure",
+            "on_failure": True,
+        } in sub["routes"]

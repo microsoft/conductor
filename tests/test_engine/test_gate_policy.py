@@ -141,13 +141,23 @@ class TestPolicyNormalization:
 
 
 class TestHumanGate:
+    @pytest.mark.parametrize("timed", [False, True])
     @pytest.mark.asyncio
     async def test_fail_raises_with_the_rendered_prompt_and_never_waits(
-        self, tmp_path: Path
+        self, tmp_path: Path, timed: bool
     ) -> None:
         collector = _Collector()
-        engine = _engine(_write(tmp_path, "g.yaml", GATE), gates="fail", collector=collector)
+        source = (
+            GATE.replace(
+                "    type: human_gate\n",
+                "    type: human_gate\n    timeout: {after: 5m, choose: hold}\n",
+            )
+            if timed
+            else GATE
+        )
+        engine = _engine(_write(tmp_path, "g.yaml", source), gates="fail", collector=collector)
         with (
+            patch.object(engine, "_open_human_gate_activation", side_effect=_no_prompt),
             patch.object(engine.gate_handler, "prompt", side_effect=_no_prompt),
             pytest.raises(HumanGatePolicyError) as info,
         ):
@@ -160,9 +170,18 @@ class TestHumanGate:
         assert failed and failed[-1].data["error_type"] == "HumanGatePolicyError"
         assert "Ship v2.0?" in failed[-1].data["message"]
 
+    @pytest.mark.parametrize("timed", [False, True])
     @pytest.mark.asyncio
-    async def test_skip_takes_the_first_option(self, tmp_path: Path) -> None:
-        engine = _engine(_write(tmp_path, "g.yaml", GATE), gates="skip")
+    async def test_skip_takes_the_first_option(self, tmp_path: Path, timed: bool) -> None:
+        source = (
+            GATE.replace(
+                "    type: human_gate\n",
+                "    type: human_gate\n    timeout: {after: 5m, choose: hold}\n",
+            )
+            if timed
+            else GATE
+        )
+        engine = _engine(_write(tmp_path, "g.yaml", source), gates="skip")
         result = await engine.run({"release": "v2.0"})
         assert result["decision"] == "ship"
 
@@ -211,20 +230,41 @@ class TestHumanGate:
 
 
 class TestQuestions:
+    @pytest.mark.parametrize("timed", [False, True])
     @pytest.mark.asyncio
-    async def test_fail_raises_with_every_question(self, tmp_path: Path) -> None:
+    async def test_fail_raises_with_every_question(self, tmp_path: Path, timed: bool) -> None:
         collector = _Collector()
-        engine = _engine(_write(tmp_path, "q.yaml", QUESTIONS), gates="fail", collector=collector)
-        with pytest.raises(HumanGatePolicyError) as info:
+        source = (
+            QUESTIONS.replace(
+                "    type: questions\n",
+                "    type: questions\n    timeout: {after: 5m, choose: skip_all}\n",
+            )
+            if timed
+            else QUESTIONS
+        )
+        engine = _engine(_write(tmp_path, "q.yaml", source), gates="fail", collector=collector)
+        with (
+            patch.object(engine, "_open_questions_activation", side_effect=_no_prompt),
+            pytest.raises(HumanGatePolicyError) as info,
+        ):
             await engine.run({})
         assert "About the rollout" in info.value.prompt
         assert "Which region first?" in info.value.prompt
         assert "Any freeze window?" in info.value.prompt
         assert "questions_presented" not in collector.types()
 
+    @pytest.mark.parametrize("timed", [False, True])
     @pytest.mark.asyncio
-    async def test_skip_records_honest_skips(self, tmp_path: Path) -> None:
-        engine = _engine(_write(tmp_path, "q.yaml", QUESTIONS), gates="skip")
+    async def test_skip_records_honest_skips(self, tmp_path: Path, timed: bool) -> None:
+        source = (
+            QUESTIONS.replace(
+                "    type: questions\n",
+                "    type: questions\n    timeout: {after: 5m, choose: skip_all}\n",
+            )
+            if timed
+            else QUESTIONS
+        )
+        engine = _engine(_write(tmp_path, "q.yaml", source), gates="skip")
         result = await engine.run({})
         assert result["outcome"] == "skipped_remaining"
 

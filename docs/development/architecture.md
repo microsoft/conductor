@@ -83,7 +83,8 @@ The bundled `conductor` skill and plugin manifest under `plugins/conductor/` are
   `src/conductor/run_id.py`, `src/conductor/rundir.py`, `src/conductor/billing.py`,
   `src/conductor/digest.py`, `src/conductor/redaction.py`, `src/conductor/install_hint.py`,
   `src/conductor/templating.py`, `src/conductor/file_string.py`,
-  `src/conductor/gate_policy.py` (stdlib only),
+  `src/conductor/gate_policy.py`,
+  `src/conductor/gate_resolution.py` (stdlib only),
   `src/conductor/console.py` (stdlib plus rich) and `src/conductor/frontmatter.py` (stdlib plus
   ruamel.yaml).
 - `src/conductor/service/` reaches the CLI only through `src/conductor/service/adapter.py`,
@@ -114,6 +115,12 @@ The bundled `conductor` skill and plugin manifest under `plugins/conductor/` are
   `from conductor import rundir; rundir.runs_dir()` (`src/conductor/web/auth.py`,
   `src/conductor/cli/pid.py`), so a test that patches `conductor.rundir.runs_dir` reaches every
   caller.
+- `src/conductor/gate_resolution.py` is the single-winner arbitration shared by the engine (which
+  owns each `GateResolver`), the gate handler and the web server (which claims dashboard/HTTP
+  responses through a `GateRegistration`). It must stay importable from `web/` without the
+  engine, so it carries no `conductor` import; contract in
+  [workflow engine](workflow-engine.md#gate-timeouts-and-response-arbitration). Pinned by
+  `tests/test_gate_resolution.py::TestLeafModule`.
 - `src/conductor/duration.py::parse_duration` accepts `int`/`float` seconds or a string with an
   optional `ms`/`s`/`m`/`h` suffix, rejects booleans, and raises `ValueError` so it nests inside
   a Pydantic validation error. Bounds (positive, caps) belong in the caller.

@@ -140,7 +140,7 @@ agents:
    - Tool execution and structured output handled by the SDK / CLI
    - Less provider code to maintain
    - Native interrupt support
-   - **Note:** the SDK does *not* retry transient API errors internally — Conductor classifies SDK errors and surfaces them so workflow-level `retry:` drives recovery.
+   - **Note:** neither the SDK nor Conductor retries transient API errors for this provider: the agent makes a single attempt, and `retry.max_attempts` is not applied. A classified API failure or malformed final answer can be handed to a fallback step with [`on_failure`](../workflow-syntax.md#failure-routing-on_failure).
 
 4. **You need streaming with Claude models**
    - Real-time message streaming (unlike the raw Claude provider)
@@ -302,12 +302,26 @@ conductor run classification.yaml --provider claude
 
 ### Redundancy/Fallback
 
+Route an agent's terminal provider failure to a fallback agent on another provider
+with [`on_failure`](../workflow-syntax.md#failure-routing-on_failure):
+
 ```yaml
-workflow:
-  runtime:
-    provider: copilot  # Primary
-    # If Copilot fails, manually retry with Claude
+agents:
+  - name: analyzer
+    provider: copilot             # Primary
+    prompt: "Analyze {{ workflow.input.topic }}"
+    on_failure:
+      to: analyzer_fallback       # Runs only after a classified provider/parse failure
+    routes:
+      - to: $end
+  - name: analyzer_fallback
+    provider: claude
+    prompt: "Analyze {{ workflow.input.topic }} ({{ analyzer.error.kind }})"
+    routes:
+      - to: $end
 ```
+
+See [`examples/agent-failure-routing.yaml`](../../examples/agent-failure-routing.yaml).
 
 ## Summary
 

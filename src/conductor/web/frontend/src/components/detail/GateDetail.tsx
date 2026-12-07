@@ -1,11 +1,60 @@
 import { useState, useEffect } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { Check, Loader2, Send, FileText } from 'lucide-react';
+import { AlertTriangle, Check, Clock, Loader2, Send, FileText } from 'lucide-react';
 import { MetadataGrid } from './MetadataGrid';
 import { FileViewer } from './FileViewer';
 import type { NodeData } from '@/stores/workflow-store';
 import { useWorkflowStore } from '@/stores/workflow-store';
+import { formatDeadlineClock, gateCountdown } from '@/lib/gate-timeout';
+
+/** Current time in ms, re-read every second while `live` (no ticking in replay). */
+function useNow(live: boolean): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!live) return undefined;
+    setNow(Date.now());
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [live]);
+  return now;
+}
+
+/** Advisory deadline; only recorded events establish the resolution. */
+export function GateDeadlineNotice({ node, live }: { node: NodeData; live: boolean }) {
+  const now = useNow(live);
+  const countdown = gateCountdown(node.gate_deadline, now);
+  if (!countdown || node.gate_deadline == null) return null;
+  const fallback = node.gate_timeout?.description || 'applies its declared fallback';
+  return (
+    <div
+      className="px-3 py-2 rounded-lg bg-amber-500/5 border border-amber-500/30 space-y-1"
+      data-testid="gate-deadline"
+    >
+      <div className="flex items-center gap-2 text-[11px] text-amber-400 font-medium">
+        <Clock className="w-3 h-3 flex-shrink-0" />
+        {!live ? (
+          <span>Times out at {formatDeadlineClock(node.gate_deadline)}</span>
+        ) : countdown.expired ? (
+          <span>Deadline passed — recorded resolution pending</span>
+        ) : (
+          <span>
+            Times out in {countdown.label} (at {formatDeadlineClock(node.gate_deadline)})
+          </span>
+        )}
+      </div>
+      <p className="text-[10px] text-[var(--text-muted)]">
+        If no answer is submitted in time, the gate {fallback}.
+        {live && !countdown.expired && (
+          <>
+            {' '}Only a fully submitted answer counts: selecting an option or typing feedback
+            does not extend the deadline.
+          </>
+        )}
+      </p>
+    </div>
+  );
+}
 
 interface GateDetailProps {
   node: NodeData;
@@ -14,6 +63,8 @@ interface GateDetailProps {
 export function GateDetail({ node }: GateDetailProps) {
   const sendGateResponse = useWorkflowStore((s) => s.sendGateResponse);
   const wsStatus = useWorkflowStore((s) => s.wsStatus);
+  const replayMode = useWorkflowStore((s) => s.replayMode);
+  const submissionError = useWorkflowStore((s) => s.gateSubmissionError);
 
   const [selectedValue, setSelectedValue] = useState<string | null>(null);
   const [promptForValue, setPromptForValue] = useState('');
@@ -21,6 +72,9 @@ export function GateDetail({ node }: GateDetailProps) {
   const [pendingMultiline, setPendingMultiline] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [viewingFile, setViewingFile] = useState<string | null>(null);
+  // The prompt the user started answering; a submission is only ever sent
+  // for that prompt, never retargeted to a newer one.
+  const [answeringPromptId, setAnsweringPromptId] = useState<string | null | undefined>(undefined);
 
   const isWaiting = node.status === 'waiting';
   const isCompleted = node.status === 'completed';
@@ -36,14 +90,36 @@ export function GateDetail({ node }: GateDetailProps) {
       setPendingPromptFor(null);
       setPendingMultiline(false);
       setIsSending(false);
+      setAnsweringPromptId(undefined);
     }
   }, [isWaiting, node.gate_prompt_id]);
 
-  const canInteract = isWaiting && wsStatus === 'connected' && selectedValue === null;
+  // The server refused this prompt's submission: show why and allow a retry
+  // while the prompt is still open.
+  const rejection =
+    submissionError &&
+    submissionError.agent_name === node.name &&
+    (submissionError.prompt_id ?? null) === (node.gate_prompt_id ?? null)
+      ? submissionError
+      : null;
+  useEffect(() => {
+    if (rejection) {
+      setSelectedValue(null);
+      setPendingPromptFor(null);
+      setPendingMultiline(false);
+      setIsSending(false);
+    }
+  }, [rejection]);
+
+  const canInteract =
+    isWaiting && !replayMode && wsStatus === 'connected' && selectedValue === null;
+  const isCurrentPrompt = (promptId: string | null | undefined) =>
+    isWaiting && (promptId ?? null) === (node.gate_prompt_id ?? null);
 
   const handleOptionClick = (value: string, promptFor?: string | null, multiline?: boolean) => {
     if (!canInteract) return;
 
+    setAnsweringPromptId(node.gate_prompt_id ?? null);
     if (promptFor) {
       // Show text input before sending
       setSelectedValue(value);
@@ -60,12 +136,20 @@ export function GateDetail({ node }: GateDetailProps) {
 
   const handlePromptForSubmit = () => {
     if (selectedValue === null || pendingPromptFor === null) return;
+    // Never send feedback composed for a prompt that has since resolved or
+    // been replaced; the server would refuse it anyway.
+    if (replayMode || !isCurrentPrompt(answeringPromptId)) return;
     const additionalInput: Record<string, string> = { [pendingPromptFor]: promptForValue };
     setIsSending(true);
-    sendGateResponse(node.name, selectedValue, additionalInput, node.gate_prompt_id);
+    sendGateResponse(node.name, selectedValue, additionalInput, answeringPromptId ?? null);
     setPendingPromptFor(null);
     setPendingMultiline(false);
   };
+
+  const resolvedByTimeout =
+    node.completion_resolved_by === 'timeout' ||
+    node.resolved_by === 'timeout' ||
+    Boolean(node.gate_timed_out);
 
   // Use option_details for interactive buttons if available
   const optionDetails = node.option_details;
@@ -89,6 +173,18 @@ export function GateDetail({ node }: GateDetailProps) {
               Decision Required
             </span>
           </div>
+
+          <GateDeadlineNotice node={node} live={!replayMode} />
+
+          {rejection && (
+            <div
+              className="flex items-start gap-2 px-3 py-2 rounded-lg bg-red-500/10 border border-red-500/30 text-[11px] text-red-400"
+              data-testid="gate-rejection"
+            >
+              <AlertTriangle className="w-3 h-3 mt-0.5 flex-shrink-0" />
+              <span>Your response was not accepted: {rejection.error}</span>
+            </div>
+          )}
 
           {/* Prompt callout */}
           {node.prompt && (
@@ -165,6 +261,12 @@ export function GateDetail({ node }: GateDetailProps) {
                 </div>
               )}
 
+              {replayMode && (
+                <p className="text-[10px] text-[var(--text-muted)] px-1">
+                  Replay — this gate cannot be answered here
+                </p>
+              )}
+
               {/* Helper text when no selection yet */}
               {canInteract && (
                 <p className="text-[10px] text-[var(--text-muted)] px-1">
@@ -228,6 +330,11 @@ export function GateDetail({ node }: GateDetailProps) {
                     autoFocus
                   />
                 )}
+                {node.gate_deadline != null && (
+                  <p className="text-[10px] text-amber-400" data-testid="gate-compose-warning">
+                    The deadline still applies while you type: only a submitted answer counts.
+                  </p>
+                )}
                 <div className="flex items-center justify-between">
                   <span className="text-[10px] text-[var(--text-muted)]">
                     {pendingMultiline
@@ -251,13 +358,26 @@ export function GateDetail({ node }: GateDetailProps) {
       {/* --- COMPLETED STATE --- */}
       {isCompleted && (
         <>
-          {/* Green "Completed" banner */}
-          <div className="flex items-center gap-2.5 px-3 py-2 rounded-lg bg-green-500/10 border border-green-500/30">
-            <Check className="w-3.5 h-3.5 text-green-400 flex-shrink-0" />
-            <span className="text-xs font-semibold text-green-400 tracking-wide">
-              Decision Completed
-            </span>
-          </div>
+          {resolvedByTimeout ? (
+            // Distinct from a human decision: nobody answered before the deadline.
+            <div
+              className="flex items-center gap-2.5 px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-500/30"
+              data-testid="gate-timed-out"
+            >
+              <Clock className="w-3.5 h-3.5 text-amber-400 flex-shrink-0" />
+              <span className="text-xs font-semibold text-amber-400 tracking-wide">
+                Resolved automatically — timed out
+              </span>
+            </div>
+          ) : (
+            /* Green "Completed" banner */
+            <div className="flex items-center gap-2.5 px-3 py-2 rounded-lg bg-green-500/10 border border-green-500/30">
+              <Check className="w-3.5 h-3.5 text-green-400 flex-shrink-0" />
+              <span className="text-xs font-semibold text-green-400 tracking-wide">
+                Decision Completed
+              </span>
+            </div>
+          )}
 
           {/* Prompt (dimmed, for context) */}
           {node.prompt && (
@@ -483,6 +603,17 @@ function CompletedMetadata({ node }: { node: NodeData }) {
   const items: Array<{ label: string; value: string | number | null | undefined }> = [];
 
   if (node.route) items.push({ label: 'Route', value: `→ ${node.route}` });
+  if (
+    node.completion_resolved_by === 'timeout' ||
+    node.resolved_by === 'timeout' ||
+    node.gate_timed_out
+  ) {
+    items.push({ label: 'Resolved by', value: 'timeout (no answer before the deadline)' });
+  } else if (node.resolved_by) {
+    items.push({ label: 'Resolved by', value: node.resolved_by });
+  } else if (node.completion_resolved_by) {
+    items.push({ label: 'Resolved by', value: node.completion_resolved_by });
+  }
   if (node.additional_input) {
     const inputStr =
       typeof node.additional_input === 'object'

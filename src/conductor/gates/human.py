@@ -9,7 +9,9 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from rich.markdown import Markdown as RichMarkdown
@@ -21,6 +23,7 @@ from conductor.console import MarkupFreeConsole, join, make_console, styled
 from conductor.exceptions import HumanGateError
 from conductor.executor.linkify import linkify_markdown
 from conductor.executor.template import TemplateRenderer
+from conductor.gates import input as gate_input
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -45,7 +48,12 @@ def _eof_key_hint() -> str:
     return "Ctrl-Z then Enter" if sys.platform == "win32" else "Ctrl-D"
 
 
-def read_multiline_lines(console: MarkupFreeConsole, *, sentinel: str) -> tuple[str, bool]:
+def read_multiline_lines(
+    console: MarkupFreeConsole,
+    *,
+    sentinel: str,
+    read_line: Callable[[], str] | None = None,
+) -> tuple[str, bool]:
     """Read a multi-line answer from stdin (blocking; call on a thread).
 
     Terminates on a line whose stripped text equals ``sentinel`` or on EOF.
@@ -58,6 +66,9 @@ def read_multiline_lines(console: MarkupFreeConsole, *, sentinel: str) -> tuple[
         sentinel: Line that, typed alone, submits the accumulated text.
             Keyword-only and required: the two gates use different sentinels,
             so a caller states which one it means.
+        read_line: Line source; defaults to the builtin ``input``. A timed
+            prompt passes a cooperative reader so the whole read stops when
+            another channel wins (it raises ``InputCancelled``).
 
     Returns:
         ``(text, hit_eof)`` -- the collected text and whether the read ended at
@@ -73,11 +84,12 @@ def read_multiline_lines(console: MarkupFreeConsole, *, sentinel: str) -> tuple[
             _eof_key_hint(),
         )
     )
+    next_line = read_line if read_line is not None else input
     lines: list[str] = []
     hit_eof = False
     while True:
         try:
-            line = input()
+            line = next_line()
         except EOFError:
             # The only end-of-input a real stdin produces here: an exhausted
             # or non-tty stream raises EOFError, a closed one ValueError.
@@ -94,7 +106,12 @@ def read_multiline_lines(console: MarkupFreeConsole, *, sentinel: str) -> tuple[
     return "\n".join(lines).rstrip("\n"), hit_eof
 
 
-async def read_on_daemon_thread[T](fn: Callable[[], T]) -> T:
+async def read_on_daemon_thread[T](
+    fn: Callable[[], T],
+    *,
+    cancel_event: threading.Event | None = None,
+    on_result: Callable[[T], None] | None = None,
+) -> T:
     """Run a blocking stdin read on a daemon thread and await its result.
 
     ``asyncio.to_thread`` would be simpler, but cancelling the returned task
@@ -105,16 +122,34 @@ async def read_on_daemon_thread[T](fn: Callable[[], T]) -> T:
     ``asyncio.to_thread`` in the process eventually blocks forever with no
     error, and ``loop.shutdown_default_executor()`` hangs on exit joining them.
 
-    A dedicated daemon thread is abandoned harmlessly instead: it holds no
-    shared slot and does not keep the interpreter alive. Same reasoning as
-    ``interrupt/listener.py``.
+    A dedicated daemon thread holds no shared slot and does not keep the
+    interpreter alive. Same reasoning as ``interrupt/listener.py``.
+
+    Without ``cancel_event`` a cancelled read is abandoned, still blocked in
+    ``input()``. With it, ``fn`` must be a cooperative read that honors the
+    event (see :mod:`conductor.gates.input`): cancellation sets the event,
+    waits (bounded) for the reader to exit and discards the abandoned partial
+    line, so no reader competes for stdin afterwards.
 
     Args:
         fn: The blocking callable to run.
+        cancel_event: Cancellation flag ``fn`` honors, for cooperative reads.
+        on_result: Called in the reader thread before notifying the event loop.
 
     Returns:
         Whatever ``fn`` returns.
     """
+    gate_input.ensure_stdin_available()
+
+    def _read() -> T:
+        result = fn()
+        if on_result is not None:
+            on_result(result)
+        return result
+
+    if cancel_event is not None:
+        return await gate_input.run_cancellable(lambda _flag: _read(), cancel_event=cancel_event)
+
     loop = asyncio.get_running_loop()
     future: asyncio.Future[T] = loop.create_future()
 
@@ -128,7 +163,7 @@ async def read_on_daemon_thread[T](fn: Callable[[], T]) -> T:
 
     def _runner() -> None:
         try:
-            result = fn()
+            result = _read()
         except BaseException as exc:  # noqa: BLE001 — relayed to the awaiter
             loop.call_soon_threadsafe(_settle_error, exc)
         else:
@@ -189,6 +224,53 @@ class GateChoice:
 
 
 @dataclass(frozen=True)
+class GateTimeout:
+    """The deadline and fallback of a timed prompt, for display and resolution."""
+
+    deadline: float
+    """Absolute Unix time at which the fallback applies."""
+
+    activation_id: str
+    """Identity of the gate activation; constant across a questions step."""
+
+    description: str
+    """Human-readable fallback, e.g. ``selects "Approve"``."""
+
+    fallback_value: str | None = None
+    """Choice value applied on timeout (``human_gate``); ``None`` for questions."""
+
+    fallback_label: str | None = None
+    """Label of ``fallback_value``."""
+
+    fallback_input: dict[str, str] = field(default_factory=dict)
+    """Rendered ``additional_input`` recorded with the fallback."""
+
+
+def format_deadline(deadline: float, now: float | None = None) -> str:
+    """Render an absolute deadline as local wall time plus the time remaining."""
+    now = time.time() if now is None else now
+    try:
+        moment = datetime.fromtimestamp(deadline)
+        today = datetime.fromtimestamp(now).date()
+    except (OverflowError, OSError, ValueError):
+        return "at an unrepresentable time"
+    clock = moment.strftime("%H:%M:%S" if moment.date() == today else "%Y-%m-%d %H:%M:%S")
+    return f"at {clock} (in {format_remaining(deadline - now)})"
+
+
+def format_remaining(seconds: float) -> str:
+    """Render a nonnegative duration compactly, e.g. ``1h 05m`` or ``42s``."""
+    total = max(0, int(seconds + 0.999))
+    hours, rest = divmod(total, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}h {minutes:02d}m"
+    if minutes:
+        return f"{minutes}m {secs:02d}s"
+    return f"{secs}s"
+
+
+@dataclass(frozen=True)
 class GatePrompt:
     """A single human prompt, independent of any workflow graph.
 
@@ -226,6 +308,26 @@ class GatePrompt:
     ``--skip-gates``; they short-circuit instead of setting this.
     """
 
+    timeout: GateTimeout | None = None
+    """Deadline and fallback, when the author configured a timeout."""
+
+    cooperative_input: bool = False
+    """Read the terminal cooperatively so another channel can stop the read.
+
+    Set by the engine whenever the terminal races the dashboard or a
+    deadline; a plain terminal-only prompt keeps the blocking reader.
+    """
+
+    on_submit: Callable[[GateResponse], None] | None = field(
+        default=None, compare=False, repr=False
+    )
+    """Claim a complete answer in the reader thread before event-loop delivery."""
+
+    validate_response: Callable[[GateResponse], str | None] | None = field(
+        default=None, compare=False, repr=False
+    )
+    """Thread-safe validator returning a rejection reason, or ``None`` if valid."""
+
 
 @dataclass(frozen=True)
 class GateResponse:
@@ -242,6 +344,10 @@ class GateResponse:
 
     prompt_id: str | None = None
     """Echo of the prompt's staleness token."""
+
+    resolved_by: str | None = None
+    """Which channel decided: ``terminal``, ``web``, ``timeout``, ``skip_gates``
+    or ``restored`` (a winner recovered from a checkpoint)."""
 
 
 @dataclass
@@ -260,6 +366,12 @@ class GateResult:
 
     additional_input: dict[str, str] = field(default_factory=dict)
     """Any additional text input collected via prompt_for."""
+
+    resolved_by: str | None = None
+    """Which channel decided (see :attr:`GateResponse.resolved_by`)."""
+
+    prompt_id: str | None = None
+    """Presentation token of the prompt that was resolved."""
 
 
 class HumanGateHandler:
@@ -395,19 +507,101 @@ class HumanGateHandler:
         if self.skip_gates and gate_prompt.auto_select is not None:
             return self._auto_select_choice(gate_prompt)
 
-        selected = await self._display_and_select(gate_prompt.prompt, gate_prompt.choices)
+        def _submit(selected: GateChoice, additional_input: dict[str, str]) -> None:
+            if gate_prompt.on_submit is not None:
+                response = GateResponse(
+                    value=selected.value,
+                    label=selected.label,
+                    additional_input=additional_input,
+                    prompt_id=gate_prompt.prompt_id,
+                    resolved_by="terminal",
+                )
+                if (
+                    gate_prompt.validate_response is None
+                    or gate_prompt.validate_response(response) is None
+                ):
+                    gate_prompt.on_submit(response)
 
-        additional_input: dict[str, str] = {}
-        if selected.prompt_for:
-            additional_input = await self._collect_additional_input(
-                selected.prompt_for, multiline=selected.multiline
+        def _select(selected: GateChoice) -> None:
+            if not selected.prompt_for:
+                _submit(selected, {})
+
+        cooperative = gate_prompt.cooperative_input and gate_input.supports_cancellable_input()
+        while True:
+            selected = await self._display_and_select(
+                gate_prompt.prompt,
+                gate_prompt.choices,
+                timeout=gate_prompt.timeout,
+                cooperative=cooperative,
+                on_select=_select,
             )
 
-        return GateResponse(
-            value=selected.value,
-            label=selected.label,
-            additional_input=additional_input,
-            prompt_id=gate_prompt.prompt_id,
+            additional_input: dict[str, str] = {}
+            if selected.prompt_for:
+                additional_input = await self._collect_additional_input(
+                    selected.prompt_for,
+                    multiline=selected.multiline,
+                    cooperative=cooperative,
+                    timed=gate_prompt.timeout is not None,
+                    on_input=lambda value, selected=selected: _submit(selected, value),
+                )
+
+            response = GateResponse(
+                value=selected.value,
+                label=selected.label,
+                additional_input=additional_input,
+                prompt_id=gate_prompt.prompt_id,
+                resolved_by="terminal",
+            )
+            rejection = (
+                gate_prompt.validate_response(response)
+                if gate_prompt.validate_response is not None
+                else None
+            )
+            if rejection is None:
+                return response
+            self.console.print(styled("[red]{}[/red]", rejection))
+
+    def auto_select_response(self, gate_prompt: GatePrompt) -> GateResponse:
+        """Resolve ``gate_prompt`` under ``--skip-gates`` without any input channel.
+
+        Args:
+            gate_prompt: The prompt; its ``auto_select`` must be set.
+
+        Returns:
+            GateResponse for the auto-selected choice.
+        """
+        return self._auto_select_choice(gate_prompt)
+
+    def announce_timeout(self, gate_prompt: GatePrompt) -> None:
+        """Tell the terminal user that the deadline decided this prompt."""
+        timeout = gate_prompt.timeout
+        description = timeout.description if timeout is not None else "applied its fallback"
+        self.console.print(
+            styled("\n[yellow]⏱ Timed out:[/yellow] '{}' {}.", gate_prompt.name, description)
+        )
+
+    def announce_rejected(self, gate_prompt: GatePrompt, reason: str) -> None:
+        """Tell the terminal user their answer lost (another channel or the deadline won)."""
+        self.console.print(
+            styled(
+                "\n[yellow]Your answer for '{}' was not used:[/yellow] {}", gate_prompt.name, reason
+            )
+        )
+
+    def _display_timeout_notice(self, timeout: GateTimeout) -> None:
+        self.console.print(
+            styled(
+                "\n[yellow]⏱ Times out {}: then it {}.[/yellow]",
+                format_deadline(timeout.deadline),
+                timeout.description,
+            )
+        )
+        self.console.print(
+            Text.from_markup(
+                "[dim]  Only a fully submitted answer counts: choosing an option or "
+                "typing feedback does not extend the deadline.[/dim]"
+            )
         )
 
     def _auto_select_choice(self, gate_prompt: GatePrompt) -> GateResponse:
@@ -433,6 +627,7 @@ class HumanGateHandler:
                     label=choice.label,
                     additional_input={},  # No input collection in skip mode
                     prompt_id=gate_prompt.prompt_id,
+                    resolved_by="skip_gates",
                 )
         raise HumanGateError(
             f"auto_select value '{gate_prompt.auto_select}' does not match any "
@@ -444,6 +639,10 @@ class HumanGateHandler:
         self,
         prompt_text: str,
         choices: list[GateChoice],
+        *,
+        timeout: GateTimeout | None = None,
+        cooperative: bool = False,
+        on_select: Callable[[GateChoice], None] | None = None,
     ) -> GateChoice:
         """Display prompt and get user selection.
 
@@ -452,6 +651,9 @@ class HumanGateHandler:
         Args:
             prompt_text: The rendered prompt to display.
             choices: List of choices to select from.
+            timeout: Deadline and fallback to announce, if any.
+            cooperative: Read with the cancellable reader.
+            on_select: Called in the reader thread for a valid selection.
 
         Returns:
             The selected GateChoice.
@@ -471,20 +673,47 @@ class HumanGateHandler:
         self.console.print(Text.from_markup("[bold]Options:[/bold]"))
         for i, choice in enumerate(choices, 1):
             self.console.print(styled("  [cyan][{}][/cyan] {}", i, choice.label))
+        if timeout is not None:
+            self._display_timeout_notice(timeout)
 
         # Get user selection — run in thread to avoid blocking the event loop
         # (blocking here prevents the web dashboard from updating)
         valid_choices = [str(i) for i in range(1, len(choices) + 1)]
+
+        def _selected(value: str) -> None:
+            if on_select is not None and value.strip() in valid_choices:
+                on_select(choices[int(value.strip()) - 1])
+
         while True:
-
-            def _ask_choice() -> str:
-                return Prompt.ask(
-                    Text.from_markup("\n[bold]Select option[/bold]"),
-                    choices=valid_choices,
-                    show_choices=True,
+            if cooperative:
+                choice_input = await self._ask_cooperatively(
+                    join(
+                        "",
+                        [
+                            Text.from_markup("\n[bold]Select option[/bold] "),
+                            styled(
+                                "[bold magenta]{}[/bold magenta]: ", f"[{'/'.join(valid_choices)}]"
+                            ),
+                        ],
+                    ),
+                    on_result=_selected,
                 )
+                if choice_input.strip() not in valid_choices:
+                    self.console.print(
+                        Text.from_markup("[red]Please select one of the available options[/red]")
+                    )
+                    continue
+                choice_input = choice_input.strip()
+            else:
 
-            choice_input = await read_on_daemon_thread(_ask_choice)
+                def _ask_choice() -> str:
+                    return Prompt.ask(
+                        Text.from_markup("\n[bold]Select option[/bold]"),
+                        choices=valid_choices,
+                        show_choices=True,
+                    )
+
+                choice_input = await read_on_daemon_thread(_ask_choice, on_result=_selected)
             try:
                 index = int(choice_input) - 1
                 if 0 <= index < len(choices):
@@ -495,8 +724,28 @@ class HumanGateHandler:
                 pass
             self.console.print(Text.from_markup("[red]Invalid selection. Please try again.[/red]"))
 
+    async def _ask_cooperatively(
+        self, prompt: Text, *, on_result: Callable[[str], None] | None = None
+    ) -> str:
+        """Print ``prompt`` and read one line with the cancellable reader."""
+        cancel = threading.Event()
+        reader = gate_input.CooperativeReader(cancel)
+
+        def _ask() -> str:
+            self.console.print(prompt, end="")
+            self.console.file.flush()
+            return reader()
+
+        return await read_on_daemon_thread(_ask, cancel_event=cancel, on_result=on_result)
+
     async def _collect_additional_input(
-        self, field_name: str, multiline: bool = False
+        self,
+        field_name: str,
+        multiline: bool = False,
+        *,
+        cooperative: bool = False,
+        timed: bool = False,
+        on_input: Callable[[dict[str, str]], None] | None = None,
     ) -> dict[str, str]:
         """Collect additional text input from user.
 
@@ -508,17 +757,52 @@ class HumanGateHandler:
             multiline: If True and stdin is a TTY, read until a lone ``.``
                 or EOF instead of stopping at the first newline.
 
+            cooperative: Read with the cancellable reader.
+            timed: Remind the user that the deadline still applies.
+            on_input: Called in the reader thread with the complete feedback.
+
         Returns:
             Dictionary with the field name and collected value.
         """
         self.console.print()
         self.console.print(styled("[bold]Please provide {}:[/bold]", field_name))
+        if timed:
+            self.console.print(
+                Text.from_markup(
+                    "[yellow]  The deadline still applies: submit before it passes or the "
+                    "timeout choice is used instead.[/yellow]"
+                )
+            )
+
+        def _submitted(value: str) -> None:
+            if on_input is not None:
+                on_input({field_name: value})
+
+        if cooperative:
+            if multiline and sys.stdin.isatty():
+                cancel = threading.Event()
+                reader = gate_input.CooperativeReader(cancel)
+
+                def _read_lines() -> str:
+                    text, _ = read_multiline_lines(
+                        self.console, sentinel=MULTILINE_SENTINEL, read_line=reader
+                    )
+                    return text
+
+                value = await read_on_daemon_thread(
+                    _read_lines, cancel_event=cancel, on_result=_submitted
+                )
+                return {field_name: value}
+            value = await self._ask_cooperatively(
+                styled("  {}: ", field_name), on_result=_submitted
+            )
+            return {field_name: value}
 
         # Without a TTY, fall back: _read_multiline treats EOF as "submit" and
         # would return "" instantly on a DEVNULL stdin, letting the CLI arm win
         # the race in _resolve_human_prompt with an empty answer.
         if multiline and sys.stdin.isatty():
-            value = await read_on_daemon_thread(self._read_multiline)
+            value = await read_on_daemon_thread(self._read_multiline, on_result=_submitted)
             return {field_name: value}
 
         def _ask_value() -> str:
@@ -527,7 +811,7 @@ class HumanGateHandler:
             # console's ``markup=False`` -- so this has to be a ``Text``.
             return Prompt.ask(styled("  {}", field_name))
 
-        value = await read_on_daemon_thread(_ask_value)
+        value = await read_on_daemon_thread(_ask_value, on_result=_submitted)
         return {field_name: value}
 
     def _read_multiline(self) -> str:

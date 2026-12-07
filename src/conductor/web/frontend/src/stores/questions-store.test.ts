@@ -271,3 +271,100 @@ describe('gate prompt_id round-trip', () => {
     expect(node('approval')?.gate_prompt_id).toBeNull();
   });
 });
+
+describe('questions node — per-question gate events (issue #700)', () => {
+  it('completes once across the full gate sequence with authoritative counts', () => {
+    const { processEvent } = useWorkflowStore.getState();
+    const before = useWorkflowStore.getState().agentsCompleted;
+    processEvent(
+      event('questions_presented', {
+        agent_name: 'ask',
+        total: 2,
+        deadline: 2_000_000_000,
+        activation_id: 'act',
+        timeout: { choose: 'recommended' },
+      }),
+    );
+    for (const [i, id] of ['q1', 'q2'].entries()) {
+      processEvent(
+        event('gate_presented', {
+          agent_name: 'ask',
+          prompt_id: `ask:act:${i + 1}`,
+          step_type: 'questions',
+          deadline: 2_000_000_000,
+          activation_id: 'act',
+        }),
+      );
+      expect(node('ask')?.status).toBe('waiting');
+      processEvent(
+        event('gate_resolved', {
+          agent_name: 'ask',
+          selected_option: '__free_text__',
+          prompt_id: `ask:act:${i + 1}`,
+          step_type: 'questions',
+          resolved_by: 'web',
+        }),
+      );
+      // Closing one question never completes the step.
+      expect(node('ask')?.status).toBe('waiting');
+      expect(useWorkflowStore.getState().agentsCompleted).toBe(before);
+      processEvent(
+        event('questions_answered', {
+          agent_name: 'ask',
+          question_id: id,
+          cursor: i,
+          total: 2,
+          source: 'free_text',
+          skipped: false,
+        }),
+      );
+    }
+    processEvent(
+      event('questions_completed', {
+        agent_name: 'ask',
+        outcome: 'completed',
+        answered_count: 2,
+        skipped_count: 0,
+      }),
+    );
+
+    expect(node('ask')?.status).toBe('completed');
+    expect(useWorkflowStore.getState().agentsCompleted).toBe(before + 1);
+    expect(node('ask')?.questions_answered_count).toBe(2);
+    expect(node('ask')?.resolved_by).toBeNull();
+  });
+
+  it('records a timeout finish as provenance, still completing once', () => {
+    const { processEvent } = useWorkflowStore.getState();
+    const before = useWorkflowStore.getState().agentsCompleted;
+    processEvent(event('questions_presented', { agent_name: 'ask', total: 2, deadline: 10 }));
+    processEvent(
+      event('gate_presented', { agent_name: 'ask', prompt_id: 'ask:a:1', step_type: 'questions' }),
+    );
+    processEvent(
+      event('gate_timed_out', { agent_name: 'ask', prompt_id: 'ask:a:1', step_type: 'questions' }),
+    );
+    processEvent(
+      event('gate_resolved', {
+        agent_name: 'ask',
+        prompt_id: 'ask:a:1',
+        step_type: 'questions',
+        resolved_by: 'timeout',
+      }),
+    );
+    processEvent(
+      event('questions_completed', {
+        agent_name: 'ask',
+        outcome: 'completed',
+        answered_count: 2,
+        skipped_count: 0,
+        resolved_by: 'timeout',
+      }),
+    );
+
+    const nd = node('ask');
+    expect(nd?.resolved_by).toBe('timeout');
+    expect(nd?.gate_timed_out).toBe(true);
+    expect(useWorkflowStore.getState().agentsCompleted).toBe(before + 1);
+  });
+});

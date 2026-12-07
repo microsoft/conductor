@@ -24,7 +24,7 @@ from starlette.testclient import TestClient
 
 from conductor.events import WorkflowEvent, WorkflowEventEmitter
 from conductor.web.server import _STATIC_DIR, WebDashboard
-from tests.test_web.conftest import make_client, ws_connect
+from tests.test_web.conftest import make_client, park_gate, ws_connect
 
 
 def _make_dashboard(
@@ -938,43 +938,69 @@ class TestProactorShutdownRace:
 
 
 class TestWaitForGateResponse:
-    """Tests for WebDashboard.wait_for_gate_response stale-message handling."""
+    """Tests for WebDashboard.wait_for_gate_response and response arbitration."""
 
     @pytest.mark.asyncio
     async def test_returns_matching_response(self) -> None:
         """Returns the message whose agent_name matches the awaited agent."""
         _, dashboard = _make_dashboard()
-        await dashboard._gate_response_queue.put(
+        task = asyncio.create_task(dashboard.wait_for_gate_response("plan_approval"))
+        await asyncio.sleep(0)
+
+        outcome = dashboard.submit_gate_response(
             {"agent_name": "plan_approval", "selected_value": "approved"}
         )
+        msg = await asyncio.wait_for(task, timeout=2.0)
 
-        msg = await asyncio.wait_for(dashboard.wait_for_gate_response("plan_approval"), timeout=1.0)
-
+        assert outcome.accepted
         assert msg["selected_value"] == "approved"
 
     @pytest.mark.asyncio
-    async def test_discards_stale_non_matching_messages(self) -> None:
-        """Non-matching gate_response messages are discarded, not re-queued.
+    async def test_refuses_responses_for_another_gate(self) -> None:
+        """A response addressed to a different gate is refused, never queued.
 
-        Regression test for the busy-loop bug where stale messages (e.g. a
-        duplicate click for a previously-resolved gate) were re-queued with
-        a 10ms sleep, spinning at ~100Hz forever because ``asyncio.Queue``
-        has no dedup.
+        Refused at ingress (409) rather than acknowledged and later dropped, so
+        a stale click can neither linger nor resolve a later gate.
         """
         _, dashboard = _make_dashboard()
-        # Enqueue a stale message followed by the matching one.
-        await dashboard._gate_response_queue.put(
-            {"agent_name": "old_gate", "selected_value": "approved"}
-        )
-        await dashboard._gate_response_queue.put(
+        task = asyncio.create_task(dashboard.wait_for_gate_response("current_gate"))
+        await asyncio.sleep(0)
+
+        stale = dashboard.submit_gate_response({"agent_name": "old_gate", "selected_value": "x"})
+        fresh = dashboard.submit_gate_response(
             {"agent_name": "current_gate", "selected_value": "rejected"}
         )
+        msg = await asyncio.wait_for(task, timeout=2.0)
 
-        msg = await asyncio.wait_for(dashboard.wait_for_gate_response("current_gate"), timeout=1.0)
-
+        assert (stale.accepted, stale.status) == (False, 409)
+        assert fresh.accepted
         assert msg["agent_name"] == "current_gate"
         assert msg["selected_value"] == "rejected"
-        assert dashboard._gate_response_queue.empty()
+
+    @pytest.mark.asyncio
+    async def test_duplicate_response_is_refused(self) -> None:
+        """Only the first of two concurrent submissions wins; the second gets 409."""
+        _, dashboard = _make_dashboard()
+        gate = park_gate(dashboard, "review")
+
+        first = dashboard.submit_gate_response({"agent_name": "review", "selected_value": "a"})
+        second = dashboard.submit_gate_response({"agent_name": "review", "selected_value": "b"})
+
+        assert first.accepted
+        assert (second.accepted, second.status) == (False, 409)
+        assert [m["selected_value"] for m in gate.messages] == ["a"]
+
+    def test_old_waiter_cleanup_keeps_newer_registration(self) -> None:
+        """Unregistering a superseded prompt must not clear the newer one."""
+        _, dashboard = _make_dashboard()
+        old = park_gate(dashboard, "ask", "ask:a:1")
+        new = park_gate(dashboard, "ask", "ask:a:2")
+
+        dashboard.unregister_gate(old.registration)
+
+        assert dashboard.gate_status_payload()["prompt_id"] == "ask:a:2"
+        dashboard.unregister_gate(new.registration)
+        assert dashboard.gate_status_payload()["waiting"] is False
 
 
 class TestGatePromptIdStaleness:
@@ -985,54 +1011,54 @@ class TestGatePromptIdStaleness:
     """
 
     @pytest.mark.asyncio
-    async def test_discards_a_response_for_an_earlier_prompt(self) -> None:
+    async def test_refuses_a_response_for_an_earlier_prompt(self) -> None:
         """A click on Q3 landing after Q4 opened must not resolve Q4."""
         _, dashboard = _make_dashboard()
-        await dashboard._gate_response_queue.put(
+        task = asyncio.create_task(dashboard.wait_for_gate_response("ask", "ask:run:3"))
+        await asyncio.sleep(0)
+
+        stale = dashboard.submit_gate_response(
             {"agent_name": "ask", "selected_value": "stale", "prompt_id": "ask:run:2"}
         )
-        await dashboard._gate_response_queue.put(
+        dashboard.submit_gate_response(
             {"agent_name": "ask", "selected_value": "fresh", "prompt_id": "ask:run:3"}
         )
+        msg = await asyncio.wait_for(task, timeout=2.0)
 
-        msg = await asyncio.wait_for(
-            dashboard.wait_for_gate_response("ask", "ask:run:3"), timeout=1.0
-        )
-
+        assert (stale.accepted, stale.status) == (False, 409)
         assert msg["selected_value"] == "fresh"
 
     @pytest.mark.asyncio
     async def test_accepts_a_response_carrying_no_token(self) -> None:
-        """`conductor gate respond` sends no prompt_id and must still work."""
+        """An untimed prompt still accepts a token-less (legacy) response."""
         _, dashboard = _make_dashboard()
-        await dashboard._gate_response_queue.put(
-            {"agent_name": "ask", "selected_value": "from_cli"}
-        )
+        task = asyncio.create_task(dashboard.wait_for_gate_response("ask", "ask:run:3"))
+        await asyncio.sleep(0)
 
-        msg = await asyncio.wait_for(
-            dashboard.wait_for_gate_response("ask", "ask:run:3"), timeout=1.0
-        )
+        dashboard.submit_gate_response({"agent_name": "ask", "selected_value": "from_cli"})
+        msg = await asyncio.wait_for(task, timeout=2.0)
 
         assert msg["selected_value"] == "from_cli"
 
     @pytest.mark.asyncio
-    async def test_waiting_prompt_id_is_cleared_after_resolution(self) -> None:
+    async def test_waiting_prompt_is_cleared_after_resolution(self) -> None:
         """A resolved prompt must not leave its token latched."""
         _, dashboard = _make_dashboard()
-        await dashboard._gate_response_queue.put(
+        task = asyncio.create_task(dashboard.wait_for_gate_response("ask", "ask:run:1"))
+        await asyncio.sleep(0)
+        dashboard.submit_gate_response(
             {"agent_name": "ask", "selected_value": "x", "prompt_id": "ask:run:1"}
         )
+        await asyncio.wait_for(task, timeout=2.0)
 
-        await asyncio.wait_for(dashboard.wait_for_gate_response("ask", "ask:run:1"), timeout=1.0)
-
-        assert dashboard._gate_waiting_prompt_id is None
-        assert dashboard._gate_waiting_agent is None
+        status = dashboard.gate_status_payload()
+        assert status["prompt_id"] is None
+        assert status["agent_name"] is None
 
     def test_validate_rejects_a_mismatched_prompt_id(self) -> None:
         """The HTTP path refuses a response aimed at a superseded prompt."""
         _, dashboard = _make_dashboard()
-        dashboard._gate_waiting_agent = "ask"
-        dashboard._gate_waiting_prompt_id = "ask:run:3"
+        park_gate(dashboard, "ask", "ask:run:3")
 
         error = dashboard._validate_gate_target("ask", "ask:run:2")
 
@@ -1042,18 +1068,79 @@ class TestGatePromptIdStaleness:
     def test_validate_accepts_a_matching_prompt_id(self) -> None:
         """The matching token passes."""
         _, dashboard = _make_dashboard()
-        dashboard._gate_waiting_agent = "ask"
-        dashboard._gate_waiting_prompt_id = "ask:run:3"
+        park_gate(dashboard, "ask", "ask:run:3")
 
         assert dashboard._validate_gate_target("ask", "ask:run:3") is None
 
     def test_validate_accepts_a_missing_prompt_id(self) -> None:
-        """A token-less response stays valid so the CLI keeps working."""
+        """A token-less response stays valid for an untimed prompt."""
         _, dashboard = _make_dashboard()
-        dashboard._gate_waiting_agent = "ask"
-        dashboard._gate_waiting_prompt_id = "ask:run:3"
+        park_gate(dashboard, "ask", "ask:run:3")
 
         assert dashboard._validate_gate_target("ask", None) is None
+
+    def test_validate_requires_the_token_for_a_timed_prompt(self) -> None:
+        """A timed prompt cannot be answered without naming its presentation."""
+        _, dashboard = _make_dashboard()
+        park_gate(dashboard, "ask", "ask:run:3", deadline=time.time() + 60)
+
+        error = dashboard._validate_gate_target("ask", None)
+
+        assert error is not None
+        assert "prompt_id" in error
+
+
+class TestWebSocketGateArbitration:
+    """WebSocket responses use the same validation and claim as HTTP."""
+
+    def _wait_for(self, predicate, timeout: float = 2.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and not predicate():
+            time.sleep(0.01)
+
+    def test_ws_response_is_claimed(self) -> None:
+        _, dashboard = _make_dashboard()
+        gate = park_gate(dashboard, "review", "review:1")
+        with make_client(dashboard) as client, ws_connect(client, dashboard) as ws:
+            ws.send_json(
+                {
+                    "type": "gate_response",
+                    "agent_name": "review",
+                    "selected_value": "approve",
+                    "prompt_id": "review:1",
+                }
+            )
+            self._wait_for(lambda: bool(gate.messages))
+        assert [m["selected_value"] for m in gate.messages] == ["approve"]
+
+    def test_ws_rejection_is_reported_to_the_client(self) -> None:
+        """A late or duplicate WS answer gets a prompt-scoped rejection message."""
+        _, dashboard = _make_dashboard()
+        now = [1000.0]
+        gate = park_gate(dashboard, "review", "review:1", deadline=1010.0, clock=lambda: now[0])
+        now[0] = 1011.0  # past the deadline
+        with make_client(dashboard) as client, ws_connect(client, dashboard) as ws:
+            ws.send_json(
+                {
+                    "type": "gate_response",
+                    "agent_name": "review",
+                    "selected_value": "approve",
+                    "prompt_id": "review:1",
+                }
+            )
+            rejection = None
+            for _ in range(50):
+                msg = ws.receive_json()
+                if msg.get("type") == "gate_response_rejected":
+                    rejection = msg
+                    break
+        assert rejection is not None
+        assert rejection["data"]["prompt_id"] == "review:1"
+        assert rejection["data"]["status"] == 409
+        assert "timed out" in rejection["data"]["error"]
+        assert gate.messages == []
+        winner = gate.resolver.winner
+        assert winner is not None and winner.channel == "timeout"
 
 
 class TestWaitForIterationLimitResponse:
@@ -1141,7 +1228,6 @@ class TestWaitForIterationLimitResponse:
                 time.sleep(0.01)
 
             assert not dashboard._iteration_limit_response_queue.empty()
-            assert dashboard._gate_response_queue.empty()
             assert dashboard._dialog_response_queue.empty()
             msg = dashboard._iteration_limit_response_queue.get_nowait()
             assert msg["gate_id"] == "gate-xyz"
@@ -1588,6 +1674,80 @@ class TestReplayEventsFromJsonl:
         count = dashboard.replay_events_from_jsonl(bad)
         assert count == 1
         assert dashboard._event_history[0]["type"] == "agent_started"
+
+
+class TestReplaySyntheticHandledFailure:
+    """Synthetic replay of a handled ``on_failure`` source (issue #698)."""
+
+    def _config(self):
+        from conductor.config.schema import (
+            AgentDef,
+            OnFailureDef,
+            RouteDef,
+            RuntimeConfig,
+            WorkflowConfig,
+            WorkflowDef,
+        )
+
+        return WorkflowConfig(
+            workflow=WorkflowDef(
+                name="t", entry_point="a", runtime=RuntimeConfig(provider="copilot")
+            ),
+            agents=[
+                AgentDef(
+                    name="a",
+                    prompt="x",
+                    on_failure=OnFailureDef(to="fb"),
+                    routes=[RouteDef(to="fb")],
+                ),
+                AgentDef(name="fb", prompt="y", routes=[RouteDef(to="a")]),
+            ],
+        )
+
+    def test_error_only_source_replays_as_handled_failure(self) -> None:
+        from conductor.engine.context import WorkflowContext
+
+        _emitter, dashboard = _make_dashboard()
+        ctx = WorkflowContext(error_sources=frozenset({"a"}))
+        ctx.store_failure("a", "provider_error", "HTTP 503")
+
+        count = dashboard.replay_synthetic_from_context(ctx, self._config())
+
+        types = [ev["type"] for ev in dashboard._event_history]
+        assert types == ["agent_started", "agent_failed", "route_taken"]
+        assert count == 3
+        failed = dashboard._event_history[1]["data"]
+        assert failed["agent_name"] == "a"
+        assert failed["handled"] is True
+        assert failed["error_kind"] == "provider_error"
+        assert failed["message"] == "HTTP 503"
+        assert failed["on_failure"] == "fb"
+        assert dashboard._event_history[2]["data"]["on_failure"] is True
+        # Never an empty successful completion, and never a workflow failure.
+        assert "agent_completed" not in types
+        assert "workflow_failed" not in types
+
+    def test_repeated_visits_are_not_invented(self) -> None:
+        from conductor.engine.context import WorkflowContext
+
+        _emitter, dashboard = _make_dashboard()
+        ctx = WorkflowContext(error_sources=frozenset({"a"}))
+        ctx.store("a", {"answer": "first"})
+        ctx.store("fb", {"r": 1})
+        ctx.store_failure("a", "timeout", "slow")
+
+        dashboard.replay_synthetic_from_context(ctx, self._config())
+
+        events = [(ev["type"], ev["data"].get("agent_name")) for ev in dashboard._event_history]
+        # Only the latest outcome of "a" is known: one failed visit, no
+        # fabricated success for its earlier visit.
+        assert events == [
+            ("agent_started", "fb"),
+            ("agent_completed", "fb"),
+            ("agent_started", "a"),
+            ("agent_failed", "a"),
+            ("route_taken", None),
+        ]
 
 
 class TestReplaySyntheticFromContext:
@@ -2507,3 +2667,102 @@ class TestArchiveLogDownload:
             body = client.get("/api/logs").json()
 
         assert [e["type"] for e in body] == ["agent_started"]
+
+
+class TestGateTimeoutReplay:
+    """Timeout provenance survives reconstruction; history is never live (#700)."""
+
+    @staticmethod
+    def _write(path: Path, events: list[dict]) -> None:
+        import json as _json
+
+        path.write_text("\n".join(_json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+    def test_historical_timeout_events_are_replayed_but_not_live(self, tmp_path: Path) -> None:
+        _, dashboard = _make_dashboard()
+        log = tmp_path / "run.events.jsonl"
+        self._write(
+            log,
+            [
+                {
+                    "type": "gate_presented",
+                    "timestamp": 10.0,
+                    "data": {
+                        "agent_name": "review",
+                        "prompt_id": "review:1",
+                        "deadline": 70.0,
+                        "activation_id": "act",
+                        "options": ["approve"],
+                    },
+                },
+                {
+                    "type": "gate_timed_out",
+                    "timestamp": 70.0,
+                    "data": {"agent_name": "review", "prompt_id": "review:1"},
+                },
+                {
+                    "type": "gate_resolved",
+                    "timestamp": 70.1,
+                    "data": {
+                        "agent_name": "review",
+                        "selected_option": "approve",
+                        "resolved_by": "timeout",
+                        "prompt_id": "review:1",
+                    },
+                },
+            ],
+        )
+
+        assert dashboard.replay_events_from_jsonl(log) == 3
+
+        types = [e["type"] for e in dashboard._event_history]
+        assert types == ["gate_presented", "gate_timed_out", "gate_resolved"]
+        assert dashboard._event_history[2]["data"]["resolved_by"] == "timeout"
+        # Replaying a presentation never opens a live prompt.
+        assert dashboard.gate_status_payload()["waiting"] is False
+
+    def test_replay_bounded_to_the_checkpoint_drops_later_presentations(
+        self, tmp_path: Path
+    ) -> None:
+        _, dashboard = _make_dashboard()
+        log = tmp_path / "run.events.jsonl"
+        self._write(
+            log,
+            [
+                {"type": "gate_presented", "timestamp": 10.0, "data": {"agent_name": "a"}},
+                {"type": "gate_presented", "timestamp": 99.0, "data": {"agent_name": "b"}},
+            ],
+        )
+
+        assert dashboard.replay_events_from_jsonl(log, until_timestamp=50.0) == 1
+
+    def test_synthetic_replay_keeps_timeout_provenance(self) -> None:
+        from conductor.config.schema import (
+            GateOption,
+            HumanGateStepDef,
+            WorkflowConfig,
+            WorkflowDef,
+        )
+        from conductor.engine.context import WorkflowContext
+
+        _, dashboard = _make_dashboard()
+        config = WorkflowConfig(
+            workflow=WorkflowDef(name="wf", entry_point="review"),
+            agents=[
+                HumanGateStepDef(
+                    name="review",
+                    prompt="ok?",
+                    options=[GateOption(label="Approve", value="approve", route="$end")],
+                )
+            ],
+        )
+        ctx = WorkflowContext()
+        ctx.store(
+            "review",
+            {"selected": "approve", "additional_input": {}, "resolved_by": "timeout"},
+        )
+
+        dashboard.replay_synthetic_from_context(ctx, config)
+
+        completed = [e for e in dashboard._event_history if e["type"] == "agent_completed"]
+        assert completed[0]["data"]["resolved_by"] == "timeout"

@@ -160,6 +160,16 @@ class GateInfo:
     prompt: str
     options: list[str]
     option_details: list[dict[str, Any]]
+    prompt_id: str | None = None
+    """Presentation token; echo it so an answer cannot land on a later prompt."""
+    activation_id: str | None = None
+    """Timed activation identity (constant across a ``questions`` step)."""
+    deadline: float | None = None
+    """Absolute Unix deadline of a timed gate; ``None`` when untimed."""
+    timeout: dict[str, Any] | None = None
+    """Declared fallback (``choose``, ``choose_label``, ``description``)."""
+    step_type: str | None = None
+    """``"questions"`` for one question of a questions step."""
 
 
 @dataclass(frozen=True)
@@ -590,6 +600,7 @@ _SUMMARY_EVENT_TYPES: frozenset[str] = (
             "for_each_started",
             "for_each_completed",
             "gate_presented",
+            "gate_timed_out",
             "agent_paused",
             "run_continued",
         }
@@ -856,6 +867,11 @@ def _scan_events(events: Iterable[dict[str, Any]]) -> _ScanResult:
 
         elif etype == "gate_presented":
             result.status = "at-gate"
+            prompt_id = data.get("prompt_id")
+            activation_id = data.get("activation_id")
+            deadline = _finite_float(data.get("deadline"))
+            timeout = data.get("timeout")
+            step_type = data.get("step_type")
             result.gate = GateInfo(
                 agent_name=str(data.get("agent_name", "")),
                 prompt=str(data.get("prompt", "")),
@@ -863,7 +879,26 @@ def _scan_events(events: Iterable[dict[str, Any]]) -> _ScanResult:
                 option_details=[
                     o for o in (data.get("option_details") or []) if isinstance(o, dict)
                 ],
+                prompt_id=prompt_id if isinstance(prompt_id, str) else None,
+                activation_id=activation_id if isinstance(activation_id, str) else None,
+                deadline=deadline,
+                timeout=dict(timeout) if isinstance(timeout, dict) else None,
+                step_type=step_type if isinstance(step_type, str) else None,
             )
+
+        elif etype == "gate_timed_out":
+            # The deadline decided the open prompt. Close it only if it is the
+            # one on record (a matching or legacy token-less gate); the paired
+            # `gate_resolved` that follows closes it again harmlessly. Status
+            # comes from these events, never from a countdown reaching zero.
+            gate = result.gate
+            prompt_id = data.get("prompt_id")
+            if gate is not None and (
+                gate.prompt_id is None or prompt_id is None or gate.prompt_id == prompt_id
+            ):
+                result.gate = None
+                if result.status == "at-gate":
+                    result.status = "running"
 
         elif etype == "agent_paused":
             result.status = "paused"

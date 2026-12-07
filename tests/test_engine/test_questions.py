@@ -1000,3 +1000,146 @@ class TestQuestionsGateEvents:
         assert [d["selected_option"] for d in resolved] == ["__free_text__", "__finish__"]
         assert resolved[0]["additional_input"] == {"answer": "A"}
         assert all(d.get("step_type") == "questions" for d in resolved)
+
+
+class TestQuestionsTimeoutFallback:
+    """A questions step's timeout fallback (issue #700)."""
+
+    @staticmethod
+    def _agent(questions: list[QuestionDef], choose: str = "recommended") -> QuestionsStepDef:
+        return QuestionsStepDef(
+            name="ask",
+            questions=questions,
+            timeout={"after": "10m", "choose": choose},  # type: ignore[arg-type]
+            routes=[RouteDef(to="after")],
+        )
+
+    @pytest.mark.asyncio
+    async def test_timeout_applies_defaults_only_to_unresolved_questions(self) -> None:
+        agent = self._agent(
+            [
+                QuestionDef(id="a", text="A?", default="da"),
+                QuestionDef(id="b", text="B?", default="db"),
+                QuestionDef(id="c", text="C?", default="dc"),
+            ]
+        )
+        engine = _engine(_config(agent))
+        resolve, seen = _scripted(
+            [
+                GateResponse(value="__free_text__", label="w", additional_input={"answer": "mine"}),
+                GateResponse(value="__skip__", label="skip"),
+                GateResponse(value="", label="", resolved_by="timeout"),
+            ]
+        )
+
+        with patch.object(WorkflowEngine, "_resolve_human_prompt", resolve):
+            await engine.run({})
+
+        output = engine.context.agent_outputs["ask"]
+        items = {i["id"]: i for i in output["items"]}
+        assert items["a"]["answer"] == "mine" and "timed_out" not in items["a"]
+        # An explicit skip with a default is a human decision, kept as is.
+        assert items["b"]["source"] == "default" and "timed_out" not in items["b"]
+        assert items["c"] == {
+            "id": "c",
+            "question": "C?",
+            "answer": "dc",
+            "source": "default",
+            "skipped": False,
+            "timed_out": True,
+        }
+        assert output["outcome"] == "completed"
+        assert output["resolved_by"] == "timeout"
+        # Every presentation carried the same deadline.
+        deadlines = {p.timeout.deadline for p in seen}
+        assert len(deadlines) == 1 and None not in deadlines
+
+    @pytest.mark.asyncio
+    async def test_recommended_label_is_not_a_default(self) -> None:
+        agent = self._agent(
+            [QuestionDef(id="a", text="A?", choices=["Use cache (Recommended)", "No cache"])]
+        )
+        engine = _engine(_config(agent))
+
+        with pytest.raises(ExecutionError, match="explicit 'default'"):
+            await engine.run({})
+
+    @pytest.mark.asyncio
+    async def test_back_revalidates_a_reopened_question(self) -> None:
+        agent = self._agent(
+            [QuestionDef(id="a", text="A?"), QuestionDef(id="b", text="B?", default="db")]
+        )
+        engine = _engine(_config(agent))
+        engine.context.store(
+            "ask",
+            {
+                "answers": {"a": "restored"},
+                "items": [
+                    {
+                        "id": "a",
+                        "question": "A?",
+                        "answer": "restored",
+                        "source": "free_text",
+                        "skipped": False,
+                    }
+                ],
+                "transcript": "",
+                "answered_count": 1,
+                "skipped_count": 0,
+                "answered_any": True,
+                "outcome": "in_progress",
+            },
+        )
+        engine._resuming_questions = True
+        resolve, _ = _scripted([GateResponse(value="__back__", label="back")])
+
+        with (
+            patch.object(WorkflowEngine, "_resolve_human_prompt", resolve),
+            pytest.raises(ExecutionError, match="'a'"),
+        ):
+            await engine.run({})
+
+    @pytest.mark.asyncio
+    async def test_restored_timeout_marker_survives_resume(self) -> None:
+        agent = self._agent(
+            [QuestionDef(id="a", text="A?", default="x"), QuestionDef(id="b", text="B?")]
+        )
+        engine = _engine(_config(agent))
+        restored = engine._restore_question_records(
+            {
+                "items": [
+                    {
+                        "id": "a",
+                        "question": "A?",
+                        "answer": "x",
+                        "source": "default",
+                        "skipped": False,
+                        "timed_out": True,
+                    }
+                ]
+            },
+            [],
+        )
+        assert restored == {}  # unknown questions are dropped, not misattached
+
+        from conductor.executor import questions as questions_mod
+
+        order = questions_mod.resolve_questions(
+            [QuestionDef(id="a", text="A?", default="x")], render=lambda t: t, agent_name="ask"
+        )
+        records = engine._restore_question_records(
+            {
+                "items": [
+                    {
+                        "id": "a",
+                        "question": "A?",
+                        "answer": "x",
+                        "source": "default",
+                        "skipped": False,
+                        "timed_out": True,
+                    }
+                ]
+            },
+            order,
+        )
+        assert records["a"].timed_out is True

@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, assert_never, c
 from uuid import uuid4
 
 from conductor.billing import BillingMode
-from conductor.exceptions import ProviderError
+from conductor.exceptions import ProviderError, suppress_failure_routing
 from conductor.execution.types import ManagedWorkspaceContext, ProcessLaunchSpec, ShutdownResult
 from conductor.install_hint import install_command
 from conductor.providers._schema import (
@@ -2346,6 +2346,8 @@ class ClaudeAgentSdkProvider(AgentProvider):
                 if call.uncertain and session.primary_error is not None:
                     match session.primary_error:
                         case (ProviderError() | asyncio.CancelledError()) as error:
+                            # Managed ownership is unconfirmed: never routable.
+                            suppress_failure_routing(error)
                             raise error from error.__cause__
                         case Exception() as error:
                             raise ProviderError(
@@ -2364,6 +2366,7 @@ class ClaudeAgentSdkProvider(AgentProvider):
                     except ProviderError as error:
                         if primary is None:
                             raise
+                        suppress_failure_routing(primary)
                         logger.warning(
                             "claude-agent-sdk: managed execution cleanup unconfirmed: %s",
                             call.workspace.process_scopes.scrub(
@@ -3121,6 +3124,7 @@ class ClaudeAgentSdkProvider(AgentProvider):
                         raise ProviderError(
                             self._build_error_message(msg),
                             is_retryable=_is_retryable_result(msg),
+                            failure_kind=_result_failure_kind(msg),
                         )
 
             completed_normally = True
@@ -3174,6 +3178,7 @@ class ClaudeAgentSdkProvider(AgentProvider):
                         except ProviderError as error:
                             if primary is None:
                                 raise
+                            suppress_failure_routing(primary)
                             logger.warning(
                                 "claude-agent-sdk: managed session cleanup unconfirmed: %s",
                                 managed_session.workspace.process_scopes.scrub(
@@ -3185,6 +3190,10 @@ class ClaudeAgentSdkProvider(AgentProvider):
                         shutdown_failure, shutdown_cancelled = await _shutdown_sdk_client(
                             client, agent_name=agent.name
                         )
+                    if shutdown_failure is not None:
+                        # The CLI may still be running: whatever failure is
+                        # propagating stays primary but must not be routable.
+                        suppress_failure_routing(sys.exc_info()[1])
                     if shutdown_cancelled is not None:
                         # Outer cancellation outranks every other outcome, but
                         # only now that the CLI has actually been shut down.
@@ -4027,6 +4036,7 @@ class ClaudeAgentSdkProvider(AgentProvider):
                                 "emit JSON matching the declared `output:` "
                                 "fields, or remove the `output:` schema."
                             ),
+                            failure_kind="parse_error",
                         ) from e
                     content = {"response": structured_output}
             else:
@@ -4038,6 +4048,7 @@ class ClaudeAgentSdkProvider(AgentProvider):
                 # templates that key off declared fields would then fail
                 # with confusing KeyError / UndefinedError in unrelated
                 # parts of the workflow.
+                # SDK wire drift, not a malformed model answer: unclassified.
                 if agent.output and not partial:
                     raise ValidationError(
                         f"Agent '{agent.name}' declared an output schema but "
@@ -4064,6 +4075,7 @@ class ClaudeAgentSdkProvider(AgentProvider):
                             "JSON matching the declared `output:` fields, "
                             "or remove the `output:` schema."
                         ),
+                        failure_kind="parse_error",
                     ) from e
                 content = {"response": combined}
         else:
@@ -4307,6 +4319,25 @@ def _is_retryable_exception(exc: BaseException) -> bool:
         return bool("network" in msg or "connection" in msg or "timeout" in msg)
 
     return False
+
+
+# ``stop_reason`` values naming a failure the model API itself reported.
+_API_FAILURE_STOP_REASONS = frozenset({"rate_limit", "overloaded", "overload", "server_error"})
+
+
+def _result_failure_kind(message: Any) -> Literal["provider_error", "timeout"] | None:
+    """Classify a ``ResultMessage(is_error=True)`` that reports a model API failure.
+
+    Only an explicit API status or an API failure ``stop_reason`` counts;
+    turn limits, tool errors and free-form error text stay unclassified.
+    """
+    status = getattr(message, "api_error_status", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        return "timeout" if status == 408 else "provider_error"
+    stop_reason = getattr(message, "stop_reason", None)
+    if isinstance(stop_reason, str) and stop_reason.lower() in _API_FAILURE_STOP_REASONS:
+        return "provider_error"
+    return None
 
 
 def _is_retryable_result(message: Any) -> bool:

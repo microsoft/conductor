@@ -1,7 +1,7 @@
 """Tests for POST /api/gate-respond and GET /api/gate-status endpoints.
 
 Covers:
-- Valid gate-respond request returns 200 and payload lands on queue
+- Valid gate-respond request returns 200 and is claimed by the waiting prompt
 - Missing selected_value returns 422
 - agent_name not matching the waiting gate returns 409
 - no gate waiting returns 409
@@ -21,7 +21,7 @@ from starlette.testclient import TestClient
 
 from conductor.events import WorkflowEventEmitter
 from conductor.web.server import WebDashboard
-from tests.test_web.conftest import TEST_PORT, make_client
+from tests.test_web.conftest import TEST_PORT, make_client, park_gate
 
 
 def _make_dashboard() -> tuple[WorkflowEventEmitter, WebDashboard]:
@@ -36,7 +36,7 @@ class TestGateRespondValidRequest:
 
     def test_valid_request_accepted(self) -> None:
         _, dashboard = _make_dashboard()
-        dashboard._gate_waiting_agent = "review-gate"
+        gate = park_gate(dashboard, "review-gate")
         with make_client(dashboard) as client:
             resp = client.post(
                 "/api/gate-respond",
@@ -48,15 +48,15 @@ class TestGateRespondValidRequest:
             assert resp.status_code == 200
             assert resp.json() == {"status": "accepted"}
 
-            # Verify payload landed on the queue
-            msg = dashboard._gate_response_queue.get_nowait()
+            # Verify the waiting prompt claimed it
+            msg = gate.messages[0]
             assert msg["type"] == "gate_response"
             assert msg["agent_name"] == "review-gate"
             assert msg["selected_value"] == "approve"
 
     def test_valid_request_with_additional_input(self) -> None:
         _, dashboard = _make_dashboard()
-        dashboard._gate_waiting_agent = "review-gate"
+        gate = park_gate(dashboard, "review-gate")
         with make_client(dashboard) as client:
             resp = client.post(
                 "/api/gate-respond",
@@ -68,7 +68,7 @@ class TestGateRespondValidRequest:
             )
             assert resp.status_code == 200
 
-            msg = dashboard._gate_response_queue.get_nowait()
+            msg = gate.messages[0]
             assert msg["additional_input"] == "Looks good to me"
 
 
@@ -203,7 +203,7 @@ class TestGateRespondTokenAuth:
 
     def test_correct_token_accepted(self) -> None:
         _, dashboard = _make_dashboard()
-        dashboard._gate_waiting_agent = "review-gate"
+        park_gate(dashboard, "review-gate")
         with (
             patch.dict(os.environ, {"CONDUCTOR_GATE_TOKEN": "correct-token"}),
             self._bare_client(dashboard) as client,
@@ -227,7 +227,7 @@ class TestGateRespondTokenAuth:
         (``dashboard.token``) must now be presented regardless.
         """
         _, dashboard = _make_dashboard()
-        dashboard._gate_waiting_agent = "review-gate"
+        park_gate(dashboard, "review-gate")
         env = {k: v for k, v in os.environ.items() if k != "CONDUCTOR_GATE_TOKEN"}
         with (
             patch.dict(os.environ, env, clear=True),
@@ -258,7 +258,7 @@ class TestGateRespondAgentMatch:
 
     def test_no_gate_waiting_returns_409(self) -> None:
         _, dashboard = _make_dashboard()
-        # _gate_waiting_agent defaults to None (no gate parked)
+        # No prompt is registered (no gate parked)
         with make_client(dashboard) as client:
             resp = client.post(
                 "/api/gate-respond",
@@ -266,11 +266,10 @@ class TestGateRespondAgentMatch:
             )
             assert resp.status_code == 409
             assert "waiting" in resp.json()["error"].lower()
-            assert dashboard._gate_response_queue.empty()
 
     def test_mismatched_agent_returns_409(self) -> None:
         _, dashboard = _make_dashboard()
-        dashboard._gate_waiting_agent = "review-gate"
+        gate = park_gate(dashboard, "review-gate")
         with make_client(dashboard) as client:
             resp = client.post(
                 "/api/gate-respond",
@@ -280,8 +279,9 @@ class TestGateRespondAgentMatch:
             error = resp.json()["error"]
             assert "other-gate" in error
             assert "review-gate" in error
-            # The mismatched response must NOT be queued.
-            assert dashboard._gate_response_queue.empty()
+            # The mismatched response must NOT be claimed.
+            assert gate.messages == []
+            assert gate.resolver.winner is None
 
 
 class TestGateStatus:
@@ -298,8 +298,8 @@ class TestGateStatus:
 
     def test_gate_waiting(self) -> None:
         _, dashboard = _make_dashboard()
-        # Simulate the engine setting the gate waiting state
-        dashboard._gate_waiting_agent = "review-gate"
+        # Simulate the engine registering a waiting prompt
+        park_gate(dashboard, "review-gate")
         with make_client(dashboard) as client:
             resp = client.get("/api/gate-status")
             assert resp.status_code == 200
@@ -308,15 +308,17 @@ class TestGateStatus:
             assert data["agent_name"] == "review-gate"
 
     def test_gate_cleared_after_response(self) -> None:
-        """wait_for_gate_response clears _gate_waiting_agent on return."""
+        """wait_for_gate_response unregisters its prompt on return."""
         _, dashboard = _make_dashboard()
 
         async def _test() -> None:
-            # Pre-queue a matching response
-            dashboard._gate_response_queue.put_nowait({"agent_name": "g1", "selected_value": "ok"})
-            result = await dashboard.wait_for_gate_response("g1")
+            task = asyncio.create_task(dashboard.wait_for_gate_response("g1"))
+            await asyncio.sleep(0)
+            outcome = dashboard.submit_gate_response({"agent_name": "g1", "selected_value": "ok"})
+            assert outcome.accepted
+            result = await asyncio.wait_for(task, timeout=2.0)
             assert result["selected_value"] == "ok"
-            assert dashboard._gate_waiting_agent is None
+            assert dashboard.gate_status_payload()["waiting"] is False
 
         asyncio.run(_test())
 
@@ -360,10 +362,10 @@ class TestGateRespondEndToEnd:
         """
         _, dashboard = _make_dashboard()
 
-        # Engine side: park a gate. wait_for_gate_response sets _gate_waiting_agent.
+        # Engine side: park a gate. wait_for_gate_response registers the prompt.
         wait_task = asyncio.create_task(dashboard.wait_for_gate_response("review-gate"))
-        await asyncio.sleep(0)  # let the task run up to the queue await
-        assert dashboard._gate_waiting_agent == "review-gate"
+        await asyncio.sleep(0)  # let the task run up to the wait
+        assert dashboard.gate_status_payload()["agent_name"] == "review-gate"
 
         # Client side: resolve it through the real ASGI endpoint in this loop.
         dashboard._actual_port = TEST_PORT
@@ -391,4 +393,173 @@ class TestGateRespondEndToEnd:
         assert result["selected_value"] == "approve"
         assert result["additional_input"] == "lgtm"
         # Waiting state is cleared once the gate resolves.
-        assert dashboard._gate_waiting_agent is None
+        assert dashboard.gate_status_payload()["waiting"] is False
+
+
+class TestTimedGateResponses:
+    """Timed prompts: required token, single winner, deadline and status (#700)."""
+
+    def test_status_reports_deadline_and_fresh_remaining_time(self) -> None:
+        import time as _time
+
+        _, dashboard = _make_dashboard()
+        deadline = _time.time() + 120
+        park_gate(dashboard, "review", "review:1", deadline=deadline)
+        with make_client(dashboard) as client:
+            data = client.get("/api/gate-status").json()
+
+        assert data["waiting"] is True
+        assert data["timed"] is True
+        assert data["prompt_id"] == "review:1"
+        assert data["deadline"] == deadline
+        assert 0 < data["remaining_seconds"] <= 120
+        assert data["timeout"]["choose"] == "approve"
+
+    def test_untimed_status_has_no_deadline(self) -> None:
+        _, dashboard = _make_dashboard()
+        park_gate(dashboard, "review", "review:1")
+        with make_client(dashboard) as client:
+            data = client.get("/api/gate-status").json()
+
+        assert data["timed"] is False
+        assert "deadline" not in data
+
+    def test_timed_gate_requires_prompt_id(self) -> None:
+        import time as _time
+
+        _, dashboard = _make_dashboard()
+        gate = park_gate(dashboard, "review", "review:1", deadline=_time.time() + 60)
+        with make_client(dashboard) as client:
+            resp = client.post(
+                "/api/gate-respond", json={"agent_name": "review", "selected_value": "approve"}
+            )
+
+        assert resp.status_code == 409
+        assert "prompt_id" in resp.json()["error"]
+        assert gate.messages == []
+
+    def test_duplicate_submission_gets_409(self) -> None:
+        import time as _time
+
+        _, dashboard = _make_dashboard()
+        gate = park_gate(dashboard, "review", "review:1", deadline=_time.time() + 60)
+        body = {"agent_name": "review", "selected_value": "approve", "prompt_id": "review:1"}
+        with make_client(dashboard) as client:
+            first = client.post("/api/gate-respond", json=body)
+            second = client.post("/api/gate-respond", json={**body, "selected_value": "reject"})
+
+        assert first.status_code == 200
+        assert second.status_code == 409
+        assert [m["selected_value"] for m in gate.messages] == ["approve"]
+
+    def test_stale_prompt_gets_409(self) -> None:
+        import time as _time
+
+        _, dashboard = _make_dashboard()
+        park_gate(dashboard, "review", "review:2", deadline=_time.time() + 60)
+        with make_client(dashboard) as client:
+            resp = client.post(
+                "/api/gate-respond",
+                json={"agent_name": "review", "selected_value": "approve", "prompt_id": "review:1"},
+            )
+
+        assert resp.status_code == 409
+
+    def test_late_submission_gets_409_and_timeout_wins(self) -> None:
+        now = [1000.0]
+        _, dashboard = _make_dashboard()
+        gate = park_gate(dashboard, "review", "review:1", deadline=1010.0, clock=lambda: now[0])
+        now[0] = 1010.0
+        with make_client(dashboard) as client:
+            resp = client.post(
+                "/api/gate-respond",
+                json={"agent_name": "review", "selected_value": "approve", "prompt_id": "review:1"},
+            )
+
+        assert resp.status_code == 409
+        assert "timed out" in resp.json()["error"]
+        winner = gate.resolver.winner
+        assert winner is not None and winner.channel == "timeout"
+
+    def test_invalid_choice_is_422_and_gate_stays_open(self) -> None:
+        _, dashboard = _make_dashboard()
+        gate = park_gate(dashboard, "review", "review:1", choices=("approve",))
+        with make_client(dashboard) as client:
+            bad = client.post(
+                "/api/gate-respond",
+                json={"agent_name": "review", "selected_value": "merge", "prompt_id": "review:1"},
+            )
+            good = client.post(
+                "/api/gate-respond",
+                json={"agent_name": "review", "selected_value": "approve", "prompt_id": "review:1"},
+            )
+
+        assert bad.status_code == 422
+        assert good.status_code == 200
+        assert len(gate.messages) == 1
+
+    async def test_engine_registration_requires_complete_feedback(self) -> None:
+        """Through the engine's own validator: a timed choice needing text needs it."""
+        import time as _time
+
+        from conductor.config.schema import (
+            GateOption,
+            HumanGateStepDef,
+            WorkflowConfig,
+            WorkflowDef,
+        )
+        from conductor.engine.workflow import RunContext, WorkflowEngine
+        from conductor.providers.copilot import CopilotProvider
+
+        _, dashboard = _make_dashboard()
+        config = WorkflowConfig(
+            workflow=WorkflowDef(name="timed", entry_point="review"),
+            agents=[
+                HumanGateStepDef(
+                    name="review",
+                    prompt="ok?",
+                    options=[
+                        GateOption(label="Approve", value="approve", route="$end"),
+                        GateOption(
+                            label="Changes", value="changes", route="$end", prompt_for="feedback"
+                        ),
+                    ],
+                    timeout={"after": "5m", "choose": "approve"},  # type: ignore[arg-type]
+                )
+            ],
+            output={"selected": "{{ review.output.selected }}"},
+        )
+        engine = WorkflowEngine(
+            config,
+            CopilotProvider(mock_handler=lambda *a: {}),
+            web_dashboard=dashboard,
+            run_context=RunContext(bg_mode=True),
+        )
+        run = asyncio.create_task(engine.run({}))
+        for _ in range(100):
+            if dashboard.gate_status_payload()["waiting"]:
+                break
+            await asyncio.sleep(0.01)
+        status = dashboard.gate_status_payload()
+        assert status["deadline"] > _time.time()
+
+        incomplete = dashboard.submit_gate_response(
+            {"agent_name": "review", "selected_value": "changes", "prompt_id": status["prompt_id"]}
+        )
+        complete = dashboard.submit_gate_response(
+            {
+                "agent_name": "review",
+                "selected_value": "changes",
+                "additional_input": "needs tests",
+                "prompt_id": status["prompt_id"],
+            }
+        )
+        result = await asyncio.wait_for(run, timeout=5)
+
+        assert (incomplete.accepted, incomplete.status) == (False, 422)
+        assert complete.accepted
+        assert result["selected"] == "changes"
+        assert engine.context.agent_outputs["review"]["additional_input"] == {
+            "feedback": "needs tests"
+        }
+        assert dashboard.gate_status_payload()["waiting"] is False

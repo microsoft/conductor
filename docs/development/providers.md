@@ -102,6 +102,36 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
 - Pydantic AI providers (`claude`, `openai`) build agents with `AgentRetries(tools=0, output=N)`:
   tool retries stay 0 because Conductor's `execute_with_retry` is the only retry layer for API and
   tool failures: `src/conductor/providers/_pydantic_ai/agent_builder.py`.
+- Only `copilot`, `claude` and `openai` run a Conductor transient-retry loop. `hermes` and
+  `claude-agent-sdk` make one attempt per execution and do not apply `retry.max_attempts`; this is
+  documented, not an oversight to "fix" in one provider alone.
+
+### Failure provenance for `on_failure` (#698)
+
+- A terminal failure is routable to an agent's `on_failure` handler only when the code that raised
+  it sets an explicit `failure_kind` on `ProviderError` / `ValidationError`
+  (`src/conductor/exceptions.py`: `provider_error`, `timeout`, `parse_error`, `schema_error`).
+  The default is unclassified (fatal). The engine never infers a kind from the exception type,
+  message text or `is_retryable`; routing eligibility, retryability and safe teardown are three
+  independent questions.
+- Classify only at the boundary that has evidence: an SDK API error or request-timeout type
+  (`src/conductor/providers/_failure.py::api_failure_kind`, which walks explicit `__cause__`
+  chains and excludes local URL/proxy/decoding errors), a provider-reported API error status, or
+  exhausted final-output parsing (`parse_error`) / schema validation (`schema_error`). A bare
+  `TimeoutError` is never evidence: it is also what agent and workflow deadlines raise. Watchdogs,
+  iteration limits, startup/configuration refusals and opaque exceptions stay unclassified.
+- Intentional wrapping (exhausted or declined retries) MUST carry the classification forward
+  (`failure_kind=failure_kind_of(cause)`; Pydantic AI uses `_terminal_failure_kind`).
+  Pydantic AI's `UnexpectedModelBehavior` is classified only with output-retry exhaustion evidence
+  (`_OUTPUT_EXHAUSTED_PREFIX`), pinned against real in-process agent runs in
+  `tests/test_providers/test_failure_classification.py`.
+- When cleanup or ownership cannot be confirmed (an unconfirmed session disconnect, managed
+  release/join, Docker runner retirement, Claude CLI shutdown), keep the original exception
+  primary but call `suppress_failure_routing` on it: a run must never route to a handler beside
+  work that may still be running.
+- Remote runners forward the classification in the terminal `error` frame (`failure_kind`, see
+  [runner protocol](../design/runner-protocol.md)); hosts trust it only from a terminal frame
+  after the stream ended cleanly.
 
 ### Structured-output recovery (#343)
 

@@ -746,6 +746,11 @@ class GateInputModal(ModalScreen[str | None]):
         height: 1;
         margin-top: 1;
     }
+    #gate-input-deadline {
+        height: auto;
+        max-height: 2;
+        margin-top: 1;
+    }
     """
 
     BINDINGS = [
@@ -807,9 +812,27 @@ class GateInputModal(ModalScreen[str | None]):
                 id="gate-input-heading",
             ),
             editor,
+            *self._deadline_warning(),
             Static(hint, id="gate-input-hint"),
             id="gate-input-modal",
         )
+
+    def _deadline_warning(self) -> list[Static]:
+        """Warn that composing does not extend a timed gate's deadline."""
+        if self._gate.deadline is None:
+            return []
+        from conductor.gates.human import format_deadline
+
+        return [
+            Static(
+                Text(
+                    f"Times out {format_deadline(self._gate.deadline)}; only a submitted "
+                    "answer counts, typing does not extend it.",
+                    style="bold yellow",
+                ),
+                id="gate-input-deadline",
+            )
+        ]
 
     def on_mount(self) -> None:
         """Put the cursor in the editor -- typing is the only thing to do here."""
@@ -875,7 +898,11 @@ _gate_console_lock = threading.Lock()
 
 
 def _resolve_gate_sync(
-    port: int, choice: str, agent: str, input_text: str | None = None
+    port: int,
+    choice: str,
+    agent: str,
+    input_text: str | None = None,
+    prompt_id: str | None = None,
 ) -> GateResolveOutcome:
     """Call :func:`conductor.cli.gate._gate_respond_impl` synchronously,
     capturing its console output and translating any failure -- a raised
@@ -902,6 +929,10 @@ def _resolve_gate_sync(
             that declares ``prompt_for``, forwarded verbatim as the CLI's
             ``--input`` -- the engine maps it onto the choice's declared
             field. ``None`` sends no ``additional_input`` at all.
+        prompt_id: The presentation token of the prompt the operator saw
+            (``GateInfo.prompt_id``). Forwarded as captured, never
+            rediscovered: after composing text for one prompt, the answer
+            must not be retargeted to a newer prompt opened meanwhile.
 
     Returns:
         A :class:`GateResolveOutcome` -- never raises.
@@ -913,7 +944,9 @@ def _resolve_gate_sync(
         original_console = gate_module.console
         gate_module.console = captured
         try:
-            gate_module._gate_respond_impl(port, choice, agent, input_text, None)
+            gate_module._gate_respond_impl(
+                port, choice, agent, input_text, None, prompt_id=prompt_id, discover=False
+            )
             success = True
         except typer.Exit:
             success = False
@@ -982,7 +1015,7 @@ async def resolve_gate(app: App, record: RunRecord, gate: GateInfo) -> GateResol
 
         worker = app.run_worker(
             lambda input_text=input_text: _resolve_gate_sync(
-                port, choice, gate.agent_name, input_text
+                port, choice, gate.agent_name, input_text, gate.prompt_id
             ),
             thread=True,
         )

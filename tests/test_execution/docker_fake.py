@@ -356,6 +356,19 @@ def _dispatch(
             )
             sys.stdout.buffer.flush()
             return 0
+        if scenario.startswith("realm-classified"):
+            # A terminal error frame carrying the provider's failure classification.
+            kind = "mystery" if scenario == "realm-classified-unknown" else "timeout"
+            frame = {
+                "type": "error",
+                "data": {"message": "request timed out", "failure_kind": kind},
+            }
+            sys.stdout.buffer.write(json.dumps(frame).encode() + b"\n")
+            if scenario == "realm-classified-then-event":
+                event = {"type": "agent_message", "data": {"text": "late"}}
+                sys.stdout.buffer.write(json.dumps(event).encode() + b"\n")
+            sys.stdout.buffer.flush()
+            return 1 if scenario == "realm-classified-bridge-fails" else 0
         if scenario == "realm-old-422":
             sys.stdout.buffer.write(
                 json.dumps({"type": "error", "data": {"message": "runner HTTP 422"}}).encode()
@@ -417,12 +430,12 @@ def _dispatch(
                 print(data["Id"] if "--no-trunc" in argv else name)
         return 0
     if argv and argv[0] == "kill":
-        if scenario == "termination-fails":
+        if scenario in {"termination-fails", "realm-classified-retire-fails"}:
             print("kill denied", file=sys.stderr)
             return 1
         return 0
     if argv[:2] == ["rm", "-f"]:
-        if scenario == "termination-fails":
+        if scenario in {"termination-fails", "realm-classified-retire-fails"}:
             print("remove denied", file=sys.stderr)
             return 1
         name = next(
