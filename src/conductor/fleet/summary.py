@@ -591,6 +591,7 @@ _SUMMARY_EVENT_TYPES: frozenset[str] = (
             "gate_presented",
             "gate_timed_out",
             "agent_paused",
+            "agent_resumed",
             "run_continued",
         }
     )
@@ -873,6 +874,11 @@ def _scan_events(events: Iterable[dict[str, Any]]) -> _ScanResult:
 
         elif etype == "agent_paused":
             result.status = "paused"
+
+        elif etype == "agent_resumed":
+            # Guarded so a late resume can't mask a gate or terminal outcome.
+            if result.status == "paused":
+                result.status = "running"
 
         elif etype == "workflow_completed":
             result.status = "completed"

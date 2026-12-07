@@ -404,6 +404,10 @@ Status is a small explicit state machine, not a boolean:
 
 `running` · `at-gate` · `paused` · `completed` · `failed`
 
+Resuming a paused agent, with or without guidance, returns the run to
+`running` on the next Fleet refresh; it does not wait for another step to
+start. A resume never overrides `at-gate`, `completed` or `failed`.
+
 `at-gate` is the highest-value cell in the Runs table — it's the reason to
 look at the screen at all — and is rendered as a **persistent badge**
 (`▲`), never a transient notification, for every run mode. A terminal bell

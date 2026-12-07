@@ -231,112 +231,112 @@ class TestStreamEventLog:
         this test) fails loudly instead of the two scans trivially
         agreeing on a type neither ever saw."""
         path = tmp_path / "run.events.jsonl"
-        _write_jsonl(
-            path,
-            [
-                _event(
-                    "workflow_started",
-                    {
-                        "name": "wf",
-                        "entry_point": "a",
-                        "agents": [{"name": "a", "type": "agent"}],
-                        "system": {"cwd": "/tmp/proj"},
-                        "inputs": {"question": "hi"},
-                    },
-                ),
-                _event("agent_started", {"agent_name": "a"}, ts=1.0),
-                _event(
-                    "gate_presented",
-                    {"agent_name": "a", "prompt": "OK?", "options": ["yes"]},
-                    ts=2.0,
-                ),
-                _event("gate_resolved", {"agent_name": "a"}, ts=3.0),
-                _event(
-                    "gate_presented",
-                    {
-                        "agent_name": "a",
-                        "prompt": "Still OK?",
-                        "options": ["yes"],
-                        "prompt_id": "a:2",
-                        "deadline": 3.6,
-                        "timeout": {"choose": "yes"},
-                    },
-                    ts=3.1,
-                ),
-                _event("gate_timed_out", {"agent_name": "a", "prompt_id": "a:2"}, ts=3.6),
-                _event("gate_resolved", {"agent_name": "a", "resolved_by": "timeout"}, ts=3.7),
-                _event(
-                    "agent_completed",
-                    {
-                        "agent_name": "a",
-                        "tokens": 10,
-                        "cost_usd": 0.01,
-                        "billing_mode": "subscription",
-                    },
-                    ts=4.0,
-                ),
-                _event("agent_started", {"agent_name": "b"}, ts=5.0),
-                _event("agent_paused", {"agent_name": "b"}, ts=6.0),
-                _event("agent_started", {"agent_name": "b"}, ts=7.0),
-                _event("parallel_started", {"group_name": "fanout"}, ts=8.0),
-                _event(
-                    "parallel_agent_started",
-                    {"group_name": "fanout", "agent_name": "c"},
-                    ts=9.0,
-                ),
-                _event(
-                    "parallel_agent_completed",
-                    {
-                        "group_name": "fanout",
-                        "agent_name": "c",
-                        "tokens": 3,
-                        "billing_mode": "metered_api",
-                    },
-                    ts=10.0,
-                ),
-                _event("parallel_agent_failed", {"group_name": "fanout", "agent_name": "d"}),
-                _event("parallel_completed", {"group_name": "fanout"}),
-                _event("for_each_started", {"group_name": "triage"}, ts=11.0),
-                _event("for_each_completed", {"group_name": "triage"}),
-                _event("script_completed", {"agent_name": "e"}),
-                _event("wait_completed", {"agent_name": "f"}),
-                _event("set_completed", {"agent_name": "g"}),
-                _event(
-                    "mcp_completed",
-                    {"agent_name": "g2", "server": "fs", "tool": "read", "result_bytes": 8},
-                ),
-                _event("subworkflow_completed", {"agent_name": "h"}),
-                _event("questions_completed", {"agent_name": "i"}),
-                _event("script_failed", {"agent_name": "j"}),
-                _event("wait_failed", {"agent_name": "k"}),
-                _event("set_failed", {"agent_name": "l"}),
-                _event(
-                    "mcp_failed",
-                    {"agent_name": "l2", "server": "fs", "tool": "read", "error_type": "Error"},
-                ),
-                _event("subworkflow_failed", {"agent_name": "m"}),
-                _event("agent_failed", {"agent_name": "n"}),
-                _event("agent_started", {"agent_name": "o", "generation": 1}, ts=11.5),
-                _event(
-                    "run_continued",
-                    {
-                        "generation": 2,
-                        "previous_generation": 1,
-                        "entry_point": "a",
-                        "lifetime_usage": {"total_tokens": 999, "cost_usd": 9.0},
-                    },
-                    ts=11.8,
-                ),
-                _event(
-                    "workflow_started",
-                    {"name": "wf", "agents": [{"name": "z", "type": "agent"}], "generation": 2},
-                    ts=12.0,
-                ),
-                _event("agent_started", {"agent_name": "z"}, ts=13.0),
-                _event("workflow_failed", {"agent_name": "z"}, ts=14.0),
-                _event("workflow_completed", {}),
-            ],
-        )
+        resume_line = _event("agent_resumed", {"agent_name": "b", "with_guidance": False}, ts=6.5)
+        lines = [
+            _event(
+                "workflow_started",
+                {
+                    "name": "wf",
+                    "entry_point": "a",
+                    "agents": [{"name": "a", "type": "agent"}],
+                    "system": {"cwd": "/tmp/proj"},
+                    "inputs": {"question": "hi"},
+                },
+            ),
+            _event("agent_started", {"agent_name": "a"}, ts=1.0),
+            _event(
+                "gate_presented",
+                {"agent_name": "a", "prompt": "OK?", "options": ["yes"]},
+                ts=2.0,
+            ),
+            _event("gate_resolved", {"agent_name": "a"}, ts=3.0),
+            _event(
+                "gate_presented",
+                {
+                    "agent_name": "a",
+                    "prompt": "Still OK?",
+                    "options": ["yes"],
+                    "prompt_id": "a:2",
+                    "deadline": 3.6,
+                    "timeout": {"choose": "yes"},
+                },
+                ts=3.1,
+            ),
+            _event("gate_timed_out", {"agent_name": "a", "prompt_id": "a:2"}, ts=3.6),
+            _event("gate_resolved", {"agent_name": "a", "resolved_by": "timeout"}, ts=3.7),
+            _event(
+                "agent_completed",
+                {
+                    "agent_name": "a",
+                    "tokens": 10,
+                    "cost_usd": 0.01,
+                    "billing_mode": "subscription",
+                },
+                ts=4.0,
+            ),
+            _event("agent_started", {"agent_name": "b"}, ts=5.0),
+            _event("agent_paused", {"agent_name": "b"}, ts=6.0),
+            resume_line,
+            _event("agent_started", {"agent_name": "b"}, ts=7.0),
+            _event("parallel_started", {"group_name": "fanout"}, ts=8.0),
+            _event(
+                "parallel_agent_started",
+                {"group_name": "fanout", "agent_name": "c"},
+                ts=9.0,
+            ),
+            _event(
+                "parallel_agent_completed",
+                {
+                    "group_name": "fanout",
+                    "agent_name": "c",
+                    "tokens": 3,
+                    "billing_mode": "metered_api",
+                },
+                ts=10.0,
+            ),
+            _event("parallel_agent_failed", {"group_name": "fanout", "agent_name": "d"}),
+            _event("parallel_completed", {"group_name": "fanout"}),
+            _event("for_each_started", {"group_name": "triage"}, ts=11.0),
+            _event("for_each_completed", {"group_name": "triage"}),
+            _event("script_completed", {"agent_name": "e"}),
+            _event("wait_completed", {"agent_name": "f"}),
+            _event("set_completed", {"agent_name": "g"}),
+            _event(
+                "mcp_completed",
+                {"agent_name": "g2", "server": "fs", "tool": "read", "result_bytes": 8},
+            ),
+            _event("subworkflow_completed", {"agent_name": "h"}),
+            _event("questions_completed", {"agent_name": "i"}),
+            _event("script_failed", {"agent_name": "j"}),
+            _event("wait_failed", {"agent_name": "k"}),
+            _event("set_failed", {"agent_name": "l"}),
+            _event(
+                "mcp_failed",
+                {"agent_name": "l2", "server": "fs", "tool": "read", "error_type": "Error"},
+            ),
+            _event("subworkflow_failed", {"agent_name": "m"}),
+            _event("agent_failed", {"agent_name": "n"}),
+            _event("agent_started", {"agent_name": "o", "generation": 1}, ts=11.5),
+            _event(
+                "run_continued",
+                {
+                    "generation": 2,
+                    "previous_generation": 1,
+                    "entry_point": "a",
+                    "lifetime_usage": {"total_tokens": 999, "cost_usd": 9.0},
+                },
+                ts=11.8,
+            ),
+            _event(
+                "workflow_started",
+                {"name": "wf", "agents": [{"name": "z", "type": "agent"}], "generation": 2},
+                ts=12.0,
+            ),
+            _event("agent_started", {"agent_name": "z"}, ts=13.0),
+            _event("workflow_failed", {"agent_name": "z"}, ts=14.0),
+            _event("workflow_completed", {}),
+        ]
+        _write_jsonl(path, lines)
 
         fixture_types = {
             json.loads(line)["type"] for line in path.read_text().splitlines() if line.strip()
@@ -354,6 +354,18 @@ class TestStreamEventLog:
         assert filtered.billing == unfiltered.billing
         assert filtered.billing is not None
         assert dict(filtered.billing.breakdown) == {"subscription": 1, "metered_api": 1}
+
+        # Later start/terminal events would mask a dropped resume in the full
+        # log, so also compare a prefix that ends at the resume itself.
+        prefix_path = tmp_path / "prefix.events.jsonl"
+        _write_jsonl(prefix_path, lines[: lines.index(resume_line) + 1])
+        prefix_filtered = _scan_events(
+            stream_event_log(prefix_path, keep_types=_SUMMARY_EVENT_TYPES)
+        )
+        prefix_unfiltered = _scan_events(stream_event_log(prefix_path))
+
+        assert prefix_filtered == prefix_unfiltered
+        assert prefix_filtered.status == "running"
 
 
 # ---------------------------------------------------------------------------
@@ -439,7 +451,8 @@ class TestStatusVocabulary:
 
         assert summary.status == "paused"
 
-    def test_paused_then_resumed_returns_to_running(self, tmp_path: Path) -> None:
+    def test_paused_then_next_agent_started_returns_to_running(self, tmp_path: Path) -> None:
+        """Fallback for a log with no `agent_resumed`: the next start still clears the pause."""
         path = tmp_path / "run.events.jsonl"
         _write_jsonl(
             path,
@@ -454,6 +467,104 @@ class TestStatusVocabulary:
         summary = derive_run_summary(record)
 
         assert summary.status == "running"
+
+    @pytest.mark.parametrize("with_guidance", [True, False])
+    def test_agent_resumed_returns_paused_to_running(self, with_guidance: bool) -> None:
+        events = [
+            json.loads(_event("agent_started", {"agent_name": "a"}, ts=1.0)),
+            json.loads(_event("agent_paused", {"agent_name": "a", "partial_content": "..."})),
+            json.loads(
+                _event("agent_resumed", {"agent_name": "a", "with_guidance": with_guidance})
+            ),
+        ]
+
+        scan = _scan_events(events)
+
+        assert scan.status == "running"
+        assert scan.open_steps == [("agent", "a", 1.0)]
+
+    def test_paused_without_agent_resumed_stays_paused(self) -> None:
+        events = [
+            json.loads(_event("agent_started", {"agent_name": "a"}, ts=1.0)),
+            json.loads(_event("agent_paused", {"agent_name": "a", "partial_content": "..."})),
+        ]
+
+        scan = _scan_events(events)
+
+        assert scan.status == "paused"
+        assert scan.open_steps == [("agent", "a", 1.0)]
+
+    def test_agent_resumed_reaches_the_prefiltered_summary(self, tmp_path: Path) -> None:
+        """The Runs screen reads through the `_SUMMARY_EVENT_TYPES` prefilter."""
+        path = tmp_path / "run.events.jsonl"
+        _write_jsonl(
+            path,
+            [
+                _event("workflow_started", {"name": "wf"}, ts=1.0),
+                _event("agent_started", {"agent_name": "a"}, ts=2.0),
+                _event("agent_paused", {"agent_name": "a", "partial_content": "..."}, ts=3.0),
+                _event("agent_resumed", {"agent_name": "a", "with_guidance": True}, ts=4.0),
+            ],
+        )
+        record = _make_record(tmp_path, event_log_path=str(path))
+
+        summary = derive_run_summary(record)
+
+        assert summary.status == "running"
+        assert summary.current_step == "a"
+        assert summary.current_step_started_at == 2.0
+
+    @pytest.mark.parametrize(
+        ("prior", "expected"),
+        [
+            ([("agent_started", {"agent_name": "a"})], "running"),
+            (
+                [
+                    ("agent_started", {"agent_name": "a"}),
+                    ("gate_presented", {"agent_name": "a", "prompt": "OK?", "options": ["yes"]}),
+                ],
+                "at-gate",
+            ),
+            (
+                [
+                    ("agent_started", {"agent_name": "a"}),
+                    ("agent_completed", {"agent_name": "a"}),
+                    ("workflow_completed", {}),
+                ],
+                "completed",
+            ),
+            (
+                [("agent_started", {"agent_name": "a"}), ("workflow_failed", {"agent_name": "a"})],
+                "failed",
+            ),
+        ],
+        ids=["running", "at-gate", "completed", "failed"],
+    )
+    def test_agent_resumed_leaves_non_paused_status_unchanged(
+        self, prior: list[tuple[str, dict[str, Any]]], expected: str
+    ) -> None:
+        events = [json.loads(_event(etype, data, ts=1.0)) for etype, data in prior]
+        before = _scan_events(events)
+        resume = json.loads(
+            _event("agent_resumed", {"agent_name": "a", "with_guidance": False}, ts=2.0)
+        )
+
+        after = _scan_events([*events, resume])
+
+        assert after.status == expected
+        assert after == before
+        if expected == "at-gate":
+            assert after.gate is not None
+            assert after.gate.agent_name == "a"
+
+    def test_paused_then_workflow_failed_without_resume_is_failed(self) -> None:
+        events = [
+            json.loads(_event("agent_started", {"agent_name": "a"})),
+            json.loads(_event("agent_paused", {"agent_name": "a", "partial_content": "..."})),
+            json.loads(_event("workflow_failed", {"agent_name": "a"})),
+        ]
+
+        assert _scan_events(events).status == "failed"
 
     def test_completed_from_workflow_completed(self, tmp_path: Path) -> None:
         path = tmp_path / "run.events.jsonl"
