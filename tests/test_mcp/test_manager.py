@@ -600,6 +600,35 @@ class TestMCPManagerConnectServer:
         assert mock_params_cls.call_args.kwargs["cwd"] is None
 
 
+class TestMCPManagerToolPagination:
+    async def test_connect_server_collects_every_tools_list_page(self) -> None:
+        """Requirement: tools on later ``tools/list`` pages are discovered and routable."""
+        from mcp.types import ListToolsResult, Tool
+
+        pages = {
+            None: ListToolsResult(tools=[Tool(name="first", inputSchema={})], nextCursor="p2"),
+            "p2": ListToolsResult(tools=[Tool(name="second", inputSchema={})]),
+        }
+
+        async def list_tools(*, params: Any = None) -> ListToolsResult:
+            return pages[params.cursor if params else None]
+
+        session = AsyncMock()
+        session.list_tools = list_tools
+        session_context = MagicMock()
+        session_context.__aenter__ = AsyncMock(return_value=session)
+        session_context.__aexit__ = AsyncMock(return_value=False)
+
+        async with _task_affine_manager() as (manager, _environment):
+            with patch("conductor.mcp.manager.ClientSession", return_value=session_context):
+                tools = await manager.connect_server("paged", "server", [])
+            try:
+                assert [tool["name"] for tool in tools] == ["paged__first", "paged__second"]
+                assert manager.tool_to_server["paged__second"] == "paged"
+            finally:
+                await manager.close()
+
+
 class TestMCPManagerTaskAffinity:
     async def test_worker_connect_parent_close_uses_lifecycle_owner_task(self) -> None:
         # Requirement: parent shutdown exits MCP contexts in the task that entered them.

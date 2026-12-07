@@ -49,13 +49,14 @@ logger = logging.getLogger(__name__)
 try:
     from mcp import ClientSession
     from mcp.client.stdio import StdioServerParameters, stdio_client
-    from mcp.types import TextContent
+    from mcp.types import PaginatedRequestParams, TextContent
 
 except ImportError:
     ClientSession = None  # type: ignore[misc, assignment]
     StdioServerParameters = None  # type: ignore[misc, assignment]
     stdio_client = None  # type: ignore[misc, assignment]
     TextContent = None  # type: ignore[misc, assignment]
+    PaginatedRequestParams = None  # type: ignore[misc, assignment]
 
 MCP_SDK_AVAILABLE = ClientSession is not None
 
@@ -105,6 +106,20 @@ def _mcp_field(model: Any, current_name: str, legacy_name: str) -> Any:
     if value is _MISSING:
         value = getattr(model, legacy_name)
     return value
+
+
+async def _list_all_tools(session: Any) -> list[Any]:
+    """Return every tool a server advertises, following ``tools/list`` pagination."""
+    response = await session.list_tools()
+    tools = list(response.tools)
+    seen: set[str] = set()
+    while isinstance(cursor := _mcp_field(response, "next_cursor", "nextCursor"), str):
+        if cursor in seen:
+            raise RuntimeError("MCP server repeated a tools/list pagination cursor")
+        seen.add(cursor)
+        response = await session.list_tools(params=PaginatedRequestParams(cursor=cursor))
+        tools.extend(response.tools)
+    return tools
 
 
 # Marker constants. The generic hint is embedded by the manager and replaced
@@ -404,9 +419,8 @@ class MCPManager:
                         owner.resources.append(session)
                         await session.initialize()
 
-                        response = await session.list_tools()
                         tools: list[dict[str, Any]] = []
-                        for tool in response.tools:
+                        for tool in await _list_all_tools(session):
                             prefixed_name = f"{name}__{tool.name}"
                             tools.append(
                                 {
