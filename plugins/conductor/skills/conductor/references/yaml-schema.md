@@ -243,7 +243,16 @@ agents:
       backoff: string               # "exponential" (default) or "fixed"
       delay_seconds: float          # Base delay in seconds (0-300, default: 2.0)
       retry_on:                     # Error categories to retry (default: ["provider_error", "timeout"])
-        - string                    # "provider_error" (API 500s, rate limits) or "timeout"
+        - string                    # "provider_error" (API 500s, rate limits) or "timeout" (provider request timeout)
+                                    # Applied by copilot/claude/openai only; hermes and claude-agent-sdk make one attempt.
+
+    # Route a classified terminal failure to a handler (optional, sequential `agent` steps only;
+    # not on parallel members or for-each inline agents). Routed kinds: provider_error, timeout,
+    # parse_error, schema_error. Config errors, timeout_seconds/workflow deadlines, watchdogs and
+    # cancellation stay fatal. The handler reads `<agent>.error.kind` / `<agent>.error.message`;
+    # a failed agent has no `<agent>.output`.
+    on_failure:
+      to: string                    # Step, parallel group, for-each group, or $end ($continue not allowed)
 
     # Conditional dialog mode (optional, only on provider-backed agents)
     dialog:

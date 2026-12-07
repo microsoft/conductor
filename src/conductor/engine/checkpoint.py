@@ -18,7 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from conductor.engine.context import WorkflowContext
+from conductor.engine.context import WorkflowContext, load_agent_errors
 from conductor.engine.limits import LimitEnforcer
 from conductor.exceptions import CheckpointError
 from conductor.redaction import RunRedactor
@@ -81,6 +81,10 @@ _CHECKPOINT_PROTOCOL_KEYS: frozenset[str] = frozenset(
         "accepted_at",
         # ``WorkflowContext.to_dict()`` continuation keys
         "original_inputs",
+        # ``WorkflowContext.to_dict()`` handled-failure block
+        # (``{agent: {"kind": ..., "message": ...}}``)
+        "agent_errors",
+        "kind",
         # ``failure`` block
         "error_type",
         "message",
@@ -352,6 +356,17 @@ class CheckpointData:
         """The run's original inputs (continuation-enabled checkpoints only)."""
         value = self.context.get("original_inputs")
         return value if isinstance(value, dict) else None
+
+
+def _validate_agent_errors(checkpoint: dict[str, Any]) -> None:
+    """Reject a malformed additive ``context.agent_errors`` block before resume."""
+    context = checkpoint.get("context")
+    if not isinstance(context, dict) or "agent_errors" not in context:
+        return
+    try:
+        load_agent_errors(context["agent_errors"])
+    except ValueError as exc:
+        raise CheckpointError(f"corrupt: context.agent_errors is malformed ({exc})") from exc
 
 
 def _validate_continuation_blocks(checkpoint: dict[str, Any]) -> None:
@@ -695,6 +710,8 @@ class CheckpointManager:
                     return None
                 checkpoint = scrubbed
 
+            _validate_agent_errors(checkpoint)
+
             # Serialize to JSON
             json_data = json.dumps(checkpoint, indent=2)
 
@@ -801,6 +818,7 @@ class CheckpointManager:
                 )
         _validate_lifecycle_blocks(data)
         _validate_continuation_blocks(data)
+        _validate_agent_errors(data)
         context_generation = (
             data["context"].get("generation", 1) if isinstance(data["context"], dict) else 1
         )

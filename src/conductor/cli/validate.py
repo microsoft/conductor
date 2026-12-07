@@ -830,6 +830,13 @@ def display_validation_success(
                     routes_str += f" (+{len(route_targets) - 3} more)"
             else:
                 routes_str = Text.from_markup("[dim]none[/dim]")
+            on_failure = getattr(agent, "on_failure", None)
+            if on_failure is not None:
+                failure_text = Text(f"on_failure: {on_failure.to}")
+                if isinstance(routes_str, Text):
+                    routes_str = failure_text
+                else:
+                    routes_str = Text(routes_str).append("; ").append_text(failure_text)
 
             agent_table.add_row(agent.name, agent_type, model, routes_str)
 

@@ -676,3 +676,72 @@ class TestContinuationAndPeriodicCheckpoints:
         ]
         assert periodic == []
         assert CheckpointManager.list_checkpoints(path) == []
+
+
+class TestHandledFailurePeriodicCheckpoint:
+    """A handled failure is persisted only by the existing loop-top save (issue #698)."""
+
+    @pytest.mark.asyncio
+    async def test_loop_top_save_captures_handler_cursor_and_error(self, tmp_path: Path) -> None:
+        from conductor.config.schema import OnFailureDef, OutputField
+        from conductor.exceptions import ProviderError
+        from conductor.providers.copilot import CopilotProvider
+
+        wf = tmp_path / "wf.yaml"
+        wf.write_text("name: periodic-ckpt\n")
+        ckpt_dir = tmp_path / "ckpts"
+        ckpt_dir.mkdir()
+        emitter = WorkflowEventEmitter()
+        saved = _capture_checkpoints(emitter)
+        runtime = _runtime_with_checkpoint(CheckpointConfig(every_agent=True))
+        config = WorkflowConfig(
+            workflow=WorkflowDef(
+                name="periodic-ckpt",
+                entry_point="analyzer",
+                runtime=runtime,
+                limits=LimitsConfig(max_iterations=20),
+            ),
+            agents=[
+                AgentDef(
+                    name="analyzer",
+                    model="gpt-4",
+                    prompt="Analyze",
+                    output={"summary": OutputField(type="string")},
+                    on_failure=OnFailureDef(to="fallback"),
+                    routes=[RouteDef(to="$end")],
+                ),
+                AgentDef(
+                    name="fallback",
+                    model="gpt-4",
+                    prompt="Recover from {{ analyzer.error.kind }}",
+                    routes=[RouteDef(to="$end")],
+                ),
+            ],
+            output={},
+        )
+
+        def handler(agent: Any, prompt: str, context: dict[str, Any]) -> dict[str, Any]:
+            if agent.name == "analyzer":
+                raise ProviderError("HTTP 500", is_retryable=False, failure_kind="provider_error")
+            raise ProviderError("handler broke", is_retryable=False)
+
+        with patch.object(CheckpointManager, "get_checkpoints_dir", return_value=ckpt_dir):
+            engine = WorkflowEngine(
+                config,
+                CopilotProvider(mock_handler=handler),
+                workflow_path=wf,
+                event_emitter=emitter,
+                run_context=RunContext(run_id="run-1", log_file=""),
+            )
+            with pytest.raises(ProviderError, match="handler broke"):
+                await engine.run({})
+
+        periodic = [d for d in saved if d.get("trigger") == "periodic"]
+        # No save is triggered by the handled failure itself: the only periodic
+        # save is the existing loop-top boundary before the handler runs.
+        assert [d["agent_name"] for d in periodic] == ["fallback"]
+        loaded = [CheckpointManager.load_checkpoint(p) for p in _periodic_files(ckpt_dir)]
+        at_handler = [cp for cp in loaded if cp.trigger == "periodic"]
+        assert len(at_handler) == 1
+        assert at_handler[0].current_agent == "fallback"
+        assert at_handler[0].context["agent_errors"]["analyzer"]["kind"] == "provider_error"

@@ -412,6 +412,40 @@ class RouteDef(BaseModel):
         return self.to == CONTINUE_TARGET
 
 
+ON_FAILURE_ROUTE_LABEL = "on_failure"
+"""Display-only ``when`` label for failure edges in topology and plans.
+
+Never evaluated as a route condition.
+"""
+
+
+class OnFailureDef(BaseModel):
+    """Route taken when a sequential agent fails with a classified failure.
+
+    Only failures explicitly classified as a terminal provider error, a
+    provider request timeout, or a final output parse/schema failure are
+    routed; every other failure stays fatal.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    to: str
+    """Handler step, parallel group, for-each group, or ``$end``."""
+
+    @field_validator("to")
+    @classmethod
+    def validate_target(cls, v: str) -> str:
+        """Reject empty targets and ``$continue``."""
+        if not v:
+            raise ValueError("on_failure target cannot be empty")
+        if v == CONTINUE_TARGET:
+            raise ValueError(
+                "on_failure cannot route to '$continue'; route to a handler step whose "
+                "routes continue the run instead"
+            )
+        return v
+
+
 class ParallelGroup(BaseModel):
     """Definition for a parallel agent execution group."""
 
@@ -789,7 +823,10 @@ class RetryPolicy(BaseModel):
     """Per-agent retry policy for transient failure resilience.
 
     Controls how an agent retries on transient failures such as API errors,
-    rate limits, and timeouts. Retry counter resets per agent execution.
+    rate limits, and provider request timeouts. Retry counter resets per agent
+    execution. Only providers whose execution path runs a Conductor retry loop
+    (``copilot``, ``claude``, ``openai``) apply ``max_attempts``; ``hermes``
+    and ``claude-agent-sdk`` make a single attempt.
 
     Example YAML::
 
@@ -823,7 +860,8 @@ class RetryPolicy(BaseModel):
     """Error categories that trigger a retry.
 
     - ``provider_error``: API 500s, rate limits, transient provider failures.
-    - ``timeout``: Agent-level timeout exceeded.
+    - ``timeout``: A provider request timed out. An agent's ``timeout_seconds``
+      deadline is never retried; it cancels the whole agent execution.
 
     Validation errors (output schema mismatches) are never retried because
     they indicate prompt/schema issues, not transience.
@@ -1563,6 +1601,8 @@ class AgentDef(ExecutableStepBase):
     sandbox: SandboxConfig | None = None
     skills: list[str] | None = None
     plugins: list[PluginDef] | None = None
+    on_failure: OnFailureDef | None = None
+    """Route taken when this agent fails with a classified failure (sequential only)."""
 
     @model_validator(mode="before")
     @classmethod
@@ -3965,7 +4005,20 @@ class WorkflowConfig(BaseModel):
                         f"routes to unknown target '{route.to}'"
                     )
 
+        failure_errors = on_failure_errors(self)
+        if failure_errors:
+            raise ValueError(failure_errors[0])
+
         return self
+
+    @property
+    def failure_routes(self) -> dict[str, str]:
+        """Map each top-level agent declaring ``on_failure`` to its target."""
+        return {
+            agent.name: agent.on_failure.to
+            for agent in self.agents
+            if isinstance(agent, AgentDef) and agent.on_failure is not None
+        }
 
     @property
     def continuation_routes(self) -> list[tuple[str, RouteDef]]:
@@ -4015,3 +4068,52 @@ class WorkflowConfig(BaseModel):
                             "(required: false is only allowed inside object properties)"
                         )
         return self
+
+
+def on_failure_errors(config: WorkflowConfig) -> list[str]:
+    """Return every ``on_failure`` target and placement violation in ``config``.
+
+    Shared by the schema validator, ``conductor validate`` and the engine's
+    run/resume enforcement, so a ``model_copy`` that skipped revalidation is
+    still refused at run time.
+
+    Args:
+        config: The workflow configuration to check.
+
+    Returns:
+        Human-readable error messages; empty when every handler is valid.
+    """
+    errors: list[str] = []
+    all_names = (
+        {agent.name for agent in config.agents}
+        | {group.name for group in config.parallel}
+        | {group.name for group in config.for_each}
+    )
+    parallel_members = {name for group in config.parallel for name in group.agents}
+    for agent in config.agents:
+        on_failure = getattr(agent, "on_failure", None)
+        if on_failure is None:
+            continue
+        target = on_failure.to
+        if target == CONTINUE_TARGET:
+            errors.append(
+                f"Agent '{agent.name}' on_failure cannot route to '$continue'; route to a "
+                "handler step whose routes continue the run instead"
+            )
+        elif target != END_TARGET and target not in all_names:
+            errors.append(
+                f"Agent '{agent.name}' on_failure routes to unknown agent, parallel group, "
+                f"or for-each group '{target}'"
+            )
+        if agent.name in parallel_members:
+            errors.append(
+                f"Agent '{agent.name}' in a parallel group cannot declare on_failure; "
+                "failures of parallel members are handled by the group's failure_mode"
+            )
+    for group in config.for_each:
+        if getattr(group.agent, "on_failure", None) is not None:
+            errors.append(
+                f"For-each group '{group.name}' inline agent '{group.agent.name}' cannot "
+                "declare on_failure; item failures are handled by the group's failure_mode"
+            )
+    return errors

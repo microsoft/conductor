@@ -182,6 +182,11 @@ agents:
         - timeout
       max_parse_recovery_attempts: 3  # 0-10; omit for provider default
 
+    on_failure:                     # Optional: route a classified failure
+      to: fallback_agent            #   to a handler (step, group or $end);
+                                    #   sequential agents only. See
+                                    #   "Failure Routing (on_failure)" below.
+
     context_tier: long_context      # Optional: per-agent context-tier override
                                     # default | long_context (Copilot only)
                                     # Overrides runtime.default_context_tier.
@@ -259,7 +264,11 @@ for requirements, BYOK restrictions and runtime support.
 
 ### Retry Policy
 
-Per-agent retry controls how an agent retries on transient failures. The `retry:` block is optional; when omitted the agent makes a single attempt with no retries.
+Per-agent retry controls how an agent retries on transient failures. The `retry:` block is optional; when omitted the provider's own default applies (`copilot`, `claude` and `openai` make up to 3 attempts). When a `retry:` block is present, its `max_attempts` defaults to `1` (no retry).
+
+`max_attempts` and `retry_on` are applied only by providers whose execution path runs a Conductor retry loop: `copilot`, `claude` and `openai`. `hermes` and `claude-agent-sdk` make a single attempt per agent execution and do not apply `max_attempts` (their in-session structured-output recovery, `max_parse_recovery_attempts`, still applies to Hermes). Use [`on_failure`](#failure-routing-on_failure) to handle their terminal failures.
+
+The `timeout` category means a provider **request** timed out. It is not the agent's `timeout_seconds` deadline: when `timeout_seconds` expires the whole agent execution is cancelled and fails with an agent timeout, which is never retried.
 
 ```yaml
 agents:
@@ -322,6 +331,60 @@ A response that parses as JSON but isn't an object at all (a bare `42` or an arr
 This is useful when you know an agent's output is simple and a single attempt should suffice, or when you want to fail fast instead of burning tokens on recovery loops.
 
 When the budget runs out, a schema-shape failure raises the specific validation error naming the offending field and its expected type, while a syntax failure raises a provider error. Each recovery attempt emits an `agent_parse_recovery` event, visible in the dashboard activity stream and the structured event log.
+
+### Failure Routing (`on_failure`)
+
+By default an agent that still fails after its provider's retries and recovery are exhausted fails the workflow. A sequential agent can instead hand a terminal failure to a handler:
+
+```yaml
+agents:
+  - name: analyzer
+    model: gpt-5.2
+    prompt: "Analyze {{ workflow.input.topic }}"
+    output:
+      summary: {type: string}
+    on_failure:
+      to: fallback_analyzer          # a step, parallel group, for-each group or $end
+    routes:
+      - to: report
+
+  - name: fallback_analyzer
+    model: claude-haiku-4.5
+    prompt: |
+      The primary analysis failed ({{ analyzer.error.kind }}: {{ analyzer.error.message }}).
+      Produce a shorter analysis of {{ workflow.input.topic }}.
+    output:
+      summary: {type: string}
+    routes:
+      - to: report
+```
+
+`on_failure` takes exactly one field, `to`. It has no `when`, `output` or retry settings; the handler's own `routes:` decide what happens next. `routes:` stay success-only: they are never evaluated for a failed agent, so a failure can't be mistaken for an output.
+
+**What is routed.** Only failures the provider or executor explicitly classifies:
+
+| `error.kind` | Meaning |
+|---|---|
+| `provider_error` | The model provider/API reported a terminal error (an error response, rate limit or server error after retries, or a connection failure reported by the SDK). |
+| `timeout` | A provider request timed out (an SDK request timeout or HTTP 408). |
+| `parse_error` | The final model response could not be parsed as the declared structured output, including when parse recovery is disabled or exhausted. |
+| `schema_error` | The final model response parsed but did not match the declared `output:` schema. |
+
+**What stays fatal.** Everything else fails the workflow exactly as before, even with `on_failure` declared: configuration and validation errors (template errors, unknown tools, an unsupported model, credentials refused locally), the agent's `timeout_seconds` deadline, the workflow timeout and budget, session watchdogs (`max_session_seconds`, stuck sessions, `max_agent_iterations`), iteration limits, cancellation, user stops, and any failure whose teardown could not be confirmed (a session or runtime that may still be running). Unrecognized SDK errors are never routed, and a message that merely mentions "timeout" is not treated as one. A `validator:` verdict is not a failure: the validator still fails open, and a failed grading never routes.
+
+**The error in context.** The handler reads `<agent>.error.kind` and `<agent>.error.message` (bounded to about 2,000 characters and redacted like checkpoint values). A failed agent has **no** output: `<agent>.output` is undefined after a failure, and a stale output from an earlier visit is removed. A later success clears the error again.
+
+- `accumulate`: the failed agent appears as `{error: {kind, message}}`.
+- `last_only`: when the failed agent is the previous step, it appears as `{error: {...}}`, never as an empty output.
+- `explicit`: declare `analyzer.error`, `analyzer.error.kind` or `analyzer.error.message` in `input:` (append `?` when the handler can also be reached without a failure). For agents that do **not** declare `on_failure`, `x.error` keeps its existing meaning, shorthand for the output field `x.output.error`; `x.output.error` always refers to the output field.
+
+When a step can be reached both after a success and after a failure, guard the references, for example `{% if analyzer is defined and analyzer.error is defined %}`. The root check is necessary with optional explicit inputs such as `input: [analyzer.error?]`: after a success, `analyzer` itself can be absent from the handler's context.
+
+**Events and limits.** The failed agent emits one `agent_failed` event with `handled: true`, `error_kind` and `on_failure`. This selects a handler subject to timeout, budget and interruption safeguards; it does not guarantee dispatch. If those limit checks pass, a `route_taken` event with `on_failure: true` follows. No `agent_completed` or usage is invented for the failed agent, and a handled failure alone does not mark the workflow failed. The failure counts as one execution toward `limits.max_iterations`, so a handler that loops back to the failed agent is still bounded. A pause requested while the failed call was running is handled before the handler's provider call.
+
+**Resume.** A handled failure does not write a checkpoint by itself. Only a checkpoint successfully saved at the handler boundary preserves that cursor and the source's error, so resuming that checkpoint runs the handler without re-running the failed agent. Periodic checkpointing is optional and may be time-throttled, so that boundary can be skipped. Otherwise recovery uses the last available checkpoint and may re-run the failed agent; resume requires a checkpoint to exist. Recovery is at-least-once. Older Conductor versions can load such checkpoints but cannot resume handlers that depend on `<agent>.error`.
+
+**Where it is allowed.** Only on sequential `type: agent` steps, including agents inside a sub-workflow (which handle their own failures; a parent cannot catch a child's failure). It is rejected on parallel group members, for-each inline agents, `type: workflow` call sites, other step types and groups. `to` may name a step, a parallel group, a for-each group or `$end` (which builds the workflow `output:` as usual); `$continue` is not allowed — route to a handler whose routes continue the run. Remote runners (Docker, ACA) route a failure only when the runner reports its classification in a terminal error frame and completion is confirmed: Docker confirms clean runner shutdown, while ACA confirms invocation/stream completion, not shutdown of its persistent runner. Older runners never trigger routing.
 
 ### Field Constraints
 
@@ -2403,6 +2466,9 @@ when: "score > 5 and valid"
 ```
 
 ### Special Destinations
+
+Routes are evaluated only after an agent succeeds. To handle an agent's failure, see
+[Failure Routing (`on_failure`)](#failure-routing-on_failure).
 
 - `$end` - Terminate workflow successfully
 - `$continue` - Start a new generation of the same run at `workflow.entry_point`

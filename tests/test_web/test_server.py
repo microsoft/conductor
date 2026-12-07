@@ -1676,6 +1676,80 @@ class TestReplayEventsFromJsonl:
         assert dashboard._event_history[0]["type"] == "agent_started"
 
 
+class TestReplaySyntheticHandledFailure:
+    """Synthetic replay of a handled ``on_failure`` source (issue #698)."""
+
+    def _config(self):
+        from conductor.config.schema import (
+            AgentDef,
+            OnFailureDef,
+            RouteDef,
+            RuntimeConfig,
+            WorkflowConfig,
+            WorkflowDef,
+        )
+
+        return WorkflowConfig(
+            workflow=WorkflowDef(
+                name="t", entry_point="a", runtime=RuntimeConfig(provider="copilot")
+            ),
+            agents=[
+                AgentDef(
+                    name="a",
+                    prompt="x",
+                    on_failure=OnFailureDef(to="fb"),
+                    routes=[RouteDef(to="fb")],
+                ),
+                AgentDef(name="fb", prompt="y", routes=[RouteDef(to="a")]),
+            ],
+        )
+
+    def test_error_only_source_replays_as_handled_failure(self) -> None:
+        from conductor.engine.context import WorkflowContext
+
+        _emitter, dashboard = _make_dashboard()
+        ctx = WorkflowContext(error_sources=frozenset({"a"}))
+        ctx.store_failure("a", "provider_error", "HTTP 503")
+
+        count = dashboard.replay_synthetic_from_context(ctx, self._config())
+
+        types = [ev["type"] for ev in dashboard._event_history]
+        assert types == ["agent_started", "agent_failed", "route_taken"]
+        assert count == 3
+        failed = dashboard._event_history[1]["data"]
+        assert failed["agent_name"] == "a"
+        assert failed["handled"] is True
+        assert failed["error_kind"] == "provider_error"
+        assert failed["message"] == "HTTP 503"
+        assert failed["on_failure"] == "fb"
+        assert dashboard._event_history[2]["data"]["on_failure"] is True
+        # Never an empty successful completion, and never a workflow failure.
+        assert "agent_completed" not in types
+        assert "workflow_failed" not in types
+
+    def test_repeated_visits_are_not_invented(self) -> None:
+        from conductor.engine.context import WorkflowContext
+
+        _emitter, dashboard = _make_dashboard()
+        ctx = WorkflowContext(error_sources=frozenset({"a"}))
+        ctx.store("a", {"answer": "first"})
+        ctx.store("fb", {"r": 1})
+        ctx.store_failure("a", "timeout", "slow")
+
+        dashboard.replay_synthetic_from_context(ctx, self._config())
+
+        events = [(ev["type"], ev["data"].get("agent_name")) for ev in dashboard._event_history]
+        # Only the latest outcome of "a" is known: one failed visit, no
+        # fabricated success for its earlier visit.
+        assert events == [
+            ("agent_started", "fb"),
+            ("agent_completed", "fb"),
+            ("agent_started", "a"),
+            ("agent_failed", "a"),
+            ("route_taken", None),
+        ]
+
+
 class TestReplaySyntheticFromContext:
     """Tests for WebDashboard.replay_synthetic_from_context (issue #167 fallback)."""
 

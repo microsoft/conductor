@@ -135,8 +135,15 @@ agents:
       delay_seconds: 2.0         # Base delay (0-300, default 2.0)
       retry_on:                  # Default: ["provider_error", "timeout"]
         - provider_error         # API 500s, rate limits
-        - timeout                # Agent-level timeout exceeded
+        - timeout                # Provider request timed out (not timeout_seconds)
                                  # Validation errors are never retried.
+                                 # Applied by copilot/claude/openai; hermes and
+                                 # claude-agent-sdk make a single attempt.
+
+    on_failure:                  # Optional: route a classified terminal failure
+      to: fallback_agent         # (provider_error, timeout, parse_error, schema_error)
+                                 # to a handler. Sequential agents only. Handler reads
+                                 # {{ agent.error.kind }} / {{ agent.error.message }}.
 
     dialog:                      # Optional: conditionally pause for free-form conversation (optional)
       trigger_prompt: |

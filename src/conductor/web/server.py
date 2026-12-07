@@ -1063,9 +1063,32 @@ class WebDashboard:
 
         execution_history = list(getattr(context, "execution_history", []) or [])
         agent_outputs = getattr(context, "agent_outputs", {}) or {}
+        agent_errors = getattr(context, "agent_errors", {}) or {}
+        # The context keeps only each step's latest outcome. A step whose
+        # latest visit was a handled failure replays as one failed visit;
+        # earlier visits of it are skipped rather than invented.
+        failed_last_visit = {
+            name: len(execution_history) - 1 - execution_history[::-1].index(name)
+            for name in agent_errors
+            if name in execution_history and name not in agent_outputs
+        }
 
         count = 0
-        for name in execution_history:
+        for position, name in enumerate(execution_history):
+            if name in failed_last_visit:
+                if position != failed_last_visit[name]:
+                    continue
+                events = self._synth_handled_failure(name, agent_defs.get(name), agent_errors[name])
+                for event_type, event_data in events:
+                    self._event_history.append(
+                        {
+                            "type": event_type,
+                            "timestamp": ts,
+                            "data": self._scrub_replay_payload(event_data),
+                        }
+                    )
+                count += len(events)
+                continue
             output = agent_outputs.get(name, {})
             if name in parallel_groups:
                 events = self._synth_parallel(name, parallel_groups[name], output, agent_defs)
@@ -1093,6 +1116,47 @@ class WebDashboard:
             len(execution_history),
         )
         return count
+
+    @staticmethod
+    def _synth_handled_failure(
+        name: str, agent_def: Any, error: Any
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Build synthetic replay events for a step whose latest visit failed and was handled.
+
+        Emits ``agent_failed`` (never a successful completion with an empty
+        output) plus the failure route, so the workflow itself is not shown
+        as failed.
+        """
+        error_dict = error if isinstance(error, dict) else {}
+        on_failure = getattr(agent_def, "on_failure", None)
+        failed: dict[str, Any] = {
+            "agent_name": name,
+            "elapsed": 0.0,
+            "error_type": "AgentFailure",
+            "message": str(error_dict.get("message", "")),
+            "handled": True,
+            "error_kind": error_dict.get("kind"),
+            "synthetic": True,
+        }
+        started = {
+            "agent_name": name,
+            "iteration": 1,
+            "agent_type": getattr(agent_def, "type", None) or "agent",
+            "synthetic": True,
+        }
+        events: list[tuple[str, dict[str, Any]]] = [("agent_started", started)]
+        if on_failure is not None:
+            failed["on_failure"] = on_failure.to
+        events.append(("agent_failed", failed))
+        if on_failure is not None:
+            route = {
+                "from_agent": name,
+                "to_agent": on_failure.to,
+                "on_failure": True,
+                "synthetic": True,
+            }
+            events.append(("route_taken", route))
+        return events
 
     @staticmethod
     def _synth_parallel(

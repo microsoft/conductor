@@ -914,6 +914,7 @@ class TestExecuteWithRetry:
 
         assert exc_info.value.__cause__ is api_error
         assert "Name or service not known" in exc_info.value.suggestion
+        assert exc_info.value.failure_kind == "provider_error"
 
     @pytest.mark.asyncio
     async def test_validation_error_not_retried(self) -> None:
@@ -998,6 +999,8 @@ class TestExecuteWithRetry:
         assert exc_info.value.__cause__ is stream_error
         assert exc_info.value.suggestion is not None
         assert "retry_on" in exc_info.value.suggestion
+        # A declined retry keeps the API failure's classification (issue #698).
+        assert exc_info.value.failure_kind == "provider_error"
 
     @pytest.mark.asyncio
     async def test_fatal_stream_error_message_carries_payload_details(self) -> None:
@@ -1229,6 +1232,9 @@ class TestExecuteWithRetry:
         assert "structured output" in suggestion
         assert "output tool" in suggestion
         assert "Check API key" not in suggestion
+        # Output-retry exhaustion without a validation cause is a final parse
+        # failure (no output-tool call) and stays routable (issue #698).
+        assert exc_info.value.failure_kind == "parse_error"
 
     @pytest.mark.asyncio
     async def test_unexpected_model_behavior_with_validation_cause_reraises_validation(
@@ -1274,6 +1280,7 @@ class TestExecuteWithRetry:
         # The original pydantic ValidationError must be preserved as the cause
         # so callers can introspect field-level errors (issue #343 contract).
         assert exc_info.value.__cause__ is schema_error
+        assert exc_info.value.failure_kind == "schema_error"
 
     @pytest.mark.asyncio
     async def test_model_http_error_429_retried_and_succeeds(self) -> None:
@@ -1353,3 +1360,110 @@ class TestPydanticAIRetriesSplit:
 
         assert pydantic_agent._max_tool_retries == 0
         assert pydantic_agent._max_output_retries == 2
+
+
+class TestTerminalFailureClassification:
+    """Classification survives every terminal wrapping path (issue #698)."""
+
+    async def _terminal(
+        self, outcomes: list[Any], config: RetryConfig | None = None
+    ) -> ProviderError | ValidationError:
+        config = config or RetryConfig(max_attempts=2, base_delay=0.0, jitter=0.0)
+        with (
+            patch("conductor.providers._pydantic_ai.retry.asyncio.sleep"),
+            pytest.raises((ProviderError, ValidationError)) as exc_info,
+        ):
+            await execute_with_retry(
+                _make_factory(outcomes), retry_config=config, event_callback=None, agent_name="a"
+            )
+        return exc_info.value
+
+    @pytest.mark.asyncio
+    async def test_declined_non_retryable_api_error_is_provider_error(self) -> None:
+        error = await self._terminal([ModelHTTPError(status_code=400, model_name="m")])
+        assert error.failure_kind == "provider_error"
+        assert error.status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_exhausted_request_timeout_is_timeout(self) -> None:
+        api_error = ModelAPIError(model_name="m", message="Request timed out.")
+        api_error.__cause__ = openai.APITimeoutError(request=_make_http_request())
+        error = await self._terminal([api_error, api_error])
+        assert error.failure_kind == "timeout"
+
+    @pytest.mark.asyncio
+    async def test_http_408_is_timeout(self) -> None:
+        error = await self._terminal(
+            [ModelHTTPError(status_code=408, model_name="m")] * 2,
+        )
+        assert error.failure_kind == "timeout"
+
+    @pytest.mark.asyncio
+    async def test_bare_timeout_error_is_not_evidence(self) -> None:
+        # A bare TimeoutError is not retryable here and carries no SDK provenance.
+        error = await self._terminal([TimeoutError("deadline")])
+        assert error.failure_kind is None
+
+    @pytest.mark.asyncio
+    async def test_local_errors_stay_unclassified(self) -> None:
+        for outcome in (ValueError("bad config"), KeyError("k")):
+            error = await self._terminal([outcome])
+            assert error.failure_kind is None
+
+    @pytest.mark.asyncio
+    async def test_unclassified_conductor_error_stays_unclassified(self) -> None:
+        error = await self._terminal([ProviderError("watchdog fired", is_retryable=False)])
+        assert error.failure_kind is None
+
+    @pytest.mark.asyncio
+    async def test_classified_validation_error_passes_through(self) -> None:
+        original = ValidationError("bad shape", failure_kind="schema_error")
+        error = await self._terminal([original])
+        assert error is original
+        assert error.failure_kind == "schema_error"
+
+    @pytest.mark.asyncio
+    async def test_unrelated_unexpected_model_behavior_is_unclassified(self) -> None:
+        umb = UnexpectedModelBehavior("Tool 'helper' exceeded max retries count of 0.")
+        error = await self._terminal([umb, umb])
+        assert error.failure_kind is None
+
+    @pytest.mark.asyncio
+    async def test_validation_cause_without_exhaustion_evidence_is_unclassified(self) -> None:
+        from pydantic import BaseModel
+        from pydantic import ValidationError as PydanticValidationError
+
+        class Out(BaseModel):
+            count: int
+
+        umb = UnexpectedModelBehavior("Tool 'helper' exceeded max retries count of 0.")
+        try:
+            Out.model_validate({})
+        except PydanticValidationError as e:
+            umb.__cause__ = e
+        error = await self._terminal([umb, umb])
+        # The existing #343 contract still surfaces a ValidationError...
+        assert isinstance(error, ValidationError)
+        # ...but a validation cause alone does not prove a final-output failure.
+        assert error.failure_kind is None
+
+    @pytest.mark.asyncio
+    async def test_attempt_counts_are_unchanged(self) -> None:
+        calls = 0
+        api_error = ModelHTTPError(status_code=503, model_name="m")
+
+        async def factory() -> Any:
+            nonlocal calls
+            calls += 1
+            raise api_error
+
+        config = RetryConfig(max_attempts=3, base_delay=0.0, jitter=0.0)
+        with (
+            patch("conductor.providers._pydantic_ai.retry.asyncio.sleep"),
+            pytest.raises(ProviderError) as exc_info,
+        ):
+            await execute_with_retry(
+                factory, retry_config=config, event_callback=None, agent_name="a"
+            )
+        assert calls == 3
+        assert exc_info.value.failure_kind == "provider_error"

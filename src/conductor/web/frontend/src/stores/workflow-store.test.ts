@@ -2368,3 +2368,92 @@ describe('workflow-store — timed human gates (issue #700)', () => {
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ prompt_id: 'review:1' }));
   });
 });
+
+describe('workflow-store processEvent — handled agent failure (on_failure)', () => {
+  function startFallbackWorkflow() {
+    const { processEvent } = useWorkflowStore.getState();
+    processEvent(event('workflow_started', {
+      name: 'root',
+      agents: [{ name: 'analyzer' }, { name: 'fallback' }],
+      routes: [
+        { from: 'analyzer', to: '$end' },
+        { from: 'fallback', to: 'analyzer', when: 'retry' },
+        { from: 'fallback', to: '$end' },
+        { from: 'analyzer', to: 'fallback', when: 'on_failure', on_failure: true },
+      ],
+      parallel_groups: [],
+      for_each_groups: [],
+      entry_point: 'analyzer',
+    }));
+    return processEvent;
+  }
+
+  it('shows the failed source, then the running handler, then a completed workflow', () => {
+    const processEvent = startFallbackWorkflow();
+
+    processEvent(event('agent_started', { agent_name: 'analyzer', iteration: 1 }));
+    processEvent(event('agent_failed', {
+      agent_name: 'analyzer',
+      elapsed: 1.5,
+      error_type: 'ProviderError',
+      message: 'HTTP 503',
+      handled: true,
+      error_kind: 'provider_error',
+      on_failure: 'fallback',
+    }));
+    processEvent(event('route_taken', { from_agent: 'analyzer', to_agent: 'fallback', on_failure: true }));
+
+    let state = useWorkflowStore.getState();
+    expect(state.nodes.analyzer?.status).toBe('failed');
+    expect(state.nodes.analyzer?.error_message).toBe('HTTP 503');
+    // A handled node failure does not fail the workflow.
+    expect(state.workflowStatus).toBe('running');
+    expect(state.highlightedEdges).toContainEqual({ from: 'analyzer', to: 'fallback', state: 'taken' });
+
+    processEvent(event('agent_started', { agent_name: 'fallback', iteration: 1 }));
+    state = useWorkflowStore.getState();
+    expect(state.nodes.fallback?.status).toBe('running');
+    expect(state.nodes.analyzer?.status).toBe('failed');
+
+    processEvent(event('agent_completed', { agent_name: 'fallback', elapsed: 0.5, output: { summary: 'ok' } }));
+    processEvent(event('route_taken', { from_agent: 'fallback', to_agent: '$end' }));
+    processEvent(event('workflow_completed', { elapsed: 2, output: { summary: 'ok' } }));
+
+    state = useWorkflowStore.getState();
+    expect(state.nodes.fallback?.status).toBe('completed');
+    expect(state.workflowStatus).toBe('completed');
+  });
+
+  it('clears the failure from the node when a loop-back re-runs the source', () => {
+    const processEvent = startFallbackWorkflow();
+
+    processEvent(event('agent_started', { agent_name: 'analyzer', iteration: 1 }));
+    processEvent(event('agent_failed', {
+      agent_name: 'analyzer',
+      error_type: 'ValidationError',
+      message: 'missing field',
+      handled: true,
+      error_kind: 'schema_error',
+      on_failure: 'fallback',
+    }));
+    processEvent(event('route_taken', { from_agent: 'analyzer', to_agent: 'fallback', on_failure: true }));
+    processEvent(event('agent_started', { agent_name: 'fallback', iteration: 1 }));
+    processEvent(event('agent_completed', { agent_name: 'fallback', output: {} }));
+    processEvent(event('route_taken', { from_agent: 'fallback', to_agent: 'analyzer' }));
+    processEvent(event('agent_started', { agent_name: 'analyzer', iteration: 2 }));
+
+    let state = useWorkflowStore.getState();
+    const analyzer = state.nodes.analyzer!;
+    expect(analyzer.status).toBe('running');
+    expect(analyzer.error_type).toBeUndefined();
+    expect(analyzer.error_message).toBeUndefined();
+    // The failed first visit is kept in the node's iteration history.
+    expect(analyzer.iterationHistory?.[0]?.error_message).toBe('missing field');
+
+    processEvent(event('agent_completed', { agent_name: 'analyzer', output: { answer: 42 } }));
+    processEvent(event('workflow_completed', { elapsed: 3, output: { answer: 42 } }));
+    state = useWorkflowStore.getState();
+    expect(state.nodes.analyzer?.status).toBe('completed');
+    expect(state.workflowStatus).toBe('completed');
+  });
+});

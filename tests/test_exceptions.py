@@ -1,5 +1,7 @@
 """Test that the exceptions module works correctly."""
 
+import pytest
+
 from conductor.exceptions import (
     ConductorError,
     ConfigurationError,
@@ -431,3 +433,69 @@ class TestWorkflowTerminated:
         """``status`` defaults to ``failed`` — success terminations return cleanly."""
         error = WorkflowTerminated("halt", output={}, reason="halt", terminated_by="abort")
         assert error.status == "failed"
+
+
+class TestFailureClassification:
+    """Explicit failure classification used by ``on_failure`` routing (issue #698)."""
+
+    def test_default_is_unclassified(self) -> None:
+        from conductor.exceptions import failure_kind_of
+
+        assert failure_kind_of(ProviderError("HTTP 503", status_code=503)) is None
+        assert failure_kind_of(ProviderError("connection timeout")) is None
+        assert failure_kind_of(ValidationError("bad")) is None
+        assert failure_kind_of(RuntimeError("x")) is None
+        assert failure_kind_of(None) is None
+
+    @pytest.mark.parametrize("kind", ["provider_error", "timeout", "parse_error", "schema_error"])
+    def test_recognized_kinds(self, kind: str) -> None:
+        from conductor.exceptions import FAILURE_KINDS, failure_kind_of, normalize_failure_kind
+
+        assert kind in FAILURE_KINDS
+        assert normalize_failure_kind(kind) == kind
+        assert failure_kind_of(ProviderError("x", failure_kind=kind)) == kind  # type: ignore[arg-type]
+        assert failure_kind_of(ValidationError("x", failure_kind=kind)) == kind  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("value", ["unknown", "", None, 5, "TIMEOUT"])
+    def test_unknown_kinds_are_unclassified(self, value: object) -> None:
+        from conductor.exceptions import failure_kind_of, normalize_failure_kind
+
+        assert normalize_failure_kind(value) is None
+        error = ProviderError("x")
+        error.failure_kind = value  # type: ignore[assignment]
+        assert failure_kind_of(error) is None
+
+    def test_classification_is_independent_of_retryability(self) -> None:
+        error = ProviderError("HTTP 400", status_code=400, failure_kind="provider_error")
+        assert error.is_retryable is False
+        assert error.failure_kind == "provider_error"
+
+    def test_details_are_preserved(self) -> None:
+        from conductor.exceptions import classify_failure, failure_kind_of, suppress_failure_routing
+
+        cause = KeyError("k")
+        error = ValidationError(
+            "bad field", field_name="answer", expected_type="string", actual_value="42"
+        )
+        error.__cause__ = cause
+        assert classify_failure(error, "schema_error") is error
+        assert failure_kind_of(error) == "schema_error"
+        assert (error.field_name, error.expected_type, error.actual_value) == (
+            "answer",
+            "string",
+            "42",
+        )
+        assert error.__cause__ is cause
+        assert "bad field" in str(error)
+        suppress_failure_routing(error)
+        assert failure_kind_of(error) is None
+        # Types that cannot carry a classification are left untouched.
+        other = RuntimeError("x")
+        assert classify_failure(other, "timeout") is other
+        suppress_failure_routing(other)
+
+    def test_provider_error_keeps_status_and_suggestion(self) -> None:
+        error = ProviderError("rate limited", status_code=429, failure_kind="provider_error")
+        assert error.status_code == 429
+        assert error.is_retryable is True
+        assert error.suggestion

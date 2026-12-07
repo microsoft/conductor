@@ -13,6 +13,7 @@ import asyncio
 import json
 import subprocess
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -2413,3 +2414,159 @@ class TestAcaRoutingPreferences:
             await provider.execute(_agent(model="auto", auto_tier="efficiency"), {}, "x")
 
         assert [request.url.path for request in captured] == ["/health"]
+
+
+class TestAcaFailureClassification:
+    """Only a terminal error frame carries routable classification (issue #698)."""
+
+    async def _execute_with(self, handler: Any) -> ProviderError:
+        provider = _make_provider()
+        provider._http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        with (
+            patch("conductor.providers.aca._AsyncDefaultAzureCredential", _FakeAsyncCredential),
+            pytest.raises(ProviderError) as exc_info,
+        ):
+            await provider.execute(agent=_agent(), context={}, rendered_prompt="x")
+        return exc_info.value
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "data,expected",
+        [
+            ({"message": "model timed out", "failure_kind": "timeout"}, "timeout"),
+            ({"message": "bad json", "failure_kind": "parse_error"}, "parse_error"),
+            ({"message": "newer runner", "failure_kind": "quantum_error"}, None),
+            ({"message": "legacy runner"}, None),
+        ],
+    )
+    async def test_terminal_error_frame_classification(
+        self, data: dict[str, Any], expected: str | None
+    ) -> None:
+        from conductor.exceptions import failure_kind_of
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=_ndjson_body([{"type": "error", "data": data}]))
+
+        error = await self._execute_with(handler)
+        assert failure_kind_of(error) == expected
+        assert data["message"] in str(error)
+
+    @pytest.mark.asyncio
+    async def test_gateway_error_body_is_never_routable(self) -> None:
+        from conductor.exceptions import failure_kind_of
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                504, json={"error": {"message": "gateway timeout", "failure_kind": "timeout"}}
+            )
+
+        error = await self._execute_with(handler)
+        assert error.status_code == 504
+        assert failure_kind_of(error) is None
+
+    @pytest.mark.asyncio
+    async def test_missing_terminal_frame_is_never_routable(self) -> None:
+        from conductor.exceptions import failure_kind_of
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            frames = [{"type": "agent_message", "data": {"content": "hi"}}]
+            return httpx.Response(200, content=_ndjson_body(frames))
+
+        error = await self._execute_with(handler)
+        assert failure_kind_of(error) is None
+
+    @pytest.mark.parametrize(
+        "trailing",
+        [
+            {"type": "result", "data": {"content": {}}},
+            {"type": "error", "data": {"message": "second", "failure_kind": "timeout"}},
+            {"type": "agent_message", "data": {"content": "still running"}},
+        ],
+    )
+    async def test_classified_error_with_trailing_frame_is_never_routable(
+        self, trailing: dict[str, Any]
+    ) -> None:
+        from conductor.exceptions import failure_kind_of
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                content=_ndjson_body(
+                    [
+                        {
+                            "type": "error",
+                            "data": {"message": "model failed", "failure_kind": "provider_error"},
+                        },
+                        trailing,
+                    ]
+                ),
+            )
+
+        error = await self._execute_with(handler)
+        assert failure_kind_of(error) is None
+        assert "trailing frame" in str(error)
+
+    @pytest.mark.parametrize("ending", ["eof", "transport_failure", "cancel"])
+    async def test_classified_error_waits_for_clean_eof(self, ending: str) -> None:
+        from conductor.exceptions import failure_kind_of
+
+        draining = asyncio.Event()
+        release = asyncio.Event()
+        closed = asyncio.Event()
+
+        class ErrorStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield _ndjson_body(
+                    [
+                        {
+                            "type": "error",
+                            "data": {"message": "model failed", "failure_kind": "provider_error"},
+                        }
+                    ]
+                )
+                draining.set()
+                await release.wait()
+                if ending == "transport_failure":
+                    raise httpx.ReadError("connection lost while draining")
+
+            async def aclose(self) -> None:
+                closed.set()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, stream=ErrorStream())
+
+        provider = _make_provider()
+        provider._http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        with patch("conductor.providers.aca._AsyncDefaultAzureCredential", _FakeAsyncCredential):
+            task = asyncio.create_task(
+                provider.execute(
+                    agent=_agent(),
+                    context={},
+                    rendered_prompt="x",
+                    interrupt_signal=asyncio.Event(),
+                )
+            )
+            try:
+                await asyncio.wait_for(draining.wait(), timeout=1)
+                assert not task.done()
+                if ending == "cancel":
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                else:
+                    release.set()
+                    with pytest.raises(ProviderError) as exc_info:
+                        await task
+                    error = exc_info.value
+                    if ending == "eof":
+                        assert failure_kind_of(error) == "provider_error"
+                        assert "model failed" in str(error)
+                    else:
+                        assert failure_kind_of(error) is None
+                        assert "connection lost while draining" in str(error)
+                assert closed.is_set()
+                assert provider._active_execution_ids == {}
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                await provider.close()

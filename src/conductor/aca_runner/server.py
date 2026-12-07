@@ -58,7 +58,7 @@ from conductor.config.schema import (
     RetryPolicy,
     ToolOutputConfig,
 )
-from conductor.exceptions import ProviderError
+from conductor.exceptions import ProviderError, failure_kind_of
 from conductor.execution.agent_wire import (
     CONTINUATION_UNAVAILABLE,
     RUNNER_CONTINUATION_FEATURE,
@@ -629,7 +629,12 @@ async def _stream_execute(
                 redactor.scrub(execution_id or "unknown"),
                 redactor.scrub("".join(traceback.format_exception(exc))),
             )
-            frame = _frame("error", {"message": redactor.scrub(str(exc))})
+            error_data: dict[str, Any] = {"message": redactor.scrub(str(exc))}
+            # Forward only the provider's explicit classification of a
+            # terminal failure; generic exceptions stay unclassified.
+            if (kind := failure_kind_of(exc)) is not None:
+                error_data["failure_kind"] = kind
+            frame = _frame("error", error_data)
             if mark_terminal is not None:
                 mark_terminal()
             await queue.put(frame)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import hashlib
 import json
@@ -11,6 +12,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -1378,3 +1380,161 @@ async def test_routing_preference_is_refused_by_old_runner_before_dispatch(
 
     assert (await backend.run_agent(_spec(), lease)).content == {"answer": "agent"}
     await backend.finalize_run(lease, "succeeded")
+
+
+@pytest.mark.asyncio
+async def test_classified_error_frame_is_routable_after_clean_drain(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path], tmp_path: Path
+) -> None:
+    # Requirement: a classified terminal error survives only a fully drained, clean bridge.
+    from conductor.exceptions import failure_kind_of
+
+    backend, _log, _state = fake_realm
+    backend._cli_env["FAKE_DOCKER_SCENARIO"] = "realm-classified"
+    lease = await backend.prepare_run(RunSpec(run_id="run_ABC-1", bundle=_bundle(tmp_path)))
+    with pytest.raises(ProviderError, match="request timed out") as failure:
+        await backend.run_agent(_spec(), lease)
+    assert failure_kind_of(failure.value) == "timeout"
+    await backend.finalize_run(lease, "failed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario,error",
+    [
+        ("realm-classified-then-event", ConfigurationError),
+        ("realm-classified-bridge-fails", ConfigurationError),
+        ("realm-classified-unknown", ProviderError),
+        ("realm-classified-retire-fails", ProviderError),
+    ],
+)
+async def test_unconfirmed_classified_error_stays_fatal(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path],
+    tmp_path: Path,
+    scenario: str,
+    error: type[Exception],
+) -> None:
+    # Requirement: malformed streams, bridge failures, unknown kinds and a failed
+    # runner retirement never expose a routable failure.
+    from conductor.exceptions import failure_kind_of
+
+    backend, _log, _state = fake_realm
+    backend._cli_env["FAKE_DOCKER_SCENARIO"] = scenario
+    lease = await backend.prepare_run(RunSpec(run_id="run_ABC-1", bundle=_bundle(tmp_path)))
+    with pytest.raises(error) as failure:
+        await backend.run_agent(_spec(), lease)
+    assert failure_kind_of(failure.value) is None
+    if scenario == "realm-classified-unknown":
+        assert "request timed out" in str(failure.value)
+    backend._cli_env["FAKE_DOCKER_SCENARIO"] = ""
+    with contextlib.suppress(Exception):
+        await backend.finalize_run(lease, "failed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "trailing_frame",
+    [
+        pytest.param({"type": "bridge_ready", "data": {}}, id="bridge-ready"),
+        pytest.param(
+            {"type": "error", "data": {"message": "slow", "failure_kind": "timeout"}},
+            id="duplicate-error",
+        ),
+        pytest.param({"type": "result", "data": {"content": {}}}, id="result"),
+        pytest.param({"type": "message", "data": {"content": "late"}}, id="ordinary-event"),
+    ],
+)
+async def test_frame_after_classified_error_is_not_routable(
+    monkeypatch: pytest.MonkeyPatch, trailing_frame: dict[str, Any]
+) -> None:
+    from conductor.exceptions import failure_kind_of
+
+    frames = [
+        {"type": "error", "data": {"message": "slow", "failure_kind": "timeout"}},
+        trailing_frame,
+    ]
+    stdout = asyncio.StreamReader()
+    stdout.feed_data(b"".join(json.dumps(frame).encode() + b"\n" for frame in frames))
+    stdout.feed_eof()
+    stderr = asyncio.StreamReader()
+    stderr.feed_eof()
+    process = MagicMock(
+        stdout=stdout,
+        stderr=stderr,
+        returncode=0,
+        wait=AsyncMock(return_value=0),
+    )
+    process.stdin.drain = AsyncMock()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    on_event = MagicMock()
+    send_interrupt = AsyncMock()
+
+    with pytest.raises(ConfigurationError, match="frame after its terminal error") as failure:
+        await docker_agent.stream_agent(
+            "docker", {}, "c", _spec(), on_event, None, False, send_interrupt
+        )
+
+    assert failure_kind_of(failure.value) is None
+    on_event.assert_not_called()
+    process.wait.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_cancellation_outranks_a_classified_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Requirement: cancelling the drain of a classified error frame propagates
+    # cancellation, never the routable error.
+    class _Stream:
+        def __init__(self, lines: list[bytes]) -> None:
+            self._lines = lines
+
+        async def readline(self) -> bytes:
+            if self._lines:
+                return self._lines.pop(0)
+            await asyncio.Event().wait()  # never reaches EOF
+            return b""
+
+        async def read(self, _n: int) -> bytes:
+            return b""
+
+    class _Stdin:
+        def write(self, _data: bytes) -> None:
+            return None
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    class _Process:
+        pid = 1
+        returncode: int | None = None
+
+        def __init__(self) -> None:
+            frame = {"type": "error", "data": {"message": "slow", "failure_kind": "timeout"}}
+            self.stdin = _Stdin()
+            self.stdout = _Stream([json.dumps(frame).encode() + b"\n"])
+            self.stderr = _Stream([])
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            return self.returncode or 0
+
+    async def launch(*_args: Any, **_kwargs: Any) -> _Process:
+        return _Process()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+
+    async def no_interrupt(_execution_id: str) -> docker_agent.InterruptOutcome:
+        return "accepted"
+
+    task = asyncio.create_task(
+        docker_agent.stream_agent("docker", {}, "c", _spec(), None, None, False, no_interrupt)
+    )
+    for _ in range(20):
+        await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task

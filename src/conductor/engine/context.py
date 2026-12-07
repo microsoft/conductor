@@ -12,7 +12,11 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
+from conductor.exceptions import normalize_failure_kind
+
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from conductor.providers.base import AgentProvider
 
 logger = logging.getLogger(__name__)
@@ -34,6 +38,9 @@ CHARS_PER_TOKEN = 4
 # renders its context and questions locally too; only the rendered result
 # reaches the decision model.
 _LOCAL_RENDER_AGENT_TYPES = frozenset({"script", "set", "wait", "workflow", "mcp", "decision"})
+
+# Keys of a stored agent failure (``<agent>.error``).
+AGENT_ERROR_FIELDS = ("kind", "message")
 
 
 def estimate_tokens(text: str) -> int:
@@ -112,6 +119,22 @@ class WorkflowContext:
     agent_outputs: dict[str, dict[str, Any]] = field(default_factory=dict)
     """Outputs from executed agents, keyed by agent name."""
 
+    agent_errors: dict[str, dict[str, Any]] = field(default_factory=dict)
+    """Latest handled failure of each ``on_failure`` source, keyed by agent name.
+
+    Each value is ``{"kind": ..., "message": ...}``. An agent has either an
+    output or an error, never both: a later success clears its error and a
+    failure removes its stale output.
+    """
+
+    error_sources: frozenset[str] = frozenset()
+    """Agents declaring ``on_failure``, bound from configuration (not serialized).
+
+    For these agents an explicit ``input: a.error[...]`` names the failure
+    namespace; for every other agent it keeps its shorthand meaning,
+    ``a.output.error``.
+    """
+
     current_iteration: int = 0
     """Current execution iteration count."""
 
@@ -179,6 +202,7 @@ class WorkflowContext:
             workflow_name=self.workflow_name,
             generation=self.generation + 1,
             original_inputs=copy.deepcopy(self.original_inputs),
+            error_sources=self.error_sources,
         )
         ctx.set_workflow_inputs(copy.deepcopy(inputs))
         return ctx
@@ -230,8 +254,35 @@ class WorkflowContext:
                 store a scalar, list, or any JSON-safe value directly.
         """
         self.agent_outputs[agent_name] = output
+        self.agent_errors.pop(agent_name, None)
         self.execution_history.append(agent_name)
         self.current_iteration += 1
+
+    def store_failure(self, agent_name: str, kind: str, message: str) -> None:
+        """Record a handled agent failure in place of an output.
+
+        Removes any stale output from an earlier visit, so later steps never
+        mistake a failed visit for a successful one, and counts the visit in
+        ``execution_history`` and ``current_iteration`` exactly like
+        :meth:`store`.
+
+        Args:
+            agent_name: The agent that failed.
+            kind: The failure classification.
+            message: The bounded, redacted failure message.
+        """
+        self.agent_outputs.pop(agent_name, None)
+        self.agent_errors[agent_name] = {"kind": kind, "message": message}
+        self.execution_history.append(agent_name)
+        self.current_iteration += 1
+
+    def bind_error_sources(self, names: Iterable[str]) -> None:
+        """Bind the agents whose ``.error`` input references name a failure.
+
+        Args:
+            names: Agents declaring ``on_failure`` in the active configuration.
+        """
+        self.error_sources = frozenset(names)
 
     def build_for_agent(
         self,
@@ -316,10 +367,16 @@ class WorkflowContext:
                     else:
                         # Regular agents wrap output in {"output": ...}
                         ctx[agent] = {"output": output}
+                # Failed on_failure sources expose only {"error": ...}.
+                for agent, error in self.agent_errors.items():
+                    ctx[agent] = {"error": copy.deepcopy(error)}
 
             elif mode == "last_only" and self.execution_history:
-                # Only the most recent agent's output
+                # Only the most recent agent's output (or handled failure)
                 last_agent = self.execution_history[-1]
+                if last_agent in self.agent_errors and last_agent not in self.agent_outputs:
+                    ctx[last_agent] = {"error": copy.deepcopy(self.agent_errors[last_agent])}
+                    return ctx
                 last_output = self.agent_outputs.get(last_agent, {})
 
                 # Check if this is a parallel group output
@@ -351,6 +408,9 @@ class WorkflowContext:
         - parallel_group.outputs.agent_name - References a specific parallel agent's output
         - parallel_group.outputs.agent_name.field - Specific field from parallel agent
         - parallel_group.errors - References all parallel group errors
+        - agent_name.error[.kind|.message] - A handled failure of an agent
+          declaring ``on_failure`` (for other agents, shorthand for
+          ``agent_name.output.error``)
         - Any reference with '?' suffix - Optional dependency
 
         Args:
@@ -392,7 +452,9 @@ class WorkflowContext:
             # Could be agent_name.output or parallel_group.outputs
             entity_name = parts[0]
 
-            if entity_name in self.agent_outputs:
+            if entity_name in self.error_sources and parts[1] == "error":
+                self._add_error_input(ctx, entity_name, parts[2:], is_optional)
+            elif entity_name in self.agent_outputs:
                 agent_output = self.agent_outputs[entity_name]
 
                 # Check if this is a parallel group (has 'outputs' and 'errors' keys)
@@ -410,6 +472,41 @@ class WorkflowContext:
                     self._add_agent_input(ctx, entity_name, parts[1:], is_optional)
             elif not is_optional:
                 raise KeyError(f"Missing required agent output: {entity_name}")
+
+    def _add_error_input(
+        self, ctx: dict[str, Any], agent_name: str, fields: list[str], is_optional: bool
+    ) -> None:
+        """Add an ``agent.error[.kind|.message]`` reference to context.
+
+        Args:
+            ctx: The context dictionary to update.
+            agent_name: The ``on_failure`` source.
+            fields: Remaining path after ``error`` (empty, or one error field).
+            is_optional: Whether this is an optional reference.
+
+        Raises:
+            KeyError: If the field is not an error field, or the agent has no
+                recorded failure and the reference is not optional.
+        """
+        if len(fields) > 1 or (fields and fields[0] not in AGENT_ERROR_FIELDS):
+            raise KeyError(
+                f"Invalid error reference '{agent_name}.error.{'.'.join(fields)}': "
+                f"a failure exposes only {', '.join(AGENT_ERROR_FIELDS)}"
+            )
+        error = self.agent_errors.get(agent_name)
+        if error is None:
+            if is_optional:
+                return
+            raise KeyError(f"Missing required agent error: '{agent_name}' has no handled failure")
+        entry = ctx.setdefault(agent_name, {})
+        if not fields:
+            entry["error"] = copy.deepcopy(error)
+            return
+        target = entry.setdefault("error", {})
+        if fields[0] in error:
+            target[fields[0]] = copy.deepcopy(error[fields[0]])
+        elif not is_optional:
+            raise KeyError(f"Missing error field '{fields[0]}' for agent '{agent_name}'")
 
     def _add_agent_input(
         self, ctx: dict[str, Any], agent_name: str, remaining_parts: list[str], is_optional: bool
@@ -633,6 +730,10 @@ class WorkflowContext:
             "execution_history": list(self.execution_history),
             "user_guidance": list(self.user_guidance),
         }
+        # Additive key, written only after a handled failure so legacy
+        # checkpoints stay byte-identical.
+        if self.agent_errors:
+            data["agent_errors"] = copy.deepcopy(self.agent_errors)
         # Additive keys, written only by continuation-enabled runs so legacy
         # checkpoints stay byte-identical.
         if self.original_inputs is not None or self.generation != 1:
@@ -658,6 +759,7 @@ class WorkflowContext:
         ctx.current_iteration = data.get("current_iteration", 0)
         ctx.execution_history = list(data.get("execution_history", []))
         ctx.user_guidance = list(data.get("user_guidance", []))
+        ctx.agent_errors = load_agent_errors(data.get("agent_errors"))
         generation = data.get("generation", 1)
         if isinstance(generation, bool) or not isinstance(generation, int) or generation < 1:
             raise ValueError(f"invalid context generation: {generation!r}")
@@ -759,15 +861,25 @@ class WorkflowContext:
             if agent not in seen_agents:
                 seen_agents.append(agent)
 
-        # Drop from oldest to newest
+        # Drop from oldest to newest; the failure an on_failure handler is
+        # about to receive is never dropped.
+        preserved = self._preserved_failure()
         for agent_name in seen_agents:
             if self.estimate_context_tokens() <= max_tokens:
                 break
 
             if agent_name in self.agent_outputs:
                 del self.agent_outputs[agent_name]
+            if agent_name in self.agent_errors and agent_name != preserved:
+                del self.agent_errors[agent_name]
 
         return self.estimate_context_tokens()
+
+    def _preserved_failure(self) -> str | None:
+        """Return the immediately preceding step when it is a handled failure."""
+        if self.execution_history and self.execution_history[-1] in self.agent_errors:
+            return self.execution_history[-1]
+        return None
 
     def _trim_truncate(self, max_tokens: int) -> int:
         """Trim by truncating oldest content from outputs.
@@ -862,8 +974,13 @@ class WorkflowContext:
         # Keep the most recent half of agents
         recent_count = max(1, len(seen_agents) // 2)
 
-        # For agents we're dropping, create a summary entry
+        # For agents we're dropping, create a summary entry. The failure an
+        # on_failure handler is about to receive is never dropped.
+        preserved = self._preserved_failure()
         dropped_agents = seen_agents[:-recent_count] if recent_count < len(seen_agents) else []
+        dropped_agents = [name for name in dropped_agents if name != preserved]
+        for agent_name in dropped_agents:
+            self.agent_errors.pop(agent_name, None)
 
         if dropped_agents:
             # Create a summary of dropped agents
@@ -907,3 +1024,34 @@ class WorkflowContext:
                 }
 
         return self.estimate_context_tokens()
+
+
+def load_agent_errors(raw: Any) -> dict[str, dict[str, Any]]:
+    """Validate the additive ``agent_errors`` checkpoint block.
+
+    Args:
+        raw: The serialized value, or ``None`` for a legacy checkpoint.
+
+    Returns:
+        A deep copy of the stored failures.
+
+    Raises:
+        ValueError: If the block is not a mapping of agent names to
+            ``{"kind": str, "message": str}``.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("invalid context agent_errors: expected an object")
+    errors: dict[str, dict[str, Any]] = {}
+    for name, error in raw.items():
+        if (
+            not isinstance(name, str)
+            or not isinstance(error, dict)
+            or set(error) != set(AGENT_ERROR_FIELDS)
+            or not all(isinstance(error[key], str) for key in AGENT_ERROR_FIELDS)
+            or normalize_failure_kind(error["kind"]) is None
+        ):
+            raise ValueError(f"invalid context agent_errors entry for {name!r}")
+        errors[name] = copy.deepcopy(error)
+    return errors
