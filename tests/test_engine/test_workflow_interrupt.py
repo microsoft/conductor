@@ -351,6 +351,7 @@ class TestInterruptBetweenAgents:
     @pytest.mark.asyncio
     async def test_stop_saves_checkpoint(self, two_agent_config: WorkflowConfig) -> None:
         """Stop action triggers checkpoint save via ConductorError handler."""
+        # Requirement: stopping between agents invokes the failure checkpoint writer.
         event = asyncio.Event()
 
         def mock_handler(agent, prompt, context):
@@ -364,7 +365,7 @@ class TestInterruptBetweenAgents:
             two_agent_config,
             provider,
             interrupt_event=event,
-            workflow_path=two_agent_config.workflow.name,
+            workflow_path=Path(two_agent_config.workflow.name),
         )
 
         stop_result = InterruptResult(action=InterruptAction.STOP)

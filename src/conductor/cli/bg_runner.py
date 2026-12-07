@@ -2518,15 +2518,21 @@ def launch_background_resume(
             "launch_background_resume requires either workflow_path or checkpoint_path"
         )
 
-    if checkpoint_path is not None and oci_identity is None:
-        from conductor.engine.checkpoint import CheckpointManager
-        from conductor.exceptions import CheckpointError
+    from conductor.engine.checkpoint import CheckpointManager
+    from conductor.exceptions import CheckpointError
 
-        try:
-            oci_identity = CheckpointManager.load_checkpoint(checkpoint_path).workflow_source
-        except (CheckpointError, OSError, UnicodeError, RecursionError):
-            # The worker reports the authoritative checkpoint error.
-            logger.debug("Could not inspect checkpoint before launch", exc_info=True)
+    if workflow_path is not None:
+        workflow_path = workflow_path.absolute()
+    if checkpoint_path is None:
+        assert workflow_path is not None
+        checkpoint_path = CheckpointManager.find_latest_checkpoint(workflow_path)
+        if checkpoint_path is None:
+            raise CheckpointError(f"No checkpoints found for workflow: {workflow_path.name}")
+    checkpoint_path = checkpoint_path.absolute()
+    checkpoint = CheckpointManager.load_checkpoint(checkpoint_path)
+    if oci_identity is not None and checkpoint.workflow_source != oci_identity:
+        raise CheckpointError("OCI background identity does not match the checkpoint.")
+    oci_identity = checkpoint.workflow_source
 
     # Resolve port early so we know what URL to return
     if web_port == 0:
@@ -2546,9 +2552,7 @@ def launch_background_resume(
     ]
 
     if oci_identity is not None:
-        if workflow_path is not None or checkpoint_path is None:
-            from conductor.exceptions import CheckpointError
-
+        if workflow_path is not None:
             raise CheckpointError("OCI background resume requires an exact checkpoint.")
         cmd.extend(
             [
@@ -2560,8 +2564,7 @@ def launch_background_resume(
     elif workflow_path is not None:
         cmd.append(str(workflow_path))
 
-    if checkpoint_path is not None:
-        cmd.extend(["--from", str(checkpoint_path)])
+    cmd.extend(["--from", str(checkpoint_path)])
 
     cmd.extend(
         [

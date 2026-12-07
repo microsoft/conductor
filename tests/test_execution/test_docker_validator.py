@@ -49,7 +49,11 @@ async def test_validation_retains_runner_and_falls_back_only_before_model_call(
 ) -> None:
     # Requirement: competition cannot redirect correction; ambiguous dispatch cannot duplicate it.
     backend, log, _ = fake_realm
-    backend._cli_env["FAKE_DOCKER_SCENARIO"] = f"validator-{mode}"
+    backend._cli_env.update(
+        FAKE_DOCKER_SCENARIO=f"validator-{mode}",
+        FAKE_DOCKER_CWD_REPLY='{"status":"selected","index":0}',
+        FAKE_DOCKER_CWD_RC="0",
+    )
     if scoped:
         backend._cli_env["FAKE_DOCKER_FEATURES"] = "interrupt,validator_continuation"
     lease = await backend.prepare_run(RunSpec(run_id="validator", bundle=_bundle(tmp_path)))

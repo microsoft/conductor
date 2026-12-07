@@ -19,6 +19,14 @@ _REMEDY = (
 )
 
 
+class MappedDockerWorkingDir(str):
+    """Container cwd whose final spelling is ready for Docker argv."""
+
+
+class VerifiedDockerDirectory(MappedDockerWorkingDir):
+    """Container cwd already checked against a verified OCI tree on the host."""
+
+
 @dataclass(frozen=True, slots=True)
 class DockerAgentPathMapping:
     """Invocation with bundled skills and ordered candidates for live cwd selection."""
@@ -79,35 +87,50 @@ def _map_skill(
     )
 
 
+def docker_source_paths(path: Path, bundle: BundleRef) -> tuple[str, ...]:
+    """Translate a host source through declared roots, most specific first."""
+    source = Path(os.path.abspath(path))
+    candidates: dict[str, None] = {}
+    for host, namespace in sorted(bundle.source_roots, key=lambda item: -len(item[0])):
+        root = Path(os.path.abspath(host))
+        if source.is_relative_to(root):
+            relative = source.relative_to(root)
+            candidates[posixpath.join("/workspace", (Path(namespace) / relative).as_posix())] = None
+    return tuple(candidates)
+
+
 def _working_dir_candidates(value: str | None, bundle: BundleRef) -> tuple[str, ...]:
     if value is None:
         return ()
     if "\0" in value:
         raise ConfigurationError(f"Agent working_dir {value!r} contains a NUL character.")
-    if not os.path.isabs(value):
-        parts = Path(os.path.normpath(value)).parts
-        logical = posixpath.normpath(posixpath.join(bundle.root, *parts))
-        if logical != bundle.root and not logical.startswith(bundle.root + "/"):
+    if isinstance(value, VerifiedDockerDirectory):
+        return (value,)
+    if value == "/workspace" or value.startswith("/workspace/"):
+        candidate = posixpath.normpath(value)
+        if candidate.startswith("/workspace/"):
+            return (candidate,)
+        if candidate != "/workspace":
             raise ConfigurationError(
                 f"Agent working_dir {value!r} escapes the staged bundle", suggestion=_REMEDY
             )
-        return ("/workspace/" + logical,)
-    if value.startswith("/workspace/"):
-        candidate = posixpath.normpath(value)
-        if candidate == "/workspace" or candidate.startswith("/workspace/"):
+        raise ConfigurationError(
+            f"Agent working_dir {value!r} is outside the staged Docker bundle.",
+            suggestion=_REMEDY,
+        )
+    if value.startswith("~") or os.path.isabs(value):
+        candidates = docker_source_paths(Path(value).expanduser(), bundle)
+        if candidates:
+            return candidates
+    else:
+        parts = Path(os.path.normpath(value)).parts
+        base = posixpath.normpath(posixpath.join("/workspace", bundle.root))
+        candidate = posixpath.normpath(posixpath.join(base, *parts))
+        if candidate == base or candidate.startswith(base + "/"):
             return (candidate,)
         raise ConfigurationError(
             f"Agent working_dir {value!r} escapes the staged bundle", suggestion=_REMEDY
         )
-    source = Path(os.path.abspath(value))
-    candidates = {}
-    for host, namespace in sorted(bundle.source_roots, key=lambda item: -len(item[0])):
-        root = Path(os.path.abspath(host))
-        if source.is_relative_to(root):
-            relative = source.relative_to(root)
-            candidates["/workspace/" + (Path(namespace) / relative).as_posix()] = None
-    if candidates:
-        return tuple(candidates)
     raise ConfigurationError(
         f"Agent working_dir {value!r} is outside the staged Docker bundle.",
         suggestion=_REMEDY,

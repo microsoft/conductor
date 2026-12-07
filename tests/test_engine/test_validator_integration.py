@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -37,6 +38,7 @@ from conductor.executor.agent import AgentExecutor
 from conductor.gates.interrupt import InterruptAction, InterruptResult
 from conductor.providers.base import AgentOutput
 from conductor.providers.copilot import CopilotProvider
+from tests.test_engine.test_local_workspace_agents import FLOW, prepared_agents, write_skill
 
 
 def _is_validator_agent(agent: AgentDef) -> bool:
@@ -91,6 +93,92 @@ def _validator_rows(engine: WorkflowEngine) -> list[str]:
 
 
 class TestValidatorMainLoop:
+    async def test_missing_dispatched_task_is_observable_without_grading(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Requirement: absent capture fails open without sending the raw template to a grader.
+        execute = AgentExecutor.execute
+
+        async def execute_without_capture(
+            executor: AgentExecutor, agent: AgentDef, context: dict[str, Any], **kwargs: Any
+        ) -> AgentOutput:
+            kwargs.pop("on_task_prompt", None)
+            return await execute(executor, agent, context, **kwargs)
+
+        monkeypatch.setattr(AgentExecutor, "execute", execute_without_capture)
+        prompts: list[str] = []
+
+        def handler(agent: AgentDef, prompt: str, context: dict[str, Any]) -> dict[str, Any]:
+            prompts.append(prompt)
+            return {"summary": "kept"}
+
+        emitter, events = _collect()
+        engine = WorkflowEngine(
+            _single_agent_config(ValidatorConfig(criteria="Be correct")),
+            CopilotProvider(mock_handler=handler),
+            event_emitter=emitter,
+        )
+        assert await engine.run({"diff": "dispatch token"}) == {"summary": "kept"}
+        assert prompts == ["Review dispatch token"]
+        (completion,) = [event for event in events if event.type == "agent_validator_complete"]
+        assert completion.data["passed"] is True
+        assert completion.data["errored"] is True
+        assert _validator_rows(engine) == []
+
+    @pytest.mark.parametrize("rename_child", [False, True])
+    async def test_grader_gets_dispatched_task_after_staged_child_moves(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rename_child: bool
+    ) -> None:
+        # Requirement: grading uses the exact dispatched task, not the live child path.
+        def child_source(source: Path) -> None:
+            child = source / "child"
+            write_skill(child / "skills/one", "CHILD_STAGED")
+            write_skill(child / "skills/two", "CHILD_UNUSED")
+            (child / "flow.yaml").write_text(
+                FLOW.replace(
+                    "    routes: [{to: $end}]",
+                    "    validator: {criteria: Check the task, max_retries: 0}\n"
+                    "    routes: [{to: $end}]",
+                    1,
+                )
+            )
+
+        flow = """\
+workflow: {name: parent, entry_point: child}
+agents:
+  - name: child
+    type: workflow
+    workflow: ./child/flow.yaml
+    routes: [{to: $end}]
+output:
+  result: '{{ child.output.result }}'
+"""
+        async with prepared_agents(tmp_path, monkeypatch, flow=flow, setup_source=child_source) as (
+            engine,
+            provider,
+        ):
+            binding = engine._local_workspace_binding()
+            assert binding is not None
+            child = Path(binding.work_root) / "main" / "child"
+            execute = provider.execute
+
+            async def observe(
+                agent: AgentDef, context: dict[str, Any], rendered_prompt: str, **kwargs: Any
+            ) -> AgentOutput:
+                output = await execute(agent, context, rendered_prompt, **kwargs)
+                if rename_child and not _is_validator_agent(agent):
+                    child.rename(child.with_name("moved"))
+                return output
+
+            monkeypatch.setattr(provider, "execute", observe)
+            assert await engine._execute_loop("child") == {"result": "ok"}
+            primary, grader = provider.calls
+            assert "CHILD_STAGED_REFERENCE" in primary["prompt"]
+            assert "TASK_TOKEN" in primary["prompt"]
+            assert _is_validator_agent(grader["agent"])
+            task = grader["prompt"].split("--- AGENT TASK", 1)[1].split("\n", 1)[1]
+            assert task.split("\n--- END AGENT TASK ---", 1)[0] == primary["prompt"]
+
     @pytest.mark.asyncio
     async def test_pass_no_rerun(self) -> None:
         """Validator passes → primary runs once, output flows unchanged."""

@@ -28,11 +28,13 @@ import os
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from conductor.engine.checkpoint import CheckpointManager
 from conductor.fleet.history import HistoryEntry
+from conductor.fleet.launch import LaunchError, launch_resume
 from conductor.fleet.records import RunRecord
 from conductor.fleet.resume import ResumableCheckpoint, correlate_checkpoints
 
@@ -103,6 +105,7 @@ def _write_checkpoint(
         created_at = time.strftime("%Y-%m-%dT%H:%M:%S+00:00")
     data = {
         "version": CheckpointManager.CHECKPOINT_VERSION,
+        "working_dir_base": str(workflow_path.parent),
         "workflow_path": str(workflow_path),
         "workflow_hash": "sha256:deadbeef",
         "created_at": created_at,
@@ -350,9 +353,11 @@ class TestRunIdFallback:
 
 
 class TestNewestWins:
+    @pytest.mark.parametrize("version", [1, 2])
     def test_newest_created_at_wins_among_several_matches(
-        self, checkpoints_dir: Path, workflow_file: Path, tmp_path: Path
+        self, checkpoints_dir: Path, workflow_file: Path, tmp_path: Path, version: int
     ) -> None:
+        # Requirement: Fleet keeps a newer v1 visible and refuses it before spawn.
         entry = _entry(tmp_path, run_id="ffff0001")
         _write_checkpoint(
             checkpoints_dir,
@@ -362,7 +367,7 @@ class TestNewestWins:
             created_at="2026-01-01T00:00:00+00:00",
             current_agent="older-step",
         )
-        _write_checkpoint(
+        newer = _write_checkpoint(
             checkpoints_dir,
             workflow_file,
             run_id="ffff0001",
@@ -370,11 +375,23 @@ class TestNewestWins:
             created_at="2026-01-02T00:00:00+00:00",
             current_agent="newer-step",
         )
+        if version == 1:
+            data = json.loads(newer.read_text())
+            data["version"] = version
+            del data["working_dir_base"]
+            newer.write_text(json.dumps(data))
 
         result = correlate_checkpoints([entry])
 
         assert result[entry.path].current_agent == "newer-step"
         assert result[entry.path].created_at == "2026-01-02T00:00:00+00:00"
+        if version == 1:
+            with (
+                patch("conductor.cli.bg_runner._spawn_detached") as spawn,
+                pytest.raises(LaunchError, match="Unsupported checkpoint version: 1"),
+            ):
+                launch_resume(result[entry.path].checkpoint_path, cwd=tmp_path)
+            spawn.assert_not_called()
 
 
 class TestValidityFilter:
@@ -425,7 +442,9 @@ class TestValidityFilter:
             run_id="00020001",
             event_log_path=str(entry.path),
         )
-        monkeypatch.setattr(CheckpointManager, "list_checkpoints", staticmethod(lambda _: [cp]))
+        monkeypatch.setattr(
+            CheckpointManager, "list_checkpoint_metadata", staticmethod(lambda _: [cp])
+        )
 
         assert correlate_checkpoints([entry]) == {}
 

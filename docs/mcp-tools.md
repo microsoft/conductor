@@ -267,26 +267,23 @@ agents:
 
 ### Precedence and Resolution
 
-When determining the active working directory, Conductor follows this precedence:
+An agent that supports `working_dir` uses its step setting before the current
+workflow's `workflow.runtime.working_dir`. A **direct stdio MCP step**
+(`type: mcp`) uses only the current workflow's runtime setting; a step-level
+`working_dir` is not allowed. The selected setting can be a Jinja2 template.
 
-1. **Agent level:** The agent's own `working_dir` configuration.
-2. **Runtime level:** The global `workflow.runtime.working_dir` default.
-3. **Fallback:** If neither is set, Conductor falls back to the current directory of the parent process (`os.getcwd()`).
+An omitted setting and relative paths use the
+[run base](workflow-syntax.md#working-directory): the captured launch
+directory on ordinary Local, or the root bundle directory in the retained
+Local, local standalone OCI, or Docker workspace. Child workflows share the
+base in their execution filesystem, but not the parent's runtime setting.
+To start a direct server in the directory containing its own workflow YAML,
+set `working_dir: "{{ workflow.dir }}"` under `workflow.runtime`. For managed
+execution this selects the staged YAML directory, not a host source path.
 
-Both levels support dynamic values using Jinja2 templates. You can resolve the path at runtime using outputs from previous steps:
-
-```yaml
-agents:
-  - name: find_repo
-    type: set
-    value: "/repositories/my-project"
-
-  - name: git_agent
-    working_dir: "{{ find_repo.output }}"
-    prompt: "List the last commits in the repository."
-```
-
-Relative paths in `working_dir` resolve against the parent directory of the workflow YAML file. If the workflow has no path (e.g. constructed dynamically in memory), they resolve against the current process directory. Conductor lexically normalizes the resolved path. A missing target directory causes Conductor to raise an execution error before any provider call.
+Agent-attached MCP is distinct from a direct MCP step: where the provider
+starts stdio servers from the agent session, they use the agent's effective
+directory. With `claude-agent-sdk`, MCP Roots follow that cwd.
 
 > ⚠️ **Warning: Working directory is NOT a sandbox**
 > Setting the working directory doesn't restrict filesystem access. It only sets the default path where the agent session and stdio MCP subprocesses run. The model can still read or write files outside this directory if it uses absolute paths or parent directory traversals (e.g., `../`). Avoid relying on this setting to sandbox untrusted model execution.

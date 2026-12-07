@@ -34,7 +34,11 @@ from conductor.execution.agent_wire import RUNNER_CONTINUATION_FEATURE, RUNNER_R
 from conductor.execution.backend import AgentValidationCycle
 from conductor.execution.docker_agent import InterruptOutcome, stream_agent
 from conductor.execution.docker_mcp import verify_container
-from conductor.execution.docker_paths import DockerAgentPathMapping, map_agent_paths
+from conductor.execution.docker_paths import (
+    DockerAgentPathMapping,
+    MappedDockerWorkingDir,
+    map_agent_paths,
+)
 from conductor.execution.errors import (
     ContinuationUnavailable,
     ExecutionSpecError,
@@ -355,25 +359,26 @@ def _copy_tree_preserving_symlinks(
                 shutil.copy2(src, dst)
 
 
-def _map_working_dir(value: str | None, root: str = "main") -> str:
+def _map_working_dir(value: str | None, root: str = "main") -> MappedDockerWorkingDir:
     if value is None:
-        return "/workspace"
-    stripped = value.strip()
-    if not stripped:
+        return MappedDockerWorkingDir("/workspace")
+    # A mapped POSIX path may end in significant whitespace after normalization.
+    path = value if isinstance(value, MappedDockerWorkingDir) else value.strip()
+    if not path:
         raise ExecutionSpecError(f"working_dir must not be empty after stripping: {value!r}")
-    if "\\" in stripped:
+    if "\\" in path:
         raise ExecutionSpecError(
             f"working_dir must use POSIX separators, not backslashes: {value!r}"
         )
-    if _WINDOWS_PATH.match(stripped):
+    if _WINDOWS_PATH.match(path):
         raise ExecutionSpecError(f"working_dir must not be a Windows drive or UNC path: {value!r}")
-    if posixpath.isabs(stripped):
-        return stripped
-    base = posixpath.join("/workspace", root)
-    mapped = posixpath.normpath(posixpath.join(base, stripped))
+    if posixpath.isabs(path):
+        return path if isinstance(path, MappedDockerWorkingDir) else MappedDockerWorkingDir(path)
+    base = posixpath.normpath(posixpath.join("/workspace", root))
+    mapped = posixpath.normpath(posixpath.join(base, path))
     if not mapped.startswith(f"{base}/") and mapped != base:
         raise ExecutionSpecError(f"working_dir must not escape {base} with '..': {value!r}")
-    return mapped
+    return MappedDockerWorkingDir(mapped)
 
 
 def _container_options(execution: ResolvedExecutionSpec) -> list[str]:

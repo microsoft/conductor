@@ -679,10 +679,11 @@ class TestExecutionSpecThreading:
         assert spec.name == "runner"
 
     @pytest.mark.asyncio
-    async def test_local_step_keeps_legacy_command_spec(self) -> None:
-        """Requirement: local-path byte parity -- a step without a container
-        payload produces the exact legacy CommandSpec (execution=None and
-        name=None), so existing backends and parity tests observe no change."""
+    async def test_local_step_uses_run_base_without_container_payload(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Requirement: the local command carries the run cwd but no container payload."""
+        monkeypatch.chdir(tmp_path)
         backend = RecordingBackend()
         engine = WorkflowEngine(_script_config(), MagicMock(), execution_backend=backend)
 
@@ -694,7 +695,7 @@ class TestExecutionSpecThreading:
         assert spec == CommandSpec(
             command="does-not-matter-recorded",
             args=(),
-            working_dir=None,
+            working_dir=str(tmp_path),
             env={},
             inherit_control_environment=True,
             stdin=None,

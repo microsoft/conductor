@@ -700,6 +700,7 @@ async def test_timeout_with_unconfirmed_termination_warns_and_preserves_outcome(
         (".", "/workspace/main"),
         ("src/pkg", "/workspace/main/src/pkg"),
         ("/app", "/app"),
+        ("/app/data ", "/app/data"),
     ],
 )
 def test_working_dir_mapping(value: str | None, mapped: str) -> None:
@@ -1223,10 +1224,21 @@ async def test_executor_translates_missing_payload_to_configuration_error(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("namespace", "authored_cwd", "cwd_suffix"),
+    [
+        ("main", None, ""),
+        ("registry/test/aaaaaaaaaaaa", None, ""),
+        ("registry/test/aaaaaaaaaaaa", "data /.", "/data "),
+    ],
+)
 async def test_engine_routes_docker_step_through_fake_cli(
     fake_docker: tuple[DockerRunnerBackend, Path],
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    namespace: str,
+    authored_cwd: str | None,
+    cwd_suffix: str,
 ) -> None:
     # Requirement: end-to-end wiring -- a script step with a docker profile is
     # routed through DockerRunnerBackend via the registered factory, the run
@@ -1272,6 +1284,9 @@ async def test_engine_routes_docker_step_through_fake_cli(
         digest="sha256:test",
     )
     workflow = tmp_path / "workflow.yaml"
+    if namespace != "main":
+        workflow = tmp_path / "home/cache/registries/test/aaaaaaaaaaaa/workflow.yaml"
+        workflow.parent.mkdir(parents=True)
     workflow.write_text(
         textwrap.dedent(
             """\
@@ -1282,7 +1297,7 @@ async def test_engine_routes_docker_step_through_fake_cli(
               - name: run
                 type: script
                 command: echo
-                args: ["hello-from-container"]
+                args: ["{{ workflow.file }}"]
                 execution:
                   profile: docker
                 routes:
@@ -1294,8 +1309,11 @@ async def test_engine_routes_docker_step_through_fake_cli(
         encoding="utf-8",
     )
 
+    config = load_config(workflow)
+    if authored_cwd is not None:
+        config.agents[0] = config.agents[0].model_copy(update={"working_dir": authored_cwd})
     engine = WorkflowEngine(
-        load_config(workflow),
+        config,
         workflow_path=workflow,
         execution_environment=environment,
     )
@@ -1315,7 +1333,15 @@ async def test_engine_routes_docker_step_through_fake_cli(
     create = next(
         argv for argv in commands if argv[0] == "create" and "--name" in argv and "echo" in argv
     )
-    assert create[-4:] == ["--entrypoint", "echo", "alpine:3.20", "hello-from-container"]
+    # Requirement: the bundle cwd preserves significant whitespace after path normalization.
+    assert create[create.index("-w") + 1] == f"/workspace/{namespace}{cwd_suffix}"
+    assert not any(argv[3:5] == ["python", "-I"] for argv in commands)
+    assert create[-4:] == [
+        "--entrypoint",
+        "echo",
+        "alpine:3.20",
+        f"/workspace/{namespace}/workflow.yaml",
+    ]
     assert any(argv[0] == "start" for argv in commands)
 
 

@@ -4,8 +4,9 @@
 # MCP servers using the outputs of a set step.
 #
 # The workflow:
-#   1. set_step  - a set step that calculates the target directory path.
-#   2. llm_agent - an LLM agent running with its `working_dir` bound to the
+#   1. launch_dir - a script that uses the run base, overriding the runtime.
+#   2. set_step   - a set step that selects the directory containing this YAML.
+#   3. llm_agent  - an LLM agent running with its `working_dir` bound to the
 #                  path output of the set step, using an MCP tool in that directory.
 #
 # Usage:
@@ -15,10 +16,11 @@ workflow:
   name: working-dir-demo
   description: "Demonstrates dynamic working directory configuration for agents and MCP servers"
   version: "1.0.0"
-  entry_point: set_step
+  entry_point: launch_dir
 
   runtime:
     provider: copilot
+    working_dir: "{{ workflow.dir }}" # Default to the directory containing this YAML
     mcp_servers:
       mock-search:
         command: npx
@@ -26,11 +28,19 @@ workflow:
         tools: ["*"]
 
 agents:
+  - name: launch_dir
+    type: script
+    command: python
+    args: ["-c", "from pathlib import Path; print(Path.cwd())"]
+    working_dir: "." # Use the run base instead of the runtime default
+    routes:
+      - to: set_step
+
   - name: set_step
     type: set
     description: Calculate the directory path for the LLM agent
     values:
-      path: "." # Resolves to the directory containing the workflow YAML (examples/)
+      path: "{{ workflow.dir }}" # Explicitly keep the YAML-relative location
     routes:
       - to: llm_agent
 

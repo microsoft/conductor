@@ -461,6 +461,7 @@ class AgentExecutor:
         on_dispatch: Callable[[], None] | None = None,
         validation_cycle: AgentValidationCycle | None = None,
         continue_remote: bool = False,
+        on_task_prompt: Callable[[str], None] | None = None,
     ) -> AgentOutput:
         """Execute an agent with the given context.
 
@@ -486,6 +487,10 @@ class AgentExecutor:
                 When provided, the executor emits an ``agent_prompt_rendered``
                 event with the rendered prompt, then forwards the callback
                 to the provider for SDK-level streaming events.
+            on_dispatch: Callback at the dispatch boundary, owned by the backend
+                when there is one, otherwise invoked just before the provider call.
+            on_task_prompt: Receives the task prompt after successful execution,
+                excluding feedback-only continuation turns.
             continuation_state: Optional provider-specific state from a
                 completed run. When not ``None``, the prompt template, the
                 workspace-instructions preamble, and the eager skill
@@ -731,6 +736,8 @@ class AgentExecutor:
         async def execute_provider() -> AgentOutput:
             if self.provider is None:
                 raise ConfigurationError("Remote executor cannot execute an agent on the host.")
+            if execution_backend is None and on_dispatch is not None:
+                on_dispatch()
             return await self.provider.execute(
                 agent=agent,
                 context=context,
@@ -848,6 +855,8 @@ class AgentExecutor:
                 classify_failure(exc, "schema_error")
                 raise
 
+        if on_task_prompt is not None and continuation_state is None and not continue_remote:
+            on_task_prompt(rendered_prompt)
         return output
 
     @staticmethod

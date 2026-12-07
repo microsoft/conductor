@@ -20,6 +20,9 @@ from typer.testing import CliRunner
 
 from conductor.cli.app import app
 from conductor.config.schema import ProviderSettings
+from conductor.engine.checkpoint import CheckpointManager
+from conductor.engine.context import WorkflowContext
+from conductor.engine.limits import LimitEnforcer
 
 runner = CliRunner()
 
@@ -838,6 +841,15 @@ def gate_workflow_file(tmp_path: Path) -> Path:
     return f
 
 
+@pytest.fixture
+def gate_checkpoint(gate_workflow_file: Path) -> Path:
+    checkpoint = CheckpointManager.save_checkpoint(
+        gate_workflow_file, WorkflowContext(), LimitEnforcer(), "ask", None, {}
+    )
+    assert checkpoint is not None
+    return checkpoint
+
+
 def _fake_bg_launch(url: str = "http://127.0.0.1:9999") -> object:
     """Build a ``BackgroundLaunch`` stand-in for a mocked ``--web-bg`` fork."""
     from conductor.cli.bg_runner import BackgroundLaunch
@@ -972,15 +984,17 @@ class TestWebBgHumanGateNotice:
         assert "gate respond" not in combined
 
     def test_resume_web_bg_with_human_gate_proceeds_with_notice(
-        self, gate_workflow_file: Path
+        self, gate_workflow_file: Path, gate_checkpoint: Path
     ) -> None:
         """Same behavior applies to ``resume --web-bg`` (run/resume parity)."""
+        # Requirement: auto-discovery passes the selected checkpoint to the background launcher.
         with patch("conductor.cli.bg_runner.launch_background_resume") as mock_launch:
             mock_launch.return_value = _fake_bg_launch()
             result = runner.invoke(app, ["resume", str(gate_workflow_file), "--web-bg"], env=_WIDE)
 
         assert result.exit_code == 0
         assert mock_launch.called
+        assert mock_launch.call_args.kwargs["checkpoint_path"] == gate_checkpoint.resolve()
         combined = (result.output or "") + (result.stderr or "")
         assert "human_gate" in combined
         assert "gate respond" in combined
@@ -1043,35 +1057,18 @@ output:
         assert "gate respond" in combined
 
     def test_resume_web_bg_from_checkpoint_only_proceeds_with_notice(
-        self, gate_workflow_file: Path, tmp_path: Path
+        self, gate_checkpoint: Path
     ) -> None:
         """``resume --from <checkpoint> --web-bg`` (no workflow arg) still notices.
 
         ``resolved_workflow`` is ``None`` in this code path; the workflow path
         is recovered from the checkpoint JSON so the gate notice still fires.
         """
-        import json as _json
-
-        checkpoint = tmp_path / "ckpt.json"
-        checkpoint.write_text(
-            _json.dumps(
-                {
-                    "workflow_path": str(gate_workflow_file.resolve()),
-                    "workflow_hash": "deadbeef",
-                    "workflow_name": "gate-workflow",
-                    "failed_agent": "ask",
-                    "completed_agents": [],
-                    "context": {},
-                    "timestamp": "2026-05-27T00:00:00",
-                    "error_message": "test",
-                }
-            )
-        )
-
+        # Requirement: checkpoint-only resume recovers the workflow for the human-gate notice.
         with patch("conductor.cli.bg_runner.launch_background_resume") as mock_launch:
             mock_launch.return_value = _fake_bg_launch()
             result = runner.invoke(
-                app, ["resume", "--from", str(checkpoint), "--web-bg"], env=_WIDE
+                app, ["resume", "--from", str(gate_checkpoint), "--web-bg"], env=_WIDE
             )
 
         assert result.exit_code == 0
@@ -1194,6 +1191,11 @@ class TestGatePolicyAndCompletionFlags:
         assert kwargs["gates"] == "fail" and kwargs["exit_on_completion"] is True
 
     def test_resume_web_bg_forwards_both_options(self, workflow_file: Path) -> None:
+        # The selected checkpoint must not prevent forwarding the requested gate policy.
+        checkpoint = CheckpointManager.save_checkpoint(
+            workflow_file, WorkflowContext(), LimitEnforcer(), "agent1", None, {}
+        )
+        assert checkpoint is not None
         with patch("conductor.cli.bg_runner.launch_background_resume") as mock_launch:
             mock_launch.return_value = self._launch()
             result = runner.invoke(
@@ -1202,6 +1204,7 @@ class TestGatePolicyAndCompletionFlags:
             )
         assert result.exit_code == 0, result.output
         kwargs = mock_launch.call_args.kwargs
+        assert kwargs["checkpoint_path"] == checkpoint
         assert kwargs["gates"] == "wait" and "exit_on_completion" not in kwargs
 
     @pytest.mark.parametrize(

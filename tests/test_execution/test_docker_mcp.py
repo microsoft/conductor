@@ -20,6 +20,132 @@ from conductor.execution.types import (
 type FakeRealm = tuple[DockerRunnerBackend, Path, Path]
 
 
+@pytest.mark.parametrize(
+    ("authored_cwd", "cwd_suffix", "oci"),
+    [
+        (None, "", False),
+        ("data /.", "/data ", False),
+        ("data/.", "/data", True),
+        ("data /.", "/data ", True),
+    ],
+)
+async def test_engine_mcp_pools_and_launches_at_non_main_bundle_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    authored_cwd: str | None,
+    cwd_suffix: str,
+    oci: bool,
+) -> None:
+    # Requirement: the pool and launch share the same cwd, including significant whitespace.
+    from conductor.bundle.collector import collect_bundle
+    from conductor.bundle.importer import import_bundle, prepare_bundle_push
+    from conductor.bundle.oci_source import OciWorkflowFiles, OciWorkflowIdentity, OciWorkflowSource
+    from conductor.config.environment import EnvironmentDocument, ResolvedEnvironment
+    from conductor.config.loader import ConfigLoader
+    from conductor.engine.execution_resolution import BACKEND_FACTORIES
+    from conductor.engine.workflow import WorkflowEngine
+    from conductor.events import WorkflowEvent, WorkflowEventEmitter
+    from tests.test_mcp.fixtures.docker_realm import create_realm
+    from tests.test_mcp.fixtures.docker_stdio import LaunchReceipt, PeerReceipt
+
+    realm = create_realm(tmp_path, monkeypatch)
+    home = tmp_path / "home"
+    monkeypatch.setenv("CONDUCTOR_HOME", str(home))
+    monkeypatch.setitem(BACKEND_FACTORIES, "docker", lambda: realm.backend)
+    path = (
+        tmp_path / "producer/workflow.yaml"
+        if oci
+        else home / "cache/registries/test/aaaaaaaaaaaa/workflow.yaml"
+    )
+    path.parent.mkdir(parents=True)
+    script = "  - {name: script, type: script, command: echo, routes: [{to: first}]}\n"
+    path.write_text(
+        "workflow:\n"
+        "  name: docker-mcp-cwd\n"
+        f"  entry_point: {'script' if oci else 'first'}\n"
+        "  runtime:\n"
+        + (f"    working_dir: {json.dumps(authored_cwd)}\n" if authored_cwd is not None else "")
+        + "    mcp_servers: {srv: {command: peer, args: ['--stdio']}}\n"
+        "agents:\n"
+        + (script if oci else "")
+        + "  - {name: first, type: mcp, server: srv, tool: receive, routes: [{to: again}]}\n"
+        "  - {name: again, type: mcp, server: srv, tool: receive, routes: [{to: '$end'}]}\n",
+        encoding="utf-8",
+    )
+    environment = ResolvedEnvironment(
+        document=EnvironmentDocument.model_validate(
+            {
+                "default": "docker",
+                "profiles": {"docker": {"backend": "docker", "docker": {"image": "peer:image"}}},
+            }
+        ),
+        name="test",
+        source="path",
+        path=None,
+        digest="sha256:test",
+    )
+    files = None
+    if oci:
+        collected = collect_bundle(
+            path,
+            environment=environment,
+            allow_network=False,
+            on_warning=lambda _: None,
+            oci=True,
+        )
+        with prepare_bundle_push(collected) as (bundle_config, _, layer):
+            store = import_bundle(layer, bundle_config)
+        pin = "oci://registry.example/repo@sha256:" + "f" * 64
+        files = OciWorkflowFiles(
+            OciWorkflowSource(
+                OciWorkflowIdentity(
+                    pin, pin, bundle_config.bundle_digest, bundle_config.entrypoint
+                ),
+                store,
+                bundle_config.bindings,
+            )
+        )
+        path = files.entrypoint
+    config = ConfigLoader(oci_files=files).load(path)
+    emitter = WorkflowEventEmitter()
+    engine = WorkflowEngine(
+        config,
+        workflow_path=path,
+        execution_environment=environment,
+        event_emitter=emitter,
+        oci_files=files,
+    )
+    observed_keys: list[str] = []
+
+    def observe(event: WorkflowEvent) -> None:
+        if event.type == "mcp_completed":
+            (key,) = engine._mcp_step_managers
+            observed_keys.append(key[-1])
+
+    emitter.subscribe(observe)
+    assert await engine.run({}) == {}
+    log = (tmp_path / "docker.jsonl").read_text(encoding="utf-8")
+    rows = [json.loads(line)["argv"] for line in log.splitlines()]
+    creates = {
+        row[row.index("--entrypoint") + 1]: row[row.index("-w") + 1]
+        for row in rows
+        if row[0] == "create" and "--env-file" in row
+    }
+    # Requirement: imported OCI uses the exact checked cwd for both consumer types.
+    expected = f"/workspace/{'main' if oci else 'registry/test/aaaaaaaaaaaa'}{cwd_suffix}"
+    assert creates == ({"echo": expected, "peer": expected} if oci else {"peer": expected})
+    assert observed_keys == [creates["peer"], creates["peer"]]
+    assert sum(row[0] == "create" and "--env-file" in row for row in rows) == len(creates)
+    assert not any(row[3:5] == ["python", "-I"] for row in rows)
+    (launcher,) = tmp_path.glob("conductor-*.launcher.json")
+    receipt = launcher.with_name(launcher.name.replace(".launcher.json", ".json"))
+    assert LaunchReceipt.model_validate_json(launcher.read_text()).joined
+    proof = PeerReceipt.model_validate_json(receipt.read_text())
+    assert proof.called and proof.closed
+    state = json.loads((tmp_path / "state.json").read_text())
+    assert state["containers"] == state["volumes"] == {}
+
+
 async def test_open_mcp_builds_shared_workspace_target(
     fake_realm: FakeRealm, mcp_run: RunSpec, mcp_spec: McpServerSpec
 ) -> None:

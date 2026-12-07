@@ -14,6 +14,8 @@ Tests cover:
 from __future__ import annotations
 
 import asyncio
+import json
+import sys
 import textwrap
 from pathlib import Path
 from typing import Any
@@ -57,45 +59,92 @@ def _write_yaml(path: Path, content: str) -> Path:
     return path
 
 
+@pytest.mark.parametrize("persistence", ["ephemeral", "durable"])
 async def test_oci_preview_and_run_use_the_imported_file_child(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, persistence: str
 ) -> None:
-    # Requirement: preview reads packed topology without dispatch; execution reads packed prompts.
+    # Requirement: packed children share the live root cwd but render their own verified prompts.
     from conductor.bundle.collector import collect_bundle
     from conductor.bundle.importer import import_bundle, prepare_bundle_push, verify_bundle
     from conductor.bundle.oci_source import OciWorkflowFiles, OciWorkflowIdentity, OciWorkflowSource
     from conductor.config.loader import ConfigLoader
     from conductor.config.validator import validate_workflow_config
+    from tests.test_engine.test_local_workspace_agents import RecordingProvider
 
     producer = tmp_path / "producer"
     producer.mkdir()
+    child_dir = producer / "nested"
+    child_dir.mkdir()
     root = _write_yaml(
         producer / "root.yaml",
         """
-        workflow: {name: root, entry_point: call}
+        workflow:
+          name: root
+          entry_point: write
+          workspace: {mode: shared, persistence: __PERSISTENCE__}
+          bundle: {assets: ['nested/result.txt']}
+          input:
+            items: {type: array, default: [one]}
         agents:
+          - name: write
+            type: script
+            command: __PYTHON__
+            args: ['-c', "from pathlib import Path; Path('result.txt').write_text('packed-root')"]
+            routes: [{to: locate}]
           - name: call
             type: workflow
-            workflow: ./child@local.yaml
+            workflow: ./nested/child@local.yaml
+            routes: [{to: batch}]
+          - name: locate
+            type: set
+            value: '{{ workflow.dir }}'
+            output_type: string
+            routes:
+              - when: '{{ locate.output == workflow.dir }}'
+                to: call
+              - to: '$end'
+        for_each:
+          - name: batch
+            type: for_each
+            source: workflow.input.items
+            as: item
+            agent:
+              name: each
+              type: workflow
+              workflow: ./nested/child@local.yaml
             routes: [{to: '$end'}]
-        output: {result: '{{ call.output.result }}'}
-        """,
+        output:
+          result: '{{ call.output.result }}'
+          direct: '{{ call.output.marker }}'
+          batch: '{{ batch.outputs[0].marker }}'
+          root: '{{ workflow.dir }}'
+          via_set: '{{ locate.output }}'
+        """.replace("__PYTHON__", json.dumps(sys.executable)).replace(
+            "__PERSISTENCE__", persistence
+        ),
     )
     _write_yaml(
-        producer / "child@local.yaml",
+        child_dir / "child@local.yaml",
         """
-        workflow: {name: child, entry_point: step}
+        workflow: {name: child, entry_point: read}
         agents:
+          - name: read
+            type: script
+            command: __PYTHON__
+            args: ['-c', "from pathlib import Path; print(Path('result.txt').read_text())"]
+            routes: [{to: step}]
           - name: step
             prompt: !file prompt.txt
             output: !yamlfile output.yaml
+            working_dir: '{{ workflow.dir }}'
             routes: [{to: '$end'}]
-        output: {result: '{{ step.output.result }}'}
-        """,
+        output: {result: '{{ step.output.result }}', marker: '{{ read.output.stdout | trim }}'}
+        """.replace("__PYTHON__", json.dumps(sys.executable)),
     )
-    _write_yaml(producer / "output.yaml", "result: {type: string}")
-    _write_yaml(producer / "prompt.txt", '{% include "partial.txt" %}')
-    _write_yaml(producer / "partial.txt", "packed-${EXTRA:-text}")
+    _write_yaml(child_dir / "output.yaml", "result: {type: string}")
+    _write_yaml(child_dir / "prompt.txt", '{% include "partial.txt" %}')
+    _write_yaml(child_dir / "partial.txt", "packed-${EXTRA:-text}")
+    _write_yaml(child_dir / "result.txt", "packed-child")
     monkeypatch.setenv("CONDUCTOR_HOME", str(tmp_path / "producer-home"))
     collected = collect_bundle(
         root, environment=None, allow_network=False, on_warning=lambda _: None, oci=True
@@ -116,31 +165,47 @@ async def test_oci_preview_and_run_use_the_imported_file_child(
     prompts: list[str] = []
     written: list[Path] = []
 
-    def respond(agent: AgentDef, prompt: str, context: dict[str, Any]) -> dict[str, str]:
+    async def respond(
+        agent: AgentDef, context: dict[str, Any], rendered_prompt: str, **kwargs: Any
+    ) -> AgentOutput:
         directory = Path(context["workflow"]["dir"])
         assert Path(agent.working_dir or "") == directory
         assert not directory.is_relative_to(store_path)
+        assert (directory / "result.txt").read_text() == "packed-child"
         path = directory / "partial.txt"
         path.write_text("changed by the provider", encoding="utf-8")
         written.append(path)
-        prompts.append(prompt)
-        return {"result": prompt}
+        prompts.append(rendered_prompt)
+        return AgentOutput(content={"result": rendered_prompt}, raw_response=rendered_prompt)
 
+    provider = RecordingProvider()
+    monkeypatch.setattr(provider, "execute", respond)
     engine = WorkflowEngine(
         loaded,
-        CopilotProvider(mock_handler=respond),
+        provider,
         workflow_path=files.entrypoint,
         oci_files=files,
     )
     validate_workflow_config(loaded, files.entrypoint, oci_files=files)
     topology = await engine.build_workflow_started_data()
-    assert topology["agents"][0]["subworkflow"]["name"] == "child"
+    assert topology["agents"][1]["subworkflow"]["name"] == "child"
     assert prompts == []
 
     monkeypatch.setenv("EXTRA", "consumer")
-    assert await engine.run({}) == {"result": "packed-consumer"}
-    assert prompts == ["packed-consumer"]
-    assert len(written) == 1 and not written[0].exists()
+    result = await engine.run({})
+    assert len(written) == 2
+    assert result == {
+        "result": "packed-consumer",
+        "direct": "packed-root",
+        "batch": "packed-root",
+        "root": str(written[0].parent.parent),
+        "via_set": str(written[0].parent.parent),
+    }
+    assert prompts == ["packed-consumer", "packed-consumer"]
+    if persistence == "durable":
+        assert all(path.read_text() == "changed by the provider" for path in written)
+    else:
+        assert all(not path.exists() for path in written)
     assert verify_bundle(config.bundle_digest, bindings=config.bindings).bundle_digest == (
         config.bundle_digest
     )
@@ -3474,15 +3539,15 @@ class TestSubWorkflowTerminate:
 
 class TestSubWorkflowWorkingDir:
     @pytest.mark.asyncio
-    async def test_subworkflow_no_working_dir_inheritance(self, tmp_workflow_dir: Path) -> None:
-        """Requirement: a sub-workflow does not inherit the parent's runtime.working_dir;
-
-        the child's own relative working_dir resolves against the child workflow file's directory.
-        """
+    async def test_subworkflow_no_working_dir_inheritance(
+        self, tmp_workflow_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Requirement: the child's own runtime cwd is relative to the common run base.
+        monkeypatch.chdir(tmp_workflow_dir)
         child_dir = tmp_workflow_dir / "child_subdir"
         child_dir.mkdir()
 
-        target_dir = child_dir / "x"
+        target_dir = tmp_workflow_dir / "x"
         target_dir.mkdir()
 
         _write_yaml(
@@ -3546,6 +3611,128 @@ class TestSubWorkflowWorkingDir:
         assert result["result"] == "ok"
         assert len(resolved_cwds) == 1
         assert resolved_cwds[0] == str(target_dir.resolve())
+
+    @pytest.mark.parametrize("child_cwd", [None, "./", "./out"], ids=["unset", "dot", "runtime"])
+    @pytest.mark.parametrize("fan_out", [False, True], ids=["direct", "for_each"])
+    async def test_local_child_script_and_stdio_read_run_artifacts(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, child_cwd: str | None, fan_out: bool
+    ) -> None:
+        # Requirement: real child processes read the shared launch tree, not the child YAML tree.
+        from conductor.config.loader import load_config
+        from tests.test_engine.test_local_workspace_consumers import MCP_READER
+
+        launch = tmp_path / "launch"
+        launch.mkdir()
+        child_dir = tmp_path / "child"
+        child_dir.mkdir()
+        (child_dir / "file").write_text("child-yaml-marker", encoding="utf-8")
+        runtime = {
+            "working_dir": child_cwd,
+            "mcp_servers": {
+                "reader": {"command": sys.executable, "args": ["-c", MCP_READER]},
+            },
+        }
+        read_script = {
+            "type": "script",
+            "command": sys.executable,
+            "args": ["-c", "from pathlib import Path; print(Path('file').read_text(), end='')"],
+        }
+        child = WorkflowConfig.model_validate(
+            {
+                "workflow": {"name": "child", "entry_point": "read_script", "runtime": runtime},
+                "agents": [
+                    {
+                        **read_script,
+                        "name": "read_script",
+                        "routes": [{"to": "read_base"}],
+                    },
+                    {
+                        **read_script,
+                        "name": "read_base",
+                        "working_dir": "./",
+                        "routes": [{"to": "read_mcp"}],
+                    },
+                    {
+                        "name": "read_mcp",
+                        "type": "mcp",
+                        "server": "reader",
+                        "tool": "read_file",
+                        "routes": [{"to": "$end"}],
+                    },
+                ],
+                "output": {
+                    "script": "{{ read_script.output.stdout }}",
+                    "mcp": "{{ read_mcp.output.content[0].text }}",
+                    "base": "{{ read_base.output.stdout }}",
+                },
+            }
+        )
+        (child_dir / "child.yaml").write_text(
+            child.model_dump_json(by_alias=True), encoding="utf-8"
+        )
+        child_step = {"name": "child", "type": "workflow", "workflow": "child/child.yaml"}
+        parent_dir = launch / "parent-only"
+        parent_dir.mkdir()
+        parent = WorkflowConfig.model_validate(
+            {
+                "workflow": {
+                    "name": "parent",
+                    "entry_point": "write",
+                    "runtime": {"working_dir": "./parent-only" if child_cwd is not None else None},
+                },
+                "agents": [
+                    {
+                        "name": "write",
+                        "type": "script",
+                        "command": sys.executable,
+                        "args": [
+                            "-c",
+                            "from pathlib import Path; "
+                            "Path('file').write_text('launch-marker'); "
+                            "Path('out').mkdir(); "
+                            "Path('out/file').write_text('runtime-marker')",
+                        ],
+                        "working_dir": "./" if child_cwd is not None else None,
+                        "routes": [{"to": "batch" if fan_out else "child"}],
+                    },
+                    *([] if fan_out else [{**child_step, "routes": [{"to": "$end"}]}]),
+                ],
+                "for_each": (
+                    [
+                        {
+                            "name": "batch",
+                            "type": "for_each",
+                            "source": "workflow.input.items",
+                            "as": "item",
+                            "agent": child_step,
+                            "routes": [{"to": "$end"}],
+                        }
+                    ]
+                    if fan_out
+                    else []
+                ),
+                "output": {
+                    key: (
+                        f"{{{{ batch.outputs[0].{key} }}}}"
+                        if fan_out
+                        else f"{{{{ child.output.{key} }}}}"
+                    )
+                    for key in ("script", "mcp", "base")
+                },
+            }
+        )
+        parent_path = tmp_path / "parent.yaml"
+        parent_path.write_text(parent.model_dump_json(by_alias=True), encoding="utf-8")
+        monkeypatch.chdir(launch)
+
+        engine = WorkflowEngine(load_config(parent_path), workflow_path=parent_path)
+        result = await engine.run({"items": ["one"]})
+
+        marker = "runtime-marker" if child_cwd == "./out" else "launch-marker"
+        control = (child_dir / "file").read_text(encoding="utf-8")
+        assert result == {"script": marker, "mcp": marker, "base": "launch-marker"}
+        assert control == "child-yaml-marker"
+        print(f"{result=} {control=}")
 
 
 class TestStaticSubworkflowTopology:

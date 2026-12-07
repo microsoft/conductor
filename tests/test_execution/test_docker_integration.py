@@ -1781,18 +1781,94 @@ def live_mcp(tmp_path: Path, runner_image: str) -> _LiveMcpCli:
     return _LiveMcpCli(tmp_path, runner_image)
 
 
+def _add_cwd_probe_child(scenario: _LiveMcpCli) -> None:
+    """Insert a child with no cwd overrides before the parent's MCP sequence."""
+    environment = json.loads(scenario.environment.read_text(encoding="utf-8"))
+    environment["profiles"]["container"]["docker"]["runner_image"] = scenario.image
+    environment["profiles"]["local"] = {"backend": "local"}
+    scenario.environment.write_text(json.dumps(environment), encoding="utf-8")
+
+    parent = json.loads(scenario.workflow.read_text(encoding="utf-8"))
+    setup = parent["agents"][0]
+    setup["args"][1] = "printf 'parent-marker\\n' > result.txt && " + setup["args"][1]
+    setup["routes"] = [{"to": "cwd_probe"}]
+    parent["agents"].insert(
+        1,
+        {
+            "name": "cwd_probe",
+            "type": "workflow",
+            "workflow": "child/child.yaml",
+            "execution": {"profile": "local"},
+            "routes": [{"to": "first"}],
+        },
+    )
+    parent["workflow"]["bundle"] = {"assets": ["child/result.txt"]}
+    scenario.workflow.write_text(json.dumps(parent), encoding="utf-8")
+
+    child_dir = scenario.root / "child"
+    child_dir.mkdir()
+    (child_dir / "result.txt").write_text("child-marker\n", encoding="utf-8")
+    peer = parent["workflow"]["runtime"]["mcp_servers"]["peer"]
+    (child_dir / "child.yaml").write_text(
+        json.dumps(
+            {
+                "workflow": {
+                    "name": "cwd-probe-child",
+                    "entry_point": "read_agent",
+                    "runtime": {"mcp_servers": {"peer": {**peer, "secrets": []}}},
+                },
+                "agents": [
+                    {
+                        "name": "read_agent",
+                        "provider": "openai",
+                        "prompt": "read-workspace: {{ workflow.dir }}/result.txt",
+                        "output": {key: {"type": "string"} for key in ("answer", "source")},
+                        "routes": [{"to": "read_script"}],
+                    },
+                    {
+                        "name": "read_script",
+                        "type": "script",
+                        "command": "cat",
+                        "args": ["result.txt"],
+                        "routes": [{"to": "read_mcp"}],
+                    },
+                    {
+                        "name": "read_mcp",
+                        "type": "mcp",
+                        "server": "peer",
+                        "tool": "mutate",
+                        "arguments": {"path": "result.txt"},
+                        "routes": [{"to": "$end"}],
+                    },
+                ],
+                "output": {
+                    "agent": "{{ read_agent.output.answer }}",
+                    "script": "{{ read_script.output.stdout }}",
+                    "mcp": "{{ read_mcp.output.content[0].text }}",
+                    "source": "{{ read_agent.output.source }}",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
 async def test_mcp_cli_relative_round_trip_reuse_and_retained_resume(
-    live_mcp: _LiveMcpCli,
+    live_mcp: _LiveMcpCli, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Requirement: real CLI calls share the script-created cwd/volume; resume starts a new peer.
+    # Unset child steps read the parent's file, but workflow.dir still opens the child's file.
     live_mcp.configure(resume=True)
+    _add_cwd_probe_child(live_mcp)
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-credential")
     try:
         assert await live_mcp.cli(["run", str(live_mcp.workflow)]) == 1
         history = [
             json.loads(line)
             for line in (await live_mcp.read_volume("/workspace/peer-history.jsonl")).splitlines()
         ]
-        calls = [entry for entry in history if entry["event"] == "call"]
+        child_call, *calls = [entry for entry in history if entry["event"] == "call"]
+        assert child_call["cwd"] == "/workspace/main"
         assert len(calls) == 3 and len({entry["container"] for entry in calls}) == 1
         assert all(entry["cwd"] == "/workspace/main/generated" for entry in calls)
         assert not (live_mcp.root / "generated").exists()
@@ -1803,13 +1879,20 @@ async def test_mcp_cli_relative_round_trip_reuse_and_retained_resume(
             for path in checkpoints
             if json.loads(path.read_text()).get("current_agent") == "retry"
         )
+        child_output = json.loads(checkpoint.read_text())["context"]["agent_outputs"]["cwd_probe"]
+        assert child_output == {
+            "agent": "parent-marker\n",
+            "script": "parent-marker\n",
+            "mcp": "parent-marker\nmcp\n",
+            "source": "child-marker\n",
+        }
         assert await live_mcp.cli(["resume", "--from", str(checkpoint)], home="controller-b") == 0
         history = [
             json.loads(line)
             for line in (await live_mcp.read_volume("/workspace/peer-history.jsonl")).splitlines()
         ]
         calls = [entry for entry in history if entry["event"] == "call"]
-        assert len(calls) == 4 and calls[-1]["container"] != calls[0]["container"]
+        assert len(calls) == 5 and calls[-1]["container"] != calls[1]["container"]
         assert await live_mcp.read_volume("/workspace/main/generated/value.txt") == (
             "seed\nmcp\nmcp\nmcp\n"
         )

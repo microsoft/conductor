@@ -45,6 +45,21 @@ class FixtureProvider:
                 text=True,
             )
             return AgentOutput(content={"answer": marker}, raw_response=None)
+        if prompt.startswith("read-workspace: "):
+            marker = subprocess.check_output(
+                [
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    "-c",
+                    "from pathlib import Path; print(Path('result.txt').read_text(), end='')",
+                ],
+                cwd=agent.working_dir,
+                text=True,
+                timeout=10,
+            )
+            source = Path(prompt.removeprefix("read-workspace: ")).read_text(encoding="utf-8")
+            return AgentOutput(content={"answer": marker, "source": source}, raw_response=None)
         if prompt.startswith("overlap:"):
             # A FIFO on the shared volume requires both runner processes to arrive.
             def meet_other_runner():

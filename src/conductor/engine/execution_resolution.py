@@ -164,6 +164,7 @@ class ExecutionResolverSession:
         as an unredacted leak later.
         """
         self.environment = environment
+        self._working_dir_base: Path | None = None
         self.root_provider_settings: ProviderSettings | None = None
         self.backends: dict[str, RunnerBackend] = {
             "local": default_backend or BACKEND_FACTORIES["local"](),
@@ -250,13 +251,19 @@ class ExecutionResolverSession:
         self.secret_cache.clear()
         self.redactor.clear()
 
-    def begin_generation(self) -> None:
+    @property
+    def working_dir_base(self) -> Path:
+        """Return the root run's cwd, or ambient cwd before the first root run."""
+        return self._working_dir_base if self._working_dir_base is not None else Path.cwd()
+
+    def begin_generation(self, working_dir_base: Path | None = None) -> None:
         """Refuse poisoned reuse and discard only the previous generation's views."""
         self.retain_registry_cleanup()
         if self.quarantined:
             raise ExecutionError(
                 "Managed root cleanup is unconfirmed; this session cannot be reused."
             )
+        self._working_dir_base = Path.cwd() if working_dir_base is None else working_dir_base
         self.sealed = False
         self.cleanup_deadline = None
         self._cleanup_expired = asyncio.Event()

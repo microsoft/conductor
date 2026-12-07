@@ -12,6 +12,7 @@ import asyncio
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -33,9 +34,10 @@ from conductor.config.schema import (
     WorkflowDef,
 )
 from conductor.engine.workflow import WorkflowEngine
-from conductor.events import WorkflowEventEmitter
+from conductor.events import WorkflowEvent, WorkflowEventEmitter
 from conductor.exceptions import ExecutionError, TemplateError
 from conductor.providers.base import AgentOutput
+from conductor.providers.capabilities import get_capabilities
 from conductor.providers.copilot import CopilotProvider
 
 
@@ -3756,6 +3758,8 @@ class _RecordingWorkingDirProvider:
     clean ``$end``.
     """
 
+    CAPABILITIES = get_capabilities("copilot").model_copy(update={"settings_dir": True})
+
     def __init__(self) -> None:
         self.seen: list[tuple[str, str | None]] = []
         self.seen_settings_dir: list[tuple[str, str | None]] = []
@@ -3839,7 +3843,7 @@ class TestAgentWorkingDirResolution:
 
     Covers linear, parallel, and for-each execution paths, the
     ``agent > runtime`` precedence, Jinja rendering against the per-agent
-    context, relative-path resolution against the workflow file's directory,
+    context, relative-path resolution against the captured run directory,
     ``~`` expansion, and the missing-directory ``ExecutionError``.
     """
 
@@ -3897,10 +3901,13 @@ class TestAgentWorkingDirResolution:
         assert provider.seen == [("worker", os.path.normpath(str(target)))]
 
     @pytest.mark.asyncio
-    async def test_relative_working_dir_resolves_against_workflow_dir(self, tmp_path: Path) -> None:
-        """Requirement: a relative ``working_dir`` resolves against the workflow
-        file's directory (``self._workflow_dir``), not the process's current cwd."""
-        (tmp_path / "sub").mkdir()
+    async def test_relative_working_dir_resolves_against_run_base(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Requirement: relative step cwd is based on the run, not the YAML directory.
+        launch = tmp_path / "launch"
+        (launch / "sub").mkdir(parents=True)
+        monkeypatch.chdir(launch)
         provider = _RecordingWorkingDirProvider()
         engine = WorkflowEngine(
             _single_agent_config(working_dir="./sub"),
@@ -3910,7 +3917,7 @@ class TestAgentWorkingDirResolution:
 
         await engine.run({})
 
-        assert provider.seen == [("worker", os.path.normpath(str(tmp_path / "sub")))]
+        assert provider.seen == [("worker", str(launch / "sub"))]
 
     @pytest.mark.asyncio
     async def test_expanduser_tilde(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3950,19 +3957,256 @@ class TestAgentWorkingDirResolution:
         assert provider.calls == 0
 
     @pytest.mark.asyncio
-    async def test_no_working_dir_anywhere_passes_none(self, tmp_path: Path) -> None:
-        """Requirement: when neither agent nor runtime sets ``working_dir``, the
-        provider receives ``None`` (and falls back to ``os.getcwd()``)."""
-        provider = _RecordingWorkingDirProvider()
+    async def test_implicit_cwd_is_captured_again_for_each_fresh_run(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Requirement: fresh runs capture their cwd independently of the workflow source path.
+        first = tmp_path / "first"
+        second = tmp_path / "second"
+        first.mkdir()
+        second.mkdir()
+        _workflow_file(tmp_path)
+        seen: list[str | None] = []
+
+        def respond(agent: AgentDef, _prompt: str, _context: dict[str, Any]) -> dict[str, str]:
+            seen.append(agent.working_dir)
+            return {"result": "ok"}
+
+        monkeypatch.chdir(tmp_path)
         engine = WorkflowEngine(
             _single_agent_config(),
-            provider,
-            workflow_path=_workflow_file(tmp_path),
+            CopilotProvider(mock_handler=respond),
+            workflow_path=Path("workflow.yaml"),
         )
 
+        monkeypatch.chdir(first)
+        await engine.run({})
+        monkeypatch.chdir(second)
         await engine.run({})
 
-        assert provider.seen == [("worker", None)]
+        assert seen == [str(first.resolve()), str(second.resolve())]
+        assert engine.workflow_path == tmp_path / "workflow.yaml"
+        print(f"fresh cwd={seen!r}, source={engine.workflow_path}")
+
+    @pytest.mark.parametrize("configured_cwd", [None, "."])
+    async def test_provider_without_cwd_capability(self, configured_cwd: str | None) -> None:
+        # Requirement: implicit cwd is not forced on a provider that cannot honor it.
+        class NoCwdProvider(CopilotProvider):
+            CAPABILITIES = get_capabilities("copilot").model_copy(update={"working_dir": False})
+
+        seen: list[str | None] = []
+
+        def respond(agent: AgentDef, _prompt: str, _context: dict[str, Any]) -> dict[str, str]:
+            seen.append(agent.working_dir)
+            return {"result": "ok"}
+
+        provider = NoCwdProvider(mock_handler=respond)
+        engine = WorkflowEngine(_single_agent_config(working_dir=configured_cwd), provider)
+        if configured_cwd is None:
+            await engine.run({})
+            assert seen == [None]
+        else:
+            with pytest.raises(
+                ExecutionError, match="provider does not support working_dir"
+            ) as refusal:
+                await engine.run({})
+            assert seen == []
+            print(f"explicit refusal={refusal.value}")
+        print(f"provider dispatch cwds={seen!r}")
+
+    async def test_dialog_retry_reuses_primary_cwd(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Requirement: only primary dispatch gets the run base, including its post-dialog retry.
+        from unittest.mock import AsyncMock
+
+        from conductor.config.schema import DialogConfig, ValidatorConfig
+        from conductor.gates.dialog import DialogMessage, DialogResult
+
+        launch = tmp_path / "launch"
+        launch.mkdir()
+        monkeypatch.chdir(launch)
+        seen: list[str | None] = []
+        primary_prompts: list[str] = []
+        graded_prompts: list[str] = []
+
+        def respond(agent: AgentDef, prompt: str, _context: dict[str, Any]) -> dict[str, Any]:
+            if agent.output and "passed" in agent.output:
+                graded_prompts.append(prompt)
+                return {"passed": True, "issues": []}
+            seen.append(agent.working_dir)
+            primary_prompts.append(prompt)
+            return {"result": "refined" if "Use the revised target." in prompt else "initial"}
+
+        config = _single_agent_config()
+        assert isinstance(config.agents[0], AgentDef)
+        config.agents[0].dialog = DialogConfig(trigger_prompt="Check the target")
+        config.agents[0].validator = ValidatorConfig(criteria="Check the refined result")
+        provider = CopilotProvider(mock_handler=respond)
+        evaluator_turn = AsyncMock(
+            return_value='{"trigger":true,"reason":"needs confirmation","question":"Which target?"}'
+        )
+        monkeypatch.setattr(provider, "execute_dialog_turn", evaluator_turn)
+        engine = WorkflowEngine(config, provider)
+
+        async def converse(**kwargs: Any) -> DialogResult:
+            assert "working_dir" not in kwargs
+            monkeypatch.chdir(tmp_path)
+            return DialogResult(
+                dialog_id="test", messages=[DialogMessage("user", "Use the revised target.")]
+            )
+
+        monkeypatch.setattr(engine._dialog_handler, "handle_dialog", converse)
+        result = await engine.run({})
+
+        assert result == {"result": "refined"}
+        evaluator_turn.assert_awaited_once()
+        assert "working_dir" not in evaluator_turn.call_args.kwargs
+        assert seen == [str(launch.resolve()), str(launch.resolve())]
+        # Requirement: the grader uses the successful post-dialog task, including the transcript.
+        (grader_prompt,) = graded_prompts
+        assert primary_prompts[0] != primary_prompts[1]
+        assert f"\n{primary_prompts[1]}\n--- END AGENT TASK ---" in grader_prompt
+        print(f"primary and post-dialog cwd={seen!r}; evaluator and conversation cwd not set")
+
+    @pytest.mark.parametrize("cwd_unavailable", [False, True])
+    async def test_dialog_retry_refuses_unavailable_ambient_cwd(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cwd_unavailable: bool
+    ) -> None:
+        # Requirement: a cwd lookup failure must not make dialog silently keep its old answer.
+        from unittest.mock import AsyncMock
+
+        from conductor.config.schema import DialogConfig
+        from conductor.gates.dialog import DialogMessage, DialogResult
+        from conductor.providers import hermes
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(hermes, "HERMES_SDK_AVAILABLE", True)
+        provider = hermes.HermesProvider()
+        dispatch = AsyncMock(
+            side_effect=[
+                AgentOutput(content={"result": "initial"}, raw_response=None),
+                AgentOutput(content={"result": "refined"}, raw_response=None),
+            ]
+        )
+        monkeypatch.setattr(provider, "execute", dispatch)
+        monkeypatch.setattr(
+            provider,
+            "execute_dialog_turn",
+            AsyncMock(return_value='{"trigger":true,"reason":"review","question":"Which target?"}'),
+        )
+        config = _single_agent_config()
+        assert isinstance(config.agents[0], AgentDef)
+        config.agents[0].dialog = DialogConfig(trigger_prompt="Check the target")
+        engine = WorkflowEngine(config, provider)
+        cwd_error = FileNotFoundError("cwd unavailable")
+
+        def unavailable() -> Path:
+            raise cwd_error
+
+        async def converse(**kwargs: Any) -> DialogResult:
+            if cwd_unavailable:
+                monkeypatch.setattr(Path, "cwd", staticmethod(unavailable))
+            return DialogResult(
+                dialog_id="test", messages=[DialogMessage("user", "Use the revised target.")]
+            )
+
+        monkeypatch.setattr(engine._dialog_handler, "handle_dialog", converse)
+        if cwd_unavailable:
+            with pytest.raises(ExecutionError, match="ambient cwd is unavailable") as refusal:
+                await engine.run({})
+            assert refusal.value.__cause__ is cwd_error
+            dispatch.assert_awaited_once()
+        else:
+            assert await engine.run({}) == {"result": "refined"}
+            assert dispatch.await_count == 2
+
+    @pytest.mark.parametrize("event_type", ["agent_started", "agent_prompt_rendered"])
+    async def test_hermes_refuses_changed_ambient_cwd(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, event_type: str
+    ) -> None:
+        # Requirement: an ambient-cwd provider must not run in a different directory.
+        from unittest.mock import AsyncMock
+
+        from conductor.providers import hermes
+
+        launch = tmp_path / "launch"
+        launch.mkdir()
+        monkeypatch.chdir(launch)
+        monkeypatch.setattr(hermes, "HERMES_SDK_AVAILABLE", True)
+        provider = hermes.HermesProvider()
+        dispatch = AsyncMock(side_effect=AssertionError("Hermes must not dispatch"))
+        monkeypatch.setattr(provider, "execute", dispatch)
+        emitter = WorkflowEventEmitter()
+
+        def move_on_start(event: WorkflowEvent) -> None:
+            if event.type == event_type:
+                monkeypatch.chdir(tmp_path)
+
+        emitter.subscribe(move_on_start)
+        engine = WorkflowEngine(_single_agent_config(), provider, event_emitter=emitter)
+        with pytest.raises(ExecutionError, match="ambient cwd changed") as refusal:
+            await engine.run({})
+        dispatch.assert_not_called()
+        assert Path.cwd() == tmp_path.resolve()
+        print(f"ambient refusal={refusal.value}; provider_calls={dispatch.call_count}")
+
+    @pytest.mark.parametrize("cwd_state", ["stable", "changed", "unavailable"])
+    async def test_validator_correction_does_not_accept_rejected_answer_on_cwd_refusal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cwd_state: str
+    ) -> None:
+        # Requirement: cwd refusal on correction is fatal, not validator fail-open.
+        from unittest.mock import AsyncMock
+
+        from conductor.config.schema import ValidatorConfig
+        from conductor.providers import hermes
+
+        launch = tmp_path / "launch"
+        launch.mkdir()
+        monkeypatch.chdir(launch)
+        monkeypatch.setattr(hermes, "HERMES_SDK_AVAILABLE", True)
+        provider = hermes.HermesProvider()
+        dispatch = AsyncMock(
+            side_effect=[
+                AgentOutput(content={"result": "rejected"}, raw_response=None),
+                AgentOutput(content={"passed": False, "issues": ["revise"]}, raw_response=None),
+                AgentOutput(content={"result": "corrected"}, raw_response=None),
+            ]
+        )
+        monkeypatch.setattr(provider, "execute", dispatch)
+        config = _single_agent_config()
+        assert isinstance(config.agents[0], AgentDef)
+        config.agents[0].validator = ValidatorConfig(criteria="Check the result")
+        events: list[str] = []
+        emitter = WorkflowEventEmitter()
+        cwd_error = FileNotFoundError("cwd unavailable")
+
+        def unavailable() -> Path:
+            raise cwd_error
+
+        def move_on_correction(event: WorkflowEvent) -> None:
+            events.append(event.type)
+            if event.type == "agent_prompt_rendered" and events.count(event.type) == 2:
+                if cwd_state == "changed":
+                    monkeypatch.chdir(tmp_path)
+                elif cwd_state == "unavailable":
+                    monkeypatch.setattr(Path, "cwd", staticmethod(unavailable))
+
+        emitter.subscribe(move_on_correction)
+        engine = WorkflowEngine(config, provider, event_emitter=emitter)
+        if cwd_state != "stable":
+            with pytest.raises(ExecutionError, match="ambient cwd") as refusal:
+                await engine.run({})
+            if cwd_state == "unavailable":
+                assert refusal.value.__cause__ is cwd_error
+            assert events[-1] == "workflow_failed"
+            assert not {"agent_completed", "route_taken", "workflow_completed"} & set(events)
+        else:
+            assert await engine.run({}) == {"result": "corrected"}
+            assert events[-1] == "workflow_completed"
+
+        assert events.count("agent_prompt_rendered") == 2
+        assert dispatch.call_count == (3 if cwd_state == "stable" else 2)
 
     @pytest.mark.asyncio
     async def test_parallel_agents_resolve_their_own_working_dir(self, tmp_path: Path) -> None:
@@ -4173,6 +4417,72 @@ class TestWorkingDirEvents:
     guards that the pre-existing envelope events keep their exact payloads.
     """
 
+    @pytest.mark.parametrize(
+        "event_type", ["agent_started", "parallel_agent_started", "for_each_agent_started"]
+    )
+    async def test_commented_cwd_is_rendered_but_not_reported(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, event_type: str
+    ) -> None:
+        # Requirement: a comment-only Jinja delimiter still makes the reported cwd private.
+        monkeypatch.chdir(tmp_path)
+        target = tmp_path / "templated"
+        target.mkdir()
+        step = {
+            "name": "worker",
+            "prompt": "Work",
+            "working_dir": "templated{# author comment #}",
+        }
+        parallel = event_type == "parallel_agent_started"
+        agents = [{**step, "routes": [{"to": "$end"}]}]
+        if parallel:
+            agents.append({**step, "name": "other", "routes": [{"to": "$end"}]})
+        config = WorkflowConfig.model_validate(
+            {
+                "workflow": {
+                    "name": "commented-cwd",
+                    "entry_point": "worker" if event_type == "agent_started" else "group",
+                },
+                "agents": (agents if event_type != "for_each_agent_started" else []),
+                "parallel": (
+                    [{"name": "group", "agents": ["worker", "other"], "routes": [{"to": "$end"}]}]
+                    if parallel
+                    else []
+                ),
+                "for_each": (
+                    [
+                        {
+                            "name": "group",
+                            "type": "for_each",
+                            "source": "workflow.input.items",
+                            "as": "item",
+                            "agent": step,
+                            "routes": [{"to": "$end"}],
+                        }
+                    ]
+                    if event_type == "for_each_agent_started"
+                    else []
+                ),
+            }
+        )
+        seen: list[str | None] = []
+        events: list[WorkflowEvent] = []
+
+        def respond(agent: AgentDef, _prompt: str, _context: dict[str, Any]) -> dict[str, str]:
+            seen.append(agent.working_dir)
+            return {"result": "ok"}
+
+        emitter = WorkflowEventEmitter()
+        emitter.subscribe(events.append)
+        await WorkflowEngine(
+            config, CopilotProvider(mock_handler=respond), event_emitter=emitter
+        ).run({"items": ["one"]})
+
+        reported = [event.data["working_dir"] for event in events if event.type == event_type]
+        count = 2 if parallel else 1
+        assert seen == [str(target.resolve())] * count
+        assert reported == [None] * count
+        print(f"{event_type}: provider cwd={seen!r}; event cwd={reported!r}")
+
     @pytest.mark.asyncio
     async def test_parallel_agent_started_carries_resolved_working_dir(
         self, tmp_path: Path
@@ -4335,10 +4645,7 @@ class TestWorkingDirEvents:
     async def test_for_each_agent_started_carries_resolved_working_dir_per_item(
         self, tmp_path: Path
     ) -> None:
-        """Requirement: ``for_each_agent_started`` fires per item AFTER the
-        ``{{ item }}`` template resolves and carries ``group_name``, the
-        qualified ``agent_name`` (``name[key]``), ``item_key`` and the resolved
-        per-iteration ``working_dir``."""
+        # Requirement: dispatch keeps each rendered cwd private from the started event.
         for name in ("one", "two"):
             (tmp_path / name).mkdir()
         config = WorkflowConfig(
@@ -4387,6 +4694,7 @@ class TestWorkingDirEvents:
                     input_tokens=1,
                     output_tokens=1,
                 )
+            provider.seen.append((agent.name, agent.working_dir))
             return AgentOutput(
                 content={"r": "ok"},
                 raw_response=None,
@@ -4413,9 +4721,15 @@ class TestWorkingDirEvents:
             (e.data["group_name"], e.data["agent_name"], e.data["item_key"], e.data["working_dir"])
             for e in started
         ] == [
-            ("fans", "fan_agent[0]", "0", os.path.normpath(str(tmp_path / "one"))),
-            ("fans", "fan_agent[1]", "1", os.path.normpath(str(tmp_path / "two"))),
+            ("fans", "fan_agent[0]", "0", None),
+            ("fans", "fan_agent[1]", "1", None),
         ]
+        assert sorted(provider.seen) == [
+            ("fan_agent[0]", str(tmp_path / "one")),
+            ("fan_agent[1]", str(tmp_path / "two")),
+        ]
+        event_cwds = [event.data["working_dir"] for event in started]
+        print(f"provider cwds={sorted(provider.seen)!r}; started cwds={event_cwds!r}")
 
     @pytest.mark.asyncio
     async def test_for_each_agent_started_working_dir_none_when_unset(self, tmp_path: Path) -> None:
@@ -4597,10 +4911,8 @@ class TestAgentSettingsDirResolution:
     async def test_settings_dir_does_not_become_working_dir(self, tmp_path: Path) -> None:
         """The separation, asserted from the engine side.
 
-        An agent naming only ``settings_dir`` must leave ``working_dir``
-        unset, so the provider keeps its own cwd -- and with it the wide MCP
-        root. Coupling the two here would silently reintroduce the narrowing
-        the field exists to avoid.
+        An agent naming only ``settings_dir`` still uses the run's cwd.
+        Coupling the two would silently narrow the MCP root.
         """
         target = tmp_path / "repo"
         target.mkdir()
@@ -4613,7 +4925,7 @@ class TestAgentSettingsDirResolution:
 
         await engine.run({})
 
-        assert provider.seen == [("worker", None)]
+        assert provider.seen == [("worker", str(Path.cwd()))]
 
     @pytest.mark.asyncio
     async def test_both_directories_resolve_independently(self, tmp_path: Path) -> None:

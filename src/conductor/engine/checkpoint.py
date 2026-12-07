@@ -21,10 +21,12 @@ from typing import TYPE_CHECKING, Any, Literal
 from conductor.engine.context import WorkflowContext, load_agent_errors
 from conductor.engine.limits import LimitEnforcer
 from conductor.exceptions import CheckpointError
-from conductor.redaction import RunRedactor
+from conductor.redaction import REDACTED_MARKER, RunRedactor
 from conductor.service.metadata import service_metadata_snapshot
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
+
     from conductor.bundle.oci_source import OciWorkflowIdentity
 
 logger = logging.getLogger(__name__)
@@ -45,6 +47,7 @@ _CHECKPOINT_PROTOCOL_KEYS: frozenset[str] = frozenset(
         # Envelope
         "version",
         "workflow_path",
+        "working_dir_base",
         "workflow_hash",
         "created_at",
         "trigger",
@@ -222,6 +225,32 @@ ACCOUNTING_VERSION = 1
 """Version of the additive checkpoint ``accounting`` block."""
 
 
+def parse_working_dir_base(value: str | None) -> Path:
+    """Parse the host working base without stripping meaningful whitespace."""
+    if (
+        not isinstance(value, str)
+        or "\0" in value
+        or REDACTED_MARKER in value
+        or not Path(value).is_absolute()
+    ):
+        raise CheckpointError("Checkpoint working_dir_base must be a native absolute path.")
+    return Path(value)
+
+
+def require_checkpoint_version(version: int, path: Path) -> None:
+    """Reject formats that cannot safely be used for execution."""
+    expected = CheckpointManager.CHECKPOINT_VERSION
+    if type(version) is not int or version != expected:
+        raise CheckpointError(
+            f"Unsupported checkpoint version: {version} (expected {expected})",
+            suggestion=(
+                "This checkpoint was created by a different version of Conductor. "
+                "Re-run the workflow to create a new checkpoint."
+            ),
+            checkpoint_path=str(path),
+        )
+
+
 def _make_json_serializable(obj: Any) -> Any:
     """Recursively convert non-JSON-serializable types to strings.
 
@@ -356,6 +385,8 @@ class CheckpointData:
     """
     service_metadata: dict[str, str] = field(default_factory=dict)
     """Reserved service ownership and occurrence tags, independent of the event log."""
+    working_dir_base: str | None = None
+    """Original host base; absent only in metadata read from v1."""
 
     @property
     def original_inputs(self) -> dict[str, Any] | None:
@@ -521,7 +552,7 @@ class CheckpointManager:
     Checkpoint files are written to ``$TMPDIR/conductor/checkpoints/``.
     """
 
-    CHECKPOINT_VERSION = 1
+    CHECKPOINT_VERSION = 2
 
     @staticmethod
     def get_checkpoints_dir() -> Path:
@@ -564,6 +595,7 @@ class CheckpointManager:
         event_log_path: str = "",
         trigger: CheckpointTrigger = "failure",
         *,
+        working_dir_base: Path | None = None,
         redactor: RunRedactor | None = None,
         workspace: dict[str, Any] | None = None,
         resume_contract: dict[str, Any] | None = None,
@@ -623,6 +655,7 @@ class CheckpointManager:
             workspace: Optional workspace policy, backend identities, and executed backends.
             resume_contract: Optional workflow, environment, manifest, and bundle digests.
             interrupted_step: Optional step name, unknown status, and attempt ID.
+            working_dir_base: Captured host base; defaults to the caller's current directory.
             generation: Generation of a continuation-enabled run; omitted for
                 legacy runs so their payload is unchanged.
             accounting: Cumulative usage and budget state of a
@@ -636,6 +669,8 @@ class CheckpointManager:
             Path to the saved checkpoint file, or ``None`` if saving failed.
         """
         try:
+            base = str(Path.cwd() if working_dir_base is None else working_dir_base)
+            parse_working_dir_base(base)
             checkpoints_dir = CheckpointManager.get_checkpoints_dir()
 
             # A failed read cannot produce a recoverable OCI checkpoint.
@@ -664,6 +699,7 @@ class CheckpointManager:
 
             checkpoint = {
                 "version": CheckpointManager.CHECKPOINT_VERSION,
+                "working_dir_base": base,
                 **(
                     {"workflow_source": asdict(workflow_source)}
                     if workflow_source is not None
@@ -714,6 +750,9 @@ class CheckpointManager:
                 scrubbed = _scrub_checkpoint_payload(
                     redactor, checkpoint, oci=workflow_source is not None
                 )
+                if scrubbed["working_dir_base"] != base:
+                    logger.warning("Checkpoint save refused: redaction changes working_dir_base")
+                    return None
                 if workflow_source is not None and any(
                     scrubbed.get(key) != checkpoint.get(key) for key in _OCI_CONTROL_FIELDS
                 ):
@@ -764,6 +803,10 @@ class CheckpointManager:
             CheckpointError: If the file is not found, contains invalid JSON,
                 or has an unsupported version.
         """
+        return CheckpointManager._read_checkpoint(checkpoint_path)
+
+    @staticmethod
+    def _read_checkpoint(checkpoint_path: Path, *, include_v1: bool = False) -> CheckpointData:
         if not checkpoint_path.exists():
             raise CheckpointError(
                 f"Checkpoint file not found: {checkpoint_path}",
@@ -773,7 +816,7 @@ class CheckpointManager:
 
         try:
             raw = checkpoint_path.read_text(encoding="utf-8")
-        except OSError as e:
+        except (OSError, UnicodeError) as e:
             raise CheckpointError(
                 f"Cannot read checkpoint file: {e}",
                 checkpoint_path=str(checkpoint_path),
@@ -781,7 +824,7 @@ class CheckpointManager:
 
         try:
             data = json.loads(raw)
-        except json.JSONDecodeError as e:
+        except (json.JSONDecodeError, RecursionError) as e:
             raise CheckpointError(
                 f"Invalid JSON in checkpoint file: {e}",
                 suggestion="The checkpoint file may be corrupted",
@@ -799,16 +842,11 @@ class CheckpointManager:
                 suggestion="This file may not be a valid Conductor checkpoint",
                 checkpoint_path=str(checkpoint_path),
             )
-        if version != CheckpointManager.CHECKPOINT_VERSION:
-            raise CheckpointError(
-                f"Unsupported checkpoint version: {version} "
-                f"(expected {CheckpointManager.CHECKPOINT_VERSION})",
-                suggestion=(
-                    "This checkpoint was created by a different version of Conductor. "
-                    "Re-run the workflow to create a new checkpoint."
-                ),
-                checkpoint_path=str(checkpoint_path),
-            )
+        base = None
+        if not (include_v1 and type(version) is int and version == 1):
+            require_checkpoint_version(version, checkpoint_path)
+            base = data.get("working_dir_base")
+            parse_working_dir_base(base)
 
         # Validate required fields
         required_fields = [
@@ -851,6 +889,7 @@ class CheckpointManager:
 
         return CheckpointData(
             version=data["version"],
+            working_dir_base=base,
             workflow_path=data["workflow_path"] if workflow_source is None else "",
             workflow_hash=data["workflow_hash"],
             created_at=data["created_at"],
@@ -887,7 +926,9 @@ class CheckpointManager:
         rotation. Filename timestamps are only second-granular with a random
         tiebreaker, so with periodic checkpoints (which can write several per
         second) sorting by ``created_at`` avoids resuming from a stale
-        same-second checkpoint and re-running already-completed steps.
+        same-second checkpoint and re-running already-completed steps. Legacy
+        checkpoints participate in selection; callers must strictly load the
+        selected path before executing it.
 
         Args:
             workflow_path: Path to the workflow YAML file.
@@ -895,7 +936,7 @@ class CheckpointManager:
         Returns:
             Path to the most recent checkpoint, or ``None`` if none exist.
         """
-        checkpoints = CheckpointManager.list_checkpoints(workflow_path)
+        checkpoints = CheckpointManager.list_checkpoint_metadata(workflow_path)
         if not checkpoints:
             return None
         # list_checkpoints sorts by created_at descending (newest first).
@@ -905,43 +946,59 @@ class CheckpointManager:
     def list_checkpoints(
         workflow_path: Path | None = None, *, oci_ref: str | None = None
     ) -> list[CheckpointData]:
-        """List all checkpoint files, optionally filtered by workflow.
+        """List current-format checkpoints using the maintenance filename scope.
 
         Args:
-            workflow_path: If provided, only list checkpoints for this workflow.
+            workflow_path: If provided, restrict local files by workflow stem.
 
         Returns:
             List of ``CheckpointData`` sorted by ``created_at`` descending.
         """
-        checkpoints_dir = CheckpointManager.get_checkpoints_dir()
-
+        directory = CheckpointManager.get_checkpoints_dir()
+        # Maintenance must also find canonical files whose stored path was redacted.
+        files = directory.glob(f"{workflow_path.stem}-*.json" if workflow_path else "*.json")
+        checkpoints = CheckpointManager._read_checkpoints(files, oci_ref=oci_ref)
         if workflow_path is not None:
-            workflow_name = workflow_path.stem
-            files = list(checkpoints_dir.glob(f"{workflow_name}-*.json"))
-        else:
-            files = list(checkpoints_dir.glob("*.json"))
+            checkpoints = (cp for cp in checkpoints if cp.workflow_source is None)
+        return sorted(checkpoints, key=lambda cp: cp.created_at, reverse=True)
 
-        results: list[CheckpointData] = []
+    @staticmethod
+    def list_checkpoint_metadata(
+        workflow_path: Path | None = None, *, oci_ref: str | None = None
+    ) -> list[CheckpointData]:
+        """List v1 and v2 for display and selection only, not for execution."""
+        files = CheckpointManager.get_checkpoints_dir().glob("*.json")
+        checkpoints = CheckpointManager._read_checkpoints(files, oci_ref=oci_ref, include_v1=True)
+        if workflow_path is not None:
+            workflow_identity = workflow_path.resolve()
+            checkpoints = (
+                cp
+                for cp in checkpoints
+                if cp.workflow_source is None
+                and isinstance(cp.workflow_path, str)
+                and Path(cp.workflow_path).is_absolute()
+                and Path(os.path.normpath(cp.workflow_path)) == workflow_identity
+            )
+        return sorted(checkpoints, key=lambda cp: cp.created_at, reverse=True)
+
+    @staticmethod
+    def _read_checkpoints(
+        files: Iterable[Path], *, oci_ref: str | None, include_v1: bool = False
+    ) -> Iterator[CheckpointData]:
         for f in files:
             try:
-                cp = CheckpointManager.load_checkpoint(f)
-                if workflow_path is not None and cp.workflow_source is not None:
-                    continue
+                cp = CheckpointManager._read_checkpoint(f, include_v1=include_v1)
                 if oci_ref is not None and (
                     cp.workflow_source is None
                     or oci_ref
                     not in (cp.workflow_source.authored_ref, cp.workflow_source.pinned_ref)
                 ):
                     continue
-                results.append(cp)
+                yield cp
             except CheckpointError:
                 # Skip invalid checkpoint files
                 logger.warning("Skipping invalid checkpoint file: %s", f)
                 continue
-
-        # Sort by created_at descending (most recent first)
-        results.sort(key=lambda c: c.created_at, reverse=True)
-        return results
 
     @staticmethod
     def cleanup(checkpoint_path: Path) -> None:

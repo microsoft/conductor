@@ -10,7 +10,9 @@ fires — the exact path that previously lost progress with no checkpoint.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
+from shutil import copyfile
 from unittest import mock
 from unittest.mock import patch
 
@@ -235,7 +237,9 @@ async def test_initial_and_resumed_dashboard_stop_preserve_workspace_identity(
     # Requirement: both stop generations checkpoint retained identities after lease finalization.
     _backend, _binary, store, log = docker_processes
     engine = lifecycle_engine(tmp_path, last="pause")
-    run_bundle = bundle(tmp_path)
+    run_bundle = replace(bundle(tmp_path), source_roots=((str(tmp_path), "main"),))
+    workflow_path = tmp_path / "workflow.yaml"
+    copyfile(workflow_path, Path(run_bundle.store_path) / "tree" / "main" / workflow_path.name)
     volume = store / "volumes" / "conductor-ws-retention-engine"
     started = asyncio.Event()
 

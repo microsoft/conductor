@@ -89,7 +89,11 @@ def bundle(tmp_path: Path) -> BundleRef:
     tree = tmp_path / "bundle" / "tree" / "main"
     tree.mkdir(parents=True)
     (tree / "payload").write_text("retained", encoding="utf-8")
-    return BundleRef("sha256:retained", str(tmp_path / "bundle"))
+    return BundleRef(
+        "sha256:retained",
+        str(tmp_path / "bundle"),
+        source_roots=((str(tmp_path), "main"),),
+    )
 
 
 def command() -> CommandSpec:

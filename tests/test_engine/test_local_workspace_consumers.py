@@ -212,7 +212,8 @@ async def test_effective_cwd_is_rendered_once_without_config_mutation(
 
 
 @pytest.mark.parametrize("consumer", ["script", "mcp"])
-async def test_mapping_refusal_prevents_dispatch(tmp_path, monkeypatch, consumer):
+@pytest.mark.parametrize("value", ["escape", "missing", "empty", "live-literal"])
+async def test_mapping_refusal_prevents_dispatch(tmp_path, monkeypatch, consumer, value):
     # Requirement: refused cwd preserves active custody until real release, without dispatch.
     monkeypatch.setenv("CONDUCTOR_HOME", str(tmp_path / "home"))
     async with prepared(tmp_path) as (engine, _backend, _lease, binding, _run):
@@ -222,14 +223,16 @@ async def test_mapping_refusal_prevents_dispatch(tmp_path, monkeypatch, consumer
         prepared_identity = marker_path.read_bytes()
         assert json.loads(prepared_identity)["runtime_state"] == "active"
         assert not controller._closed and controller._accepting.is_alive()
+        authored = str(Path(binding.work_root) / "main") if value == "live-literal" else "{{ cwd }}"
+        context = {"cwd": {"escape": "../escape", "missing": "missing", "empty": ""}.get(value)}
         if consumer == "script":
-            step = ScriptStepDef(name="write", command=sys.executable, working_dir="../escape")
+            step = ScriptStepDef(name="write", command=sys.executable, working_dir=authored)
             with pytest.raises(LocalWorkspacePathError):
-                await engine._execute_script(step, {})
+                await engine._execute_script(step, context)
         else:
-            engine.config.workflow.runtime.working_dir = "../escape"
+            engine.config.workflow.runtime.working_dir = authored
             with pytest.raises(ExecutionError):
-                await engine._run_mcp_step(engine.config.agents[1], {})
+                await engine._run_mcp_step(engine.config.agents[1], context)
         assert not binding.runtime_context.process_scopes.proofs
         assert not controller._scopes
         assert not engine._managed_mcp_step_managers
@@ -331,24 +334,47 @@ async def test_failed_startup_remains_registered_before_pool_insertion(tmp_path,
 
 
 async def test_nested_child_script_and_mcp_share_issued_binding(tmp_path, monkeypatch):
-    # Requirement: actual child run/cleanup uses its own staged namespace and the same lease.
+    # Requirement: a child can use the root, its own directory, or a declared staged sibling.
     monkeypatch.setenv("CONDUCTOR_HOME", str(tmp_path / "home"))
     async with prepared(tmp_path) as (engine, _backend, _lease, binding, _run):
-        child = config(cwd="repo")
+        base = Path(binding.work_root) / "main"
+        (base / "child/file").write_text("child-marker")
+        (base / "shared").mkdir()
+        (base / "shared/file").write_text("shared-marker")
+        parent = ScriptStepDef(
+            name="write",
+            command=sys.executable,
+            args=["-c", "from pathlib import Path; Path('file').write_text('root-marker')"],
+        )
+        assert (await engine._execute_script(parent, {})).exit_code == 0
+        child = config()
         script, reader = child.agents[:2]
         assert isinstance(script, ScriptStepDef) and isinstance(reader, MCPStepDef)
-        script.working_dir = "."
+        script.args = [
+            "-c",
+            "from pathlib import Path; print(Path('file').read_text())",
+        ]
         script.routes = [RouteDef(to="read")]
         reader.routes = [RouteDef(to="$end")]
-        child.output = {"seen": "{{ read.output.content[0].text }}"}
+        child.output = {
+            "script": "{{ write.output.stdout | trim }}",
+            "mcp": "{{ read.output.content[0].text }}",
+        }
         child_path = tmp_path / "source/child/child.yaml"
         child_path.parent.mkdir()
         child_path.write_text(json.dumps(child.model_dump(mode="json")))
         step = WorkflowStepDef(name="child", workflow="child/child.yaml", routes=[])
         output, _usage = await engine._execute_subworkflow_with_inputs(step, {})
-        assert output == {"seen": "staged"}
-        assert (Path(binding.work_root) / "main/child/repo/file").read_text() == "staged"
-        assert not (child_path.parent / "repo").exists()
+        assert output == {"script": "root-marker", "mcp": "root-marker"}
+        child.workflow.runtime.working_dir = "{{ workflow.dir }}"
+        child_path.write_text(json.dumps(child.model_dump(mode="json")))
+        output, _usage = await engine._execute_subworkflow_with_inputs(step, {})
+        assert output == {"script": "child-marker", "mcp": "child-marker"}
+        child.workflow.runtime.working_dir = "{{ workflow.dir }}/../shared"
+        child_path.write_text(json.dumps(child.model_dump(mode="json")))
+        output, _usage = await engine._execute_subworkflow_with_inputs(step, {})
+        assert output == {"script": "shared-marker", "mcp": "shared-marker"}
+        assert not (child_path.parent / "file").exists()
         assert binding.runtime_context.process_scopes.proofs
 
 

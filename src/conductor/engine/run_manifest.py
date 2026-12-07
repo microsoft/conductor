@@ -89,7 +89,9 @@ from conductor.digest import canonical_json_digest
 from conductor.exceptions import ConfigurationError
 from conductor.execution import LocalRunnerBackend
 from conductor.execution.docker import DockerRunnerBackend
-from conductor.execution.types import RunnerCapabilities
+from conductor.execution.errors import ExecutionSpecError
+from conductor.execution.local_workspace import expected_root
+from conductor.execution.types import RunnerCapabilities, RunSpec
 from conductor.providers.resolution import (
     effective_mcp_consumer_providers,
     format_claude_agent_sdk_remote_env_error,
@@ -739,9 +741,12 @@ def _require_managed_local_consumer(
     key: str,
     step: ExecutableStepBase,
     config: WorkflowConfig,
+    *,
+    oci_files: OciWorkflowFiles | None = None,
+    workflow_path: Path | None = None,
 ) -> None:
     """Check effective managed consumers without granting host filesystem access."""
-    from conductor.engine.local_workspace import _logical_directory
+    from conductor.engine.local_workspace import _logical_directory, oci_logical_directory
     from conductor.providers.capabilities import get_capabilities
     from conductor.templating import is_jinja_template
 
@@ -758,21 +763,57 @@ def _require_managed_local_consumer(
                 "managed_local_workspace capabilities for retained local execution.",
                 field_path=f"agents.{key}.provider",
             )
-    directories = (
-        [
-            getattr(step, "working_dir", None)
-            if getattr(step, "working_dir", None) is not None
-            else runtime.working_dir,
-            step.settings_dir if isinstance(step, AgentDef) else None,
-        ]
-        if consumer
-        else []
-    )
-    literal = [value for value in directories if value is not None and not is_jinja_template(value)]
+    cwd = getattr(step, "working_dir", None)
+    if consumer and cwd is None:
+        cwd = runtime.working_dir
+    if oci_files is not None and cwd is not None:
+        if not is_jinja_template(cwd):
+            if not cwd.strip() or "\0" in cwd or cwd.startswith("~"):
+                raise ConfigurationError("OCI execution requires a portable working directory.")
+            tree = oci_files.source.store_path / "tree"
+            path = Path(cwd)
+            if path.is_absolute():
+                candidate = Path(os.path.normpath(path))
+                if candidate.is_relative_to(tree):
+                    oci_logical_directory(candidate.relative_to(tree))
+                else:
+                    home = Path(os.environ.get("CONDUCTOR_HOME", Path.home() / ".conductor"))
+                    workspaces = Path(os.path.abspath(home / "workspaces"))
+                    if not candidate.is_relative_to(workspaces):
+                        raise ConfigurationError("OCI execution directory is outside its tree.")
+                    parts = candidate.relative_to(workspaces).parts
+                    # The run ID and binding are not known here; runtime verifies both.
+                    if len(parts) < 3 or Path(*parts[1:3]) != Path("local", "work"):
+                        raise ConfigurationError("OCI execution directory is outside its tree.")
+                    try:
+                        root = expected_root(
+                            RunSpec(
+                                run_id=parts[0],
+                                local_workspace_root=str(workspaces.joinpath(*parts[:2])),
+                            )
+                        )
+                    except ExecutionSpecError as exc:
+                        raise ConfigurationError(
+                            "OCI execution directory is outside its tree."
+                        ) from exc
+                    oci_logical_directory(candidate.relative_to(root / "work"))
+            else:
+                base = oci_files.entrypoint.parent.relative_to(tree)
+                oci_logical_directory(base / path)
+        cwd = None
+    settings = step.settings_dir if isinstance(step, AgentDef) else None
     # Relative traversal is decidable even for programmatic configurations. A
     # real source closure supplies the absolute translation provenance below.
-    for value in literal:
-        if not Path(value).is_absolute():
+    for value in (cwd, settings):
+        if value is None or is_jinja_template(value) or Path(value).is_absolute():
+            continue
+        if oci_files is not None and workflow_path is not None:
+            # OCI cwd was checked against the entrypoint above; settings follow their author.
+            if not value.strip() or "\0" in value or value.startswith("~"):
+                raise ConfigurationError("OCI execution requires a portable working directory.")
+            tree = oci_files.source.store_path / "tree"
+            oci_logical_directory(workflow_path.parent.relative_to(tree) / value)
+        else:
             _logical_directory(value, (), "main", windows=os.name == "nt")
 
 
@@ -1132,10 +1173,12 @@ def compile_run_manifest(
     _preflight: RunPreflight | None = None,
     root_provider_settings: ProviderSettings | None = None,
     oci_files: OciWorkflowFiles | None = None,
+    _oci_root_workspace: WorkspaceConfig | None = None,
 ) -> ResolvedRunManifest:
     """Compile the run-invariant execution manifest for a workflow configuration.
 
-    Pure function: the same inputs always produce the same manifest. Each
+    The manifest is deterministic for the same inputs; retained OCI path
+    admission also depends on the configured local workspace home. Each
     executable step of the root config is resolved through the precedence
     chain (see :func:`effective_profile_name`) to a profile defined in
     ``environment.document.profiles``; script steps are additionally checked
@@ -1253,8 +1296,15 @@ def compile_run_manifest(
                     f"Step '{key}': {backend_name} backend does not support retained workspaces; "
                     "choose a retaining backend or drop persistence."
                 )
-            if backend_name == "local":
-                _require_managed_local_consumer(key, step, config)
+        local_workspace = workspace if workspace is not None else _oci_root_workspace
+        if (
+            backend_name == "local"
+            and local_workspace is not None
+            and local_workspace.persistence != "ephemeral"
+        ):
+            _require_managed_local_consumer(
+                key, step, config, oci_files=oci_files, workflow_path=workflow_path
+            )
         if isinstance(step, ScriptStepDef):
             _require_script_backend_capability(key, backend_name)
             execution = resolve_execution_spec(definition)

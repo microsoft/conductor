@@ -108,7 +108,7 @@ class TestCheckpointListCommand:
     def test_lifecycle_fields_do_not_change_table_columns(self) -> None:
         # Requirement: new checkpoint protocol fields leave the six CLI columns intact.
         with patch.object(
-            CheckpointManager, "list_checkpoints", return_value=_sample_checkpoints()
+            CheckpointManager, "list_checkpoint_metadata", return_value=_sample_checkpoints()
         ):
             result = runner.invoke(app, ["checkpoint", "list"])
 
@@ -125,7 +125,7 @@ class TestCheckpointListCommand:
 
     def test_no_checkpoints(self, tmp_path: Path) -> None:
         """Output when no checkpoints exist."""
-        with patch.object(CheckpointManager, "list_checkpoints", return_value=[]):
+        with patch.object(CheckpointManager, "list_checkpoint_metadata", return_value=[]):
             result = runner.invoke(app, ["checkpoint", "list"])
 
         assert result.exit_code == 0
@@ -134,7 +134,7 @@ class TestCheckpointListCommand:
     def test_with_multiple(self, tmp_path: Path) -> None:
         """List multiple checkpoints."""
         with patch.object(
-            CheckpointManager, "list_checkpoints", return_value=_sample_checkpoints()
+            CheckpointManager, "list_checkpoint_metadata", return_value=_sample_checkpoints()
         ):
             result = runner.invoke(app, ["checkpoint", "list"])
 
@@ -170,7 +170,7 @@ class TestCheckpointListCommand:
             ),
         ]
 
-        with patch.object(CheckpointManager, "list_checkpoints", return_value=checkpoints):
+        with patch.object(CheckpointManager, "list_checkpoint_metadata", return_value=checkpoints):
             result = runner.invoke(app, ["checkpoint", "list"])
 
         assert result.exit_code == 0
@@ -183,7 +183,9 @@ class TestCheckpointListCommand:
         """Filter checkpoints by workflow path."""
         wf_path = _write_workflow(tmp_path, "my-workflow")
 
-        with patch.object(CheckpointManager, "list_checkpoints", return_value=[]) as mock_list:
+        with patch.object(
+            CheckpointManager, "list_checkpoint_metadata", return_value=[]
+        ) as mock_list:
             result = runner.invoke(app, ["checkpoint", "list", str(wf_path)])
 
         assert result.exit_code == 0
@@ -202,7 +204,7 @@ class TestCheckpointListCommand:
         """Message when no checkpoints exist for a specific workflow."""
         wf_path = _write_workflow(tmp_path, "specific-workflow")
 
-        with patch.object(CheckpointManager, "list_checkpoints", return_value=[]):
+        with patch.object(CheckpointManager, "list_checkpoint_metadata", return_value=[]):
             result = runner.invoke(app, ["checkpoint", "list", str(wf_path)])
 
         assert result.exit_code == 0
@@ -214,7 +216,7 @@ class TestCheckpointsDeprecatedAlias:
 
     def test_alias_warns_and_forwards(self) -> None:
         """`checkpoints` emits a deprecation notice and forwards to the impl."""
-        with patch.object(CheckpointManager, "list_checkpoints", return_value=[]):
+        with patch.object(CheckpointManager, "list_checkpoint_metadata", return_value=[]):
             result = runner.invoke(app, ["checkpoints"])
 
         assert result.exit_code == 0
@@ -229,7 +231,7 @@ class TestCheckpointsDeprecatedAlias:
     def test_alias_matches_new_command(self, tmp_path: Path) -> None:
         """Alias renders the same table as ``checkpoint list`` — forwarding parity."""
         with patch.object(
-            CheckpointManager, "list_checkpoints", return_value=_sample_checkpoints()
+            CheckpointManager, "list_checkpoint_metadata", return_value=_sample_checkpoints()
         ):
             alias = runner.invoke(app, ["checkpoints"])
             canonical = runner.invoke(app, ["checkpoint", "list"])
@@ -258,7 +260,7 @@ class TestCheckpointsDeprecatedAlias:
 
     def test_alias_warning_routes_to_stderr(self) -> None:
         """The deprecation notice goes to stderr; the table data goes to stdout."""
-        with patch.object(CheckpointManager, "list_checkpoints", return_value=[]):
+        with patch.object(CheckpointManager, "list_checkpoint_metadata", return_value=[]):
             result = runner.invoke(app, ["checkpoints"])
 
         assert result.exit_code == 0
@@ -300,7 +302,7 @@ class TestContinuationCheckpointListing:
             trigger="continuation",
             generation=7,
         )
-        with patch.object(CheckpointManager, "list_checkpoints", return_value=[cp]):
+        with patch.object(CheckpointManager, "list_checkpoint_metadata", return_value=[cp]):
             result = runner.invoke(app, ["checkpoint", "list"])
         assert result.exit_code == 0
         assert "continuation" in result.output

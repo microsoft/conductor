@@ -15,8 +15,11 @@ Tests cover:
 
 from __future__ import annotations
 
+import asyncio
+import os
 import sys
-from unittest.mock import MagicMock
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -34,12 +37,105 @@ from conductor.config.schema import (
 )
 from conductor.engine.workflow import WorkflowEngine
 from conductor.events import WorkflowEvent, WorkflowEventEmitter
-from conductor.exceptions import ConfigurationError, TemplateError, ValidationError
+from conductor.exceptions import ConfigurationError, ExecutionError, TemplateError, ValidationError
 from conductor.providers.copilot import CopilotProvider
 
 
 class TestScriptWorkflowLinear:
     """Tests for linear workflows with script steps."""
+
+    @pytest.mark.parametrize(
+        ("target", "error"),
+        [("", "rendered to an empty string"), ("missing", "does not exist or is not a directory")],
+    )
+    async def test_invalid_runtime_cwd_never_spawns(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str, error: str
+    ) -> None:
+        # Requirement: invalid selected cwd must fail before starting a Local script.
+        monkeypatch.chdir(tmp_path)
+        config = WorkflowConfig(
+            workflow=WorkflowDef(
+                name="invalid-cwd",
+                entry_point="run",
+                runtime=RuntimeConfig(working_dir="{{ workflow.input.target }}"),
+            ),
+            agents=[ScriptStepDef(name="run", command=sys.executable)],
+        )
+        with (
+            patch("asyncio.create_subprocess_exec") as spawn,
+            pytest.raises(ExecutionError, match=error) as refusal,
+        ):
+            await WorkflowEngine(config).run({"target": target})
+        spawn.assert_not_called()
+        print(f"refusal={refusal.value}; spawn_calls={spawn.call_count}")
+
+    async def test_continue_preserves_run_base(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Requirement: $continue preserves the root base even if ambient cwd changes.
+        launch = tmp_path / "launch"
+        moved = tmp_path / "moved"
+        launch.mkdir()
+        moved.mkdir()
+        (launch / "marker").write_text("run-base", encoding="utf-8")
+        (moved / "marker").write_text("ambient", encoding="utf-8")
+        monkeypatch.chdir(launch)
+        config = WorkflowConfig(
+            workflow=WorkflowDef(name="stable-cwd", entry_point="read"),
+            agents=[
+                ScriptStepDef(
+                    name="read",
+                    command=sys.executable,
+                    args=["-c", "from pathlib import Path; print(Path('marker').read_text())"],
+                    routes=[
+                        RouteDef(to="$continue", when="{{ workflow.generation == 1 }}"),
+                        RouteDef(to="$end"),
+                    ],
+                ),
+            ],
+            output={"marker": "{{ read.output.stdout | trim }}"},
+        )
+        emitter = WorkflowEventEmitter()
+
+        def move_on_continue(event: WorkflowEvent) -> None:
+            if event.type == "run_continued":
+                monkeypatch.chdir(moved)
+
+        emitter.subscribe(move_on_continue)
+        result = await WorkflowEngine(config, event_emitter=emitter).run({})
+        assert Path.cwd() == moved.resolve()
+        assert result == {"marker": "run-base"}
+        print(f"generation 2: {result=}, ambient={(moved / 'marker').read_text(encoding='utf-8')}")
+
+    @pytest.mark.skipif(os.name != "posix", reason="requires POSIX directory search permissions")
+    async def test_unsearchable_runtime_cwd_never_spawns(self, tmp_path: Path) -> None:
+        # Requirement: a directory without search access must fail before spawning.
+        target = tmp_path / "no-search"
+        target.mkdir()
+        target.chmod(0o600)
+        try:
+            assert target.is_dir()
+            if os.access(target, os.X_OK):
+                pytest.skip("test user can traverse directories without search mode bits")
+            config = WorkflowConfig(
+                workflow=WorkflowDef(
+                    name="permission",
+                    entry_point="run",
+                    runtime=RuntimeConfig(working_dir=str(target)),
+                ),
+                agents=[ScriptStepDef(name="run", command=sys.executable)],
+            )
+            with (
+                patch(
+                    "asyncio.create_subprocess_exec", wraps=asyncio.create_subprocess_exec
+                ) as spawn,
+                pytest.raises(ExecutionError, match="is not searchable") as refusal,
+            ):
+                await WorkflowEngine(config).run({})
+            spawn.assert_not_called()
+            print(f"refusal={refusal.value}; actual spawn_calls={spawn.call_count}")
+        finally:
+            target.chmod(0o700)
 
     @pytest.mark.asyncio
     async def test_script_step_runs_to_end(self) -> None:

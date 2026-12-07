@@ -55,18 +55,22 @@ aren't local file consumers.
 
 ## Directories and providers
 
-The default local working directory is the staged directory of the current
-workflow. For retained local scripts, the selected directory is the step's
-`working_dir`, then `workflow.runtime.working_dir`, then that staged workflow
-directory. Rendered directory fields are mapped into the live tree and
+The default working directory is the root bundle directory under `work/`,
+shared by parent and child workflows. Agents and scripts use a step override
+first; direct stdio MCP does not have a step override. All three use the
+current workflow's `workflow.runtime.working_dir` before falling back to
+that base. Relative overrides also resolve from the base. Rendered
+directory fields are mapped into the live tree and
 checked for existence and containment at dispatch time. A directory created
 by an earlier step can therefore be used later. An unavailable or escaping
 directory is refused; Conductor doesn't fall back to the host directory.
 
-Only typed directory fields and selected dependency paths are mapped.
-Commands, arguments, environment values, and prompts aren't rewritten as
-paths. Relative file arguments work from the staged working directory;
-authored absolute paths in ordinary strings remain as written. A process may
+In executable fields, `workflow.dir` and `workflow.file` refer to the current
+workflow's staged YAML. Use `working_dir: "{{ workflow.dir }}"` to select
+that directory, or use `{{ workflow.dir }}/asset.txt` to name an asset
+without changing cwd. Arbitrary paths in commands, arguments, environment
+values and prompts are not rewritten; `settings_dir` and dependency
+selection still use the source context. A process may
 still access files allowed by the host. Retention doesn't expand settings
 tiers, tool or MCP allowlists, credentials, or explicit filesystem grants.
 

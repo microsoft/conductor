@@ -422,17 +422,24 @@ async def invocation(engine: WorkflowEngine, name: str = "worker", **kwargs):
 
 async def test_main_reads_staged_eager_bytes_after_source_removal(tmp_path, monkeypatch):
     # Requirement: the actual main handler uses staged skill/reference bytes, not deleted sources.
+    # The same template uses the invocation cwd and the independent source settings mapping.
     async with prepared_agents(tmp_path, monkeypatch) as (engine, provider):
         shutil.rmtree(tmp_path / "source/skills")
+        original = engine.config.agents[0]
+        assert isinstance(original, AgentDef)
+        original.working_dir = original.settings_dir = "{{ workflow.dir }}"
+        original.prompt = "{{ workflow.file }}"
         await engine._execute_loop("worker")
         call = provider.calls[0]
         assert "STAGED_ONE_REFERENCE" in call["prompt"]
         binding = engine._local_workspace_binding()
         assert binding is not None
         assert call["managed_workspace"] is binding.runtime_context
-        assert call["agent"].working_dir == str(Path(binding.work_root) / "main")
-        original = engine.config.agents[0]
-        assert isinstance(original, AgentDef) and original.working_dir is None
+        directory = Path(binding.work_root) / "main"
+        assert call["agent"].working_dir == str(directory)
+        assert call["agent"].settings_dir == str(directory)
+        assert str(directory / "flow.yaml") in call["prompt"]
+        assert original.working_dir == original.settings_dir == "{{ workflow.dir }}"
         assert engine._execution_session.executed_backends() == {"local"}
 
 
@@ -972,13 +979,22 @@ async def test_component_switches_do_not_broaden_union_translation(tmp_path, mon
         assert call["custom_agents"] is None and call["extra_mcp_servers"] is None
 
 
-async def test_nested_child_uses_its_workflow_filename_and_namespace(tmp_path, monkeypatch):
-    # Requirement: a same-named child agent never consumes the root workflow's selection.
+@pytest.mark.parametrize("shared", [False, True])
+async def test_nested_child_uses_its_workflow_filename_and_namespace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared: bool
+) -> None:
+    # Requirement: a child keeps its frozen selection when it selects a declared staged sibling.
     def child_source(source: Path) -> None:
         child = source / "child"
         write_skill(child / "skills/one", "CHILD_STAGED")
         write_skill(child / "skills/two", "CHILD_UNUSED")
-        (child / "flow.yaml").write_text(FLOW)
+        child_flow = FLOW
+        if shared:
+            child_flow = FLOW.replace(
+                "    provider: openai\n",
+                "    provider: openai\n    working_dir: '{{ workflow.dir }}/../shared'\n",
+            )
+        (child / "flow.yaml").write_text(child_flow)
 
     flow = """\
 workflow: {name: parent, entry_point: child}
@@ -992,11 +1008,25 @@ agents:
         engine,
         provider,
     ):
-        await engine._execute_loop("child")
-        assert len(provider.calls) == 1 and "CHILD_STAGED_REFERENCE" in provider.calls[0]["prompt"]
         binding = engine._local_workspace_binding()
         assert binding is not None
-        assert provider.calls[0]["agent"].working_dir == str(Path(binding.work_root) / "main/child")
+        main = Path(binding.work_root) / "main"
+        expected = main / "shared" if shared else main
+        expected.mkdir(exist_ok=True)
+        (expected / "file").write_bytes(b"shared-marker" if shared else b"root-marker")
+        recorded: list[bytes] = []
+        execute = provider.execute
+
+        async def read_marker(agent, context, rendered_prompt, **kwargs) -> AgentOutput:
+            assert agent.working_dir is not None
+            recorded.append((Path(agent.working_dir) / "file").read_bytes())
+            return await execute(agent, context, rendered_prompt, **kwargs)
+
+        monkeypatch.setattr(provider, "execute", read_marker)
+        await engine._execute_loop("child")
+        assert len(provider.calls) == 1 and "CHILD_STAGED_REFERENCE" in provider.calls[0]["prompt"]
+        assert provider.calls[0]["agent"].working_dir == str(expected)
+        assert recorded == [b"shared-marker" if shared else b"root-marker"]
 
 
 @pytest.mark.parametrize("capability", ["working_dir", "managed_local_workspace"])
@@ -1492,7 +1522,8 @@ async def test_oci_root_required_plugin_projection_is_proven_before_dispatch(
         match = "undeclared nodes"
     identity = initial._execution_session.workspace_identities()["local"]
     checkpoint = CheckpointData(
-        version=1,
+        version=2,
+        working_dir_base=str(initial._execution_session.working_dir_base),
         workflow_path=str(files.entrypoint),
         workflow_hash="fixture",
         created_at="2026-01-01T00:00:00Z",

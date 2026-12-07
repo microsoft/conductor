@@ -276,7 +276,7 @@ class TestSaveCheckpoint:
         assert path.suffix == ".json"
 
         data = json.loads(path.read_text())
-        assert data["version"] == 1
+        assert data["version"] == 2
         assert data["current_agent"] == "agent_b"
         assert data["failure"]["error_type"] == "RuntimeError"
         assert data["failure"]["message"] == "boom"
@@ -515,7 +515,7 @@ class TestLoadCheckpoint:
         cp = CheckpointManager.load_checkpoint(saved_path)
 
         assert isinstance(cp, CheckpointData)
-        assert cp.version == 1
+        assert cp.version == 2
         assert cp.current_agent == "synthesizer"
         assert cp.failure["error_type"] == "ValueError"
         assert cp.context["agent_outputs"]["planner"]["plan"] == "go"
@@ -549,10 +549,31 @@ class TestLoadCheckpoint:
 
     def test_missing_required_field(self, tmp_path: Path) -> None:
         f = tmp_path / "incomplete.json"
-        f.write_text(json.dumps({"version": 1, "workflow_path": "/x"}))
+        f.write_text(json.dumps({"version": 2, "working_dir_base": str(tmp_path)}))
 
         with pytest.raises(CheckpointError, match="missing required field"):
             CheckpointManager.load_checkpoint(f)
+
+    @pytest.mark.parametrize(
+        "base", [None, "", " ", 42, "relative", r"C:drive-relative", "/nul\0", REDACTED_MARKER]
+    )
+    def test_v2_requires_a_native_absolute_base(self, tmp_path: Path, base: Any) -> None:
+        # Requirement: invalid or redacted base metadata must not become executable state.
+        path = _write_checkpoint_file(
+            tmp_path,
+            "invalid-base.json",
+            "2026-01-01T00:00:00Z",
+            run_id="run",
+            trigger="failure",
+        )
+        data = json.loads(path.read_text())
+        if base is None:
+            del data["working_dir_base"]
+        else:
+            data["working_dir_base"] = base
+        path.write_text(json.dumps(data))
+        with pytest.raises(CheckpointError, match="working_dir_base"):
+            CheckpointManager.load_checkpoint(path)
 
     def test_loads_legacy_checkpoint_without_run_id_or_event_log_path(self, tmp_path: Path) -> None:
         """Old checkpoints written before this PR have neither field.
@@ -564,7 +585,8 @@ class TestLoadCheckpoint:
         legacy.write_text(
             json.dumps(
                 {
-                    "version": 1,
+                    "version": 2,
+                    "working_dir_base": str(tmp_path),
                     "workflow_path": "/x.yaml",
                     "workflow_hash": "sha256:abc",
                     "created_at": "2026-01-01T00:00:00+00:00",
@@ -594,7 +616,8 @@ class TestLoadCheckpoint:
         legacy.write_text(
             json.dumps(
                 {
-                    "version": 1,
+                    "version": 2,
+                    "working_dir_base": str(tmp_path),
                     "workflow_path": "/x.yaml",
                     "workflow_hash": "sha256:abc",
                     "created_at": "2026-01-01T00:00:00+00:00",
@@ -647,8 +670,9 @@ class TestFindLatestCheckpoint:
         cp2 = tmp_path / "workflow-20260201-120000.json"
 
         checkpoint_data = {
-            "version": 1,
-            "workflow_path": str(wf),
+            "version": 2,
+            "working_dir_base": str(tmp_path),
+            "workflow_path": str(wf.resolve()),
             "workflow_hash": "sha256:abc",
             "created_at": "2026-01-01T12:00:00Z",
             "failure": {"error_type": "E", "message": "m", "agent": "a", "iteration": 0},
@@ -659,14 +683,31 @@ class TestFindLatestCheckpoint:
             "copilot_session_ids": {},
         }
 
+        checkpoint_data.update(run_id="same-run", trigger="periodic")
         cp1.write_text(json.dumps(checkpoint_data))
         checkpoint_data["created_at"] = "2026-02-01T12:00:00Z"
+        checkpoint_data["version"] = 1
+        checkpoint_data.pop("working_dir_base")
         cp2.write_text(json.dumps(checkpoint_data))
+        checkpoint_data["created_at"] = "2026-03-01T12:00:00Z"
+        malformed = dict(checkpoint_data)
+        del malformed["workflow_hash"]
+        (tmp_path / "workflow-malformed.json").write_text(json.dumps(malformed))
+        (tmp_path / "workflow-unknown.json").write_text(
+            json.dumps(dict(checkpoint_data, version=9))
+        )
 
         with patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path):
             latest = CheckpointManager.find_latest_checkpoint(wf)
-
-        assert latest == cp2
+            # Requirement: select the newest even when its version cannot execute.
+            assert latest == cp2
+            with pytest.raises(CheckpointError, match="Unsupported checkpoint version: 1"):
+                CheckpointManager.load_checkpoint(cp2)
+            # Requirement: automatic per-run cleanup must preserve the visible v1 file.
+            CheckpointManager.cleanup_periodic_for_run(wf, "same-run")
+            assert not cp1.exists()
+            assert cp2.exists()
+            assert [cp.file_path for cp in CheckpointManager.list_checkpoint_metadata(wf)] == [cp2]
 
     def test_ignores_other_workflow_checkpoints(self, tmp_path: Path) -> None:
         wf = _write_workflow(tmp_path)
@@ -693,7 +734,8 @@ class TestListCheckpoints:
     ) -> Path:
         """Write a valid checkpoint JSON file."""
         data = {
-            "version": 1,
+            "version": 2,
+            "working_dir_base": str(directory),
             "workflow_path": workflow_path,
             "workflow_hash": "sha256:abc",
             "created_at": created_at,
@@ -732,19 +774,21 @@ class TestListCheckpoints:
         assert result[2].created_at == "2026-01-01T10:00:00Z"
 
     def test_filter_by_workflow(self, tmp_path: Path) -> None:
-        self._create_checkpoint_file(tmp_path, "alpha-20260101-100000.json", "2026-01-01T10:00:00Z")
-        self._create_checkpoint_file(tmp_path, "beta-20260101-100000.json", "2026-01-01T10:00:00Z")
-        self._create_checkpoint_file(tmp_path, "alpha-20260201-100000.json", "2026-02-01T10:00:00Z")
-
+        # Requirement: same-stem files in other directories cannot claim this workflow.
         wf = tmp_path / "alpha.yaml"
         wf.write_text("name: alpha\n")
+        for name, created_at, source in (
+            ("alpha-old.json", "2026-01-01T10:00:00Z", wf),
+            ("alpha-foreign.json", "2026-03-01T10:00:00Z", tmp_path / "elsewhere" / wf.name),
+            ("alpha-new.json", "2026-02-01T10:00:00Z", wf),
+        ):
+            self._create_checkpoint_file(tmp_path, name, created_at, str(source.resolve()))
 
         with patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path):
-            result = CheckpointManager.list_checkpoints(wf)
+            result = CheckpointManager.list_checkpoint_metadata(wf)
+            assert CheckpointManager.find_latest_checkpoint(wf) == tmp_path / "alpha-new.json"
 
-        assert len(result) == 2
-        for cp in result:
-            assert cp.file_path.name.startswith("alpha-")
+        assert [cp.file_path.name for cp in result] == ["alpha-new.json", "alpha-old.json"]
 
     def test_skips_invalid_files(self, tmp_path: Path) -> None:
         self._create_checkpoint_file(tmp_path, "wf-20260101-100000.json", "2026-01-01T10:00:00Z")
@@ -799,7 +843,7 @@ class TestSaveLoadRoundTrip:
         assert saved is not None
         cp = CheckpointManager.load_checkpoint(saved)
 
-        assert cp.version == 1
+        assert cp.version == 2
         assert cp.current_agent == "synthesizer"
         assert cp.inputs == {"topic": "AI"}
         assert cp.context["agent_outputs"]["planner"]["plan"] == "research"
@@ -959,13 +1003,14 @@ def _write_checkpoint_file(
     *,
     run_id: str,
     trigger: str,
-    workflow_path: str = "/wf.yaml",
+    workflow_path: str | None = None,
 ) -> Path:
     """Write a valid checkpoint JSON with controllable trigger/run_id/created_at."""
     is_failure = trigger == "failure"
     data = {
-        "version": 1,
-        "workflow_path": workflow_path,
+        "version": 2,
+        "working_dir_base": str(directory),
+        "workflow_path": workflow_path or str((directory / "workflow.yaml").resolve()),
         "workflow_hash": "sha256:abc",
         "created_at": created_at,
         "trigger": trigger,
@@ -1103,6 +1148,47 @@ class TestRotatePeriodicCheckpoints:
 
 
 class TestCleanupPeriodicForRun:
+    def test_redacted_workflow_path_rotates_and_cleans_canonical_files(
+        self, tmp_path: Path
+    ) -> None:
+        # Requirement: redacting source identity does not orphan canonical recovery files.
+        wf = _write_workflow(tmp_path)
+        with patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path):
+            older, newer = [
+                _write_checkpoint_file(
+                    tmp_path,
+                    f"workflow-{day}.json",
+                    f"2026-03-{day}T00:00:00Z",
+                    run_id="mine",
+                    trigger="periodic",
+                    workflow_path=str(tmp_path / REDACTED_MARKER / wf.name),
+                )
+                for day in ("01", "02")
+            ]
+            assert CheckpointManager.list_checkpoint_metadata(wf) == []
+            CheckpointManager.rotate_periodic_checkpoints(wf, "mine", keep_last=1)
+            assert not older.exists() and newer.exists()
+            CheckpointManager.cleanup_periodic_for_run(wf, "mine")
+            assert not newer.exists()
+
+    def test_cleanup_does_not_remove_renamed_copy(self, tmp_path: Path) -> None:
+        # Requirement: matching JSON identity alone cannot put a renamed copy in cleanup scope.
+        wf = _write_workflow(tmp_path)
+        original = _write_checkpoint_file(
+            tmp_path,
+            "workflow-original.json",
+            "2026-03-01T00:00:00Z",
+            run_id="mine",
+            trigger="periodic",
+        )
+        copy = original.with_name(f"saved-{original.name}")
+        payload = original.read_bytes()
+        copy.write_bytes(payload)
+        with patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path):
+            CheckpointManager.cleanup_periodic_for_run(wf, "mine")
+        assert not original.exists()
+        assert copy.read_bytes() == payload
+
     def test_removes_all_periodic_for_run_keeps_failure(self, tmp_path: Path) -> None:
         wf = _write_workflow(tmp_path, "name: wf\n")
         for i in range(3):
@@ -1367,7 +1453,7 @@ class TestLifecycleCheckpointBlocks:
             )
         assert path is not None
         loaded = CheckpointManager.load_checkpoint(path)
-        assert loaded.version == CheckpointManager.CHECKPOINT_VERSION == 1
+        assert loaded.version == CheckpointManager.CHECKPOINT_VERSION == 2
         assert loaded.workspace == workspace
         assert loaded.resume_contract == contract
         assert loaded.interrupted_step == interrupted
@@ -1396,7 +1482,8 @@ class TestLifecycleCheckpointBlocks:
             )
         assert path is not None
         old_envelope = {
-            "version": 1,
+            "version": 2,
+            "working_dir_base": str(Path.cwd()),
             "workflow_path": str(wf.resolve()),
             "workflow_hash": CheckpointManager.compute_workflow_hash(wf),
             "created_at": fixed_now.isoformat(),
@@ -1498,7 +1585,8 @@ class TestLifecycleCheckpointBlocks:
     ) -> None:
         # Requirement: incomplete lifecycle metadata fails at load with its field named.
         payload = {
-            "version": 1,
+            "version": 2,
+            "working_dir_base": str(tmp_path),
             "workflow_path": "/x.yaml",
             "workflow_hash": "sha256:a",
             "created_at": "2026-01-01T00:00:00+00:00",
@@ -1522,7 +1610,8 @@ class TestLifecycleCheckpointBlocks:
     ) -> None:
         # Requirement: bundle_digest is nullable, otherwise a non-empty string.
         payload = {
-            "version": 1,
+            "version": 2,
+            "working_dir_base": str(tmp_path),
             "workflow_path": "/x.yaml",
             "workflow_hash": "sha256:a",
             "created_at": "2026-01-01T00:00:00+00:00",
@@ -1554,7 +1643,8 @@ class TestLifecycleCheckpointBlocks:
     def test_bundle_digest_can_be_absent(self, tmp_path: Path) -> None:
         # Requirement: legacy lifecycle contracts may omit bundle_digest.
         payload = {
-            "version": 1,
+            "version": 2,
+            "working_dir_base": str(tmp_path),
             "workflow_path": "/x.yaml",
             "workflow_hash": "sha256:a",
             "created_at": "2026-01-01T00:00:00+00:00",
@@ -1603,7 +1693,7 @@ class TestContinuationCheckpoints:
             tmp_path, trigger="continuation", run_id="r1", generation=3, accounting=accounting
         )
         cp = CheckpointManager.load_checkpoint(path)
-        assert cp.version == CheckpointManager.CHECKPOINT_VERSION == 1
+        assert cp.version == CheckpointManager.CHECKPOINT_VERSION == 2
         assert cp.trigger == "continuation"
         assert cp.generation == 3
         assert cp.original_inputs == {"a": 1}

@@ -74,11 +74,21 @@ def test_skill_host_case_uses_platform_normcase(tmp_path: Path) -> None:
 def test_relative_working_dir_uses_host_separators(tmp_path: Path) -> None:
     # Requirement: host separators resolve before the path is emitted as a POSIX workspace path.
     bundle = _bundle(tmp_path)
-    spellings = ["src/pkg", r"src\pkg"]
-    if not os.path.isabs("/workspace/generated"):
-        spellings.append("/workspace/generated")
-    for authored in spellings:
+    for authored in ["src/pkg", r"src\pkg"]:
         parts = Path(os.path.normpath(authored)).parts
         assert map_agent_paths(
             replace(_spec(), working_dir=authored), bundle
         ).working_dir_candidates == ("/workspace/main/" + "/".join(parts),)
+
+
+@pytest.mark.parametrize("authored", ["/workspace/generated", "/workspace/main/../generated"])
+def test_container_cwd_precedes_host_path_parsing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, authored: str
+) -> None:
+    # Requirement: Windows must not reinterpret a POSIX container path as host-relative.
+    bundle = replace(_bundle(tmp_path), root="registry/test")
+    host_isabs = os.path.isabs
+    monkeypatch.setattr(os.path, "isabs", lambda path: path != authored and host_isabs(path))
+    assert map_agent_paths(
+        replace(_spec(), working_dir=authored), bundle
+    ).working_dir_candidates == ("/workspace/generated",)

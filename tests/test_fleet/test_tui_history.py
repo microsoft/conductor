@@ -143,6 +143,7 @@ def _write_checkpoint(
         created_at = time.strftime("%Y-%m-%dT%H:%M:%S+00:00")
     data = {
         "version": CheckpointManager.CHECKPOINT_VERSION,
+        "working_dir_base": str(workflow_path.parent),
         "workflow_path": str(workflow_path),
         "workflow_hash": "sha256:deadbeef",
         "created_at": created_at,

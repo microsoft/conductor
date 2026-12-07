@@ -152,6 +152,21 @@ class LocalWorkspacePathMapper:
         """
         return self._live_directory(_namespace(namespace))
 
+    def map_working_directory(self, rendered: str | None, *, from_template: bool) -> str:
+        """Resolve cwd against the bundle root, without extending declared source roots."""
+        if from_template and rendered is not None and self.workflow_namespace is not None:
+            path = _host_path(rendered, windows=os.name == "nt")
+            if path.is_absolute():
+                work = Path(self.binding.work_root)
+                # workflow.dir is already staged; normalization may leave the current child.
+                for _, namespace in self.binding.bundle.source_roots:
+                    logical = _namespace(namespace)
+                    source = work.joinpath(*logical.parts)
+                    if path.is_relative_to(source):
+                        tail = path.relative_to(source)
+                        return self._live_directory(logical.joinpath(*tail.parts))
+        return LocalWorkspacePathMapper(self.binding).map_directory(rendered)
+
     def _live_directory(self, logical: PurePosixPath) -> str:
         """Check the mutable tree on every call, including resolved containment."""
         return checked_live_directory(Path(self.binding.work_root), logical)
@@ -175,3 +190,11 @@ def checked_live_directory(work: Path, logical: PurePosixPath) -> str:
     except (OSError, ValueError, RuntimeError):
         raise LocalWorkspacePathError("unavailable_directory") from None
     return str(candidate)
+
+
+def oci_logical_directory(logical: Path) -> Path:
+    """Normalize a directory relative to the verified OCI tree, without probing the CAS."""
+    logical = Path(os.path.normpath(logical))
+    if logical.anchor or ".." in logical.parts:
+        raise ConfigurationError("OCI execution directory escapes its tree.")
+    return logical

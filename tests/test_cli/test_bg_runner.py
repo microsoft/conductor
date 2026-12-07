@@ -492,6 +492,7 @@ class TestLaunchBackgroundRoutesThroughSpawnDetached:
         before = dict(os.environ)
         wf_path = tmp_path / "wf.yaml"
         wf_path.write_text("workflow: {name: x, entry_point: a}\nagents: []\n")
+        checkpoint = _write_discoverable_checkpoint(wf_path)
 
         fake_proc = MagicMock(pid=2)
         fake_proc.poll.return_value = None
@@ -514,6 +515,8 @@ class TestLaunchBackgroundRoutesThroughSpawnDetached:
         assert launch.url == "http://127.0.0.1:9302"
         mock_spawn.assert_called_once()
         cmd = mock_spawn.call_args.args[0]
+        # Requirement: workflow-only resume pins parent's exact selection in the worker argv.
+        assert cmd[cmd.index("--from") + 1] == str(checkpoint.absolute())
         env = mock_spawn.call_args.args[1]
         assert "resume" in cmd
         assert "--web" in cmd
@@ -528,6 +531,7 @@ class TestLaunchBackgroundRoutesThroughSpawnDetached:
         """--guidance texts are forwarded as repeated --guidance argv entries."""
         wf_path = tmp_path / "wf.yaml"
         wf_path.write_text("workflow: {name: x, entry_point: a}\nagents: []\n")
+        _write_discoverable_checkpoint(wf_path)
 
         fake_proc = MagicMock(pid=3)
         fake_proc.poll.return_value = None
@@ -580,6 +584,7 @@ class TestLaunchBackgroundRoutesThroughSpawnDetached:
     ) -> None:
         wf_path = tmp_path / "wf.yaml"
         wf_path.write_text("workflow: {name: x, entry_point: a}\nagents: []\n")
+        _write_discoverable_checkpoint(wf_path)
 
         with (
             patch.object(
@@ -664,9 +669,15 @@ class TestLaunchBackgroundCwd:
         cmd = mock_spawn.call_args.args[0]
         assert "-P" in cmd
 
-    def test_launch_background_resume_forwards_cwd_to_spawn_detached(self, tmp_path: Path) -> None:
+    def test_launch_background_resume_forwards_cwd_to_spawn_detached(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Requirement: a worker launched elsewhere still receives the caller's exact checkpoint.
         wf_path = tmp_path / "wf.yaml"
         wf_path.write_text("workflow: {name: x, entry_point: a}\nagents: []\n")
+        checkpoint = tmp_path / "selected.json"
+        _write_checkpoint_json(checkpoint, run_id="", event_log_path="", workflow_path=wf_path)
+        monkeypatch.chdir(tmp_path)
         launch_dir = tmp_path / "launch-dir"
         launch_dir.mkdir()
 
@@ -684,7 +695,7 @@ class TestLaunchBackgroundCwd:
         ):
             bg_runner.launch_background_resume(
                 workflow_path=wf_path,
-                checkpoint_path=None,
+                checkpoint_path=Path(checkpoint.name),
                 web_port=9313,
                 cwd=launch_dir,
             )
@@ -693,6 +704,7 @@ class TestLaunchBackgroundCwd:
         assert mock_spawn.call_args.kwargs["cwd"] == launch_dir
         cmd = mock_spawn.call_args.args[0]
         assert "-P" in cmd
+        assert cmd[cmd.index("--from") + 1] == str(checkpoint)
 
     def test_bad_cwd_raises_before_any_spawn_is_attempted(self, tmp_path: Path) -> None:
         """A ``cwd`` that is not a directory is rejected *before* the bg log
@@ -1639,6 +1651,7 @@ def _write_checkpoint_json(
         json.dumps(
             {
                 "version": CheckpointManager.CHECKPOINT_VERSION,
+                "working_dir_base": str(workflow_path.parent),
                 "workflow_path": str(workflow_path),
                 "workflow_hash": "sha256:deadbeef",
                 "created_at": "2026-01-01T00:00:00+00:00",
@@ -1868,10 +1881,13 @@ class TestResumeLaunchPollsCheckpointRunId:
         mock_read.assert_called_once_with("cafef00d")
 
     def test_falls_back_to_fresh_run_id_when_no_checkpoint_reuse(self, tmp_path: Path) -> None:
-        """No checkpoint (or one whose event log vanished) -- fresh id, as before."""
+        """A usable checkpoint with no run ID requests a fresh ID."""
         from conductor.engine.checkpoint import CheckpointManager
 
         wf_path = _write_workflow(tmp_path)
+        _write_checkpoint_json(
+            tmp_path / "test-wf-selected.json", run_id="", event_log_path="", workflow_path=wf_path
+        )
 
         fake_proc = MagicMock(pid=4)
         fake_proc.poll.return_value = None
@@ -1900,6 +1916,14 @@ def _write_workflow(tmp_path: Path) -> Path:
     wf_path = tmp_path / "test-wf.yaml"
     wf_path.write_text("workflow: {name: x, entry_point: a}\nagents: []\n")
     return wf_path
+
+
+def _write_discoverable_checkpoint(workflow: Path) -> Path:
+    from conductor.engine.checkpoint import CheckpointManager
+
+    path = CheckpointManager.get_checkpoints_dir() / f"{workflow.stem}-selected.json"
+    _write_checkpoint_json(path, run_id="", event_log_path="", workflow_path=workflow)
+    return path
 
 
 @pytest.fixture(autouse=True)
@@ -2400,6 +2424,7 @@ class TestLaunchedArgvIsAcceptedByTheChildCLI:
     def test_resume_launcher_emits_only_declared_flags(self, tmp_path: Path) -> None:
         wf_path = tmp_path / "wf.yaml"
         wf_path.write_text("workflow: {name: x, entry_point: a}\nagents: []\n")
+        _write_discoverable_checkpoint(wf_path)
 
         fake_proc = MagicMock(pid=2)
         fake_proc.poll.return_value = None
@@ -3564,6 +3589,9 @@ class TestReparentRouting:
         from conductor.engine.checkpoint import CheckpointManager
 
         wf_path = _write_workflow(tmp_path)
+        _write_checkpoint_json(
+            tmp_path / "test-wf-selected.json", run_id="", event_log_path="", workflow_path=wf_path
+        )
         calls: list[dict[str, Any]] = []
 
         with (
@@ -3597,6 +3625,7 @@ class TestReparentRouting:
             patch.object(bg_runner, "_resolve_start_timeout", return_value=0.0),
         ):
             if resume:
+                _write_discoverable_checkpoint(wf_path)
                 bg_runner.launch_background_resume(
                     workflow_path=wf_path, checkpoint_path=None, web_port=9671
                 )
@@ -3619,6 +3648,7 @@ class TestReparentRouting:
             pytest.raises(RuntimeError, match="does not exist"),
         ):
             if resume:
+                _write_discoverable_checkpoint(wf_path)
                 bg_runner.launch_background_resume(
                     workflow_path=wf_path,
                     checkpoint_path=None,
@@ -3681,6 +3711,7 @@ class TestServiceLaunchOptions:
         wf_path = _write_workflow(tmp_path)
         with patch.object(bg_runner, "_spawn_bg_child") as spawn:
             if resume:
+                _write_discoverable_checkpoint(wf_path)
                 bg_runner.launch_background_resume(
                     workflow_path=wf_path,
                     checkpoint_path=None,
@@ -3709,6 +3740,7 @@ class TestServiceLaunchOptions:
         wf_path = _write_workflow(tmp_path)
         with patch.object(bg_runner, "_spawn_bg_child") as spawn:
             if resume:
+                _write_discoverable_checkpoint(wf_path)
                 bg_runner.launch_background_resume(
                     workflow_path=wf_path, checkpoint_path=None, web_port=9681
                 )
@@ -3868,8 +3900,10 @@ class TestLifecycleArgvForwarding:
         assert "--exit-on-completion" in cmd
 
     def test_resume_argv(self, tmp_path: Path) -> None:
+        # Background resume must select a checkpoint before forwarding lifecycle flags.
         wf = tmp_path / "wf.yaml"
         wf.write_text("workflow: {name: x, entry_point: a}\nagents: []\n")
+        checkpoint = _write_discoverable_checkpoint(wf)
         cmd = self._cmd(
             bg_runner.launch_background_resume,
             workflow_path=wf,
@@ -3878,12 +3912,15 @@ class TestLifecycleArgvForwarding:
             gates="skip",
             exit_on_completion=True,
         )
+        assert cmd[cmd.index("--from") + 1] == str(checkpoint.absolute())
         assert cmd[cmd.index("--gates") + 1] == "skip"
         assert "--exit-on-completion" in cmd
 
     def test_defaults_are_unchanged(self, tmp_path: Path) -> None:
+        # A valid resume must leave the optional lifecycle flags unset by default.
         wf = tmp_path / "wf.yaml"
         wf.write_text("workflow: {name: x, entry_point: a}\nagents: []\n")
+        _write_discoverable_checkpoint(wf)
         for launch, extra in (
             (bg_runner.launch_background, {"inputs": {}}),
             (bg_runner.launch_background_resume, {"checkpoint_path": None}),

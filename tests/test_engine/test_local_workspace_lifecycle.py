@@ -350,12 +350,13 @@ async def test_close_api_error_with_complete_proof_is_only_a_warning(
 async def test_known_child_consumer_prepares_one_root_and_selects_child_namespace(
     tmp_path: Path, retained_capability: None
 ) -> None:
-    # Requirement: a technical root includes known children with one finalization owner.
+    # Requirement: a single root owns finalization when a child selects its own YAML directory.
     child = tmp_path / "child"
     child.mkdir()
     (child / "flow.yaml").write_text(
         "workflow: {name: child, entry_point: worker, runtime: {provider: openai}}\n"
-        "agents:\n  - name: worker\n    prompt: child\n    routes: [{to: $end}]\n"
+        "agents:\n  - name: worker\n    prompt: child\n"
+        "    working_dir: '{{ workflow.dir }}'\n    routes: [{to: $end}]\n"
         "output: {result: '{{ worker.output.result }}'}\n"
     )
     path = tmp_path / "flow.yaml"
