@@ -549,6 +549,12 @@ agents:
         route: string               # Agent to route to when selected
         prompt_for: string          # Optional: field name to collect text input from user
 
+    timeout:                        # Optional: fall back when nobody answers in time
+      after: string                 # "30m", "90s", 90, or a template; "" or 0 disables
+      choose: string                # Option value selected on timeout
+      additional_input:             # Required iff that option has prompt_for: {field: text}
+        <field>: string
+
     output:                         # Captured automatically (do not declare in YAML)
       selected:                     # The chosen option's `value`
         type: string
@@ -562,7 +568,14 @@ agents:
                                     # dict) but not the dotted shorthand
                                     # `<gate>.output.additional_input.<field>` — declare
                                     # the parent and traverse in Jinja2.
+      resolved_by:                  # Only when a timeout was active: "timeout" or "human"
+        type: string
 ```
+
+A `questions` step accepts `timeout: {after, choose: recommended | skip_all}`;
+`recommended` needs an explicit `default` on every unanswered question. Only a
+fully submitted answer before the deadline counts; there is no snooze.
+`--skip-gates` ignores timeouts.
 
 **Human gate restrictions:** Requires `options` and `prompt`. Cannot have `input_mapping`, `dialog`, `validator`, `sandbox`, `max_depth`, `reasoning`, `context_tier`, `skills`, `plugins`, `timeout_seconds`, `session_key`, `working_dir`, `output_mode`, `value`, `values`, or `output_type`.
 

@@ -23,6 +23,7 @@ import contextlib
 import json
 import logging
 import os
+import time
 from collections.abc import AsyncGenerator, Callable, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -35,6 +36,13 @@ from fastapi.staticfiles import StaticFiles
 from conductor.engine.guidance import validate_guidance_text
 from conductor.events import WorkflowEvent, WorkflowEventEmitter
 from conductor.executor.linkify import LINKABLE_EXTENSIONS
+from conductor.gate_resolution import (
+    GateRegistration,
+    GateResolver,
+    GateSubmission,
+    GateSubmitOutcome,
+    remaining_seconds,
+)
 from conductor.redaction import RunRedactor
 from conductor.web.auth import (
     OriginHostGuard,
@@ -119,21 +127,14 @@ class WebDashboard:
         self._client_tasks: dict[WebSocket, asyncio.Task[None]] = {}
         self._closing_tasks: set[asyncio.Task[None]] = set()
 
-        # Gate response channel (web client → engine)
-        self._gate_response_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-
-        # Gate waiting state — set/cleared by the engine so the HTTP API
-        # can report whether a gate is currently waiting for a response.
-        self._gate_waiting_agent: str | None = None
-
-        # Staleness token for the currently-waiting prompt (issue #376). A
-        # `questions` node
-        # presents every one of its prompts under the SAME agent name, so the
-        # name alone cannot distinguish them: a slow click meant for Q3 that
-        # lands after Q4 is presented would otherwise resolve Q4 with Q3's
-        # answer. None for standalone gates, which are never presented
-        # back-to-back under one name.
-        self._gate_waiting_prompt_id: str | None = None
+        # The prompt currently open for dashboard/HTTP responses, registered
+        # by the engine BEFORE it publishes ``gate_presented``. Every response,
+        # WebSocket or HTTP, is validated and claimed against it at ingress
+        # (single winner, see ``conductor.gate_resolution``), so a duplicate,
+        # stale or late response is refused rather than acknowledged and
+        # dropped. Its ``prompt_id`` distinguishes successive prompts under one
+        # name (a ``questions`` node, a loop-back), see issue #376.
+        self._gate_registration: GateRegistration | None = None
 
         # Dialog response channel (web client → engine)
         self._dialog_response_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
@@ -384,25 +385,24 @@ class WebDashboard:
 
         @app.get("/api/gate-status")
         async def gate_status() -> JSONResponse:
-            """Return whether a human gate is currently waiting for a response."""
-            agent = self._gate_waiting_agent
-            return JSONResponse(
-                {
-                    "waiting": agent is not None,
-                    "agent_name": agent,
-                    "prompt_id": self._gate_waiting_prompt_id,
-                }
-            )
+            """Return whether a human gate is currently waiting for a response.
+
+            Timed gates add their absolute ``deadline`` (Unix seconds), the
+            freshly computed ``remaining_seconds`` and the declared fallback.
+            """
+            return JSONResponse(self.gate_status_payload())
 
         @app.post("/api/gate-respond")
         async def gate_respond_api(request: Request) -> JSONResponse:
             """Resolve a parked human gate via HTTP POST.
 
             Body: ``{"agent_name": str, "selected_value": str,
-            "additional_input": str?}``
+            "additional_input": str | object?, "prompt_id": str?}``. A timed
+            gate requires ``prompt_id`` (from ``/api/gate-status``). Answers
+            are accepted only while the gate is open and before its deadline;
+            otherwise the response is 409 and nothing is applied.
 
-            When the ``CONDUCTOR_GATE_TOKEN`` environment variable is set,
-            the request must carry a matching token in the
+            The request must carry the resolved token in the
             ``Authorization: Bearer <token>`` header.
             """
             try:
@@ -430,16 +430,10 @@ class WebDashboard:
                     {"error": "Missing required field: selected_value"}, status_code=422
                 )
 
-            # Validate the gate is actually waiting for this agent. Without this
-            # check a mismatched agent_name would be accepted here (200) and then
-            # silently discarded by wait_for_gate_response, parking the workflow
-            # forever while the CLI reports success.
-            target_error = self._validate_gate_target(body["agent_name"], body.get("prompt_id"))
-            if target_error is not None:
-                return JSONResponse({"error": target_error}, status_code=409)
-
-            # Put onto gate response queue (same path as WebSocket handler)
-            self._gate_response_queue.put_nowait(
+            # Same validation and claim as the WebSocket path, so a 200 means
+            # the answer actually won and a mismatched or late one is refused
+            # instead of being acknowledged and then dropped.
+            outcome = self.submit_gate_response(
                 {
                     "type": "gate_response",
                     "agent_name": body["agent_name"],
@@ -448,6 +442,8 @@ class WebDashboard:
                     "prompt_id": body.get("prompt_id"),
                 }
             )
+            if not outcome.accepted:
+                return JSONResponse({"error": outcome.error}, status_code=outcome.status)
             return JSONResponse({"status": "accepted"})
 
         @app.post("/api/guidance")
@@ -609,17 +605,26 @@ class WebDashboard:
                         if isinstance(msg, dict) and msg.get("type") == "gate_response":
                             # The WebSocket handshake already authenticated
                             # this connection (OriginHostGuard checks the
-                            # token before accept()), so only the
-                            # waiting-state check is needed here.
-                            if (
-                                target_error := self._validate_gate_target(
-                                    str(msg.get("agent_name", "")),
-                                    msg.get("prompt_id"),
+                            # token before accept()), so only validation and
+                            # the claim are needed here.
+                            outcome = self.submit_gate_response(msg)
+                            if not outcome.accepted:
+                                logger.warning("Rejecting WS gate_response: %s", outcome.error)
+                                # Tell this client why, scoped to its prompt,
+                                # instead of leaving it believing it answered.
+                                self._enqueue_for_client(
+                                    ws,
+                                    {
+                                        "type": "gate_response_rejected",
+                                        "timestamp": time.time(),
+                                        "data": {
+                                            "agent_name": msg.get("agent_name"),
+                                            "prompt_id": msg.get("prompt_id"),
+                                            "error": outcome.error,
+                                            "status": outcome.status,
+                                        },
+                                    },
                                 )
-                            ) is not None:
-                                logger.warning("Rejecting WS gate_response: %s", target_error)
-                            else:
-                                self._gate_response_queue.put_nowait(msg)
                         elif isinstance(msg, dict) and msg.get("type") in (
                             "dialog_message",
                             "dialog_decline",
@@ -1420,6 +1425,12 @@ class WebDashboard:
             "output_keys": list(output_dict.keys()),
             "synthetic": True,
         }
+        if agent_type in ("human_gate", "questions") and output_dict.get("resolved_by") in (
+            "human",
+            "timeout",
+        ):
+            # Timeout provenance survives reconstruction without an event log.
+            completed_data["resolved_by"] = output_dict["resolved_by"]
         return "agent_started", started_data, "agent_completed", completed_data
 
     # ------------------------------------------------------------------
@@ -1535,98 +1546,140 @@ class WebDashboard:
         scheme, _, presented = (auth_header or "").partition(" ")
         return scheme.lower() == "bearer" and constant_time_match(presented, expected_token)
 
+    def register_gate(self, registration: GateRegistration) -> None:
+        """Open a prompt for dashboard and HTTP responses.
+
+        Called by the engine before it publishes ``gate_presented``. Replaces
+        any previous registration: only one prompt is open at a time.
+        """
+        self._gate_registration = registration
+
+    def unregister_gate(self, registration: GateRegistration) -> None:
+        """Close ``registration`` if it is still the open prompt.
+
+        A no-op otherwise, so cleanup from an older waiter can never clear a
+        newer prompt's registration.
+        """
+        if self._gate_registration is registration:
+            self._gate_registration = None
+
+    def gate_status_payload(self) -> dict[str, Any]:
+        """The ``/api/gate-status`` body for the currently open prompt."""
+        reg = self._gate_registration
+        payload: dict[str, Any] = {
+            "waiting": reg is not None,
+            "agent_name": reg.agent_name if reg is not None else None,
+            "prompt_id": reg.prompt_id if reg is not None else None,
+        }
+        if reg is not None:
+            payload["step_type"] = reg.step_type
+            payload["timed"] = reg.timed
+            if reg.timed:
+                payload["activation_id"] = reg.activation_id
+                payload["deadline"] = reg.deadline
+                payload["remaining_seconds"] = remaining_seconds(reg.deadline, time.time())
+                payload["timeout"] = dict(reg.timeout or {})
+        return payload
+
     def _validate_gate_target(self, agent_name: str, prompt_id: str | None = None) -> str | None:
         """Validate that a gate response targets the currently-waiting prompt.
 
         Args:
             agent_name: The agent name the response is addressed to.
             prompt_id: The prompt the response is addressed to, when the
-                client supplied one. A response with no token is accepted
-                against any prompt so ``conductor gate respond`` keeps
-                working without having to discover one.
+                client supplied one. An untimed prompt accepts a response
+                without a token (legacy clients); a timed prompt requires it.
 
         Returns:
             An error message string if no gate is waiting, the name does not
-            match, or the response targets a prompt that has already moved
-            on; otherwise None.
+            match, the response targets a prompt that has already moved on,
+            or a timed prompt's token is missing; otherwise None.
         """
-        waiting_agent = self._gate_waiting_agent
-        if waiting_agent is None:
+        reg = self._gate_registration
+        if reg is None:
             return "No human gate is currently waiting for a response"
-        if agent_name != waiting_agent:
+        if agent_name != reg.agent_name:
             return (
                 f"Gate response targets agent {agent_name!r} but the "
-                f"waiting gate is {waiting_agent!r}"
+                f"waiting gate is {reg.agent_name!r}"
             )
-        waiting_prompt = self._gate_waiting_prompt_id
-        if prompt_id is not None and waiting_prompt is not None and prompt_id != waiting_prompt:
+        if prompt_id is not None and reg.prompt_id is not None and prompt_id != reg.prompt_id:
             return (
                 f"Gate response targets prompt {prompt_id!r} but the "
-                f"waiting prompt is {waiting_prompt!r}"
+                f"waiting prompt is {reg.prompt_id!r}"
+            )
+        if reg.timed and prompt_id is None:
+            return (
+                f"Gate {reg.agent_name!r} has a deadline, so a response must name its "
+                "prompt_id (read it from /api/gate-status)"
             )
         return None
+
+    def submit_gate_response(self, msg: dict[str, Any]) -> GateSubmitOutcome:
+        """Validate and claim one response; shared by the WebSocket and HTTP paths.
+
+        Returns:
+            200 when this response won; 409 when the gate is closed, the
+            response is stale, already answered or past the deadline; 422 when
+            the response itself is invalid.
+        """
+        prompt_id = msg.get("prompt_id")
+        if prompt_id is not None and not isinstance(prompt_id, str):
+            return GateSubmitOutcome(False, 422, "prompt_id must be a string")
+        target_error = self._validate_gate_target(str(msg.get("agent_name", "")), prompt_id)
+        if target_error is not None:
+            return GateSubmitOutcome(False, 409, target_error)
+        reg = self._gate_registration
+        assert reg is not None  # noqa: S101 — validated above
+        try:
+            return reg.submit(msg)
+        except Exception as exc:  # noqa: BLE001 — a bad response must not crash the server
+            logger.warning("Gate response handler failed", exc_info=True)
+            return GateSubmitOutcome(False, 422, f"Invalid gate response: {exc}")
 
     async def wait_for_gate_response(
         self, agent_name: str, prompt_id: str | None = None
     ) -> dict[str, Any]:
-        """Wait for a gate response from a web client.
+        """Wait for an untimed gate response from a web client (raw message).
 
-        Blocks until a ``gate_response`` message is received via WebSocket
-        or HTTP POST that matches the given agent name.
-
-        Non-matching messages are discarded with a warning. Because
-        conductor only presents one gate at a time, any ``gate_response``
-        addressed to a different agent is stale (e.g. a duplicate click
-        from a dashboard that missed the first resolution) and cannot be
-        delivered — re-queueing would only cause it to be re-examined on
-        every subsequent gate with no chance of ever matching.
+        Registers an untimed prompt and returns the first response claimed
+        against it. The engine uses :meth:`register_gate` directly; this
+        helper remains for callers that only need the raw payload.
 
         Args:
             agent_name: The name of the human_gate agent to wait for.
-            prompt_id: Staleness token for this specific presentation. When
-                set, a response carrying a *different* token is discarded —
-                this is what stops a late click on question N-1 resolving
-                question N inside a ``questions`` node, where every prompt
-                shares the node's name. A response with no token is still
-                accepted, so ``conductor gate respond`` keeps working.
+            prompt_id: Staleness token for this specific presentation. A
+                response carrying a *different* token is refused; one with no
+                token is still accepted.
 
         Returns:
             The gate response payload dict with keys ``selected_value``
             and optionally ``additional_input``.
         """
-        self._gate_waiting_agent = agent_name
-        self._gate_waiting_prompt_id = prompt_id
-        try:
-            while True:
-                msg = await self._gate_response_queue.get()
-                msg_prompt_id = msg.get("prompt_id")
-                if msg.get("agent_name") == agent_name and (
-                    prompt_id is None or msg_prompt_id is None or msg_prompt_id == prompt_id
-                ):
-                    # Drain any responses still queued on resolution. Two
-                    # concurrent submits for this same gate can both pass the
-                    # waiting-state check and enqueue; we consume one here and
-                    # the duplicate would otherwise linger and auto-resolve the
-                    # next same-named gate reached via loop-back. Clearing it now
-                    # (no ``await`` before the queue is empty) prevents that.
-                    while not self._gate_response_queue.empty():
-                        dup = self._gate_response_queue.get_nowait()
-                        logger.warning(
-                            "Draining duplicate gate_response for agent %r on resolution",
-                            dup.get("agent_name"),
-                        )
-                    return msg
-                logger.warning(
-                    "Discarding stale gate_response for agent %r (prompt_id=%r) "
-                    "while waiting on %r (prompt_id=%r)",
-                    msg.get("agent_name"),
-                    msg_prompt_id,
-                    agent_name,
-                    prompt_id,
+        resolver = GateResolver(prompt_id=prompt_id)
+        raw: dict[str, dict[str, Any]] = {}
+
+        def _submit(msg: Any) -> GateSubmitOutcome:
+            result = resolver.claim(
+                GateSubmission(
+                    channel="web",
+                    value=str(msg.get("selected_value", "")),
+                    prompt_id=msg.get("prompt_id"),
                 )
+            )
+            if not result.accepted:
+                return GateSubmitOutcome(False, 409, result.message)
+            raw["msg"] = dict(msg)
+            return GateSubmitOutcome(True, 200)
+
+        registration = GateRegistration(agent_name=agent_name, prompt_id=prompt_id, submit=_submit)
+        self.register_gate(registration)
+        try:
+            await resolver.wait()
+            return raw["msg"]
         finally:
-            self._gate_waiting_agent = None
-            self._gate_waiting_prompt_id = None
+            resolver.close()
+            self.unregister_gate(registration)
 
     async def wait_for_dialog_message(self, agent_name: str, dialog_id: str) -> dict[str, Any]:
         """Wait for a dialog message or decline from the web client.

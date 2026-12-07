@@ -526,6 +526,23 @@ conductor run examples/wait-smoke.yaml --web
 conductor run examples/wait-smoke.yaml --input middle_duration_ms=30000
 ```
 
+### human-gate-timeout.yaml
+
+A `human_gate` and a `questions` step that fall back to author-declared
+choices when nobody answers in time. No provider required. Attended by
+default: the timeout is templated from an input whose default is empty.
+Demonstrates:
+- `timeout.after` / `timeout.choose` on a gate, with `additional_input` for
+  an option that asks for feedback
+- `choose: recommended` on questions with explicit defaults
+- `resolved_by: timeout` provenance in the step outputs
+
+```bash
+conductor run examples/human-gate-timeout.yaml
+conductor run examples/human-gate-timeout.yaml --input gate_timeout=20s
+conductor run examples/human-gate-timeout.yaml --web --input gate_timeout=2m
+```
+
 ## Planning and Implementation
 
 ### plan.yaml

@@ -30,6 +30,7 @@ from conductor.config.schema import (
     StepSecretRef,
     TerminateStepDef,
     WorkflowStepDef,
+    gate_timeout_is_literal_enabled,
 )
 from conductor.exceptions import ConfigurationError
 from conductor.plugins.errors import PluginError, PluginSourceUnavailableError
@@ -444,6 +445,11 @@ def validate_workflow_config(
                             f"Agent '{agent.name}' gate option {i} ('{option.label}') "
                             f"routes to unknown agent or parallel group '{option.route}'"
                         )
+
+        if isinstance(agent, QuestionsStepDef) and agent.timeout is not None:
+            timeout_errors, timeout_warnings = _validate_questions_timeout(agent)
+            errors.extend(timeout_errors)
+            warnings.extend(timeout_warnings)
 
         # Validate the questions abort route. It is a real graph edge taken
         # only after the human has worked through the node, so an unknown
@@ -1297,6 +1303,49 @@ def _validate_parallel_groups(config: WorkflowConfig) -> list[str]:
     return errors
 
 
+def _validate_questions_timeout(agent: QuestionsStepDef) -> tuple[list[str], list[str]]:
+    """Check a questions timeout fallback that can be decided statically.
+
+    Execution remains authoritative: ``source:`` questions are only known at
+    run time, and a templated ``after`` may render empty (disabled). A literal
+    enabled policy over inline questions is an error when it cannot apply; a
+    templated one is a warning.
+
+    Returns:
+        ``(errors, warnings)``.
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+    timeout = agent.timeout
+    if timeout is None or not agent.questions:
+        return errors, warnings
+    if gate_timeout_is_literal_enabled(timeout.after):
+        report = errors
+    elif isinstance(timeout.after, str) and is_jinja_template(timeout.after):
+        report = warnings
+    else:
+        return errors, warnings
+    questions = list(agent.questions)
+    if timeout.choose == "recommended":
+        missing = [q.id or f"q{i + 1}" for i, q in enumerate(questions) if q.default is None]
+        if missing:
+            report.append(
+                f"Agent '{agent.name}' timeout chooses 'recommended' but question(s) "
+                f"{missing} declare no 'default'; every question needs an explicit default "
+                "(choice order and labels are never used as one)"
+            )
+    else:
+        blocking = [
+            q.id or f"q{i + 1}" for i, q in enumerate(questions) if q.required and q.default is None
+        ]
+        if blocking:
+            report.append(
+                f"Agent '{agent.name}' timeout chooses 'skip_all' but required question(s) "
+                f"{blocking} have no 'default' and cannot be skipped"
+            )
+    return errors, warnings
+
+
 def _terminate_agent_names(config: WorkflowConfig) -> set[str]:
     """Names of agents whose ``type`` is ``terminate``.
 
@@ -1813,6 +1862,14 @@ def _collect_template_strings(agent: StepDef) -> list[tuple[str, str]]:
 
     if isinstance(agent, DecisionStepDef):
         templates.extend(_collect_decision_template_strings(agent))
+
+    # Gate timeouts: ``after`` and fallback text are rendered when the gate opens.
+    if isinstance(agent, (HumanGateStepDef, QuestionsStepDef)) and agent.timeout is not None:
+        if isinstance(agent.timeout.after, str):
+            templates.append((f"agent '{agent.name}' timeout.after", agent.timeout.after))
+        if isinstance(agent, HumanGateStepDef):
+            for key, text in (agent.timeout.additional_input or {}).items():
+                templates.append((f"agent '{agent.name}' timeout.additional_input.{key}", text))
 
     return templates
 

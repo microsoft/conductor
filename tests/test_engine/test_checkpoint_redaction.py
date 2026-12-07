@@ -578,3 +578,59 @@ class TestContinuationRedaction:
         assert cp.limits["lifetime_iterations"] == 4
         # Live state is never mutated by the scrub.
         assert ctx.original_inputs == {"token": "s3cr3t-value"}
+
+
+class TestActiveGateRedaction:
+    """The timed-gate ``active_gate`` block (issue #700)."""
+
+    @staticmethod
+    def _state(feedback: str) -> dict[str, Any]:
+        return {
+            "activation_id": "abc123",
+            "step_kind": "human_gate",
+            "step_name": "review",
+            "deadline": 1_700_000_300.0,
+            "after_seconds": 300.0,
+            "fallback_choose": "changes",
+            "fallback_input": {"feedback": feedback},
+            "selected": {
+                "resolved_by": "web",
+                "selected_value": "changes",
+                "selected_label": "Request changes",
+                "selected_input": {"feedback": feedback},
+                "selected_target": None,
+                "accepted_at": 1_700_000_100.0,
+            },
+        }
+
+    def test_protocol_keys_survive_and_text_values_are_scrubbed(self, tmp_path: Path) -> None:
+        secret = "hunter2-token"
+        redactor = RunRedactor()
+        # Secrets equal to protocol key names must not rename them.
+        redactor.register(
+            [secret, "active_gate", "deadline", "selected", "fallback_input", "step_name"]
+        )
+
+        path = _save(
+            tmp_path,
+            redactor=redactor,
+            current_agent="review",
+            active_gate=self._state(f"leaked {secret}"),
+        )
+
+        data = json.loads(path.read_text())
+        gate = data["active_gate"]
+        assert set(gate) == set(self._state("x"))
+        assert gate["deadline"] == 1_700_000_300.0
+        assert secret not in json.dumps(gate)
+        assert gate["fallback_input"]["feedback"] != f"leaked {secret}"
+        loaded = CheckpointManager.load_checkpoint(path)
+        assert loaded.active_gate is not None
+        assert loaded.active_gate["selected"]["selected_value"] == "changes"
+
+    def test_inactive_redactor_keeps_values(self, tmp_path: Path) -> None:
+        path = _save(tmp_path, current_agent="review", active_gate=self._state("fine"))
+
+        loaded = CheckpointManager.load_checkpoint(path)
+
+        assert loaded.active_gate == self._state("fine")

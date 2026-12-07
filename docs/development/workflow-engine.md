@@ -411,6 +411,55 @@ A root route to `$continue` starts a new generation of the same run
 - Gate UI goes through `src/conductor/console.py` primitives; see
   [console output](console-output.md).
 
+### Gate timeouts and response arbitration
+
+User contract: [gate timeouts](../workflow-syntax.md#gate-timeouts) and
+[questions timeouts](../workflow-syntax.md#questions-timeouts) (#700).
+
+- **Scope.** Only `HumanGateStepDef.timeout` and `QuestionsStepDef.timeout`. The max-iterations
+  prompt, dialogs and the interrupt prompt never time out. `conductor run` does not validate, so
+  `WorkflowEngine._open_human_gate_activation` / `_open_questions_activation` render `after` and
+  fallback text and check the fallback (`questions_mod.timeout_fallback_blockers`) before
+  `gate_presented`/`questions_presented`; the static checks in
+  `src/conductor/config/validator.py::_validate_questions_timeout` are the advisory half.
+  `resolve_gate_timeout_seconds` is the one parser: empty or `0` disables, malformed, negative
+  or non-finite raises. `--skip-gates` returns before any activation is opened.
+- **Activation identity.** One `_GateActivation` per gate execution (a `questions` step keeps one
+  across answers, Back, rejections and the review). Its `deadline` is absolute Unix time from the
+  injectable `_gate_clock`; every presentation gets a fresh `prompt_id` (`_new_prompt_id`, or the
+  activation token plus a counter), including ordinary gates and resumed prompts.
+- **Arbitration.** `src/conductor/gate_resolution.py::GateResolver` (a stdlib leaf) is the single
+  winner per presentation. `_prepare_gate_channels` creates it and registers a
+  `GateRegistration` with the dashboard BEFORE the prompt is published; dashboard/HTTP responses
+  are validated and claimed at ingress (`_accept_web_submission`), the terminal arm claims once a
+  complete answer is read, and `GateResolver.wait` claims the timeout using bounded polls
+  (`_gate_poll_interval`) that re-read the wall clock, never one long monotonic wait. An accepted
+  answer is never displaced; a claim at or after the deadline loses. Never pick a winner from
+  `asyncio.wait`'s `done` set.
+- **Cooperative stdin.** A terminal arm that races the dashboard or a deadline reads through
+  `src/conductor/gates/input.py` (bounded descriptor polling and one-byte reads on POSIX,
+  `msvcrt`/`PeekNamedPipe` on Windows) via `read_on_daemon_thread(..., cancel_event=...)`.
+  Cancelling it stops and joins the reader and discards the abandoned partial line (`tcflush`)
+  before `_resume_listener` restarts the keyboard listener, so no reader competes for stdin
+  (`tests/test_gates/test_input_pty.py`). The plain terminal-only, untimed prompt keeps the
+  blocking `Prompt.ask` path.
+- **Checkpoint lifetime.** `_write_checkpoint` adds `active_gate` (`_GateActivation.to_state`)
+  only when the open activation belongs to `current_agent`. `_release_gate_channels` runs
+  synchronously before any cleanup `await`, copying an accepted winner into `selected`, so a
+  cancellation (dashboard Stop/Kill) between acceptance and commit keeps the human's answer. The
+  activation is cleared only after `context.store` (and at a continue-as-new boundary), never in
+  cancellation cleanup. `resume()` validates `checkpoint.active_gate` before anything runs
+  (`_validate_restored_gate`, `CheckpointError` on malformed or incompatible state) and the exact
+  resumed step consumes it once. Child engines share only the clock; their activations never
+  enter the parent checkpoint, and re-running a `type: workflow` step opens a new activation.
+- **Events.** One `gate_timed_out` per activation, then the usual `gate_resolved` (with
+  `resolved_by`, `prompt_id`) and, for questions, `questions_completed` (with `resolved_by`).
+  Timed outputs carry `resolved_by` (`timeout`/`human`); questions items created by the fallback
+  carry `timed_out: true`. `active_gate` keys are in `_CHECKPOINT_PROTOCOL_KEYS`; their values are
+  still scrubbed. Tests: `tests/test_engine/test_gate_timeout.py`,
+  `tests/test_gate_resolution.py`, `tests/test_cli/test_web_kill_checkpoint.py`,
+  `tests/test_engine/test_subworkflow.py::TestSubWorkflowGateTimeoutBoundary`.
+
 ## Change checklist
 
 - [ ] New config restriction: added to `src/conductor/config/validator.py` AND enforced at run
@@ -434,6 +483,8 @@ A root route to `$continue` starts a new generation of the same run
 - [ ] Decision-step change keeps the three dispatch sites, run/resume eligibility, the routable
       failure boundary and the refusal invariant in sync
       (`tests/test_engine/test_decision_workflow.py`).
+- [ ] Gate interaction change keeps one resolver per presentation, registration before
+      publication, cooperative terminal shutdown and the `active_gate` lifetime rules above.
 - [ ] Run `uv run pytest tests/test_engine tests/test_executor tests/test_config tests/test_gates`.
 
 ## Rationale and evidence

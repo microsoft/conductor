@@ -1082,6 +1082,83 @@ on a pipe.
 For asking a *set* of questions rather than collecting one blob of text, see
 [Questions](#questions).
 
+#### Gate timeouts
+
+A gate waits indefinitely unless its author opts in, per gate, to a fallback
+that applies when nobody answers in time:
+
+```yaml
+  - name: review
+    type: human_gate
+    prompt: "Approve the release?"
+    options:
+      - label: Approve
+        value: approve
+        route: ship
+      - label: Request changes
+        value: changes
+        route: $end
+        prompt_for: feedback
+    timeout:
+      after: "{{ workflow.input.gate_timeout }}"   # or a literal: 90, "30m", "2h"
+      choose: changes                              # an option value
+      additional_input:                            # required when that option has prompt_for
+        feedback: "No reviewer responded before the deadline."
+```
+
+- `after` accepts the same syntax as a [wait step](#wait-steps) duration:
+  seconds (`90`, `1.5`) or a number with `ms`, `s`, `m` or `h`. It may be a
+  template. **An empty value or `0` disables the timeout**, so declaring an
+  optional workflow input with `default: ""` keeps the gate attended unless the
+  caller passes a duration.
+- `choose` must name one of the gate's option values. When that option has
+  `prompt_for`, `additional_input` must supply exactly that field; templates in
+  it are rendered when the gate opens. Option order and labels are never used
+  as a fallback.
+- `after` and the fallback text are rendered **when the gate opens**. A
+  malformed, negative or non-finite rendered value fails the step before
+  anyone is asked; it never turns into an unbounded wait.
+- The deadline is an absolute wall-clock time fixed when the gate opens. It is
+  shown in the terminal, in the dashboard (as a countdown) and by
+  `conductor gate respond`, `/api/gate-status` and the MCP
+  `conductor_run_status` tool.
+- **Only a fully submitted answer counts.** Selecting an option, opening the
+  feedback editor, typing, navigating or reconnecting does not extend the
+  deadline, and there is no snooze. A response arriving at or after the
+  deadline is refused (the dashboard shows why; `gate respond` exits 1).
+- When the timeout decides, the run emits `gate_timed_out`, the usual
+  `gate_resolved` carries `resolved_by: timeout`, and the step output records
+  it:
+
+  ```yaml
+  # {{ review.output }} after a timeout
+  selected: changes
+  additional_input: {feedback: "No reviewer responded before the deadline."}
+  resolved_by: timeout        # "human" when someone answered in time
+  ```
+
+  `resolved_by` is present only when a timeout was active for that gate.
+- `--skip-gates` takes priority: it selects the first option immediately
+  (also in `--web-bg`) without rendering or waiting on a timeout.
+
+**Resume.** A checkpoint taken while a timed gate waits (for example the one a
+dashboard Stop/Kill writes) records the activation, so `conductor resume`
+reopens the gate with its **original** deadline; if it has already passed, the
+fallback applies at once. An answer accepted before a stop but not yet
+committed is kept and wins on resume. A checkpoint taken before the gate
+opened does not contain its deadline, so resuming from it starts a new
+activation with a new deadline. A gate inside a sub-workflow is never restored
+through its parent's checkpoint: re-running a `type: workflow` step re-runs the
+child, whose gate opens a new activation. A checkpoint whose recorded
+activation is malformed or no longer matches the workflow is refused.
+
+Timeouts apply only to `human_gate` and [`questions`](#questions) steps. The
+max-iterations prompt, [dialog mode](#dialog-mode) and the Esc/Ctrl+G interrupt
+prompt always wait. `limits.timeout_seconds` keeps its own meaning and is still
+enforced as before.
+
+See [`examples/human-gate-timeout.yaml`](../examples/human-gate-timeout.yaml).
+
 ### Questions
 
 A `questions` step asks a human a **set** of questions inside one workflow step,
@@ -1169,11 +1246,12 @@ Stored under the node name:
 | Field | Type | Meaning |
 |-------|------|---------|
 | `answers` | `dict` | `{question_id: answer}`, skipped questions omitted. |
-| `items` | `list` | `{id, question, answer, source, skipped}` in presentation order. `source` is `choice` / `free_text` / `default` / `skipped`. |
+| `items` | `list` | `{id, question, answer, source, skipped}` in presentation order. `source` is `choice` / `free_text` / `default` / `skipped`. An item created by a [timeout](#questions-timeouts) also has `timed_out: true`. |
 | `transcript` | `string` | Pre-formatted `Q1. ...\nA: ...` block for prompts. |
 | `answered_count` / `skipped_count` | `int` | Counts. |
 | `answered_any` | `bool` | Cheap check for "did the human engage at all". |
 | `outcome` | `string` | `completed` / `skipped_remaining` / `aborted`. A mid-node checkpoint additionally carries `in_progress`. |
+| `timed_out` / `resolved_by` | `bool` / `string` | Only when a [timeout](#questions-timeouts) was active: whether it finished the step, and `timeout` or `human`. |
 
 `answers` being a keyed dict rather than an appended string is what makes going
 back work: revisiting question 3 overwrites `answers.q3`.
@@ -1200,6 +1278,41 @@ at the first unanswered question. Answers whose questions no longer exist (the
 workflow was edited between the checkpoint and the resume) are dropped rather
 than resurrected.
 
+#### Questions timeouts
+
+A `questions` step can also opt in to a fallback. **One deadline covers the
+whole step**, including Back, rejected answers and the closing review; it is
+fixed when the step opens.
+
+```yaml
+    timeout:
+      after: 15m                # same syntax and rules as a gate's `after`
+      choose: recommended       # or: skip_all
+```
+
+- Answers and explicit skips already given are kept. The fallback applies
+  only to questions with no committed answer, and the records it creates are
+  marked `timed_out: true`; the output gets `resolved_by: timeout`.
+- `recommended` records each unresolved question's explicit `default`. Every
+  unresolved question must declare one: a choice's position or a label such
+  as "(Recommended)" never counts. `outcome` is `completed`.
+- `skip_all` skips unresolved questions with the usual skip rules (a
+  question's `default` is recorded; a `required` question without a `default`
+  cannot be skipped). `outcome` is `skipped_remaining`.
+- The fallback is checked **before anyone waits**, after partial progress has
+  been restored on resume, and again whenever Back reopens an answered
+  question. If it could not settle every unresolved question the step fails
+  instead of waiting. `conductor validate` reports the same problem for
+  inline questions with a literal `after` (a warning when `after` is
+  templated); `source:` questions are checked at run time.
+- Expiring at the closing review finishes the step with the answers unchanged.
+- `answered_any`/`answered_count` keep their meaning (defaults count as
+  answered), so check `resolved_by` or `items[].timed_out` when a human's
+  engagement matters.
+
+Resume, `--skip-gates`, the deadline display and the "only a submitted answer
+counts" rule are as for [gate timeouts](#gate-timeouts).
+
 #### `--skip-gates`
 
 `--skip-gates` **never selects a suggested answer.** Those come from the
@@ -1215,8 +1328,8 @@ are skipped, and `outcome` is `skipped_remaining`.
 - Cannot set `options`, `model`, `provider`, `tools`, `output`, `dialog`,
   `validator`, `reasoning`, `skills`, `plugins`, `context_tier`, `fusion_tier`,
   `auto_tier`, `input_mapping`, `sandbox`, `max_depth`, `timeout_seconds`, `session_key`,
-  `output_mode`, or `working_dir` — no provider is invoked. Note `timeout_seconds` in particular: there is no
-  bound on how long a human may take.
+  `output_mode`, or `working_dir` — no provider is invoked. Note `timeout_seconds` in particular:
+  a human's time is bounded only by an opt-in [`timeout:`](#questions-timeouts) fallback.
 - `abort_route` requires `allow_abort: true`.
 
 See [`examples/questions.yaml`](../examples/questions.yaml).

@@ -63,6 +63,22 @@ _CHECKPOINT_PROTOCOL_KEYS: frozenset[str] = frozenset(
         "interrupted_step",
         "generation",
         "accounting",
+        # ``active_gate`` block (timed gate activation)
+        "active_gate",
+        "activation_id",
+        "step_kind",
+        "step_name",
+        "deadline",
+        "fallback_choose",
+        "fallback_input",
+        "after_seconds",
+        "selected",
+        "selected_value",
+        "selected_label",
+        "selected_input",
+        "selected_target",
+        "resolved_by",
+        "accepted_at",
         # ``WorkflowContext.to_dict()`` continuation keys
         "original_inputs",
         # ``failure`` block
@@ -324,6 +340,12 @@ class CheckpointData:
     """Cumulative accounting of a continuation-enabled run:
     ``{version, usage, limits}``. ``None`` for legacy checkpoints, whose resume
     keeps the fresh-window defaults."""
+    active_gate: dict[str, Any] | None = None
+    """Timed gate activation open when the checkpoint was taken:
+    ``{activation_id, step_kind, step_name, deadline, after_seconds,
+    fallback_choose, fallback_input, selected}``. ``None`` when no timed gate
+    was waiting (and for legacy checkpoints). Validated when resumed, not here.
+    """
 
     @property
     def original_inputs(self) -> dict[str, Any] | None:
@@ -528,6 +550,7 @@ class CheckpointManager:
         generation: int | None = None,
         accounting: dict[str, Any] | None = None,
         workflow_source: OciWorkflowIdentity | None = None,
+        active_gate: dict[str, Any] | None = None,
     ) -> Path | None:
         """Serialize workflow state to a checkpoint file.
 
@@ -582,6 +605,9 @@ class CheckpointManager:
                 legacy runs so their payload is unchanged.
             accounting: Cumulative usage and budget state of a
                 continuation-enabled run (``{version, usage, limits}``).
+            workflow_source: Portable identity of a root OCI workflow.
+            active_gate: State of a timed gate activation that is waiting (or
+                whose winner is not yet committed); omitted when ``None``.
 
         Returns:
             Path to the saved checkpoint file, or ``None`` if saving failed.
@@ -650,6 +676,8 @@ class CheckpointManager:
                 checkpoint["generation"] = generation
             if accounting is not None:
                 checkpoint["accounting"] = _make_json_serializable(accounting)
+            if active_gate is not None:
+                checkpoint["active_gate"] = _make_json_serializable(active_gate)
 
             # Scrub registered secrets from the payload as a copy before
             # serialization — fixed protocol keys keep their names (only
@@ -817,6 +845,7 @@ class CheckpointManager:
             generation=generation,
             accounting=data.get("accounting"),
             workflow_source=workflow_source,
+            active_gate=data.get("active_gate"),
         )
 
     @staticmethod

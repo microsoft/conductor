@@ -1768,3 +1768,44 @@ class TestContinuationCheckpoints:
         newest = self._save(tmp_path, trigger="continuation", run_id="r")
         with patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path):
             assert CheckpointManager.find_latest_checkpoint(tmp_path / "wf.yaml") == newest
+
+
+class TestActiveGateField:
+    """``active_gate`` is additive: no version bump, absent for legacy files (#700)."""
+
+    def test_round_trip_and_legacy_default(self, tmp_path: Path) -> None:
+        import json
+        from unittest.mock import patch
+
+        from conductor.engine.checkpoint import CheckpointManager
+        from conductor.engine.context import WorkflowContext
+        from conductor.engine.limits import LimitEnforcer
+
+        wf = tmp_path / "wf.yaml"
+        wf.write_text("name: wf\n")
+        state = {
+            "activation_id": "a1",
+            "step_kind": "questions",
+            "step_name": "ask",
+            "deadline": 123.5,
+            "after_seconds": 60.0,
+            "fallback_choose": "recommended",
+            "fallback_input": {},
+            "selected": None,
+        }
+        with patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path):
+            with_gate = CheckpointManager.save_checkpoint(
+                wf, WorkflowContext(), LimitEnforcer(), "ask", None, {}, active_gate=state
+            )
+            legacy = CheckpointManager.save_checkpoint(
+                wf, WorkflowContext(), LimitEnforcer(), "ask", None, {}
+            )
+        assert with_gate is not None and legacy is not None
+
+        loaded = CheckpointManager.load_checkpoint(with_gate)
+        assert loaded.active_gate == state
+        assert loaded.version == CheckpointManager.CHECKPOINT_VERSION
+        assert loaded.trigger == "failure"
+
+        assert "active_gate" not in json.loads(legacy.read_text())
+        assert CheckpointManager.load_checkpoint(legacy).active_gate is None

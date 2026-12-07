@@ -4025,7 +4025,7 @@ class TestSubWorkflowGateEnvironment:
         ``EOFError`` instantly, won ``FIRST_COMPLETED``, and failed the run --
         the issue #286 crash surviving one level of nesting.
         """
-        from unittest.mock import AsyncMock, patch
+        from unittest.mock import patch
 
         from conductor.engine.workflow import RunContext
 
@@ -4073,9 +4073,20 @@ class TestSubWorkflowGateEnvironment:
         )
 
         mock_dashboard = MagicMock()
-        mock_dashboard.wait_for_gate_response = AsyncMock(
-            return_value={"selected_value": "approve", "additional_input": {}}
-        )
+        registrations = []
+
+        def _answer(registration):
+            registrations.append(registration)
+            registration.submit(
+                {
+                    "agent_name": registration.agent_name,
+                    "selected_value": "approve",
+                    "additional_input": {},
+                    "prompt_id": registration.prompt_id,
+                }
+            )
+
+        mock_dashboard.register_gate.side_effect = _answer
         mock_dashboard.has_connections = MagicMock(return_value=True)
 
         provider = CopilotProvider(mock_handler=lambda agent, prompt, context: {})
@@ -4097,7 +4108,7 @@ class TestSubWorkflowGateEnvironment:
 
         assert result["decision"] == "approve"
         cli_prompt.assert_not_called()
-        mock_dashboard.wait_for_gate_response.assert_awaited_once()
+        assert len(registrations) == 1
 
 
 class TestSubWorkflowBgDiagnostics:
@@ -4263,3 +4274,123 @@ class TestSubWorkflowBgDiagnostics:
         root, children = self._started_systems(events)
         assert len(children) == 2
         self._assert_child_systems(root, children)
+
+
+class TestSubWorkflowGateTimeoutBoundary:
+    """A child's timed gate is not restored through the parent's checkpoint (#700).
+
+    Parent-level restart of a ``type: workflow`` step re-runs the child, which
+    creates a new activation and deadline; only a checkpoint that captured the
+    gate in its own workflow keeps the original deadline.
+    """
+
+    @pytest.mark.asyncio
+    async def test_parent_checkpoint_excludes_child_activation(
+        self, tmp_workflow_dir: Path
+    ) -> None:
+        import asyncio
+        from unittest.mock import MagicMock, patch
+
+        from conductor.engine.checkpoint import CheckpointManager
+        from conductor.engine.context import WorkflowContext
+        from conductor.engine.limits import LimitEnforcer
+        from conductor.engine.workflow import RunContext
+
+        _write_yaml(
+            tmp_workflow_dir / "sub.yaml",
+            """\
+            workflow:
+              name: sub-timed-gate
+              entry_point: approval_gate
+              runtime:
+                provider: copilot
+              limits:
+                max_iterations: 5
+            agents:
+              - name: approval_gate
+                type: human_gate
+                prompt: "Approve?"
+                options:
+                  - label: Approve
+                    value: approve
+                    route: "$end"
+                timeout:
+                  after: 5m
+                  choose: approve
+            output:
+              decision: "{{ approval_gate.output.selected }}"
+            """,
+        )
+        parent_path = tmp_workflow_dir / "parent.yaml"
+        parent_path.write_text("dummy", encoding="utf-8")
+        config = WorkflowConfig(
+            workflow=WorkflowDef(
+                name="parent-timed",
+                entry_point="nested",
+                runtime=RuntimeConfig(provider="copilot"),
+                limits=LimitsConfig(max_iterations=10),
+            ),
+            agents=[
+                WorkflowStepDef(name="nested", workflow="sub.yaml", routes=[RouteDef(to="$end")])
+            ],
+            output={"decision": "{{ nested.output.decision }}"},
+        )
+        now = [1_700_000_000.0]
+        deadlines: list[float | None] = []
+
+        def _dashboard(answer: bool) -> MagicMock:
+            dash = MagicMock()
+
+            def _register(registration):
+                deadlines.append(registration.deadline)
+                if answer:
+                    registration.submit(
+                        {
+                            "agent_name": registration.agent_name,
+                            "selected_value": "approve",
+                            "prompt_id": registration.prompt_id,
+                        }
+                    )
+
+            dash.register_gate.side_effect = _register
+            return dash
+
+        def _engine(answer: bool) -> WorkflowEngine:
+            engine = WorkflowEngine(
+                config,
+                CopilotProvider(mock_handler=lambda *a: {}),
+                workflow_path=parent_path,
+                web_dashboard=_dashboard(answer),
+                run_context=RunContext(bg_mode=True),
+            )
+            engine._gate_clock = lambda: now[0]
+            engine._gate_poll_interval = 0.01
+            return engine
+
+        first = _engine(answer=False)
+        with patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_workflow_dir):
+            task = asyncio.create_task(first.run({}))
+            await asyncio.sleep(0.2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            path = first._write_checkpoint(None, "failure")
+        assert path is not None
+        cp = CheckpointManager.load_checkpoint(path)
+        assert cp.current_agent == "nested"
+        assert cp.active_gate is None
+
+        now[0] += 120
+        second = _engine(answer=True)
+        second.set_context(WorkflowContext.from_dict(cp.context))
+        second.set_limits(
+            LimitEnforcer.from_dict(
+                cp.limits, timeout_seconds=None, budget_usd=None, budget_mode="audit"
+            )
+        )
+        with patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_workflow_dir):
+            result = await second.resume(cp.current_agent, checkpoint=cp)
+
+        assert result["decision"] == "approve"
+        # The rerun child opened a new activation with its own deadline.
+        assert deadlines == [1_700_000_300.0, 1_700_000_420.0]

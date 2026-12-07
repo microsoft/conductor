@@ -292,3 +292,97 @@ async def test_initial_and_resumed_dashboard_stop_preserve_workspace_identity(
         await engine.resume(second.current_agent, checkpoint=second)
     assert not volume.exists()
     assert sum(argv[:2] == ["volume", "rm"] for argv in commands(log)) == 1
+
+
+def _timed_gate_workflow() -> WorkflowConfig:
+    from conductor.config.schema import GateOption, HumanGateStepDef
+
+    return WorkflowConfig(
+        workflow=WorkflowDef(
+            name="kill-timed-gate",
+            entry_point="review",
+            runtime=RuntimeConfig(provider="copilot"),
+            limits=LimitsConfig(max_iterations=10),
+        ),
+        agents=[
+            HumanGateStepDef(
+                name="review",
+                prompt="Approve?",
+                options=[
+                    GateOption(label="Approve", value="approve", route="$end"),
+                    GateOption(label="Reject", value="reject", route="$end"),
+                ],
+                timeout={"after": "1h", "choose": "reject"},  # type: ignore[arg-type]
+            )
+        ],
+        output={},
+    )
+
+
+def _timed_engine(tmp_path: Path, dashboard: mock.MagicMock) -> WorkflowEngine:
+    from conductor.engine.workflow import RunContext
+
+    wf_path = tmp_path / "workflow.yaml"
+    wf_path.write_text("workflow: {}\n", encoding="utf-8")
+    engine = WorkflowEngine(
+        _timed_gate_workflow(),
+        CopilotProvider(mock_handler=lambda a, p, c: {}),
+        workflow_path=wf_path,
+        web_dashboard=dashboard,
+        run_context=RunContext(bg_mode=True),
+    )
+    engine._gate_clock = lambda: 1_700_000_000.0
+    return engine
+
+
+@pytest.mark.asyncio
+async def test_stop_while_gate_waits_keeps_the_pending_deadline(tmp_path: Path) -> None:
+    engine = _timed_engine(tmp_path, mock.MagicMock())
+
+    with (
+        patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path),
+        pytest.raises(ExecutionError, match="stopped by user"),
+    ):
+        await _run_with_stop_signal(engine, {}, _StopAfter(delay=0.1))
+
+    assert engine._last_checkpoint_path is not None
+    cp = CheckpointManager.load_checkpoint(engine._last_checkpoint_path)
+    assert cp.current_agent == "review"
+    assert cp.active_gate is not None
+    assert cp.active_gate["deadline"] == 1_700_000_000.0 + 3600
+    assert cp.active_gate["selected"] is None
+
+
+@pytest.mark.asyncio
+async def test_stop_during_cleanup_keeps_the_accepted_answer(tmp_path: Path) -> None:
+    dashboard = mock.MagicMock()
+
+    def _answer(registration):
+        registration.submit(
+            {
+                "agent_name": "review",
+                "selected_value": "approve",
+                "prompt_id": registration.prompt_id,
+            }
+        )
+
+    dashboard.register_gate.side_effect = _answer
+    engine = _timed_engine(tmp_path, dashboard)
+
+    async def _stuck_resume() -> None:
+        # Cleanup after acceptance is where a stop can land before commit.
+        await asyncio.Event().wait()
+
+    engine._resume_listener = _stuck_resume  # type: ignore[method-assign]
+
+    with (
+        patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path),
+        pytest.raises(ExecutionError, match="stopped by user"),
+    ):
+        await _run_with_stop_signal(engine, {}, _StopAfter(delay=0.1))
+
+    assert engine._last_checkpoint_path is not None
+    cp = CheckpointManager.load_checkpoint(engine._last_checkpoint_path)
+    assert cp.active_gate is not None
+    assert cp.active_gate["selected"]["selected_value"] == "approve"
+    assert cp.active_gate["selected"]["resolved_by"] == "web"

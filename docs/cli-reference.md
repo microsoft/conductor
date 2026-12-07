@@ -1161,6 +1161,31 @@ once an earlier one supplies a value.
 
 When `--agent` is omitted, `conductor gate respond` queries `GET /api/gate-status` on the specified port. If a gate is currently waiting, its agent name is used automatically and printed to the console. If no gate is waiting, the command exits with code 1.
 
+The status is read even when `--agent` is given, and the waiting prompt's
+`prompt_id` is sent back with the response. A `questions` step (or a gate
+reached again through a loop-back) presents several prompts under one name, so
+the token makes sure the answer lands on the prompt that was open when you ran
+the command; if the run has moved on, the response is refused instead of being
+applied to a later prompt.
+
+### Gate timeouts
+
+A gate whose author configured a [timeout](workflow-syntax.md#gate-timeouts)
+reports its deadline: `gate respond` prints the remaining time, and
+`/api/gate-status` returns `deadline` (Unix seconds), a freshly computed
+`remaining_seconds` and the declared `timeout` fallback.
+
+- Only a **complete** response received before the deadline counts: the
+  choice together with any `--input` its option asks for. A timed choice that
+  needs text but has no `--input` is rejected (HTTP 422).
+- A response arriving at or after the deadline, for a prompt that has already
+  been answered, or for a prompt that is no longer open is refused (HTTP 409)
+  and the command exits 1 with the reason. Nothing is applied.
+- There is no snooze or extend action: the deadline cannot be moved.
+- `conductor resume` keeps the original deadline when the checkpoint was taken
+  while the gate waited, and applies the fallback immediately if it has
+  passed. See [workflow syntax](workflow-syntax.md#gate-timeouts).
+
 ### Examples
 
 ```bash
@@ -1189,7 +1214,7 @@ CONDUCTOR_GATE_TOKEN=my-secret conductor gate respond -p 8080 -c approve
 | Code | Meaning |
 |------|---------|
 | 0 | Gate resolved successfully |
-| 1 | Connection error, auth failure, validation error, or no gate waiting |
+| 1 | Connection error, auth failure, validation error, no gate waiting, or the response was refused (already answered, stale prompt, or past the gate's deadline) |
 
 ## `conductor guide`
 

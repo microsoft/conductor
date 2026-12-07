@@ -450,7 +450,16 @@ class TestGateResponseRendersServerPayloads:
         from conductor.cli.gate import console
 
         response = httpx.Response(409, json={"error": detail})
-        with patch("httpx.post", return_value=response), console.capture() as captured:
+        status = httpx.Response(
+            200,
+            json={"waiting": True, "agent_name": "a", "prompt_id": "a:1"},
+            request=httpx.Request("GET", "http://127.0.0.1:8080/api/gate-status"),
+        )
+        with (
+            patch("httpx.get", return_value=status),
+            patch("httpx.post", return_value=response),
+            console.capture() as captured,
+        ):
             result = runner.invoke(
                 app, ["gate", "respond", "--port", "8080", "--choice", "ok", "--agent", "a"]
             )
