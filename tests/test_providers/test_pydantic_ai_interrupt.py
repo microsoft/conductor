@@ -461,6 +461,8 @@ class TestNormalCompletion:
             "input_tokens": usage.input_tokens,
             "output_tokens": usage.output_tokens,
             "total_tokens": usage.total_tokens,
+            "cache_read_tokens": None,
+            "cache_write_tokens": None,
         }
         assert outcome.total_usage["input_tokens"] is not None
         assert outcome.total_usage["output_tokens"] is not None
