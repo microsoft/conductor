@@ -18,7 +18,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict, get_args
 from uuid import uuid4
 
-from conductor.exceptions import ConfigurationError, ExecutionError, ValidationError
+from conductor.exceptions import (
+    ConfigurationError,
+    ExecutionError,
+    ValidationError,
+    classify_failure,
+)
 from conductor.execution import (
     AgentResult,
     AgentSpec,
@@ -822,14 +827,26 @@ class AgentExecutor:
         if not isinstance(output.content, dict):
             # Try to parse raw response as JSON if content is not a dict
             if output.raw_response and isinstance(output.raw_response, str):
-                output = dataclasses.replace(output, content=parse_json_output(output.raw_response))
+                try:
+                    content = parse_json_output(output.raw_response)
+                except ValidationError as exc:
+                    # The final model response is unparseable: a failure an
+                    # on_failure handler may receive. Partial output is not final.
+                    if not output.partial:
+                        classify_failure(exc, "parse_error")
+                    raise
+                output = dataclasses.replace(output, content=content)
             else:
                 # Wrap the content in a dict
                 output = dataclasses.replace(output, content={"result": output.content})
 
         # Validate output against schema (skip for partial output from interrupts)
         if agent.output and not output.partial:
-            validate_output(output.content, agent.output, warn_undeclared_keys=True)
+            try:
+                validate_output(output.content, agent.output, warn_undeclared_keys=True)
+            except ValidationError as exc:
+                classify_failure(exc, "schema_error")
+                raise
 
         return output
 

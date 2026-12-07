@@ -17,6 +17,18 @@ conductor run examples/simple-qa.yaml --input question="What is Python?"
 ```
 
 
+### agent-failure-routing.yaml
+
+Falls back to a second provider when an agent fails. Demonstrates:
+- `on_failure: {to: ...}` on a sequential agent
+- Reading `analyzer.error.kind` and `analyzer.error.message` in the handler
+- A workflow output guarded for either successful path
+
+```bash
+conductor run examples/agent-failure-routing.yaml --input topic="Rust async runtimes"
+```
+
+
 ## Parallel Execution Examples
 
 ### for-each-simple.yaml

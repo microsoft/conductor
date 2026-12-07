@@ -578,3 +578,60 @@ class TestContinuationRedaction:
         assert cp.limits["lifetime_iterations"] == 4
         # Live state is never mutated by the scrub.
         assert ctx.original_inputs == {"token": "s3cr3t-value"}
+
+
+class TestHandledFailureRedaction:
+    """The additive ``agent_errors`` block is scrubbed but stays loadable (issue #698)."""
+
+    def test_handled_failure_message_is_scrubbed(self, tmp_path: Path) -> None:
+        secret = "err-secret-token"
+        ctx = _make_context({"q": "hi"})
+        ctx.store_failure("agent_a", "provider_error", f"upstream echoed {secret}")
+        redactor = RunRedactor()
+        redactor.register([secret])
+
+        path = _save(tmp_path, context=ctx, redactor=redactor)
+
+        raw = path.read_text()
+        assert secret not in raw
+        data = json.loads(raw)
+        assert data["context"]["agent_errors"]["agent_a"]["message"] == (
+            f"upstream echoed {REDACTED_MARKER}"
+        )
+        assert ctx.agent_errors["agent_a"]["message"] == f"upstream echoed {secret}"
+
+    def test_secret_named_like_block_keys_preserves_them(self, tmp_path: Path) -> None:
+        # Secrets equal to the block's key names (or substrings of them) must
+        # not rename protocol keys and make the checkpoint unloadable.
+        wf = tmp_path.parent / "app-run" / "app.yaml"
+        wf.parent.mkdir(exist_ok=True)
+        wf.write_text("name: app\n", encoding="utf-8")
+        ctx = _make_context({"q": "hi"})
+        ctx.store_failure("agent_a", "timeout", "slow request")
+        redactor = RunRedactor()
+        redactor.register(["errors", "kind"])
+
+        path = _save(tmp_path, workflow_path=wf, context=ctx, redactor=redactor)
+
+        data = json.loads(path.read_text())
+        assert data["context"]["agent_errors"]["agent_a"] == {
+            "kind": "timeout",
+            "message": "slow request",
+        }
+        loaded = CheckpointManager.load_checkpoint(path)
+        restored = WorkflowContext.from_dict(loaded.context)
+        assert restored.agent_errors == {"agent_a": {"kind": "timeout", "message": "slow request"}}
+
+    def test_malformed_block_is_refused_on_load(self, tmp_path: Path) -> None:
+        import pytest
+
+        from conductor.exceptions import CheckpointError
+
+        ctx = _make_context({"q": "hi"})
+        ctx.store_failure("agent_a", "timeout", "slow")
+        path = _save(tmp_path, context=ctx)
+        data = json.loads(path.read_text())
+        data["context"]["agent_errors"]["agent_a"]["kind"] = "bogus"
+        path.write_text(json.dumps(data))
+        with pytest.raises(CheckpointError, match="agent_errors"):
+            CheckpointManager.load_checkpoint(path)

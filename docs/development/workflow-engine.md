@@ -189,6 +189,37 @@ human-in-the-loop surfaces (gates and the Esc/Ctrl+G interrupt listener).
 - Executor-level code (`AgentExecutor.execute`) does not emit lifecycle events: parallel,
   for-each, script, terminate and retry callers own their own `*_failed` events.
 
+### Failure routing (`on_failure`, #698)
+
+- `AgentDef.on_failure` (`OnFailureDef`, one literal `to`) is sequential-only. Targets and
+  placement are checked by one shared helper, `src/conductor/config/schema.py::on_failure_errors`,
+  used by `WorkflowConfig.validate_references`, `validate_workflow_config` and the engine's
+  `_enforce_failure_routes` in both `run()` and `resume()`; `_execute_parallel_group` and
+  `_execute_for_each_group` (before its empty-array return) refuse members that declare it, so a
+  `model_copy` cannot bypass the rule. `$continue` is never a failure target.
+- The transition lives at the primary dispatch boundary (and the CLI interactive re-execution in
+  the partial-output path) via `_record_agent_failure` and `_take_failure_route`. A failure is
+  routed only when `failure_kind_of(exc)` is set and the execution session is not sealed;
+  everything else keeps the existing `agent_failed` + re-raise behavior, byte for byte. Never wrap
+  success routing, final-output rendering, dialog or the validator's fail-open processing.
+- A handled failure emits exactly one `agent_failed` (plus `handled`, `error_kind`, `on_failure`),
+  stores `{kind, message}` with `WorkflowContext.store_failure` (removing any stale output),
+  counts one `LimitEnforcer.record_execution`, clears its in-flight attempt, and sets
+  `_current_agent_name` to the handler synchronously before any await. Then
+  `_take_failure_route` checks timeout and budget, emits `route_taken` (`on_failure: true`) and
+  runs the between-step interrupt check. It never evaluates success routes and never fabricates
+  `agent_completed` or usage.
+- Topology (`build_workflow_started_data`, `_build_static_subworkflow_topology`) and dry-run plans
+  (`_trace_path`) include failure edges with the display-only `when: on_failure`
+  (`ON_FAILURE_ROUTE_LABEL`); it is never passed to `Router`.
+- Context: `WorkflowContext.agent_errors` is serialized only when non-empty (additive, protected in
+  `_CHECKPOINT_PROTOCOL_KEYS`, validated on load) and reset at a generation boundary.
+  `error_sources` is bound from configuration (construction, `set_context`, generation install)
+  so `input: a.error` keeps its legacy `a.output.error` meaning for agents without `on_failure`.
+  Trimming never drops the failure the handler is about to read.
+- No checkpoint is written for a handled failure; the loop-top periodic save or a later failure
+  checkpoint persists it (at-least-once recovery).
+
 ### Checkpoints
 
 - Failure checkpoints are written from the engine's exception handlers

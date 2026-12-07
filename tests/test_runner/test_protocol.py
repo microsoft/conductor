@@ -510,3 +510,30 @@ class TestHealthResponse:
         assert health.protocol_version is None
         assert health.auth_required is None
         assert health.auth_token_present is None
+
+
+class TestRunnerErrorFailureKind:
+    """Additive, fail-closed ``failure_kind`` on terminal error frames (issue #698)."""
+
+    def test_absent_kind_is_omitted(self) -> None:
+        assert RunnerErrorData(message="boom").model_dump(mode="json") == {"message": "boom"}
+
+    def test_kind_round_trips(self) -> None:
+        data = RunnerErrorData(message="slow", failure_kind="timeout").model_dump(mode="json")
+        assert data == {"message": "slow", "failure_kind": "timeout"}
+        assert RunnerErrorData.model_validate(data).failure_kind == "timeout"
+
+    def test_legacy_frame_parses_without_kind(self) -> None:
+        assert RunnerErrorData.model_validate({"message": "old"}).failure_kind is None
+
+    def test_unknown_kind_keeps_message_and_is_unrecognized(self) -> None:
+        from conductor.exceptions import normalize_failure_kind
+
+        parsed = RunnerErrorData.model_validate({"message": "new", "failure_kind": "quantum"})
+        assert parsed.message == "new"
+        assert normalize_failure_kind(parsed.failure_kind) is None
+
+    def test_malformed_kind_keeps_message(self) -> None:
+        parsed = RunnerErrorData.model_validate({"message": "odd", "failure_kind": {"x": 1}})
+        assert parsed.message == "odd"
+        assert parsed.failure_kind is None

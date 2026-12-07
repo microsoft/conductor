@@ -1,0 +1,85 @@
+# Agent Failure Routing (on_failure)
+#
+# Hands an agent's terminal failure to a fallback agent on another provider
+# instead of failing the workflow. It shows:
+# - `on_failure: {to: ...}` on a sequential agent
+# - Reading the failure through `analyzer.error.kind` / `analyzer.error.message`
+# - A final output guarded for either successful path
+#
+# Only classified failures are routed: a provider/API error or request timeout
+# reported after the provider's own retries, or a final response that cannot
+# be parsed or does not match the `output:` schema. Configuration errors,
+# deadlines (`timeout_seconds`, workflow timeout), watchdogs and cancellation
+# still fail the run. See docs/workflow-syntax.md#failure-routing-on_failure.
+#
+# Usage:
+#   conductor run examples/agent-failure-routing.yaml --input topic="Rust async runtimes"
+#
+# Requirements:
+#   - GitHub Copilot CLI configured (primary analyzer)
+#   - ANTHROPIC_API_KEY set (fallback analyzer)
+
+workflow:
+  name: agent-failure-routing
+  description: Fall back to a second provider when the primary analysis fails
+  version: "1.0.0"
+  entry_point: analyzer
+
+  runtime:
+    provider: copilot
+    default_model: gpt-5.2
+
+  input:
+    topic:
+      type: string
+      required: true
+      description: The topic to analyze
+
+  limits:
+    max_iterations: 10
+    timeout_seconds: 600
+
+agents:
+  - name: analyzer
+    description: Primary analysis
+    retry:
+      max_attempts: 2           # transient provider errors are retried first
+      delay_seconds: 2
+    on_failure:
+      to: fallback_analyzer     # then a classified terminal failure lands here
+    prompt: |
+      Analyze the following topic and summarize the key trade-offs:
+
+      {{ workflow.input.topic }}
+    output:
+      summary:
+        type: string
+        description: A short analysis of the topic
+    routes:
+      - to: $end
+
+  - name: fallback_analyzer
+    description: Fallback analysis on a different provider
+    provider: claude
+    model: claude-haiku-4.5
+    prompt: |
+      A previous attempt to analyze this topic failed
+      ({{ analyzer.error.kind }}: {{ analyzer.error.message }}).
+
+      Analyze the following topic and summarize the key trade-offs briefly:
+
+      {{ workflow.input.topic }}
+    output:
+      summary:
+        type: string
+        description: A short analysis of the topic
+    routes:
+      - to: $end
+
+output:
+  # Exactly one analyzer produced output; a failed agent has no `output`.
+  summary: >-
+    {{ analyzer.output.summary if analyzer.output is defined
+       else fallback_analyzer.output.summary }}
+  used_fallback: "{{ analyzer.error is defined }}"
+  failure_kind: "{{ analyzer.error.kind if analyzer.error is defined else '' }}"

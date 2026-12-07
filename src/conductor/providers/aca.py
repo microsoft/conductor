@@ -45,7 +45,12 @@ from typing import TYPE_CHECKING, Any
 import httpx
 from pydantic import ConfigDict, Field, SecretStr
 
-from conductor.exceptions import ProviderError, ValidationError
+from conductor.exceptions import (
+    FailureKind,
+    ProviderError,
+    ValidationError,
+    normalize_failure_kind,
+)
 from conductor.execution.types import AgentEventSink, AgentResult, AgentSpec, WorkspaceLease
 from conductor.install_hint import install_command
 from conductor.providers.base import AgentOutput, AgentProvider, EventCallback
@@ -833,8 +838,16 @@ class AcaRuntimeProvider(AgentProvider):
     # ------------------------------------------------------------------
 
     def _error_from_frame(self, data: dict[str, Any]) -> ProviderError:
+        """Decode a terminal ``error`` frame from the runner.
+
+        Only a terminal frame proves the remote invocation stopped, so only
+        here is the runner's failure classification preserved; an unknown or
+        absent classification stays unclassified (fatal).
+        """
         parsed = AcaGatewayErrorData.model_validate(data)
-        return self._provider_error_from_parts(parsed)
+        return self._provider_error_from_parts(
+            parsed, failure_kind=normalize_failure_kind(parsed.failure_kind)
+        )
 
     async def _error_from_response(self, response: httpx.Response) -> ProviderError:
         """Build a `ProviderError` from a non-2xx response body.
@@ -883,6 +896,8 @@ class AcaRuntimeProvider(AgentProvider):
         error: AcaGatewayErrorData,
         status_code: int | None = None,
         raw_body: str | None = None,
+        *,
+        failure_kind: FailureKind | None = None,
     ) -> ProviderError:
         message = error.message
         # Only append the raw body when parsing produced nothing better than
@@ -901,6 +916,7 @@ class AcaRuntimeProvider(AgentProvider):
             suggestion=suggestion,
             status_code=status_code,
             provider_name="aca",
+            failure_kind=failure_kind,
         )
 
     # ------------------------------------------------------------------

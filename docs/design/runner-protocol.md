@@ -92,6 +92,30 @@ translation. The model is a documenting shape: the host parses frames with
   `traceId` from a cloud front-end, for example); the base model's
   `extra="ignore"` keeps it parseable against such richer bodies.
 
+#### Failure classification in terminal errors
+
+A terminal `error` frame may carry an optional `failure_kind`
+(`provider_error`, `timeout`, `parse_error` or `schema_error`) when the
+runner's inner provider explicitly classified the failure (issue #698). The
+runner forwards only that explicit classification
+(`aca_runner/server.py::_stream_execute`); generic exceptions and request
+preflight errors (non-2xx bodies) never carry one. The field is omitted when
+absent, so the protocol version stays 2 and no request-side field exists.
+
+Hosts fail closed:
+
+- An absent, unknown or malformed `failure_kind` (an older or newer runner)
+  is unclassified: the message is kept, but the failure is fatal for
+  `on_failure` routing.
+- Only a terminal `error` frame can carry a routable classification. Gateway
+  HTTP error bodies, host transport errors and timeouts, and a stream that
+  ends without a terminal frame never do, because they do not prove the
+  remote invocation stopped.
+- The Docker host holds a classified error until the bridge stream is fully
+  drained and the bridge exited cleanly; extra frames, a non-zero bridge exit,
+  an interrupt-drain deadline or cancellation keep the failure fatal, as does
+  a runner container that could not be retired afterwards.
+
 ### Optional validator continuation
 
 A host enables continuation only on a runner advertising

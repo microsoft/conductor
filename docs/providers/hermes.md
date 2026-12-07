@@ -18,6 +18,7 @@ The Hermes provider enables Conductor workflows to use the [NousResearch hermes-
 - [Toolset Control](#toolset-control)
 - [Model Routing](#model-routing)
 - [Structured Output](#structured-output)
+- [Failures and Retries](#failures-and-retries)
 - [Tool Use](#tool-use)
 - [Limitations](#limitations)
 - [Troubleshooting](#troubleshooting)
@@ -212,6 +213,19 @@ agents:
 
 **Note**: Because structured output relies on prompt engineering rather than a native API, reliability can vary. For workflows where schema compliance is critical, the `copilot` or `claude` providers offer more robust structured output.
 
+**Parse recovery**: when the response is not valid JSON, or does not match the schema, Conductor re-prompts Hermes with a correction request up to `retry.max_parse_recovery_attempts` times (default 3; `0` disables it). Each attempt emits an `agent_parse_recovery` event.
+
+## Failures and Retries
+
+Conductor does not run a transient-retry loop for Hermes: each agent execution makes a single `run_conversation` call, so `retry.max_attempts` and `retry_on` are not applied. Hermes's own library behavior is unchanged.
+
+A terminal failure can be handed to a handler step with [`on_failure`](../workflow-syntax.md#failure-routing-on_failure) when it is one of:
+
+- an API error or request timeout that the OpenAI/Anthropic SDK reports (`provider_error` / `timeout`);
+- exhausted parse recovery: malformed JSON (`parse_error`) or a schema mismatch (`schema_error`).
+
+The session duration limit (`max_session_seconds`), a user interrupt, rejected agent arguments (such as a `tools:` allowlist) and failures Hermes reports only as text (`failed: true` results) remain fatal.
+
 ## Tool Use
 
 Hermes manages its own toolsets internally. Conductor's per-agent `tools:` field contains workflow tool names (resolved via `runtime.tools`) — these are a different vocabulary from Hermes toolset names and cannot be forwarded. Use `hermes_toolsets` in provider settings to control which Hermes toolsets are active — see [Toolset Control](#toolset-control) above.
@@ -229,6 +243,7 @@ Hermes manages its own toolsets internally. Conductor's per-agent `tools:` field
 | **No MCP server support** | `runtime.mcp_servers` is ignored; hermes uses its own tools |
 | **No per-agent tools allowlist** | Per-agent `tools: [names]` is rejected; use `hermes_toolsets` in provider settings |
 | **Structured output via prompt** | Less reliable than native schema enforcement (copilot/claude) |
+| **No transient retries** | `retry.max_attempts` is not applied; use `on_failure` for a fallback |
 
 ## Troubleshooting
 

@@ -21,9 +21,10 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from conductor.exceptions import ProviderError, ValidationError
+from conductor.exceptions import ProviderError, ValidationError, classify_failure
 from conductor.executor.output import parse_json_output, validate_output
 from conductor.providers._event_format import emit_parse_recovery_event
+from conductor.providers._failure import api_failure_kind
 from conductor.providers._output_shape import normalize_agent_output
 from conductor.providers._recovery_prompt import build_parse_recovery_prompt
 from conductor.providers._schema import (
@@ -490,6 +491,8 @@ class HermesProvider(AgentProvider):
             raise ProviderError(
                 f"Hermes agent execution failed (model='{resolved_model}'): {e}",
                 suggestion="Check the hermes-agent logs and verify base_url/api_key.",
+                # Routable only when the cause is an identifiable API error.
+                failure_kind=api_failure_kind(e),
             ) from e
 
         # Surface library-level failures as ProviderError
@@ -718,6 +721,7 @@ class HermesProvider(AgentProvider):
                 raise ProviderError(
                     f"Hermes recovery call failed for agent '{agent.name}': {e}",
                     suggestion="Check hermes-agent logs and verify base_url/api_key.",
+                    failure_kind=api_failure_kind(e),
                 ) from e
 
         # A schema-shape failure keeps its own error: it names the offending
@@ -732,7 +736,7 @@ class HermesProvider(AgentProvider):
                 expected_fields,
                 response[:500],
             )
-            raise last_schema_failure
+            raise classify_failure(last_schema_failure, "schema_error")
 
         raise ProviderError(
             f"Failed to parse structured output after {max_recovery} "
@@ -741,6 +745,7 @@ class HermesProvider(AgentProvider):
                 f"Agent was expected to return JSON with fields: {expected_fields}. "
                 "Consider simplifying the output schema or making the prompt more explicit."
             ),
+            failure_kind="parse_error",
         )
 
     def _parse_and_validate(

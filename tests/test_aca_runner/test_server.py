@@ -1054,3 +1054,62 @@ class TestRoutingPreferences:
         assert not response.headers["content-type"].startswith("application/x-ndjson")
         assert message in response.json()["error"]["message"]
         assert _FakeCopilotProvider.instances == []
+
+
+class TestExecuteTerminalErrorClassification:
+    """The runner forwards only explicit failure classification (issue #698)."""
+
+    def _terminal(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch, error: Exception
+    ) -> dict[str, Any]:
+        original_execute = _FakeCopilotProvider.execute
+
+        async def _failing_execute(self: _FakeCopilotProvider, *args: Any, **kwargs: Any) -> Any:
+            self.execute_error = error
+            return await original_execute(self, *args, **kwargs)
+
+        monkeypatch.setattr(_FakeCopilotProvider, "execute", _failing_execute)
+        response = client.post("/execute", json=_execute_body())
+        frames = _parse_ndjson(response.text)
+        assert frames[-1]["type"] == "error"
+        return frames[-1]["data"]
+
+    def test_classified_failure_is_forwarded(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from conductor.exceptions import ProviderError
+
+        data = self._terminal(
+            client,
+            monkeypatch,
+            ProviderError("HTTP 503 from model", is_retryable=False, failure_kind="provider_error"),
+        )
+        assert data["failure_kind"] == "provider_error"
+        assert "HTTP 503 from model" in data["message"]
+
+    @pytest.mark.parametrize(
+        "error",
+        [RuntimeError("inner SDK exploded"), ValueError("bad"), TimeoutError("deadline")],
+    )
+    def test_generic_failure_is_not_labelled(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch, error: Exception
+    ) -> None:
+        data = self._terminal(client, monkeypatch, error)
+        assert "failure_kind" not in data
+
+    def test_unclassified_provider_error_is_not_labelled(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from conductor.exceptions import ProviderError
+
+        data = self._terminal(client, monkeypatch, ProviderError("auth refused"))
+        assert "failure_kind" not in data
+
+    def test_preflight_error_body_is_not_labelled(self, client: TestClient) -> None:
+        response = client.post(
+            "/execute",
+            json=_execute_body(agent={"name": "implement", "context_tier": "not-a-real-tier"}),
+        )
+        assert response.status_code == 400
+        body = response.json()
+        assert "failure_kind" not in body.get("error", body)

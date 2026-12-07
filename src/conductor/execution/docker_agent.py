@@ -10,7 +10,7 @@ import sys
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Literal
 
-from conductor.exceptions import ConfigurationError, ProviderError
+from conductor.exceptions import ConfigurationError, ProviderError, normalize_failure_kind
 from conductor.execution.agent_wire import (
     CONTINUATION_UNAVAILABLE,
     CONTINUATION_UNAVAILABLE_EXIT_CODE,
@@ -124,6 +124,9 @@ async def stream_agent(
     interrupt_outcome: InterruptOutcome | None = None
     interrupt_sending = False
     terminal: AgentResult | None = None
+    # A classified error frame is held until the bridge has drained and exited
+    # cleanly: only then is the remote invocation known to have stopped.
+    terminal_error: ProviderError | None = None
     finished = False
     received_frame = False
     refused_continuation = False
@@ -132,7 +135,7 @@ async def stream_agent(
         nonlocal interrupt_deadline, interrupt_outcome, interrupt_sending
         assert interrupt_signal is not None
         await interrupt_signal.wait()
-        if terminal is not None:
+        if terminal is not None or terminal_error is not None:
             return
         interrupt_sending = True
         interrupt_outcome = await send_interrupt(spec.execution_id)
@@ -227,6 +230,8 @@ async def stream_agent(
                 interrupt_task = asyncio.create_task(interrupt())
             if frame_type == "bridge_ready":
                 continue
+            if terminal_error is not None:
+                raise ConfigurationError("Docker runner emitted a frame after its terminal error")
             if frame_type == "result":
                 if terminal is not None:
                     raise ConfigurationError("Docker runner emitted multiple terminal frames")
@@ -265,10 +270,19 @@ async def stream_agent(
                         ". Rebuild the runner image with matching Conductor code; older "
                         "runner images may not recognize the request schema."
                     )
-                raise ProviderError(
+                error = ProviderError(
                     _scrub(message.encode(), spec),
                     provider_name=spec.model_provider,
                 )
+                kind = normalize_failure_kind(data.get("failure_kind"))
+                if kind is None or terminal is not None:
+                    raise error
+                error.failure_kind = kind
+                terminal_error = error
+                if interrupt_task is not None and not interrupt_sending:
+                    interrupt_task.cancel()
+                    await asyncio.gather(interrupt_task, return_exceptions=True)
+                    interrupt_task = None
             elif terminal is not None:
                 raise ConfigurationError("Docker runner emitted an event after its terminal frame")
             elif isinstance(frame_type, str) and on_event is not None:
@@ -286,6 +300,9 @@ async def stream_agent(
             raise ConfigurationError(
                 f"Docker runner bridge exited {process.returncode}: {_scrub(stderr, spec)}"
             )
+        if terminal_error is not None:
+            # Drained, reaped and exited cleanly: the classified failure is final.
+            raise terminal_error
         if terminal is None:
             raise ConfigurationError("Docker runner stream ended without a terminal frame")
         if interrupt_outcome == "accepted" and not terminal.partial:

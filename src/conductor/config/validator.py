@@ -30,6 +30,7 @@ from conductor.config.schema import (
     StepSecretRef,
     TerminateStepDef,
     WorkflowStepDef,
+    on_failure_errors,
 )
 from conductor.exceptions import ConfigurationError
 from conductor.plugins.errors import PluginError, PluginSourceUnavailableError
@@ -147,6 +148,9 @@ _OUTPUT_ATTRS = frozenset({"output", "outputs", "errors"})
 # variable, which is rare in practice).
 _DICT_METHOD_NAMES = frozenset({"items", "keys", "values", "get"})
 
+# Fields of the failure namespace (``<agent>.error.<field>``).
+_ERROR_FIELDS = frozenset({"kind", "message"})
+
 # DFS path cap: larger workflows may get partial coverage analysis
 _MAX_ENUMERATED_PATHS = 100
 
@@ -155,16 +159,54 @@ _MAX_ENUMERATED_PATHS = 100
 # - parallel_group.outputs|errors[.agent[.field]]  (parallel depth unchanged)
 # - workflow.input.param
 # - agent.field[.subfield...]  (shorthand; excludes workflow.*)
+# - agent.error[.kind|.message]  (failure namespace of an ``on_failure`` source;
+#   for any other agent it keeps its shorthand meaning, agent.output.error[...])
 # All with optional ? suffix
 INPUT_REF_PATTERN = re.compile(
     r"^(?:"
     r"(?P<agent>[a-zA-Z_][a-zA-Z0-9_]*)\.output(?:\.(?P<field>[a-zA-Z_][a-zA-Z0-9_]*)(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*)?|"
     r"(?P<parallel>[a-zA-Z_][a-zA-Z0-9_]*)\.(?P<pg_kind>outputs|errors)(?:\.(?P<pg_agent>[a-zA-Z_][a-zA-Z0-9_]*)(?:\.(?P<pg_field>[a-zA-Z_][a-zA-Z0-9_]*))?)?|"
     r"workflow\.input\.(?P<input>[a-zA-Z_][a-zA-Z0-9_]*)|"
+    r"(?!workflow\b)(?P<err_agent>[a-zA-Z_][a-zA-Z0-9_]*)\.error(?:\.(?P<err_field>kind|message))?(?=\??$)|"
     r"(?!workflow\b)(?![a-zA-Z_][a-zA-Z0-9_]*\.(?:outputs|errors)(?:\.|$))"
     r"(?P<shorthand>[a-zA-Z_][a-zA-Z0-9_]*)\.(?P<sh_field>[a-zA-Z_][a-zA-Z0-9_]*)(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*"
     r")(?P<optional>\?)?$"
 )
+
+
+class _InputRef(NamedTuple):
+    """One input declaration resolved against the workflow's ``on_failure`` sources.
+
+    Attributes:
+        agent: Root of an agent-output reference, or ``None``.
+        field: First-level output field (``None`` for the whole output).
+        error_agent: Root of an error-namespace reference, or ``None``.
+        error_field: ``kind``/``message`` projection (``None`` for the whole error).
+    """
+
+    agent: str | None
+    field: str | None
+    error_agent: str | None
+    error_field: str | None
+
+
+def _resolve_input_ref(match: re.Match[str], error_sources: frozenset[str]) -> _InputRef:
+    """Resolve an ``INPUT_REF_PATTERN`` match into its output or error namespace.
+
+    ``a.error`` names the failure namespace only for agents that declare
+    ``on_failure``; for every other agent it keeps its existing shorthand
+    meaning, ``a.output.error``.
+    """
+    err_agent = match.group("err_agent")
+    if err_agent is not None:
+        if err_agent in error_sources:
+            return _InputRef(None, None, err_agent, match.group("err_field"))
+        return _InputRef(err_agent, "error", None, None)
+    if match.group("agent"):
+        return _InputRef(match.group("agent"), match.group("field"), None, None)
+    if match.group("shorthand"):
+        return _InputRef(match.group("shorthand"), match.group("sh_field"), None, None)
+    return _InputRef(None, None, None, None)
 
 
 @dataclass(frozen=True)
@@ -425,6 +467,11 @@ def validate_workflow_config(
             f"Available: {', '.join(sorted(all_names))}"
         )
 
+    # on_failure targets and placement; the engine enforces the same rules in
+    # run() and resume().
+    errors.extend(on_failure_errors(config))
+    error_sources = frozenset(config.failure_routes)
+
     # Validate each agent
     for agent in config.agents:
         # Validate route targets - allow routing to agents and parallel groups
@@ -467,6 +514,7 @@ def validate_workflow_config(
             parallel_names,
             set(config.workflow.input.keys()),
             for_each_names,
+            error_sources,
         )
         errors.extend(input_errors)
         warnings.extend(input_warnings)
@@ -834,6 +882,7 @@ def _validate_input_references(
     parallel_names: set[str],
     workflow_inputs: set[str],
     for_each_names: set[str] | None = None,
+    error_sources: frozenset[str] = frozenset(),
 ) -> tuple[list[str], list[str]]:
     """Validate input reference formats and targets.
 
@@ -844,6 +893,8 @@ def _validate_input_references(
         parallel_names: Set of valid parallel group names.
         workflow_inputs: Set of valid workflow input parameter names.
         for_each_names: Set of valid for-each group names.
+        error_sources: Agents declaring ``on_failure``, whose ``.error``
+            references name the failure namespace.
 
     Returns:
         Tuple of (error messages, warning messages).
@@ -863,12 +914,26 @@ def _validate_input_references(
                 "'agent_name.field[.subfield...]' (shorthand), "
                 "'parallel_group.outputs[.agent_name[.field]]', "
                 "'parallel_group.errors[.agent_name]', "
+                "'agent_name.error[.kind|.message]' (agents with on_failure), "
                 "or 'workflow.input.param_name' (append '?' for optional)"
             )
             continue
 
-        # Check if referencing another agent's output
-        ref_agent = match.group("agent") or match.group("shorthand")
+        resolved = _resolve_input_ref(match, error_sources)
+        if (
+            match.group("shorthand") in error_sources
+            and match.group("sh_field") == "error"
+            and resolved.agent is not None
+        ):
+            errors.append(
+                f"Agent '{agent_name}' has invalid input reference '{input_ref}': "
+                f"'{resolved.agent}.error' exposes only 'kind' and 'message'. "
+                f"Use '{resolved.agent}.output.error...' to read an output field named 'error'"
+            )
+            continue
+
+        # Check if referencing another agent's output (or failure)
+        ref_agent = resolved.agent or resolved.error_agent
         if ref_agent and ref_agent not in agent_names:
             is_optional = match.group("optional") == "?"
             if is_optional:
@@ -1306,8 +1371,21 @@ def _terminate_agent_names(config: WorkflowConfig) -> set[str]:
     return {agent.name for agent in config.agents if agent.type == "terminate"}
 
 
+def _failed_visit(name: str) -> str:
+    """Path marker for a visit to ``name`` that failed and took its ``on_failure`` route.
+
+    Not a valid step name, so it never collides with a node. A failed visit
+    leaves no output for ``name``.
+    """
+    return f"{name}!failed"
+
+
 def _build_routing_graph(config: WorkflowConfig) -> dict[str, list[tuple[str, bool]]]:
     """Build adjacency list from workflow config for path analysis.
+
+    An agent declaring ``on_failure`` gets a conditional edge to a synthetic
+    ``_failed_visit`` node whose single edge leads to the handler, so a path
+    through the failure records that the agent's output does not exist.
 
     Args:
         config: The WorkflowConfig to analyze.
@@ -1332,6 +1410,10 @@ def _build_routing_graph(config: WorkflowConfig) -> dict[str, list[tuple[str, bo
         # agent reachable only via abort is invisible to path analysis.
         if isinstance(agent, QuestionsStepDef) and agent.allow_abort:
             edges.append((agent.abort_route or "$end", True))
+        if isinstance(agent, AgentDef) and agent.on_failure is not None:
+            failed = _failed_visit(agent.name)
+            edges.append((failed, True))
+            graph[failed] = [(agent.on_failure.to, False)]
         graph[agent.name] = edges
     for pg in config.parallel:
         graph[pg.name] = [(r.to, r.when is not None) for r in pg.routes]
@@ -1418,6 +1500,10 @@ class TemplateRefs(NamedTuple):
             separate from output refs because the engine's runtime semantics
             for ``.errors`` always copy the whole errors dict and never field-
             slice, so field-precision checks must not be applied to them.
+        agent_error_fields: Maps each name referenced via the singular
+            ``<name>.error[.<field>]`` failure namespace to the referenced
+            fields (``None`` for the whole error). Not included in
+            ``agent_refs``: an error is set only on the failure path.
     """
 
     agent_refs: set[str]
@@ -1425,6 +1511,7 @@ class TemplateRefs(NamedTuple):
     agent_output_fields: dict[str, set[str | None]]
     group_member_fields: dict[tuple[str, str | None], set[str | None]]
     group_error_refs: set[str]
+    agent_error_fields: dict[str, set[str | None]]
 
 
 def _extract_template_refs(template: str) -> TemplateRefs:
@@ -1476,6 +1563,7 @@ def _extract_template_refs(template: str) -> TemplateRefs:
         agent_output_fields={},
         group_member_fields={},
         group_error_refs=set(),
+        agent_error_fields={},
     )
 
     if not template or ("{{" not in template and "{%" not in template):
@@ -1519,6 +1607,7 @@ def _extract_template_refs(template: str) -> TemplateRefs:
     # Output / outputs chains, accumulated as the structured maps directly.
     agent_output_fields: dict[str, set[str | None]] = {}
     group_member_fields: dict[tuple[str, str | None], set[str | None]] = {}
+    agent_error_fields: dict[str, set[str | None]] = {}
     agent_refs: set[str] = set()
 
     for node in ast.find_all(nodes.Getattr):
@@ -1564,6 +1653,10 @@ def _extract_template_refs(template: str) -> TemplateRefs:
             continue
 
         kind = attrs[0]
+        if kind == "error":
+            # Singular failure namespace of an ``on_failure`` source.
+            agent_error_fields.setdefault(root, set()).add(attrs[1] if len(attrs) >= 2 else None)
+            continue
         if kind not in _OUTPUT_ATTRS:
             continue
 
@@ -1597,6 +1690,7 @@ def _extract_template_refs(template: str) -> TemplateRefs:
         agent_output_fields=agent_output_fields,
         group_member_fields=group_member_fields,
         group_error_refs=group_error_refs,
+        agent_error_fields=agent_error_fields,
     )
 
 
@@ -1616,9 +1710,11 @@ def _extract_output_template_refs(output: dict[str, str]) -> set[str]:
 
 
 def _name_on_path(name: str, path: list[str], config: WorkflowConfig) -> bool:
-    """Check if an agent/group name appears on a given execution path.
+    """Check if an agent/group output exists at the end of a given execution path.
 
     Checks both direct presence and membership in a parallel group on the path.
+    A visit whose last occurrence failed into its ``on_failure`` route does not
+    count: a failed agent has no output.
     Note: for-each inline agents are not checked here because users reference
     the group name (e.g., analyzers.outputs), not the inner agent name directly.
 
@@ -1631,7 +1727,8 @@ def _name_on_path(name: str, path: list[str], config: WorkflowConfig) -> bool:
         True if the name is on the path (directly or via parallel group).
     """
     if name in path:
-        return True
+        last = len(path) - 1 - path[::-1].index(name)
+        return last + 1 >= len(path) or path[last + 1] != _failed_visit(name)
     return any(pg.name in path and name in pg.agents for pg in config.parallel)
 
 
@@ -1696,7 +1793,15 @@ def _validate_output_path_coverage(config: WorkflowConfig) -> list[str]:
             # If the path ended on a terminate step, show that explicitly;
             # otherwise append the implicit "$end" marker.
             tail = "$end" if not example or example[-1] not in terminate_names else ""
-            display = example + ([tail] if tail else [])
+            display = [
+                f"{node[: -len('!failed')]} (failed)" if node.endswith("!failed") else node
+                for node in example
+            ] + ([tail] if tail else [])
+            display = [
+                node
+                for i, node in enumerate(display)
+                if i + 1 >= len(display) or display[i + 1] != f"{node} (failed)"
+            ]
             path_str = " \u2192 ".join(display)
             warnings.append(
                 f"Output template references '{ref}' which may not run on all paths. "
@@ -2984,6 +3089,7 @@ def _validate_template_references(
     all_names = agent_names | parallel_names | for_each_names
     workflow_input_names = set(config.workflow.input.keys())
     is_explicit = config.workflow.context.mode == "explicit"
+    error_sources = frozenset(config.failure_routes)
 
     # Collect all agents including for-each inline agents.
     all_agents: list[tuple[StepDef, set[str]]] = []
@@ -3024,19 +3130,26 @@ def _validate_template_references(
         # (see ``_add_parallel_group_input`` errors branch), so no field-
         # precision tracking is needed for errors.
         declared_group_errors: set[str] = set()
+        # ``a.error[.kind|.message]`` declarations of on_failure sources;
+        # ``None`` in the set means the whole error was declared.
+        declared_agent_errors: dict[str, set[str | None]] = {}
         for ref in agent.input:
             match = INPUT_REF_PATTERN.match(ref.rstrip("?"))
             if not match:
                 continue
-            ref_agent = match.group("agent") or match.group("shorthand")
+            resolved = _resolve_input_ref(match, error_sources)
+            if resolved.error_agent:
+                declared_agent_errors.setdefault(resolved.error_agent, set()).add(
+                    resolved.error_field
+                )
+            ref_agent = resolved.agent
             if ref_agent:
                 # For explicit refs, ``field`` is the first component after
                 # ``.output`` (or None for bare ``a.output``). For shorthand
-                # refs, ``sh_field`` is the first component after the agent
-                # name. Nested paths intentionally degrade to first-level
-                # advisory precision.
-                field = match.group("field") if match.group("agent") else match.group("sh_field")
-                declared_agent_output_fields.setdefault(ref_agent, set()).add(field)
+                # refs it is the first component after the agent name.
+                # Nested paths intentionally degrade to first-level advisory
+                # precision.
+                declared_agent_output_fields.setdefault(ref_agent, set()).add(resolved.field)
             ref_parallel = match.group("parallel")
             if ref_parallel:
                 pg_kind = match.group("pg_kind")
@@ -3191,6 +3304,50 @@ def _validate_template_references(
                         f"in its input: list (explicit context mode)"
                     )
 
+            # --- Failure references (``a.error[.kind|.message]``) ---
+            for ref_root, ref_fields in refs.agent_error_fields.items():
+                if ref_root not in valid_names:
+                    # Not a step: a loop variable or other runtime-injected
+                    # name whose ``error`` field is ordinary data.
+                    continue
+                if ref_root not in error_sources:
+                    warnings.append(
+                        f"{source} references '{ref_root}.error', but '{ref_root}' does not "
+                        f"declare on_failure, so '{ref_root}.error' is never set. Use "
+                        f"'{ref_root}.output.error' to read an output field named 'error'"
+                    )
+                    continue
+                unknown = sorted(f for f in ref_fields if f is not None and f not in _ERROR_FIELDS)
+                for ref_field in unknown:
+                    warnings.append(
+                        f"{source} references '{ref_root}.error.{ref_field}', but a failure "
+                        "exposes only 'kind' and 'message'"
+                    )
+                if not agent_output_warning_allowed:
+                    continue
+                declared = declared_agent_errors.get(ref_root)
+                if declared is None:
+                    warnings.append(
+                        f"{source} references '{ref_root}.error' but agent '{agent.name}' does "
+                        f"not declare '{ref_root}.error' in its input: list (explicit context "
+                        "mode)"
+                    )
+                    continue
+                if None in declared:
+                    continue
+                for ref_field in sorted(ref_fields, key=lambda f: f or ""):
+                    undeclared_field = ref_field in _ERROR_FIELDS and ref_field not in declared
+                    if ref_field is None or undeclared_field:
+                        shown = f"{ref_root}.error" + (f".{ref_field}" if ref_field else "")
+                        warnings.append(
+                            f"{source} references '{shown}' but agent '{agent.name}' only "
+                            "declares "
+                            + ", ".join(
+                                f"{ref_root}.error.{f}" for f in sorted(f for f in declared if f)
+                            )
+                            + " in its input: list (explicit context mode)"
+                        )
+
             for input_name in refs.workflow_inputs:
                 if workflow_input_names and input_name not in workflow_input_names:
                     # Only error when inputs ARE declared — workflows without
@@ -3230,6 +3387,12 @@ def _validate_template_references(
                     errors.append(
                         f"Workflow output '{field}' references unknown agent '{ref_name}'"
                     )
+            for ref_name in sorted(set(refs.agent_error_fields) & all_names - error_sources):
+                warnings.append(
+                    f"Workflow output '{field}' references '{ref_name}.error', but "
+                    f"'{ref_name}' does not declare on_failure, so '{ref_name}.error' is "
+                    "never set"
+                )
             for input_name in refs.workflow_inputs:
                 if workflow_input_names and input_name not in workflow_input_names:
                     errors.append(

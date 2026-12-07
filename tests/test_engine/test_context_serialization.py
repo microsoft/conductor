@@ -536,3 +536,58 @@ class TestLimitEnforcerRoundTrip:
 
         with pytest.raises(MaxIterationsError):
             restored.check_iteration("f")
+
+
+class TestAgentErrorSerialization:
+    """Additive ``agent_errors`` checkpoint state (issue #698)."""
+
+    def test_round_trip(self) -> None:
+        ctx = WorkflowContext()
+        ctx.store_failure("analyzer", "schema_error", "missing field")
+        data = ctx.to_dict()
+        assert data["agent_errors"] == {
+            "analyzer": {"kind": "schema_error", "message": "missing field"}
+        }
+        json.dumps(data)
+        restored = WorkflowContext.from_dict(data)
+        assert restored.agent_errors == ctx.agent_errors
+        assert restored.execution_history == ["analyzer"]
+
+    def test_omitted_when_empty_and_legacy_default(self) -> None:
+        ctx = WorkflowContext()
+        ctx.store("a", {"x": 1})
+        data = ctx.to_dict()
+        assert "agent_errors" not in data
+        assert WorkflowContext.from_dict(data).agent_errors == {}
+
+    def test_deep_copy_isolation(self) -> None:
+        ctx = WorkflowContext()
+        ctx.store_failure("analyzer", "timeout", "slow")
+        data = ctx.to_dict()
+        data["agent_errors"]["analyzer"]["kind"] = "mutated"
+        assert ctx.agent_errors["analyzer"]["kind"] == "timeout"
+        restored = WorkflowContext.from_dict(ctx.to_dict())
+        restored.agent_errors["analyzer"]["message"] = "changed"
+        assert ctx.agent_errors["analyzer"]["message"] == "slow"
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            [],
+            {"a": "string"},
+            {"a": {"kind": "provider_error"}},
+            {"a": {"kind": "unknown_kind", "message": "m"}},
+            {"a": {"kind": "timeout", "message": 5}},
+            {"a": {"kind": "timeout", "message": "m", "extra": 1}},
+        ],
+    )
+    def test_malformed_state_is_rejected(self, bad: object) -> None:
+        with pytest.raises(ValueError, match="agent_errors"):
+            WorkflowContext.from_dict({"agent_errors": bad})
+
+    def test_generation_reset_clears_errors(self) -> None:
+        ctx = WorkflowContext(error_sources=frozenset({"analyzer"}))
+        ctx.store_failure("analyzer", "timeout", "slow")
+        nxt = ctx.for_next_generation({})
+        assert nxt.agent_errors == {}
+        assert "agent_errors" not in nxt.to_dict()
