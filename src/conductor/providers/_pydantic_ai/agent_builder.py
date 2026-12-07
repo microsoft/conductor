@@ -13,6 +13,9 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 
 from anthropic import NOT_GIVEN as ANTHROPIC_NOT_GIVEN
 from anthropic import AsyncAnthropic
+from anthropic.types.beta.beta_thinking_config_adaptive_param import (
+    BetaThinkingConfigAdaptiveParam,
+)
 from anthropic.types.beta.beta_thinking_config_enabled_param import (
     BetaThinkingConfigEnabledParam,
 )
@@ -379,7 +382,7 @@ def _apply_anthropic_reasoning(
         return
     settings["anthropic_effort"] = effort
     if needs_explicit_adaptive_thinking(model):
-        settings["anthropic_thinking"] = {"type": "adaptive"}
+        settings["anthropic_thinking"] = BetaThinkingConfigAdaptiveParam(type="adaptive")
 
 
 def _openai_model_supports_reasoning(model_name: str) -> bool | None:
@@ -540,8 +543,11 @@ def _build_anthropic_model_settings(
     if thinking is not None and is_claude_adaptive_thinking_model(model_name):
         # These models reject non-default sampling parameters, so send none.
         if temperature is not None:
-            logger.info(
-                "Omitting temperature %s for adaptive thinking on model %s",
+            logger.warning(
+                "Agent '%s' sets temperature=%s, which is ignored for adaptive thinking "
+                "on model '%s'; remove the temperature setting or choose a model that "
+                "supports it.",
+                agent.name,
                 temperature,
                 model_name,
             )

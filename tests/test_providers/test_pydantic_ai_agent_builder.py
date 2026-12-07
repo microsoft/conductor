@@ -1067,6 +1067,25 @@ def _mock_anthropic_model(model_name: str, captured: list[dict[str, Any]]) -> An
             "stop_sequence": None,
             "usage": {"input_tokens": 1, "output_tokens": 1},
         }
+        if not body.get("stream"):
+            content_block: dict[str, Any] = (
+                {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "final_result",
+                    "input": {"answer": "ok"},
+                }
+                if body.get("tools")
+                else {"type": "text", "text": "ok"}
+            )
+            return httpx.Response(
+                200,
+                json={
+                    **message,
+                    "content": [content_block],
+                    "stop_reason": "end_turn",
+                },
+            )
         events: list[dict[str, Any]] = [
             {"type": "message_start", "message": message},
             {"type": "content_block_start", "index": 0, "content_block": block},
@@ -1107,9 +1126,13 @@ class TestAnthropicAdaptiveThinking:
 
     @pytest.mark.parametrize(("model_name", "thinking"), _ADAPTIVE_CASES)
     def test_agent_request_sends_effort(
-        self, model_name: str, thinking: dict[str, str] | None
+        self,
+        model_name: str,
+        thinking: dict[str, str] | None,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         import asyncio
+        import logging
 
         captured: list[dict[str, Any]] = []
         agent_def = AgentDef(
@@ -1118,16 +1141,73 @@ class TestAnthropicAdaptiveThinking:
             reasoning=ReasoningConfig(effort="xhigh"),
             output={"answer": OutputField(type="string")},
         )
-        pydantic_agent = build_agent(
-            agent_def, system_prompt="", rendered_prompt="hi", default_temperature=0.3
-        )
+        with caplog.at_level(logging.WARNING):
+            pydantic_agent = build_agent(
+                agent_def, system_prompt="", rendered_prompt="hi", default_temperature=0.3
+            )
 
         with pydantic_agent.override(model=_mock_anthropic_model(model_name, captured)):
-            asyncio.run(pydantic_agent.run("hi"))
+            result = asyncio.run(pydantic_agent.run("hi"))
 
+        assert result.output.model_dump() == {"answer": "ok"}
         assert captured[0]["output_config"]["effort"] == "xhigh"
         assert captured[0].get("thinking") == thinking
         assert "temperature" not in captured[0]
+        warning_messages = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+        assert any("a" in msg and model_name in msg and "0.3" in msg for msg in warning_messages)
+
+    @pytest.mark.parametrize(("model_name", "thinking"), _ADAPTIVE_CASES)
+    def test_agent_request_uses_runtime_defaults(
+        self, model_name: str, thinking: dict[str, str] | None
+    ) -> None:
+        import asyncio
+
+        captured: list[dict[str, Any]] = []
+        agent_def = AgentDef(
+            name="a",
+            output={"answer": OutputField(type="string")},
+        )
+        pydantic_agent = build_agent(
+            agent_def,
+            system_prompt="",
+            rendered_prompt="hi",
+            default_model=model_name,
+            default_reasoning_effort="high",
+        )
+
+        with pydantic_agent.override(model=_mock_anthropic_model(model_name, captured)):
+            result = asyncio.run(pydantic_agent.run("hi"))
+
+        assert result.output.model_dump() == {"answer": "ok"}
+        assert captured[0]["output_config"]["effort"] == "high"
+        assert captured[0].get("thinking") == thinking
+
+    @pytest.mark.parametrize(("model_name", "thinking"), _ADAPTIVE_CASES)
+    def test_agent_per_agent_effort_overrides_runtime_default(
+        self, model_name: str, thinking: dict[str, str] | None
+    ) -> None:
+        import asyncio
+
+        captured: list[dict[str, Any]] = []
+        agent_def = AgentDef(
+            name="a",
+            reasoning=ReasoningConfig(effort="low"),
+            output={"answer": OutputField(type="string")},
+        )
+        pydantic_agent = build_agent(
+            agent_def,
+            system_prompt="",
+            rendered_prompt="hi",
+            default_model=model_name,
+            default_reasoning_effort="max",
+        )
+
+        with pydantic_agent.override(model=_mock_anthropic_model(model_name, captured)):
+            result = asyncio.run(pydantic_agent.run("hi"))
+
+        assert result.output.model_dump() == {"answer": "ok"}
+        assert captured[0]["output_config"]["effort"] == "low"
+        assert captured[0].get("thinking") == thinking
 
     @pytest.mark.parametrize(("model_name", "thinking"), _ADAPTIVE_CASES)
     def test_dialog_turn_request_sends_effort(
