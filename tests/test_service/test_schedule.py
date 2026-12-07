@@ -64,6 +64,14 @@ class TestDurations:
         assert parse_schedule("15m").key != parse_schedule("16m").key
         assert parse_schedule("15m").describe() == "every 15m"
 
+    @pytest.mark.parametrize(
+        ("first", "second"),
+        [(1_000_000, 1_000_001), (1.0000001, 1.0000002)],
+    )
+    def test_distinct_intervals_have_distinct_keys(self, first: float, second: float) -> None:
+        assert parse_schedule(first).key != parse_schedule(second).key
+        assert parse_schedule(first).key == parse_schedule(f"{first}s").key
+
 
 class TestCronSyntax:
     @pytest.mark.parametrize(
@@ -165,15 +173,23 @@ class TestDaylightSaving:
     def test_system_zone_is_resolved_at_each_evaluation(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from conductor.service import schedule as schedule_mod
+        import tzlocal
 
-        zone = {"tz": UTC}
-        monkeypatch.setattr(schedule_mod, "local_zone", lambda: zone["tz"])
-        schedule = parse_schedule("0 9 * * *")
-        start = _ts(2026, 1, 1)
-        assert schedule.next_after(start, anchor=0) == _ts(2026, 1, 1, 9)
-        zone["tz"] = NY
-        assert schedule.next_after(start, anchor=0) == _ts(2026, 1, 1, 9, tz=NY)
+        try:
+            with monkeypatch.context() as environment:
+                environment.setenv("TZ", "UTC")
+                tzlocal.reload_localzone()
+                schedule = parse_schedule("0 9 * * *")
+                start = _ts(2026, 1, 1)
+                assert schedule.next_after(start, anchor=0) == _ts(2026, 1, 1, 9)
+                environment.setenv("TZ", "America/New_York")
+                assert tzlocal.get_localzone() == ZoneInfo("UTC")
+                assert schedule.next_after(start, anchor=0) == _ts(2026, 1, 1, 9, tz=NY)
+                environment.setenv("TZ", "UTC")
+                assert tzlocal.get_localzone() == NY
+                assert schedule.latest_in(start, start + 86400, anchor=0) == _ts(2026, 1, 1, 9)
+        finally:
+            tzlocal.reload_localzone()
 
 
 class TestDenseSchedulesAcrossFallBack:
@@ -194,7 +210,10 @@ class TestDenseSchedulesAcrossFallBack:
         assert _local(latest) == f"2026-11-01T{last_first_pass}:00-04:00"
 
 
-def test_conductor_imports_and_runs_without_the_service_extra(tmp_path) -> None:  # noqa: ANN001
+@pytest.mark.parametrize("without_extra", [False, True])
+def test_conductor_imports_and_runs_without_the_service_extra(
+    tmp_path, without_extra: bool
+) -> None:  # noqa: ANN001
     import subprocess
     import sys
 
@@ -202,13 +221,19 @@ def test_conductor_imports_and_runs_without_the_service_extra(tmp_path) -> None:
     config.write_text("monitors:\n  mon:\n    workflow: ./wf.yaml\n", encoding="utf-8")
     script = (
         "import sys\n"
-        "sys.modules['croniter'] = None\n"
-        "sys.modules['tzlocal'] = None\n"
+        f"if {without_extra!r}:\n"
+        "    sys.modules['croniter'] = None\n"
+        "    sys.modules['tzlocal'] = None\n"
         "from typer.testing import CliRunner\n"
         "from conductor.cli.app import app\n"
         "import conductor.service.adapter, conductor.service.daemon, conductor.fleet.history\n"
         f"result = CliRunner().invoke(app, ['service', 'validate', {str(config)!r}])\n"
         "assert result.exit_code == 0, result.output\n"
+        "from conductor.service.schedule import parse_schedule\n"
+        "parse_schedule('15m').next_after(0, anchor=0)\n"
+        f"if not {without_extra!r}:\n"
+        "    assert 'croniter' not in sys.modules\n"
+        "    assert 'tzlocal' not in sys.modules\n"
         "print('OK')\n"
     )
     result = subprocess.run(  # noqa: S603 - test-owned interpreter

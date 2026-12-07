@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
 
@@ -269,7 +270,18 @@ def _add_monitor_rows(
         passes = len(running) + len(done)
         noun = "pass" if passes == 1 else "passes"
         if running:
-            record, attribution = running[0]
+
+            def started_key(item: tuple[Any, Attribution]) -> tuple[datetime, str]:
+                record, _ = item
+                try:
+                    started = datetime.fromisoformat(record.started_at)
+                    if started.tzinfo is None:
+                        started = started.replace(tzinfo=UTC)
+                except (TypeError, ValueError):
+                    started = datetime.min.replace(tzinfo=UTC)
+                return started, record.run_id or ""
+
+            record, attribution = max(running, key=started_key)
             table.add_row(
                 styled("{} [dim](monitor)[/dim]", Path(record.workflow_path or "").stem or name),
                 "service",

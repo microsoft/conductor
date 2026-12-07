@@ -5577,6 +5577,7 @@ class WorkflowEngine:
             copilot_session_ids=copilot_session_ids,
             copilot_session_cwds=copilot_session_cwds,
             system_metadata=self._system_metadata,
+            service_metadata=self.config.workflow.metadata,
             instructions_preamble=self._instructions_preamble,
             run_id=self._run_id,
             event_log_path=self._run_context.log_file,

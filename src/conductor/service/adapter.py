@@ -505,13 +505,15 @@ class CliServiceAdapter:
                 helper_pid=exc.helper_pid if not exc.helper_reaped else None,
             )
         except (RuntimeError, ValueError, OSError) as exc:
-            # Confirmed: nothing of the launch survives. A workflow that ran and ended
-            # before the launcher confirmed it left its real outcome in a terminal record.
             terminal: TerminalInfo | None = None
             try:
                 terminal = self.terminal(run_id)
             except DiscoveryError as read_exc:
                 logger.warning("Could not read terminal record of %s: %s", run_id, read_exc)
+                return LaunchOutcome(
+                    kind="unconfirmed",
+                    error=f"{exc}; terminal evidence unreadable: {read_exc}",
+                )
             return LaunchOutcome(kind="failed", error=str(exc), terminal=terminal)
         return LaunchOutcome(
             kind="launched",

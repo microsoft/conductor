@@ -80,6 +80,7 @@ def _write_terminal_record(
     error_type: str | None = None,
     error_message: str | None = None,
     billing: AggregateBilling | None = None,
+    service: dict[str, str] | None = None,
 ) -> None:
     """Write a terminal run record via the real ``write_terminal_record``,
     matching E2's ``TerminalRunRecord``/``write_terminal_record`` contract
@@ -104,6 +105,7 @@ def _write_terminal_record(
             bg_stderr_log=None,
             bg_stdout_log=None,
             billing=billing,
+            service=service,
         )
     )
 
@@ -1792,6 +1794,49 @@ def _aged(path: Path, age: float) -> Path:
 
 
 class TestMonitorBuckets:
+    @pytest.mark.parametrize("monitor", [None, "terminal", "from-log"])
+    def test_terminal_attribution_replaces_all_log_service_fields(
+        self, temp_root: Path, terminal_env: Path, monitor: str | None
+    ) -> None:
+        _write_log(
+            temp_root,
+            run_id="conflict",
+            lines=[
+                _tagged_started(
+                    "from-log",
+                    conductor_service_due_at="2026-12-07T02:00:00-05:00",
+                    conductor_service_missed="true",
+                )
+            ],
+        )
+        service = {"conductor_service": "false"}
+        if monitor is not None:
+            service = {
+                "conductor_service": "true",
+                "conductor_service_monitor": monitor,
+                "conductor_service_spec": "s",
+                "conductor_service_missed": "false",
+            }
+        _write_terminal_record("conflict", service=service)
+
+        [entry] = build_history_entries(keep_last=1)
+        assert (entry.service_monitor, entry.service_due_at, entry.service_missed) == (
+            monitor,
+            None,
+            False if monitor is not None else None,
+        )
+        view = history_module.build_history_view(keep_last=1)
+        if monitor is None:
+            assert view.entries == [entry]
+            assert view.groups == []
+            assert build_history_entries(keep_last=1, monitor="from-log") == []
+        else:
+            assert view.entries == []
+            [group] = view.groups
+            assert group.monitor == monitor
+            assert group.latest == entry
+            assert build_history_entries(keep_last=1, monitor=monitor) == [entry]
+
     def _fill(self, root: Path, *, passes: int, ordinary: int) -> None:
         for i in range(passes):
             _aged(

@@ -707,6 +707,21 @@ class TestScheduledLaunch:
         assert outcome.kind == "unconfirmed"
         terminal.assert_not_called()
 
+    def test_unreadable_terminal_keeps_a_failed_launch_unconfirmed(self, tmp_path: Path) -> None:
+        with (
+            patch(
+                "conductor.cli.bg_runner.launch_background",
+                side_effect=RuntimeError("readiness failed"),
+            ),
+            patch.object(
+                CliServiceAdapter, "terminal", side_effect=DiscoveryError("permission denied")
+            ),
+        ):
+            outcome = CliServiceAdapter(interpreter="py").launch(self._monitor(tmp_path), "r", 1)
+        assert outcome.kind == "unconfirmed"
+        assert outcome.error is not None
+        assert "terminal evidence unreadable: permission denied" in outcome.error
+
 
 class TestTimeoutStop:
     def test_stops_a_confirmed_pass_even_at_a_gate(self) -> None:

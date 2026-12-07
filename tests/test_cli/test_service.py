@@ -469,6 +469,65 @@ class TestScheduledStatus:
         assert row["scheduled"]["schedule"] == "every 15m"
         assert row["health"] == "healthy"
 
+    @pytest.mark.parametrize("stopping", [False, True])
+    def test_fresh_reconciliation_error_is_visible_until_recovery(
+        self, manager: FakeManager, home: Path, empty_inventory: None, stopping: bool
+    ) -> None:
+        import time
+
+        from conductor.service.state import HEARTBEAT_FILE_NAME, write_heartbeat
+
+        home.mkdir(parents=True, exist_ok=True)
+        heartbeat = {
+            "updated_at_epoch": time.time(),
+            "heartbeat_interval": 15,
+            "stopping": stopping,
+            "last_report": {"monitors": {}},
+            "monitor_reports": {
+                "mon": {
+                    "status": "error",
+                    "problems": ["cannot tell how run run0001 ended: terminal [record] is corrupt"],
+                }
+            },
+        }
+        path = service_dir(home) / HEARTBEAT_FILE_NAME
+        write_heartbeat(path, heartbeat)
+        row = self._status(home)
+        assert row["status"] == "error"
+        assert row["health"] == row["scheduled"]["health"] == "failing"
+        assert "terminal [record] is corrupt" in row["last_error"]
+        result = runner.invoke(app, ["service", "status"], env=_WIDE)
+        assert result.exit_code == 0, result.output
+        assert "terminal [record] is corrupt" in result.output
+
+        heartbeat["monitor_reports"] = {"mon": {"status": "idle", "problems": []}}
+        write_heartbeat(path, heartbeat)
+        row = self._status(home)
+        assert row["status"] == "idle" and row["health"] == "healthy"
+        assert row["last_error"] is None
+
+    @pytest.mark.parametrize("stopping", [False, True])
+    def test_stale_monitor_diagnostic_does_not_override_current_status(
+        self, manager: FakeManager, home: Path, empty_inventory: None, stopping: bool
+    ) -> None:
+        import time
+
+        from conductor.service.state import HEARTBEAT_FILE_NAME, write_heartbeat
+
+        home.mkdir(parents=True, exist_ok=True)
+        write_heartbeat(
+            service_dir(home) / HEARTBEAT_FILE_NAME,
+            {
+                "updated_at_epoch": time.time() - 300,
+                "heartbeat_interval": 15,
+                "stopping": stopping,
+                "monitor_reports": {"mon": {"status": "error", "problems": ["old error"]}},
+            },
+        )
+        row = self._status(home)
+        assert row["status"] == "idle" and row["health"] == "healthy"
+        assert row["last_error"] is None
+
     def test_degraded_skips_and_outcomes_are_reported(
         self, manager: FakeManager, home: Path, empty_inventory: None
     ) -> None:
@@ -567,12 +626,12 @@ class TestScheduledStatus:
 class TestWithoutTheServiceExtra:
     SCHEDULED = "monitors:\n  mon:\n    workflow: ./wf.yaml\n    schedule: '0 9 * * *'\n"
 
-    @pytest.fixture(autouse=True)
-    def _no_extra(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.fixture(autouse=True, params=[("croniter",), ("tzlocal",), ("croniter", "tzlocal")])
+    def _no_extra(self, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
         import sys
 
-        monkeypatch.setitem(sys.modules, "croniter", None)
-        monkeypatch.setitem(sys.modules, "tzlocal", None)
+        for module in request.param:
+            monkeypatch.setitem(sys.modules, module, None)
 
     def test_validate_refuses_a_scheduled_monitor_with_an_install_hint(self, home: Path) -> None:
         home.mkdir(parents=True, exist_ok=True)
@@ -596,6 +655,13 @@ class TestWithoutTheServiceExtra:
         assert result.exit_code == 1
         assert "'service' extra" in result.output
         assert "install" not in manager.calls and not manager.installed
+
+    def test_install_accepts_an_unscheduled_monitor(self, manager: FakeManager, home: Path) -> None:
+        home.mkdir(parents=True, exist_ok=True)
+        config_path(home).write_text("monitors:\n  mon:\n    workflow: ./wf.yaml\n")
+        result = runner.invoke(app, ["service", "install", "--no-start"], env=_WIDE)
+        assert result.exit_code == 0, result.output
+        assert manager.installed
 
     def test_status_reports_the_monitor_as_an_error(
         self, manager: FakeManager, home: Path, empty_inventory: None

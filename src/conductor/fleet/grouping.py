@@ -13,13 +13,16 @@ Nested sub-workflow events and workflow names are never evidence: a nested event
 parent's tags by inheritance, and two monitors may run the same workflow. A run without
 service tags, or one whose claim is incomplete, belongs to the *ordinary* bucket. A removed
 monitor's passes keep their own bucket: ``service.yaml`` is never consulted.
+Unreadable logs have unknown attribution, so retention must not assign them a budget.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -44,24 +47,27 @@ class Attribution:
     """Which monitor owns a run, and the occurrence it ran for.
 
     Attributes:
-        monitor: The owning monitor, or ``None`` for an ordinary run.
+        monitor: The owning monitor, or ``None`` when no owner is identified.
         due_at: The scheduled occurrence (ISO 8601), for a scheduled pass.
         missed: Whether the pass recovered a missed occurrence.
         incomplete: The run claims service ownership without naming a monitor.
+        unknown: The log could not be read to determine ownership.
     """
 
     monitor: str | None = None
     due_at: str | None = None
     missed: bool | None = None
     incomplete: bool = False
+    unknown: bool = False
 
     @property
     def bucket(self) -> str:
         """Grouping and retention bucket key."""
-        return bucket_key(self.monitor)
+        return "unknown" if self.unknown else bucket_key(self.monitor)
 
 
 ORDINARY = Attribution()
+UNKNOWN = Attribution(unknown=True)
 
 
 def bucket_key(monitor: str | None) -> str:
@@ -98,27 +104,29 @@ def attribution_from_terminal(record: TerminalRunRecord | None) -> Attribution |
 def read_log_attribution(path: Path | str | None) -> Attribution:
     """Attribute a run from the first root ``workflow_started`` of its event log.
 
-    Only the first root event counts (a resume's later one, and every nested sub-workflow
-    event, are ignored). A missing, unreadable or eventless log is ordinary.
+    Only the first root event within 200 raw lines counts; nested events are ignored.
+    Unreadable logs are unknown; absent paths and eventless logs are ordinary.
     """
     if not path:
         return ORDINARY
-    from conductor.fleet.summary import stream_event_log
-
     try:
-        for index, event in enumerate(
-            stream_event_log(Path(path), keep_types=frozenset({"workflow_started"}))
-        ):
-            if index >= _ATTRIBUTION_SCAN_LINES:
-                break
-            data = event.get("data")
-            if event.get("type") != "workflow_started" or not isinstance(data, dict):
-                continue
-            if data.get("subworkflow_path"):
-                continue
-            return attribution_from_metadata(data.get("metadata"))
+        with Path(path).open("rb") as stream:
+            for raw_line in islice(stream, _ATTRIBUTION_SCAN_LINES):
+                try:
+                    event = json.loads(raw_line)
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                data = event.get("data")
+                if event.get("type") != "workflow_started" or not isinstance(data, dict):
+                    continue
+                if data.get("subworkflow_path"):
+                    continue
+                return attribution_from_metadata(data.get("metadata"))
     except (OSError, ValueError) as exc:
-        logger.debug("Could not read attribution from %s: %s", path, exc)
+        logger.warning("Could not read attribution from %s: %s", path, exc)
+        return UNKNOWN
     return ORDINARY
 
 

@@ -331,6 +331,29 @@ def _collect_status(home: Path) -> dict[str, Any]:
         payload["discovery_error"] = str(exc)
 
     payload["monitors"], payload["unknown_runs"] = _monitor_rows(config, state, inventory, now)
+    supervisor = payload["supervisor"]
+    recent_report = supervisor["heartbeat"] == "fresh" or (
+        heartbeat is not None
+        and supervisor["heartbeat"] == "stopped"
+        and supervisor["age_seconds"]
+        <= heartbeat.get("heartbeat_interval", 15.0) * _STALE_HEARTBEAT_FACTOR
+    )
+    if heartbeat and recent_report:
+        reports = heartbeat.get("monitor_reports", {})
+        if isinstance(reports, dict):
+            for row in payload["monitors"]:
+                report = reports.get(row["name"])
+                if not isinstance(report, dict) or report.get("status") != "error":
+                    continue
+                diagnostics = report.get("problems")
+                if not isinstance(diagnostics, list):
+                    continue
+                message = "; ".join(p for p in diagnostics if isinstance(p, str))
+                row["status"] = "error"
+                row["last_error"] = message or row["last_error"]
+                if row.get("scheduled") is not None:
+                    row["health"] = row["scheduled"]["health"] = "failing"
+                    row["scheduled"]["last_error"] = row["last_error"]
     payload["problems"] = problems
     return payload
 

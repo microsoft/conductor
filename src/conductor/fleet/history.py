@@ -187,8 +187,7 @@ class HistoryEntry:
     ``workflow_started``/``run_continued`` marker; ``None`` for an unannotated (legacy) log."""
 
     service_monitor: str | None = None
-    """The ``conductor service`` monitor that launched this run (first root
-    ``workflow_started``'s metadata), or ``None`` for an ordinary run."""
+    """The owning monitor from the terminal snapshot or first root event, if known."""
 
     service_due_at: str | None = None
     """The scheduled occurrence (ISO 8601) a service pass ran for, when stamped."""
@@ -656,14 +655,12 @@ def _build_entries(candidates: list[_Candidate]) -> list[HistoryEntry]:
                 "Unexpected failure building history entry for %s; skipping", path, exc_info=True
             )
             continue
-        if entry.service_monitor is None and candidate.attribution.monitor is not None:
-            # The terminal snapshot attributed it although the log's own tags are gone.
-            entry = replace(
-                entry,
-                service_monitor=candidate.attribution.monitor,
-                service_due_at=candidate.attribution.due_at,
-                service_missed=candidate.attribution.missed,
-            )
+        entry = replace(
+            entry,
+            service_monitor=candidate.attribution.monitor,
+            service_due_at=candidate.attribution.due_at,
+            service_missed=candidate.attribution.missed,
+        )
         entries.append(_enrich_with_terminal_record(entry))
     return entries
 

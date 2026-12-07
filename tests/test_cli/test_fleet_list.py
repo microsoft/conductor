@@ -336,6 +336,59 @@ _WIDE = {"COLUMNS": "250"}
 
 
 class TestFleetListServiceGrouping:
+    @pytest.mark.parametrize(
+        ("first_started", "second_started", "expected_pid"),
+        [
+            ("2026-03-03T00:00:00Z", "2026-03-03T01:00:00Z", "222"),
+            ("invalid", "2026-03-03T01:00:00", "222"),
+            (None, "invalid", "222"),
+            ("2026-03-03T00:00:00-05:00", "2026-03-03T01:00:00Z", "111"),
+        ],
+    )
+    def test_live_group_uses_newest_start(
+        self, first_started: str | None, second_started: str, expected_pid: str
+    ) -> None:
+        from rich.table import Table
+
+        from conductor.cli.fleet import _add_monitor_rows
+        from conductor.fleet.grouping import Attribution
+
+        first = RunRecord(
+            run_id="a",
+            pid=111,
+            port=8111,
+            started_at=first_started,
+            workflow_path="a.yaml",
+            workflow_name="a",
+            event_log_path="",
+            mode="bg",
+            checkpoint_dir="",
+        )
+        second = RunRecord(
+            run_id="b",
+            pid=222,
+            port=8222,
+            started_at=second_started,
+            workflow_path="b.yaml",
+            workflow_name="b",
+            event_log_path="",
+            mode="bg",
+            checkpoint_dir="",
+        )
+        table = Table("workflow", "mode", "status", "pid", "port", "started", "due")
+        _add_monitor_rows(
+            table,
+            [
+                (first, Attribution(monitor="m", due_at="first")),
+                (second, Attribution(monitor="m", due_at="second")),
+            ],
+            [],
+            lambda attribution: [attribution.due_at or ""],
+        )
+        assert table.columns[3]._cells == [expected_pid]
+        assert table.columns[4]._cells == ["8111" if expected_pid == "111" else "8222"]
+        assert table.columns[6]._cells == ["first" if expected_pid == "111" else "second"]
+
     def _passes(self, count: int, monitor: str = "nightly") -> None:
         for i in range(count):
             _write_pass(

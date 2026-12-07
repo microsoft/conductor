@@ -460,6 +460,9 @@ Implementation parity:
   optional `service` snapshot of the scrubbed string `conductor_service*` metadata
   (`_service_metadata_snapshot`); other metadata, of any type, is never copied, and a malformed
   snapshot reads as `None` with a warning.
+  Checkpoints persist only these reserved string tags in `service_metadata`. Resume restores
+  them before emitting events, falling back to an existing terminal snapshot or the original
+  first root event for older checkpoints, and scrubs them again with the resumed run's redactor.
 - Regression tests: `tests/test_service/` (supervisor semantics with a fake adapter and clock,
   configuration, state, lock, daemon loop, platform definitions, and the real-process
   crash-and-adopt test in `tests/test_service/test_integration.py`) and

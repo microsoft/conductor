@@ -39,11 +39,12 @@ from textual.widgets import DataTable, Static
 from conductor.cli.bg_runner import BackgroundLaunch
 from conductor.engine.checkpoint import CheckpointManager
 from conductor.fleet.history import build_history_view
+from conductor.fleet.resume import correlate_checkpoints
 from conductor.fleet.retention import event_log_root
 from conductor.fleet.tui.app import FleetApp
 from conductor.fleet.tui.screens.history import HistoryScreen
 from conductor.fleet.tui.screens.runs import RunsScreen
-from tests.test_fleet.conftest import settle
+from tests.test_fleet.conftest import settle, wait_for
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1795,6 +1796,201 @@ def _seed_monitor(root: Path, passes: int) -> list[Path]:
 
 
 class TestHistoryMonitorGroups:
+    @pytest.mark.parametrize("rejection", ["ambiguous", "live", "error"])
+    async def test_expansion_removes_rejected_resume_targets(
+        self,
+        fleet_env: Path,
+        event_log_dir: Path,
+        resume_workflow_file: Path,
+        rejection: str,
+    ) -> None:
+        latest = _seed_monitor(event_log_dir, 1)[0]
+        if rejection == "ambiguous":
+            older = _write_log(
+                event_log_dir,
+                name="duplicate",
+                run_id="pass0000",
+                lines=_pass_lines("nightly"),
+            )
+            os.utime(older, (1, 1))
+        _write_checkpoint(resume_workflow_file, event_log_path="", run_id="pass0000")
+        ordinary = _write_log(
+            event_log_dir,
+            name="ordinary",
+            run_id="ordinary1",
+            lines=[_event("workflow_started", {"name": "ordinary"})],
+        )
+        _write_checkpoint(resume_workflow_file, event_log_path=str(ordinary), run_id="ordinary1")
+        live_paths: set[str] = set()
+        with patch("conductor.fleet.resume._live_event_log_paths", return_value=live_paths):
+            app = FleetApp()
+            async with app.run_test() as pilot:
+                await _goto_history(pilot)
+                screen = app.screen
+                assert isinstance(screen, HistoryScreen)
+                assert latest in screen._resumable
+                if rejection == "live":
+                    live_paths.add(str(latest))
+
+                with patch(
+                    "conductor.fleet.tui.screens.history.correlate_checkpoints",
+                    side_effect=(
+                        OSError("unreadable") if rejection == "error" else correlate_checkpoints
+                    ),
+                ):
+                    screen._toggle_group("nightly")
+                    await settle(pilot)
+
+                assert latest not in screen._resumable
+                assert ordinary in screen._resumable
+                table = screen.query_one(DataTable)
+                key = next(
+                    key for key, entry in screen._displayed_entries.items() if entry.path == latest
+                )
+                table.move_cursor(row=table.get_row_index(key))
+                await pilot.pause()
+                assert screen.check_action("resume", ()) is False
+                with patch("conductor.fleet.tui.screens.history.launch_resume") as launch:
+                    await pilot.press("r")
+                    screen.action_resume()
+                    await settle(pilot)
+                launch.assert_not_called()
+
+    @pytest.mark.parametrize("initial_failure", [False, True])
+    async def test_delayed_initial_correlation_cannot_replace_expansion(
+        self,
+        fleet_env: Path,
+        event_log_dir: Path,
+        resume_workflow_file: Path,
+        initial_failure: bool,
+    ) -> None:
+        latest, older = _seed_monitor(event_log_dir, 2)
+        duplicate = _write_log(
+            event_log_dir,
+            name="duplicate",
+            run_id="pass0000",
+            lines=_pass_lines("nightly"),
+        )
+        os.utime(duplicate, (1, 1))
+        _write_checkpoint(resume_workflow_file, event_log_path="", run_id="pass0000")
+        _write_checkpoint(resume_workflow_file, event_log_path=str(older), run_id="pass0001")
+        ordinary = _write_log(
+            event_log_dir,
+            name="ordinary",
+            run_id="ordinary1",
+            lines=[_event("workflow_started", {"name": "ordinary"})],
+        )
+        _write_checkpoint(resume_workflow_file, event_log_path=str(ordinary), run_id="ordinary1")
+        started = threading.Event()
+        release = threading.Event()
+
+        def delayed_correlation(entries):
+            result = correlate_checkpoints(entries)
+            if not started.is_set():
+                started.set()
+                assert release.wait(timeout=20)
+                if initial_failure:
+                    raise OSError("unreadable")
+            return result
+
+        with patch(
+            "conductor.fleet.tui.screens.history.correlate_checkpoints",
+            side_effect=delayed_correlation,
+        ):
+            app = FleetApp()
+            async with app.run_test() as pilot:
+                try:
+                    await settle(pilot)
+                    await pilot.press("h")
+                    await wait_for(
+                        pilot, started.is_set, message="Initial correlation did not start"
+                    )
+                    screen = app.screen
+                    assert isinstance(screen, HistoryScreen)
+                    screen._toggle_group("nightly")
+                    await wait_for(
+                        pilot,
+                        lambda: older in screen._resumable,
+                        message="Expansion correlation did not finish",
+                    )
+                    assert latest not in screen._resumable
+                finally:
+                    release.set()
+                await settle(pilot)
+
+                assert latest not in screen._resumable
+                assert older in screen._resumable
+                assert (ordinary in screen._resumable) is not initial_failure
+                table = screen.query_one(DataTable)
+                key = next(
+                    key for key, entry in screen._displayed_entries.items() if entry.path == latest
+                )
+                table.move_cursor(row=table.get_row_index(key))
+                await pilot.pause()
+                assert screen.check_action("resume", ()) is False
+                with patch("conductor.fleet.tui.screens.history.launch_resume") as launch:
+                    await pilot.press("r")
+                    screen.action_resume()
+                    await settle(pilot)
+                launch.assert_not_called()
+
+    async def test_overlapping_expansions_cannot_restore_a_live_target(
+        self, fleet_env: Path, event_log_dir: Path, resume_workflow_file: Path
+    ) -> None:
+        latest = _seed_monitor(event_log_dir, 1)[0]
+        _write_checkpoint(resume_workflow_file, event_log_path=str(latest), run_id="pass0000")
+        started = threading.Event()
+        release = threading.Event()
+        live_paths: set[str] = set()
+
+        def delayed_correlation(entries):
+            result = correlate_checkpoints(entries)
+            if not started.is_set():
+                started.set()
+                assert release.wait(timeout=20)
+            return result
+
+        with patch("conductor.fleet.resume._live_event_log_paths", return_value=live_paths):
+            app = FleetApp()
+            async with app.run_test() as pilot:
+                await _goto_history(pilot)
+                screen = app.screen
+                assert isinstance(screen, HistoryScreen)
+                assert latest in screen._resumable
+                with patch(
+                    "conductor.fleet.tui.screens.history.correlate_checkpoints",
+                    side_effect=delayed_correlation,
+                ) as correlate:
+                    try:
+                        screen._toggle_group("nightly")
+                        await wait_for(
+                            pilot, started.is_set, message="Expansion correlation did not start"
+                        )
+                        assert latest not in screen._resumable
+                        screen._toggle_group("nightly")
+                        live_paths.add(str(latest))
+                        screen._toggle_group("nightly")
+                        await wait_for(
+                            pilot,
+                            lambda: correlate.call_count == 2,
+                            message="Second expansion correlation did not start",
+                        )
+                    finally:
+                        release.set()
+                    await settle(pilot)
+
+                assert latest not in screen._resumable
+                table = screen.query_one(DataTable)
+                key = next(iter(screen._displayed_entries))
+                table.move_cursor(row=table.get_row_index(key))
+                await pilot.pause()
+                assert screen.check_action("resume", ()) is False
+                with patch("conductor.fleet.tui.screens.history.launch_resume") as launch:
+                    await pilot.press("r")
+                    screen.action_resume()
+                    await settle(pilot)
+                launch.assert_not_called()
+
     async def test_one_row_per_monitor_expands_into_passes(
         self, fleet_env: Path, event_log_dir: Path
     ) -> None:

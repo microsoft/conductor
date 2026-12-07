@@ -18,9 +18,9 @@ monitor runs: they keep running and the next supervisor adopts them.
 
 Two kinds of deadline wake the loop: each monitor's health-check interval, and
 the deadlines its state names (a scheduled occurrence, a retry, queued work
-or a pass timeout). Only future deadlines count, so an overdue deadline that
-cannot be acted on yet falls back to the health-check interval instead of a
-busy loop; the bounded heartbeat sleep keeps status and reloads current.
+or a pass timeout). An overdue deadline falls back to the health-check interval
+only after reconciliation has evaluated it and left it blocked. Newly overdue
+deadlines remain eligible immediately.
 
 A scheduled monitor's first evaluation after this process starts, or after a
 sleep that overshot its request (the machine was suspended), is *resumed*:
@@ -140,6 +140,8 @@ class _Daemon:
         """When each monitor is next due: the earlier of its health check and deadlines."""
         self.next_check: dict[str, float] = {}
         self.deadlines: dict[str, float] = {}
+        self.blocked_deadlines: dict[str, set[float]] = {}
+        self.monitor_reports: dict[str, dict[str, Any]] = {}
         self.resumed: set[str] = set()
         """Monitors whose next evaluation follows a restart or suspension."""
         self.started_at = clock()
@@ -213,6 +215,8 @@ class _Daemon:
             self.next_due.pop(name, None)
             self.next_check.pop(name, None)
             self.deadlines.pop(name, None)
+            self.blocked_deadlines.pop(name, None)
+            self.monitor_reports.pop(name, None)
         self.resumed -= removed
         self.config = config
         self._log_unavailable(config)
@@ -225,16 +229,22 @@ class _Daemon:
         assert self.config is not None
         now = self.clock()
         due = {n for n in self.config.monitors if self.next_due.get(n, 0.0) <= now}
+        prior_deadlines = self._load_deadlines()
         report = self.supervisor.reconcile(
             self.config,
             due=due,
             should_stop=self.stop_event.is_set,
             resumed=self.resumed & due,
         )
-        reconciled = due & set(report.monitors) if not report.error else set()
-        self.resumed -= reconciled
+        reconciled = set(report.monitors) if not report.error else set()
+        self.resumed -= {name for name in reconciled if report.monitors[name].schedule_processed}
         for name in due:
             self.next_check[name] = now + self.config.monitors[name].check_interval
+        for name in reconciled & due:
+            self.blocked_deadlines[name] = {
+                deadline for deadline in prior_deadlines.get(name, []) if deadline <= now
+            }
+        self.monitor_reports.update(report_to_dict(report)["monitors"])
         self._refresh_deadlines(self.clock())
         self.last_report = report
         if report.acted:
@@ -249,23 +259,26 @@ class _Daemon:
         logger.debug("Reconciled: %s", report_to_dict(report))
         return report
 
-    def _refresh_deadlines(self, now: float) -> None:
-        """Recompute state deadlines and the combined wake-up map."""
+    def _load_deadlines(self) -> dict[str, list[float]]:
         from conductor.service.state import ServiceStateError
 
-        assert self.config is not None
         try:
             state = self.store.load()
         except ServiceStateError:
-            state = None
+            return {}
+        return {name: state_deadlines(ms) for name, ms in state.monitors.items()}
+
+    def _refresh_deadlines(self, now: float) -> None:
+        """Keep newly overdue deadlines eligible until they have been evaluated."""
+        assert self.config is not None
         self.deadlines = {}
-        if state is not None:
-            for name, ms in state.monitors.items():
-                if name not in self.config.monitors:
-                    continue
-                future = [d for d in state_deadlines(ms) if d > now]
-                if future:
-                    self.deadlines[name] = min(future)
+        for name, deadlines in self._load_deadlines().items():
+            if name not in self.config.monitors:
+                continue
+            blocked = self.blocked_deadlines.get(name, set())
+            eligible = [d for d in deadlines if d > now or d not in blocked]
+            if eligible:
+                self.deadlines[name] = min(eligible)
         self.next_check = {n: t for n, t in self.next_check.items() if n in self.config.monitors}
         self.next_due = {}
         for name in set(self.next_check) | set(self.deadlines):
@@ -297,6 +310,7 @@ class _Daemon:
             "config_error": self.config_error,
             "stopping": stopping,
             "last_report": report_to_dict(self.last_report) if self.last_report else None,
+            "monitor_reports": self.monitor_reports,
         }
         try:
             write_heartbeat(self.heartbeat_path, payload)

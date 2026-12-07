@@ -108,9 +108,23 @@ class TestLogFallback:
         log = _log(tmp_path / "a.events.jsonl", _started(_tags("decoy"), nested=True))
         assert grouping.read_log_attribution(log) == grouping.ORDINARY
 
-    def test_unreadable_logs_are_ordinary(self, tmp_path: Path) -> None:
-        assert grouping.read_log_attribution(tmp_path / "missing.jsonl") == grouping.ORDINARY
+    def test_unreadable_logs_are_unknown(self, tmp_path: Path) -> None:
+        assert grouping.read_log_attribution(tmp_path / "missing.jsonl") == grouping.UNKNOWN
+        assert grouping.UNKNOWN.bucket != grouping.ORDINARY_BUCKET
         assert grouping.read_log_attribution(None) == grouping.ORDINARY
+
+    @pytest.mark.parametrize(
+        "prefix",
+        ["\n", "broken json\n", "{}\n", "null\n", '{"type":"agent_completed","data":{}}\n'],
+    )
+    @pytest.mark.parametrize("root_line", [200, 201])
+    def test_scan_is_bounded_by_raw_lines(
+        self, tmp_path: Path, prefix: str, root_line: int
+    ) -> None:
+        log = tmp_path / "a.events.jsonl"
+        log.write_text(prefix * (root_line - 1) + json.dumps(_started(_tags("nightly"))) + "\n")
+        attribution = grouping.read_log_attribution(log)
+        assert attribution.monitor == ("nightly" if root_line == 200 else None)
 
     def test_workflow_names_are_never_evidence(self, tmp_path: Path) -> None:
         log = _log(

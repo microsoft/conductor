@@ -57,6 +57,7 @@ bg companions and its terminal record are kept or pruned together, and an
 orphan terminal record (whose logs are gone) spends from the same bucket's
 allowance rather than from a separate one. Total storage is therefore about
 ``(monitors + 1) * keep_last`` runs, plus whatever is live.
+An unreadable attribution aborts the sweep before any artifacts are deleted.
 """
 
 from __future__ import annotations
@@ -401,6 +402,8 @@ def _prune_event_logs_impl(*, keep_last: int, dry_run: bool) -> PruneResult:
     logs = [p for p in root.glob(_EVENT_LOG_GLOB) if p.is_file()]
     live_run_ids = _live_run_ids(live_paths)
     runs = _logical_runs(logs, live_run_ids)
+    if any(run.bucket == grouping.UNKNOWN.bucket for run in runs):
+        return PruneResult(error="Could not determine run attribution; retaining all artifacts")
 
     # Bucket first, then apply the allowance per bucket: ordinary runs and
     # each monitor's passes keep their own newest `keep_last`.

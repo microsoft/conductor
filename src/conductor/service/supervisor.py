@@ -291,6 +291,7 @@ class MonitorReport:
     problems: list[str] = field(default_factory=list)
     scheduled: dict[str, Any] | None = None
     health: str | None = None
+    schedule_processed: bool = False
 
 
 @dataclass
@@ -634,16 +635,33 @@ class Supervisor:
             st.active = None
             st.blocked_streak = 0
 
-        matching = [r for r in runs if _spec_of(r) == desired]
-        obsolete = [r for r in runs if _spec_of(r) != desired]
+        active_run = next(
+            (r for r in runs if st.active is not None and r.run_id == st.active.run_id), None
+        )
+        timeout_blocker = None
+        if (
+            active_run is not None
+            and st.active is not None
+            and st.active.deadline is not None
+            and now >= st.active.deadline
+        ):
+            if self._enforce_timeout(ms, st, active_run, restart, now, state, mreport):
+                runs = [r for r in runs if r is not active_run]
+                active_run = None
+            else:
+                timeout_blocker = active_run
+
+        matching = [r for r in runs if _spec_of(r) == desired and r is not timeout_blocker]
+        obsolete = [r for r in runs if _spec_of(r) != desired and r is not timeout_blocker]
         preferred = st.active.run_id if st.active is not None else ms.last_run_id
         keeper = _choose_keeper(matching, preferred)
         duplicates = [r for r in matching if r is not keeper]
         blocked = self._stop_runs(name, obsolete, duplicates, ms, mreport)
+        blocked = blocked or timeout_blocker is not None
 
-        if keeper is not None:
+        if keeper is not None and (st.active is None or st.active.run_id == keeper.run_id):
             self._adopt(ms, keeper, desired, restart, now)
-            if st.active is None or st.active.run_id != keeper.run_id:
+            if st.active is None:
                 started = parse_iso_epoch(keeper.record.started_at) or now
                 st.active = ActivePass(
                     run_id=keeper.run_id,
@@ -658,10 +676,19 @@ class Supervisor:
             ):
                 keeper = None
 
+        if not pending_unresolved and st.active is None:
+            self._transition_spec(ms, desired)
         self._advance_schedule(
-            st, sc, now, resumed=resumed, busy=keeper is not None or pending_unresolved
+            st,
+            sc,
+            now,
+            resumed=resumed,
+            busy=keeper is not None or pending_unresolved or st.active is not None,
         )
+        mreport.schedule_processed = True
 
+        if keeper is None and timeout_blocker is not None and _spec_of(timeout_blocker) == desired:
+            keeper = timeout_blocker
         if keeper is not None:
             mreport.status = "running"
             mreport.run_id = keeper.run_id
@@ -1151,8 +1178,6 @@ class Supervisor:
             ms.last_started_at = now
             ms.last_error = outcome.error
             if outcome.terminal is not None:
-                # The workflow ran and ended before the launcher could confirm it: count its
-                # real outcome, not a generic launch failure.
                 terminal = outcome.terminal
                 counted = self._record_end(
                     ms,
@@ -1163,7 +1188,7 @@ class Supervisor:
                     run_id=run_id,
                     error=terminal.error or outcome.error,
                 )
-                if terminal.error or outcome.error:
+                if terminal.status != "success" and (terminal.error or outcome.error):
                     ms.last_error = terminal.error or outcome.error
                 mreport.status = "backoff" if ms.retry_at else "idle"
                 mreport.problems.append(

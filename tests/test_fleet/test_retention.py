@@ -451,10 +451,7 @@ class TestTerminalRecordCompanion:
     def test_terminal_record_survives_when_older_log_shares_live_run_id(
         self, temp_root: Path, fleet_env: Path
     ) -> None:
-        """A resumed run's *new* leg is live, and an *older* events log shares
-        its `run_id`. Retention counts the run once and protects every
-        artifact of a live run id: neither log nor the shared terminal record
-        is deleted."""
+        """A live resumed run keeps all artifacts beyond its bucket's allowance."""
         stale_log = _make_event_log(
             temp_root,
             "conductor-bgrun-20260101-000000-abcd1234.events.jsonl",
@@ -463,7 +460,7 @@ class TestTerminalRecordCompanion:
         live_log = _make_event_log(
             temp_root,
             "conductor-bgrun-20260102-000000-abcd1234.events.jsonl",
-            age_seconds=0,
+            age_seconds=100,
         )
         write_terminal_record(
             _make_terminal_record(run_id="abcd1234", event_log_path=str(live_log))
@@ -472,13 +469,22 @@ class TestTerminalRecordCompanion:
         write_run_record(
             _make_record(run_id="abcd1234", pid=os.getpid(), event_log_path=str(live_log))
         )
+        newest = _make_event_log(temp_root, "conductor-bgrun-20260103-000000-newer.events.jsonl")
+        companions = [
+            temp_root / f"conductor-bgrun-20260101-000000-abcd1234.bg.{stream}.log"
+            for stream in ("stderr", "stdout")
+        ]
+        for path in companions:
+            path.write_text("captured output")
+        artifacts = {stale_log, live_log, terminal_path, newest, *companions}
 
-        result = prune_event_logs(keep_last=1)
-
-        assert stale_log.exists()
-        assert live_log.exists()
-        assert terminal_path.exists()
-        assert terminal_path not in result.deleted
+        for dry_run in (True, False):
+            result = prune_event_logs(keep_last=1, dry_run=dry_run)
+            assert result.error is None
+            assert result.deleted == []
+            assert live_log in result.skipped_live
+            assert artifacts.isdisjoint(result.deleted)
+            assert all(path.exists() for path in artifacts)
 
     def test_terminal_record_survives_when_older_log_shares_non_live_run_id(
         self, temp_root: Path, fleet_env: Path
@@ -828,6 +834,44 @@ def _service_log(
 
 
 class TestPerBucketAllowance:
+    @pytest.mark.parametrize("unreadable_age", [0, 1000])
+    def test_unreadable_attribution_preserves_every_bucket(
+        self,
+        temp_root: Path,
+        fleet_env: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        unreadable_age: float,
+    ) -> None:
+        ordinary = [_service_log(temp_root, f"ord{i}", None, age_seconds=100 + i) for i in range(2)]
+        passes = [_service_log(temp_root, f"pass{i}", "busy", age_seconds=10 + i) for i in range(2)]
+        unreadable = _service_log(temp_root, "unknown", "busy", age_seconds=unreadable_age)
+        artifacts = set(ordinary + passes + [unreadable])
+        for log in tuple(artifacts):
+            run_id = log.name.removesuffix(".events.jsonl").rsplit("-", 1)[1]
+            write_terminal_record(_make_terminal_record(run_id=run_id))
+            artifacts.add(terminal_records_dir() / f"{run_id}.json")
+            for stream in ("stderr", "stdout"):
+                companion = log.with_name(
+                    log.name.removesuffix(".events.jsonl") + f".bg.{stream}.log"
+                )
+                companion.write_text("captured output")
+                artifacts.add(companion)
+        original_open = Path.open
+
+        def guarded_open(path: Path, *args: Any, **kwargs: Any) -> Any:
+            if path == unreadable:
+                raise PermissionError("attribution unreadable")
+            return original_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", guarded_open)
+
+        for dry_run in (True, False):
+            result = prune_event_logs(keep_last=1, dry_run=dry_run)
+            assert result.error is not None
+            assert "attribution" in result.error
+            assert result.deleted == []
+            assert all(path.exists() for path in artifacts)
+
     def test_a_busy_monitor_cannot_prune_ordinary_runs(
         self, temp_root: Path, fleet_env: Path
     ) -> None:

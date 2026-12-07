@@ -7,16 +7,19 @@ no processes, no sleeping through backoff.
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from conductor.service.state import MonitorState, PendingLaunch, ServiceStateError, StateStore
 from conductor.service.supervisor import (
     LaunchOutcome,
+    LiveRun,
     Ownership,
     PendingCheck,
     PendingEvidence,
     ProcessIdentity,
+    StopResult,
     Supervisor,
     TerminalInfo,
 )
@@ -1026,6 +1029,44 @@ class TestScheduledPasses:
         st = store.load().monitors["mon"].schedule
         assert st is not None and st.anchor == t0 and st.next_due == t0 + 60
 
+    def test_launch_spec_edit_clears_previous_backoff(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _scheduled(tmp_path)
+        sup = _supervisor(adapter, store, clock)
+        t0 = clock.now
+        sup.reconcile(config)
+        clock.advance(60)
+        sup.reconcile(config)
+        adapter.end("run0001", "failed", ended_at=t0 + 61)
+        clock.now = t0 + 62
+        sup.reconcile(config)
+        assert store.load().monitors["mon"].retry_at == t0 + 71
+        edited = load(tmp_path, SCHEDULED + "    inputs:\n      repo: x/y\n")
+        clock.now = t0 + 63
+        sup.reconcile(edited)
+        ms = store.load().monitors["mon"]
+        assert ms.spec == edited.monitors["mon"].spec.spec_hash
+        assert ms.failures == 0 and ms.retry_at is None
+        assert len(adapter.launches) == 2
+        assert adapter.occurrences[-1] is not None
+        assert adapter.occurrences[-1].due_at == t0 + 60
+
+    def test_close_large_intervals_reanchor_after_an_edit(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = load(tmp_path, SCHEDULED.replace("schedule: 60s", "schedule: 1000000s"))
+        sup = _supervisor(adapter, store, clock)
+        sup.reconcile(config)
+        clock.advance(30)
+        edited = load(tmp_path, SCHEDULED.replace("schedule: 60s", "schedule: 1000001s"))
+        assert config.monitors["mon"].spec.spec_hash == edited.monitors["mon"].spec.spec_hash
+        sup.reconcile(edited)
+        st = store.load().monitors["mon"].schedule
+        assert st is not None
+        assert st.anchor == clock.now and st.cursor == clock.now
+        assert st.next_due == clock.now + 1000001
+
 
 class TestScheduledLaunchJournal:
     def test_work_and_launch_intent_are_journaled_together(
@@ -1141,6 +1182,70 @@ class TestScheduledLaunchJournal:
         assert ms.schedule.active.due_at == t0 + 60
         assert len(adapter.launches) == 1
 
+    def test_unreadable_fast_completion_waits_for_evidence_without_retrying(
+        self,
+        tmp_path: Path,
+        adapter: FakeAdapter,
+        store: StateStore,
+        clock: FakeClock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from conductor.service.adapter import CliServiceAdapter
+
+        config = _scheduled(tmp_path)
+        cli_adapter = CliServiceAdapter(interpreter="py")
+        monkeypatch.setattr(cli_adapter, "terminal", adapter.terminal)
+        monkeypatch.setattr(adapter, "launch", cli_adapter.launch)
+        monkeypatch.setattr(adapter, "check_pending", cli_adapter.check_pending)
+        sup = _supervisor(adapter, store, clock)
+        t0 = clock.now
+        sup.reconcile(config)
+        clock.advance(60)
+        adapter.terminal_errors.add("run0001")
+        with patch(
+            "conductor.cli.bg_runner.launch_background",
+            side_effect=RuntimeError("readiness failed"),
+        ) as launch:
+            sup.reconcile(config)
+            ms = store.load().monitors["mon"]
+            assert ms.pending is not None and ms.pending.run_id == "run0001"
+            assert ms.failures == 0 and ms.last_counted_run_id is None
+            clock.advance(20)
+            report = sup.reconcile(config)
+            assert report.monitors["mon"].status == "pending"
+            assert store.load().monitors["mon"].pending is not None
+            adapter.terminal_errors.clear()
+            adapter.terminals["run0001"] = TerminalInfo("success", t0 + 61)
+            sup.reconcile(config)
+            sup.reconcile(config)
+            launch.assert_called_once()
+        ms = store.load().monitors["mon"]
+        assert ms.pending is None and ms.last_counted_run_id == "run0001"
+        assert ms.last_exit == "success" and ms.failures == 0 and ms.last_error is None
+        assert ms.schedule is not None and ms.schedule.last_success_at == t0 + 61
+        assert ms.schedule.work is None
+
+    def test_fast_terminal_success_clears_a_launcher_readiness_error(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _scheduled(tmp_path)
+        sup = _supervisor(adapter, store, clock)
+        sup.reconcile(config)
+        clock.advance(60)
+        adapter.launch_outcomes.append(
+            LaunchOutcome(
+                kind="failed",
+                error="dashboard readiness failed",
+                terminal=TerminalInfo("success", clock.now),
+            )
+        )
+        sup.reconcile(config)
+        ms = store.load().monitors["mon"]
+        assert ms.last_exit == "success" and ms.last_error is None
+        assert ms.failures == 0 and ms.retry_at is None
+        assert ms.schedule is not None and ms.schedule.work is None
+        assert ms.schedule.last_success_at == clock.now
+
 
 class TestPassTimeout:
     def _running(self, tmp_path, adapter, store, clock, extra="pass_timeout: 30s"):  # noqa: ANN001, ANN202
@@ -1181,6 +1286,37 @@ class TestPassTimeout:
         assert adapter.timeout_stops == ["run0001"]
         assert adapter.stops == []
 
+    @pytest.mark.parametrize("identity", [ProcessIdentity.CONFIRMED, ProcessIdentity.ALIVE])
+    def test_a_spec_edit_does_not_remove_an_active_gate_pass_deadline(
+        self,
+        tmp_path: Path,
+        adapter: FakeAdapter,
+        store: StateStore,
+        clock: FakeClock,
+        identity: ProcessIdentity,
+    ) -> None:
+        config, sup, t0 = self._running(tmp_path, adapter, store, clock)
+        run = adapter.runs["run0001"]
+        adapter.runs["run0001"] = LiveRun(run.record, run.ownership, identity, at_gate=True)
+        edited = load(tmp_path, SCHEDULED + "    inputs:\n      repo: x/y\n")
+        clock.now = t0 + 70
+        sup.reconcile(edited)
+        st = store.load().monitors["mon"].schedule
+        assert st is not None and st.active is not None and st.active.deadline == t0 + 90
+        clock.now = t0 + 91
+        report = sup.reconcile(edited)
+        ms = store.load().monitors["mon"]
+        assert adapter.stops == []
+        if identity is ProcessIdentity.CONFIRMED:
+            assert adapter.timeout_stops == ["run0001"]
+            assert ms.last_exit == "timeout" and ms.last_counted_run_id == "run0001"
+            assert len(adapter.launches) == 2
+        else:
+            assert adapter.timeout_stops == [] and len(adapter.launches) == 1
+            assert report.monitors["mon"].status == "stop-unconfirmed"
+            assert ms.schedule is not None and ms.schedule.active is not None
+            assert ms.schedule.active.timeout_requested_at == t0 + 91
+
     def test_a_finished_pass_is_not_stopped(
         self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
     ) -> None:
@@ -1194,6 +1330,27 @@ class TestPassTimeout:
         sup.reconcile(config)
         ms = store.load().monitors["mon"]
         assert ms.last_exit == "success" and ms.failures == 0
+
+    def test_a_matching_run_cannot_replace_the_unconfirmed_timeout_journal(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config, sup, t0 = self._running(tmp_path, adapter, store, clock)
+        run = adapter.runs["run0001"]
+        adapter.runs["run0001"] = LiveRun(
+            run.record, run.ownership, ProcessIdentity.ALIVE, at_gate=True
+        )
+        edited = load(tmp_path, SCHEDULED + "    inputs:\n      repo: x/y\n")
+        adapter.add_run(
+            "matching", "mon", edited.monitors["mon"].spec.spec_hash, started_at=t0 + 80
+        )
+        clock.now = t0 + 91
+        sup.reconcile(edited)
+        ms = store.load().monitors["mon"]
+        assert ms.last_run_id == "run0001"
+        assert ms.schedule is not None and ms.schedule.active is not None
+        assert ms.schedule.active.run_id == "run0001"
+        assert ms.schedule.active.timeout_requested_at == t0 + 91
+        assert adapter.timeout_stops == [] and adapter.stops == []
 
     def test_an_unconfirmed_timeout_stop_blocks_and_is_reported(
         self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
@@ -1225,18 +1382,76 @@ class TestPassTimeout:
         assert adapter.timeout_stops == []
         assert report.monitors["mon"].status == "stop-unconfirmed"
 
+    @pytest.mark.parametrize("terminal_status", ["failed", None])
     def test_a_crash_during_the_timeout_stop_still_counts_a_timeout(
-        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+        self,
+        tmp_path: Path,
+        adapter: FakeAdapter,
+        store: StateStore,
+        clock: FakeClock,
+        monkeypatch: pytest.MonkeyPatch,
+        terminal_status: str | None,
     ) -> None:
+        class SimulatedCrash(BaseException):
+            pass
+
         config, sup, t0 = self._running(tmp_path, adapter, store, clock)
-        adapter.timeout_stop_refusals["run0001"] = "supervisor crashed mid-stop"
+
+        def crash_during_stop(run: LiveRun) -> StopResult:
+            persisted = store.load().monitors["mon"]
+            assert persisted.schedule is not None and persisted.schedule.active is not None
+            assert persisted.schedule.active.timeout_requested_at == t0 + 91
+            assert persisted.last_counted_run_id != run.run_id
+            adapter.timeout_stops.append(run.run_id)
+            adapter.end(
+                run.run_id, terminal_status, ended_at=t0 + 92, error="InterruptError: stopped"
+            )
+            raise SimulatedCrash
+
+        monkeypatch.setattr(adapter, "stop_timed_out", crash_during_stop)
         clock.now = t0 + 91
-        sup.reconcile(config)
-        adapter.end("run0001", "failed", ended_at=t0 + 92, error="InterruptError: stopped")
+        with pytest.raises(SimulatedCrash):
+            sup.reconcile(config)
+        persisted = store.load().monitors["mon"]
+        assert persisted.failures == 0
+        assert persisted.schedule is not None and persisted.schedule.active is not None
         clock.now = t0 + 93
-        _supervisor(adapter, store, clock).reconcile(config, resumed={"mon"})
+        restarted = _supervisor(adapter, store, clock)
+        restarted.reconcile(config, resumed={"mon"})
+        restarted.reconcile(config)
         ms = store.load().monitors["mon"]
         assert ms.last_exit == "timeout" and ms.failures == 1
+        assert ms.last_counted_run_id == "run0001"
+        assert ms.schedule is not None and ms.schedule.active is None
+        assert ms.schedule.work is not None and ms.schedule.work.retry
+        assert ms.retry_at == t0 + (102 if terminal_status else 103)
+        assert adapter.timeout_stops == ["run0001"]
+        assert len(adapter.launches) == 1
+
+    def test_a_failed_timeout_journal_write_prevents_the_stop(
+        self,
+        tmp_path: Path,
+        adapter: FakeAdapter,
+        store: StateStore,
+        clock: FakeClock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        config, sup, t0 = self._running(tmp_path, adapter, store, clock)
+
+        def refuse_save(state) -> None:  # noqa: ANN001
+            raise ServiceStateError("disk full")
+
+        clock.now = t0 + 91
+        with monkeypatch.context() as patcher:
+            patcher.setattr(store, "save", refuse_save)
+            report = sup.reconcile(config)
+        assert report.error is not None and "Could not journal" in report.error
+        assert adapter.timeout_stops == [] and adapter.stops == []
+        assert len(adapter.launches) == 1
+        ms = store.load().monitors["mon"]
+        assert ms.schedule is not None and ms.schedule.active is not None
+        assert ms.schedule.active.timeout_requested_at is None
+        assert ms.last_counted_run_id is None and ms.failures == 0
 
 
 class TestScheduledStateCompatibility:

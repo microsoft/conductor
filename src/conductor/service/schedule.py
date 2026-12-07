@@ -97,13 +97,13 @@ def _dependency_error(exc: BaseException | None = None) -> ScheduleDependencyErr
 
 
 def local_zone() -> tzinfo:
-    """The system's local timezone as a DST-aware zone."""
+    """Refresh the system's DST-aware timezone at each cron evaluation."""
     try:
         import tzlocal
     except ImportError as exc:
         raise _dependency_error(exc) from exc
 
-    return tzlocal.get_localzone()
+    return tzlocal.reload_localzone()
 
 
 @dataclass(frozen=True)
@@ -127,7 +127,7 @@ class Schedule:
     def key(self) -> str:
         """A canonical identity: equal keys mean the same cadence."""
         if self.kind == "interval":
-            return f"every {self.interval:g}s"
+            return f"every {self._period()!r}s"
         return "cron " + "; ".join(self.expressions)
 
     def describe(self) -> str:

@@ -1094,9 +1094,14 @@ long-lived monitors do not. Without it, `validate` and `install` refuse a
 configuration with a `schedule` and print the install command for this
 installation, in the same form as `conductor fleet`'s `tui` hint (for example
 `uv tool install --force 'conductor-cli[tui,service] @ git+https://github.com/microsoft/conductor.git@v<version>'`,
-`uv sync --extra service`, or `pip install 'conductor-cli[service]'`), and a
+`uv sync --inexact --extra service`, or
+`/path/to/conductor/python -m pip install 'conductor-cli[service]'`), and a
 running supervisor reports each such monitor as an `error`. See
 [The `service` extra](service.md#the-service-extra).
+Manual forced tool installation must include all existing extras and retain
+the recorded source. Pip commands must use Conductor's interpreter and,
+for URL installs, the recorded source in the requirement; the detected hint
+includes these safeguards.
 
 ```bash
 conductor service COMMAND [OPTIONS]

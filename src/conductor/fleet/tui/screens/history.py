@@ -192,10 +192,8 @@ class HistoryScreen(Screen):
         self._resumable: dict[Path, ResumableCheckpoint] = {}
         """Maps a :class:`~conductor.fleet.history.HistoryEntry.path` to
         the :class:`~conductor.fleet.resume.ResumableCheckpoint` that
-        correlates to it, populated by :meth:`load_history`'s checkpoint
-        scan. Empty until that scan lands, and permanently empty if it
-        fails (see :meth:`load_history`) -- either way, an absent entry
-        simply means Resume is not offered for that row, never a crash."""
+        correlates to it. An absent entry means Resume is unavailable."""
+        self._correlation_versions: dict[Path, object] = {}
         self._resuming = False
         """Synchronous guard against a second Resume keystroke starting a
         duplicate (potentially billable) background run while one launch
@@ -275,26 +273,29 @@ class HistoryScreen(Screen):
             logger.warning("Failed to render run history", exc_info=True)
             return
 
-        # A second, independent thread hop for the checkpoint correlation
-        # (issue #460) -- kept separate from the history-entries load above
-        # so a checkpoint-scan failure is caught on its own and never blanks
-        # an otherwise-successful history listing (the "failed load
-        # degraded into an empty state" mistake this screen's own docstring
-        # already calls out, applied to Resume rather than to the list
-        # itself). The table has already been rendered by the time this
-        # runs, so `r` simply isn't offered during this window -- exactly
-        # what `check_action` gating already means.
+        await self._correlate_entries(entries)
+
+    async def _correlate_entries(self, entries: list[HistoryEntry]) -> None:
+        version = object()
+        paths = {entry.path for entry in entries}
+        for path in paths:
+            self._correlation_versions[path] = version
+            self._resumable.pop(path, None)
+        self.refresh_bindings()
         try:
-            self._resumable = await asyncio.to_thread(correlate_checkpoints, entries)
+            resumable = await asyncio.to_thread(correlate_checkpoints, entries)
         except Exception:  # noqa: BLE001 - surfaced, not crashed
             logger.warning("Failed to correlate checkpoints for history", exc_info=True)
-            self._resumable = {}
             self.notify(
                 "Could not read checkpoints; Resume is unavailable.",
                 severity="warning",
                 markup=False,
             )
             return
+        # A later scan owns overlapping paths, including rejected correlations.
+        for path in paths:
+            if self._correlation_versions.get(path) is version and path in resumable:
+                self._resumable[path] = resumable[path]
         self.refresh_bindings()
 
     def _render_history(self, view: HistoryView | list[HistoryEntry] | None = None) -> None:
@@ -531,13 +532,7 @@ class HistoryScreen(Screen):
             self._loading_passes.discard(monitor)
         self._expanded[monitor] = passes
         self._rerender()
-        try:
-            resumable = await asyncio.to_thread(correlate_checkpoints, passes)
-        except Exception:  # noqa: BLE001 - Resume simply stays unavailable
-            logger.warning("Failed to correlate checkpoints for %s", monitor, exc_info=True)
-            return
-        self._resumable.update(resumable)
-        self.refresh_bindings()
+        await self._correlate_entries(passes)
 
     def _rerender(self) -> None:
         try:

@@ -415,6 +415,68 @@ def _child_handler(agent: Any, prompt: str, context: Any) -> dict[str, Any]:
 
 
 class TestNestedPropagation:
+    @pytest.mark.parametrize("mode", ["continue_on_error", "all_or_nothing", "fail_fast"])
+    async def test_parallel_success_does_not_absorb_a_child_policy_refusal(
+        self, tmp_path: Path, mode: str
+    ) -> None:
+        child = _engine(_write(tmp_path, "child.yaml", GATE), gates="fail")
+        parent = _write(
+            tmp_path,
+            "parallel.yaml",
+            f"""\
+            workflow:
+              name: parallel-parent
+              entry_point: fanout
+            parallel:
+              - name: fanout
+                agents: [successful, runner]
+                failure_mode: {mode}
+                routes:
+                  - to: downstream
+            agents:
+              - name: successful
+                type: set
+                value: done
+              - name: runner
+                prompt: invoke child
+              - name: downstream
+                prompt: must not run
+                routes:
+                  - to: $end
+            output:
+              done: yes
+            """,
+        )
+        collector = _Collector()
+        engine = _engine(parent, gates="fail", collector=collector)
+
+        async def run_child(*args: Any, **kwargs: Any) -> Any:
+            try:
+                await child.run({"release": "v2.0"})
+            except HumanGatePolicyError as exc:
+                raise ExecutionError("child failed") from exc
+            raise AssertionError("child did not refuse its gate")
+
+        with (
+            patch.object(engine.executor.provider, "execute", side_effect=run_child) as execute,
+            patch.object(child.gate_handler, "prompt", side_effect=_no_prompt),
+            pytest.raises(HumanGatePolicyError) as info,
+        ):
+            await engine.run({})
+
+        assert info.value.gate_name == "approve"
+        assert info.value.prompt == "Ship v2.0?"
+        execute.assert_awaited_once()
+        assert any(
+            event.type == "parallel_agent_completed" and event.data["agent_name"] == "successful"
+            for event in collector.events
+        )
+        assert not any(event.data.get("agent_name") == "downstream" for event in collector.events)
+        failed = [event for event in collector.events if event.type == "workflow_failed"]
+        assert failed[-1].data["error_type"] == "HumanGatePolicyError"
+        assert "Ship v2.0?" in failed[-1].data["message"]
+        assert "workflow_completed" not in collector.types()
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("mode", ["continue_on_error", "all_or_nothing", "fail_fast"])
     async def test_a_nested_gate_failure_fails_the_run(self, tmp_path: Path, mode: str) -> None:

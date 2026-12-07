@@ -588,11 +588,14 @@ the same workflow stay apart, and a monitor that has since been removed from
   covering every pass. A single live pass keeps its own row, tagged with the
   monitor's name; its preview shows the monitor, the occurrence it is for
   (`due …`) and whether it recovers a missed occurrence.
-- **History screen.** Each monitor is one row with its newest pass's outcome,
-  duration, tokens and cost, and how many passes are retained. `enter`
-  expands it into the passes (read on demand, off the event loop, and bounded
-  like the rest of the screen); replay and Resume act on a pass row, never on
-  the group row.
+- **History screen.** Each monitor is one row with its newest log entry's
+  outcome, duration, tokens and cost, and its retained event-log entry count.
+  Counts and display caps apply to event-log files, not logical passes:
+  multiple logs from one resumed run can occupy multiple slots. `enter`
+  expands the group into log entries (read on demand, off the event loop,
+  and bounded like the rest of the screen); replay and Resume act on an
+  entry row, never on the group row. Retention allowances below count
+  logical runs independently of these display caps.
 - **`conductor fleet list`.** One row per monitor (its newest pass and how
   many are listed), plus every ordinary run. `--all-passes` lists each pass
   with its monitor and due time; `--monitor NAME` lists one monitor's passes.

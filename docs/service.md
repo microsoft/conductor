@@ -133,8 +133,9 @@ For each monitor:
   `overlap`, `missed` or `pass_timeout` does not restart a healthy run.
 - **Disable or remove.** The monitor's runs are stopped and nothing new is
   launched. Re-enabling starts it again with a fresh backoff.
-- **Human gates.** A run waiting at a human gate is never stopped
-  automatically; replacing it waits until you answer the gate.
+- **Human gates.** Replacing a run waiting at a human gate waits until you
+  answer the gate. A scheduled pass's saved `pass_timeout` deadline can
+  still stop it automatically.
 - **Safe stops.** Automatic stops use the `conductor stop` ladder in a strict
   mode: the run's dashboard must confirm both its run id and its process id,
   and is asked again before each signal. A run whose identity cannot be
@@ -194,13 +195,16 @@ machine:
 
 | How you installed | Command |
 | --- | --- |
-| The install script | `uv tool install --force 'conductor-cli[service] @ git+https://github.com/microsoft/conductor.git@v<version>'` (or re-run the installer with `--extras service`, `$env:CONDUCTOR_INSTALL_EXTRAS = 'service'` on Windows) |
-| A source checkout (`uv sync`) | `uv sync --extra service` |
-| Anything else | `pip install 'conductor-cli[service]'` |
+| The install script | `uv tool install --force 'conductor-cli[tui,service] @ git+https://github.com/microsoft/conductor.git@v<version>'` (example with `tui` already installed; keep your recorded source and include **all** existing extras), or re-run the installer with `--extras service` (`$env:CONDUCTOR_INSTALL_EXTRAS = 'service'` on Windows) |
+| A source checkout (`uv sync`) | `uv sync --inexact --extra service` |
+| Anything else | `/path/to/conductor/python -m pip install 'conductor-cli[service]'` (use Conductor's interpreter and append ` @ <recorded-source>` inside the requirement when installed from a URL) |
 
 The suggested command keeps any extras already installed (for example
 `conductor-cli[tui,service]`), and the install scripts and `conductor update`
 carry `service` forward across upgrades like every other extra.
+Manual `uv tool install --force` replaces the requirement set: omitting an
+existing extra removes it. Prefer the detected install hint rather than
+copying an example without adapting its extras, source and interpreter.
 
 Without the extra, a scheduled monitor is never silently skipped:
 
@@ -313,6 +317,11 @@ ends. A monitor whose last pass failed is reported **failing** until a pass
 succeeds.
 
 ### Pass timeouts
+
+The deadline is fixed when a pass is launched or adopted, using the
+`pass_timeout` configured then. Editing, adding or removing `pass_timeout`
+affects subsequent passes only: it neither changes a saved deadline nor
+adds one to an active pass that had no timeout.
 
 When a pass outlives `pass_timeout`, the supervisor first checks whether it
 has in fact finished (its terminal record exists); otherwise it records the

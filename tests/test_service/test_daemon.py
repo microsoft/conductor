@@ -328,6 +328,103 @@ class TestScheduledDeadlines:
         assert daemon.next_due["mon"] > clock.now
         assert daemon.sleep_seconds() == daemon_mod.HEARTBEAT_INTERVAL_SECONDS
 
+    @pytest.mark.parametrize("kind", ["occurrence", "retry", "timeout"])
+    def test_deadlines_crossed_during_reconciliation_remain_immediately_due(
+        self, home: Path, clock: FakeClock, monkeypatch: pytest.MonkeyPatch, kind: str
+    ) -> None:
+        config = VALID if kind == "retry" else SCHEDULED.replace("10m", "30s")
+        if kind == "timeout":
+            config += "    pass_timeout: 30s\n"
+        _write(home, config)
+        adapter = FakeAdapter(clock=clock)
+        daemon = self._daemon(home, clock, adapter)
+        if kind == "retry":
+            adapter.launch_outcomes.append(LaunchOutcome(kind="failed", error="boom"))
+        elif kind == "timeout":
+            daemon.iterate()
+            clock.advance(30)
+        reconcile = daemon.supervisor.reconcile
+
+        def slow_reconcile(*args, **kwargs):
+            report = reconcile(*args, **kwargs)
+            clock.advance(40)
+            return report
+
+        monkeypatch.setattr(daemon.supervisor, "reconcile", slow_reconcile)
+        daemon.iterate()
+        assert daemon.next_due["mon"] <= clock.now
+        assert daemon.sleep_seconds() == daemon_mod.MIN_SLEEP_SECONDS
+        monkeypatch.setattr(daemon.supervisor, "reconcile", reconcile)
+        daemon.iterate()
+        if kind == "timeout":
+            assert adapter.timeout_stops == ["run0001"]
+        else:
+            assert len(adapter.launches) == (2 if kind == "retry" else 1)
+
+    def test_blocked_retry_stays_suppressed_between_health_checks(
+        self, home: Path, clock: FakeClock
+    ) -> None:
+        _write(home, VALID)
+        adapter = FakeAdapter(clock=clock)
+        adapter.launch_outcomes.append(LaunchOutcome(kind="failed", error="boom"))
+        daemon = self._daemon(home, clock, adapter)
+        daemon.iterate()
+        retry_at = daemon.store.load().monitors["mon"].retry_at
+        assert retry_at is not None
+        clock.now = retry_at
+        adapter.add_run("stranger", None, None, ownership=None)
+        daemon.iterate()
+        assert len(adapter.launches) == 1
+        assert daemon.next_due["mon"] > clock.now
+        clock.advance(1)
+        daemon.iterate()
+        assert daemon.next_due["mon"] > clock.now
+        assert daemon.sleep_seconds() == daemon_mod.HEARTBEAT_INTERVAL_SECONDS
+
+    def test_unconfirmed_timeout_does_not_spin_between_health_checks(
+        self, home: Path, clock: FakeClock
+    ) -> None:
+        _write(home, SCHEDULED + "    pass_timeout: 30s\n")
+        adapter = FakeAdapter(clock=clock)
+        daemon = self._daemon(home, clock, adapter)
+        daemon.iterate()
+        clock.advance(600)
+        daemon.iterate()
+        adapter.timeout_stop_refusals["run0001"] = "alive"
+        clock.advance(30)
+        report = daemon.iterate()
+        assert report.monitors["mon"].status == "stop-unconfirmed"
+        assert daemon.next_due["mon"] > clock.now
+        clock.advance(1)
+        daemon.iterate()
+        assert adapter.timeout_stops == ["run0001"]
+        assert daemon.sleep_seconds() == daemon_mod.HEARTBEAT_INTERVAL_SECONDS
+
+    def test_not_due_monitor_crossing_its_deadline_during_another_launch(
+        self, home: Path, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _write(home, SCHEDULED.replace("10m", "30s"))
+        adapter = FakeAdapter(clock=clock)
+        daemon = self._daemon(home, clock, adapter)
+        daemon.iterate()
+        _write(
+            home,
+            SCHEDULED.replace("10m", "30s") + "  other:\n    workflow: ./other.yaml\n",
+        )
+        daemon.reload()
+        launch = adapter.launch
+
+        def slow_launch(*args, **kwargs):
+            outcome = launch(*args, **kwargs)
+            clock.advance(40)
+            return outcome
+
+        monkeypatch.setattr(adapter, "launch", slow_launch)
+        report = daemon.iterate()
+        assert "mon" not in report.monitors
+        assert daemon.next_due["mon"] <= clock.now
+        assert daemon.sleep_seconds() == daemon_mod.MIN_SLEEP_SECONDS
+
     def test_first_evaluation_after_start_is_resumed(self, home: Path, clock: FakeClock) -> None:
         _write(home, SCHEDULED)
         adapter = FakeAdapter(clock=clock)
@@ -342,6 +439,83 @@ class TestScheduledDeadlines:
         second.iterate()
         assert adapter.occurrences[0] is not None and adapter.occurrences[0].missed
         assert second.resumed == set()
+
+    def test_restart_keeps_missed_skip_after_transient_terminal_error(
+        self, home: Path, clock: FakeClock
+    ) -> None:
+        _write(home, SCHEDULED + "    missed: skip\n")
+        adapter = FakeAdapter(clock=clock)
+        first = self._daemon(home, clock, adapter)
+        t0 = clock.now
+        first.iterate()
+        clock.advance(600)
+        first.iterate()
+        adapter.end("run0001", "success", ended_at=clock.now + 10)
+        adapter.terminal_errors.add("run0001")
+        clock.now = t0 + 1900
+        second = self._daemon(home, clock, adapter)
+        report = second.iterate()
+        assert report.monitors["mon"].status == "error"
+        assert second.resumed == {"mon"}
+        adapter.terminal_errors.clear()
+        clock.now = second.next_check["mon"]
+        second.iterate()
+        st = second.store.load().monitors["mon"].schedule
+        assert st is not None and st.last_skip is not None
+        assert st.last_skip.reason == "missed"
+        assert len(adapter.launches) == 1
+        assert second.resumed == set()
+
+    def test_restart_markers_clear_independently_for_successfully_processed_monitors(
+        self, home: Path, clock: FakeClock
+    ) -> None:
+        _write(
+            home,
+            SCHEDULED + "  other:\n    workflow: ./other.yaml\n    schedule: 10m\n",
+        )
+        adapter = FakeAdapter(clock=clock)
+        first = self._daemon(home, clock, adapter)
+        first.iterate()
+        clock.advance(600)
+        first.iterate()
+        adapter.end("run0001", "success", ended_at=clock.now + 10)
+        adapter.terminal_errors.add("run0001")
+        clock.advance(1300)
+        second = self._daemon(home, clock, adapter)
+        report = second.iterate()
+        assert report.monitors["mon"].status == "error"
+        assert report.monitors["other"].schedule_processed
+        assert second.resumed == {"mon"}
+
+    def test_heartbeat_retains_monitor_errors_until_that_monitor_recovers(
+        self, home: Path, clock: FakeClock
+    ) -> None:
+        _write(home, SCHEDULED)
+        adapter = FakeAdapter(clock=clock)
+        daemon = self._daemon(home, clock, adapter)
+        daemon.iterate()
+        clock.advance(600)
+        daemon.iterate()
+        adapter.end("run0001", "success", ended_at=clock.now + 10)
+        adapter.terminal_errors.add("run0001")
+        clock.advance(300)
+        daemon.iterate()
+        clock.advance(1)
+        report = daemon.iterate()
+        assert report.monitors == {}
+        daemon.write_heartbeat()
+        heartbeat = read_heartbeat(daemon.heartbeat_path)
+        assert heartbeat is not None
+        assert heartbeat["monitor_reports"]["mon"]["status"] == "error"
+        assert "corrupt" in heartbeat["monitor_reports"]["mon"]["problems"][0]
+        adapter.terminal_errors.clear()
+        clock.now = daemon.next_check["mon"]
+        daemon.iterate()
+        daemon.write_heartbeat()
+        heartbeat = read_heartbeat(daemon.heartbeat_path)
+        assert heartbeat is not None
+        assert heartbeat["monitor_reports"]["mon"]["status"] != "error"
+        assert heartbeat["monitor_reports"]["mon"]["problems"] == []
 
     def test_suspension_is_detected_from_an_overshooting_sleep(
         self, home: Path, clock: FakeClock

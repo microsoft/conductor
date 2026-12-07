@@ -2556,6 +2556,38 @@ def _service_metadata_snapshot(config: Any, redactor: RunRedactor | None) -> dic
         return {}
 
 
+def _resume_service_metadata(checkpoint: CheckpointData) -> dict[str, str]:
+    from conductor.fleet.records import read_terminal_record
+    from conductor.fleet.summary import stream_event_log
+    from conductor.service.metadata import service_metadata_snapshot
+
+    snapshot = service_metadata_snapshot(checkpoint.service_metadata)
+    if snapshot:
+        return snapshot
+    if checkpoint.run_id:
+        try:
+            terminal = read_terminal_record(checkpoint.run_id)
+            snapshot = service_metadata_snapshot(terminal.service if terminal else None)
+            if snapshot:
+                return snapshot
+        except Exception:
+            logger.warning("Failed to recover service metadata from terminal record", exc_info=True)
+    if checkpoint.event_log_path:
+        try:
+            for event in stream_event_log(
+                Path(checkpoint.event_log_path), keep_types=frozenset({"workflow_started"})
+            ):
+                data = event.get("data")
+                if event.get("type") != "workflow_started" or not isinstance(data, dict):
+                    continue
+                if data.get("subworkflow_path"):
+                    continue
+                return service_metadata_snapshot(data.get("metadata"))
+        except OSError:
+            logger.warning("Failed to recover service metadata from event log", exc_info=True)
+    return {}
+
+
 async def run_workflow_async(
     workflow_path: Path,
     inputs: dict[str, Any],
@@ -3749,6 +3781,7 @@ async def resume_workflow_async(
         # Merge CLI metadata on top of YAML-declared metadata (parity with run)
         if metadata:
             config.workflow.metadata.update(metadata)
+        config.workflow.metadata.update(_resume_service_metadata(cp))
 
         # Apply provider override if specified (parity with run).
         # See ``run_workflow_async`` for why we re-validate via assignment.
