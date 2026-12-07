@@ -1058,6 +1058,19 @@ def _maybe_print_experimental_banner(data: dict[str, Any]) -> None:
             _file_console.print(panel)
 
 
+def _has_gate_timeouts(config: WorkflowConfig) -> bool:
+    """Whether any root step can time out (``human_gate``/``questions`` ``timeout``)."""
+    return any(
+        getattr(agent, "timeout", None) is not None
+        and agent.type
+        in (
+            "human_gate",
+            "questions",
+        )
+        for agent in config.agents
+    )
+
+
 class ConsoleEventSubscriber:
     """Subscribes to WorkflowEventEmitter and drives console/file logging.
 
@@ -1299,6 +1312,22 @@ class ConsoleEventSubscriber:
             verbose_log(
                 f"  {d.get('reason', 'Answer rejected.')}",
                 style="yellow",
+            )
+
+        elif t == "gate_timed_out":
+            # Recorded in the run log; an attended terminal prompt also
+            # announces it directly (HumanGateHandler.announce_timeout).
+            outcome = (
+                d.get("description")
+                or f"selected '{d.get('selected_option') or d.get('choose') or '?'}'"
+            )
+            verbose_log(
+                styled(
+                    "[yellow]⏱ Gate '{}' timed out[/yellow] — {} (resolved_by: timeout)",
+                    d.get("agent_name", "?"),
+                    outcome,
+                ),
+                style="",
             )
 
         elif t == "questions_completed":
@@ -3953,6 +3982,11 @@ async def resume_workflow_async(
                     cp_ts: float | None = datetime.fromisoformat(cp.created_at).timestamp()
                 except (TypeError, ValueError):
                     cp_ts = None
+                # A log with timed gates is bounded to the selected checkpoint so
+                # later presentations, deadlines and timeouts the checkpoint does
+                # not contain are not shown as history; the engine publishes
+                # the restored live prompt itself, with a fresh token.
+                bound_gate_replay = cp.active_gate is not None or _has_gate_timeouts(config)
                 if existing_log_path is not None:
                     if config.uses_continuation:
                         # Seed only the checkpoint's generation, up to its own
@@ -3965,6 +3999,10 @@ async def resume_workflow_async(
                             generation=cp.generation,
                             until_timestamp=cp_ts,
                             checkpoint_path=cp.file_path,
+                        )
+                    elif bound_gate_replay:
+                        replayed = dashboard.replay_events_from_jsonl(
+                            existing_log_path, until_timestamp=cp_ts
                         )
                     else:
                         replayed = dashboard.replay_events_from_jsonl(existing_log_path)

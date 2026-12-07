@@ -35,6 +35,8 @@ export type EventType =
   | 'mcp_failed'
   | 'gate_presented'
   | 'gate_resolved'
+  | 'gate_timed_out'
+  | 'gate_response_rejected'
   | 'questions_presented'
   | 'questions_answered'
   | 'questions_completed'
@@ -245,6 +247,8 @@ export interface AgentStartedData {
 
 export interface AgentCompletedData {
   agent_name: string;
+  /** Checkpoint completion provenance, not the live submission channel. */
+  resolved_by?: 'human' | 'timeout';
   elapsed?: number;
   model?: string;
   tokens?: number;
@@ -467,6 +471,16 @@ export interface GateOptionDetail {
   multiline?: boolean;
 }
 
+/** Declared fallback of a timed gate (issue #700). */
+export interface GateTimeoutInfo {
+  after_seconds?: number;
+  /** Option value (`human_gate`) or `recommended` / `skip_all` (`questions`). */
+  choose?: string;
+  choose_label?: string | null;
+  /** Human-readable fallback, e.g. `selects "Approve"`. */
+  description?: string;
+}
+
 export interface GatePresentedData {
   agent_name: string;
   prompt?: string;
@@ -476,6 +490,31 @@ export interface GatePresentedData {
   prompt_id?: string | null;
   /** 'questions' when this prompt is one question of a questions node. */
   step_type?: string;
+  /** Timed gates only: absolute Unix deadline (seconds). */
+  deadline?: number;
+  /** Timed gates only: activation identity (constant across a questions step). */
+  activation_id?: string;
+  timeout?: GateTimeoutInfo;
+}
+
+/** The deadline decided the open prompt (issue #700). */
+export interface GateTimedOutData {
+  agent_name: string;
+  step_type?: string;
+  prompt_id?: string | null;
+  activation_id?: string | null;
+  deadline?: number | null;
+  choose?: string | null;
+  description?: string | null;
+  selected_option?: string;
+}
+
+/** Sent only to the client whose response was refused (never logged). */
+export interface GateResponseRejectedData {
+  agent_name?: string;
+  prompt_id?: string | null;
+  error?: string;
+  status?: number;
 }
 
 export interface QuestionsPresentedData {
@@ -483,6 +522,9 @@ export interface QuestionsPresentedData {
   total: number;
   prompt?: string | null;
   questions?: Array<{ id: string; text: string; hint?: string | null; choices?: string[] }>;
+  deadline?: number;
+  activation_id?: string;
+  timeout?: GateTimeoutInfo;
 }
 
 export interface QuestionsAnsweredData {
@@ -499,6 +541,8 @@ export interface QuestionsCompletedData {
   outcome: string;
   answered_count: number;
   skipped_count: number;
+  /** Timed steps only: `timeout` when the deadline finished the step. */
+  resolved_by?: string | null;
 }
 
 export interface QuestionsAnswerRejectedData {
@@ -512,6 +556,11 @@ export interface GateResolvedData {
   selected_option?: string;
   route?: string;
   additional_input?: string;
+  /** Presentation token of the prompt that closed. */
+  prompt_id?: string | null;
+  /** `terminal`, `web`, `timeout`, `skip_gates` or `restored`; absent in older logs. */
+  resolved_by?: string | null;
+  step_type?: string;
 }
 
 // --- Route ---

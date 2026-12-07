@@ -18,6 +18,7 @@ import os
 from unittest.mock import MagicMock, patch
 
 import httpx
+import pytest
 from typer.testing import CliRunner
 
 from conductor.cli.app import app
@@ -32,6 +33,24 @@ def _mock_response(status_code: int = 200, json_data: dict | None = None) -> Mag
     resp.text = json.dumps(json_data or {})
     resp.json.return_value = json_data or {}
     return resp
+
+
+@pytest.fixture(autouse=True)
+def _gate_status_elsewhere():
+    """Answer ``/api/gate-status`` without touching the network.
+
+    ``gate respond`` now reads the waiting prompt (to echo its token) even
+    with ``--agent``. By default some unrelated gate is waiting, so no token
+    is borrowed and each test's mocked POST decides the outcome. Tests that
+    exercise discovery patch ``httpx.get`` themselves.
+    """
+    with patch(
+        "httpx.get",
+        return_value=_mock_response(
+            200, {"waiting": True, "agent_name": "unrelated-gate", "prompt_id": "unrelated:1"}
+        ),
+    ):
+        yield
 
 
 class TestGateRespondHappyPath:
@@ -457,3 +476,121 @@ class TestGateRespondDeprecatedAlias:
         assert alias.hidden is True  # but out of --help
         # The canonical group stays visible.
         assert group.get_command(ctx, "gate").hidden is False
+
+
+class TestGateRespondPromptToken:
+    """The presentation token is echoed so an answer cannot be retargeted."""
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            httpx.ConnectError("connection refused [detail]"),
+            httpx.ReadTimeout("status request timed out [detail]"),
+            httpx.HTTPStatusError(
+                "status unavailable [detail]",
+                request=httpx.Request("GET", "http://127.0.0.1:8080/api/gate-status"),
+                response=httpx.Response(503),
+            ),
+            ValueError("invalid JSON [detail]"),
+        ],
+    )
+    @patch("httpx.post")
+    @patch("httpx.get")
+    def test_explicit_agent_discovery_error_never_posts(
+        self, mock_get: MagicMock, mock_post: MagicMock, error: Exception
+    ) -> None:
+        mock_get.side_effect = error
+
+        result = runner.invoke(
+            app, ["gate", "respond", "-p", "8080", "-c", "approve", "-a", "review"]
+        )
+
+        assert result.exit_code == 1
+        assert str(error) in result.output
+        assert "retry" in result.output.lower()
+        mock_post.assert_not_called()
+
+    @patch("httpx.post")
+    @patch("httpx.get")
+    def test_token_forwarded_with_explicit_agent(
+        self, mock_get: MagicMock, mock_post: MagicMock
+    ) -> None:
+        mock_get.return_value = _mock_response(
+            200, {"waiting": True, "agent_name": "review", "prompt_id": "review:abc"}
+        )
+        mock_post.return_value = _mock_response(200, {"status": "accepted"})
+
+        result = runner.invoke(
+            app, ["gate", "respond", "-p", "8080", "-c", "approve", "--agent", "review"]
+        )
+
+        assert result.exit_code == 0
+        assert mock_post.call_args.kwargs["json"]["prompt_id"] == "review:abc"
+
+    @patch("httpx.post")
+    @patch("httpx.get")
+    def test_token_of_another_gate_is_not_borrowed(
+        self, mock_get: MagicMock, mock_post: MagicMock
+    ) -> None:
+        mock_get.return_value = _mock_response(
+            200, {"waiting": True, "agent_name": "other", "prompt_id": "other:1"}
+        )
+        mock_post.return_value = _mock_response(200, {"status": "accepted"})
+
+        runner.invoke(app, ["gate", "respond", "-p", "8080", "-c", "approve", "-a", "review"])
+
+        assert "prompt_id" not in mock_post.call_args.kwargs["json"]
+
+    @patch("httpx.post")
+    @patch("httpx.get")
+    def test_captured_token_is_used_without_rediscovery(
+        self, mock_get: MagicMock, mock_post: MagicMock
+    ) -> None:
+        from conductor.cli.gate import _gate_respond_impl
+
+        mock_post.return_value = _mock_response(200, {"status": "accepted"})
+
+        _gate_respond_impl(8080, "approve", "review", "text", None, prompt_id="review:old")
+
+        mock_get.assert_not_called()
+        body = mock_post.call_args.kwargs["json"]
+        assert body["prompt_id"] == "review:old"
+        assert body["additional_input"] == "text"
+
+    @patch("httpx.post")
+    @patch("httpx.get")
+    def test_deadline_is_announced(self, mock_get: MagicMock, mock_post: MagicMock) -> None:
+        mock_get.return_value = _mock_response(
+            200,
+            {
+                "waiting": True,
+                "agent_name": "review",
+                "prompt_id": "review:1",
+                "deadline": 2_000_000_000.0,
+                "remaining_seconds": 42.4,
+            },
+        )
+        mock_post.return_value = _mock_response(200, {"status": "accepted"})
+
+        result = runner.invoke(app, ["gate", "respond", "-p", "8080", "-c", "approve"])
+
+        assert result.exit_code == 0
+        assert "42s" in result.output
+
+    @patch("httpx.post")
+    @patch("httpx.get")
+    def test_expired_gate_fails_with_explanation(
+        self, mock_get: MagicMock, mock_post: MagicMock
+    ) -> None:
+        mock_get.return_value = _mock_response(
+            200, {"waiting": True, "agent_name": "review", "prompt_id": "review:1"}
+        )
+        mock_post.return_value = _mock_response(
+            409, {"error": "The gate timed out before the response arrived."}
+        )
+
+        result = runner.invoke(app, ["gate", "respond", "-p", "8080", "-c", "approve"])
+
+        assert result.exit_code == 1
+        assert "timed out" in result.output
+        assert "deadline" in result.output

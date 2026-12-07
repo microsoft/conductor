@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Ban, Check, ListChecks, SkipForward } from 'lucide-react';
+import { Ban, Check, Clock, ListChecks, SkipForward } from 'lucide-react';
 import { GateDetail, PromptMarkdown } from './GateDetail';
 import { FileViewer } from './FileViewer';
 import { MetadataGrid } from './MetadataGrid';
@@ -59,6 +59,10 @@ export function QuestionsDetail({ node }: QuestionsDetailProps) {
   const skipped = node.questions_skipped_count ?? 0;
   const outcome = node.questions_outcome ?? 'completed';
   const aborted = outcome === 'aborted';
+  const timedOut =
+    node.completion_resolved_by === 'timeout' ||
+    node.resolved_by === 'timeout' ||
+    Boolean(node.gate_timed_out);
 
   return (
     <div className="space-y-3">
@@ -87,11 +91,32 @@ export function QuestionsDetail({ node }: QuestionsDetailProps) {
         </span>
       </div>
 
+      {timedOut && (
+        <div
+          className="flex items-center gap-2 px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-400"
+          data-testid="questions-timed-out"
+        >
+          <Clock className="w-3 h-3 flex-shrink-0" />
+          <span>
+            Timed out — remaining questions were completed automatically
+            {node.gate_timeout?.choose === 'skip_all'
+              ? ' (skipped)'
+              : node.gate_timeout?.choose === 'recommended'
+                ? ' with their defaults' : ''};
+            earlier answers were kept.
+          </span>
+        </div>
+      )}
+
       <MetadataGrid
         items={[
           { label: 'Answered', value: answered },
           { label: 'Skipped', value: skipped },
           { label: 'Outcome', value: outcome },
+          ...(timedOut ? [{ label: 'Resolved by', value: 'timeout' }] : []),
+          ...(!timedOut && node.completion_resolved_by
+            ? [{ label: 'Resolved by', value: node.completion_resolved_by }]
+            : []),
         ]}
       />
     </div>

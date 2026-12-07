@@ -867,3 +867,175 @@ class TestReadMultilineLines:
         with patch("builtins.input", side_effect=["a", "   ", "", "/send"]):
             text, _ = read_multiline_lines(MagicMock(), sentinel="/send")
         assert text == "a\n   "
+
+
+class TestTimedPrompts:
+    """Timed and raced prompts: deadline notice and the cooperative reader (#700)."""
+
+    @staticmethod
+    def _prompt(*, timed: bool = True, choices=None, cooperative: bool = True):
+        import time as _time
+
+        from conductor.gates.human import GateChoice, GatePrompt, GateTimeout
+
+        return GatePrompt(
+            name="review",
+            prompt="Approve?",
+            choices=choices
+            or [
+                GateChoice("Approve", "approve"),
+                GateChoice("Changes", "changes", prompt_for="feedback"),
+            ],
+            prompt_id="review:1",
+            timeout=(
+                GateTimeout(
+                    deadline=_time.time() + 300,
+                    activation_id="act",
+                    description='selects "Approve"',
+                    fallback_value="approve",
+                    fallback_label="Approve",
+                )
+                if timed
+                else None
+            ),
+            cooperative_input=cooperative,
+        )
+
+    @staticmethod
+    def _console():
+        import io
+
+        from conductor.console import make_console
+
+        return make_console(file=io.StringIO(), width=200)
+
+    @contextlib.contextmanager
+    def _scripted_lines(self, lines: list[str]):
+        script = iter(lines)
+
+        def _read_line(cancel, *, stream=None, poll_interval=0.05):
+            return next(script)
+
+        with (
+            patch("conductor.gates.input.supports_cancellable_input", return_value=True),
+            patch("conductor.gates.input.read_line", side_effect=_read_line),
+        ):
+            yield
+
+    async def test_deadline_and_fallback_are_announced(self) -> None:
+        console = self._console()
+        handler = HumanGateHandler(console=console)
+
+        with self._scripted_lines(["1"]):
+            await handler.prompt(self._prompt())
+
+        out = console.file.getvalue()
+        assert 'selects "Approve"' in out
+        assert "does not extend the deadline" in out
+
+    async def test_cooperative_selection_rejects_invalid_input(self) -> None:
+        console = self._console()
+        handler = HumanGateHandler(console=console)
+
+        with self._scripted_lines(["9", " 1 "]):
+            response = await handler.prompt(self._prompt())
+
+        assert (response.value, response.resolved_by) == ("approve", "terminal")
+        assert "Please select one of the available options" in console.file.getvalue()
+
+    async def test_cooperative_single_line_feedback(self) -> None:
+        console = self._console()
+        handler = HumanGateHandler(console=console)
+
+        with self._scripted_lines(["2", "needs tests"]):
+            response = await handler.prompt(self._prompt())
+
+        assert response.additional_input == {"feedback": "needs tests"}
+        assert "deadline still applies" in console.file.getvalue()
+
+    async def test_cooperative_multiline_feedback_keeps_the_sentinel(self) -> None:
+        from conductor.gates.human import GateChoice
+
+        choices = [GateChoice("Changes", "changes", prompt_for="feedback", multiline=True)]
+        handler = HumanGateHandler(console=self._console())
+
+        with (
+            self._scripted_lines(["1", "line one", "  line two", MULTILINE_SENTINEL]),
+            patch("conductor.gates.human.sys.stdin.isatty", return_value=True),
+        ):
+            response = await handler.prompt(self._prompt(choices=choices))
+
+        assert response.additional_input == {"feedback": "line one\n  line two"}
+
+    async def test_markup_like_field_name_is_literal(self) -> None:
+        from conductor.gates.human import GateChoice
+
+        choices = [GateChoice("[bold]Pick[/bold]", "x", prompt_for="[/etc/x]")]
+        console = self._console()
+        handler = HumanGateHandler(console=console)
+
+        with self._scripted_lines(["1", "ok"]):
+            response = await handler.prompt(self._prompt(choices=choices, timed=False))
+
+        assert response.additional_input == {"[/etc/x]": "ok"}
+        out = console.file.getvalue()
+        assert "[/etc/x]" in out
+        assert "[bold]Pick[/bold]" in out
+
+    async def test_untimed_noncooperative_prompt_keeps_prompt_ask(
+        self, mock_console: MagicMock
+    ) -> None:
+        handler = HumanGateHandler(console=mock_console)
+
+        with patch("conductor.gates.human.Prompt.ask", return_value="1") as ask:
+            response = await handler.prompt(self._prompt(timed=False, cooperative=False))
+
+        assert response.value == "approve"
+        ask.assert_called_once()
+
+    async def test_auto_select_under_skip_gates(self, mock_console: MagicMock) -> None:
+        from conductor.gates.human import GatePrompt
+
+        handler = HumanGateHandler(console=mock_console, skip_gates=True)
+        prompt = GatePrompt(
+            name="g",
+            prompt="p",
+            choices=self._prompt().choices,
+            auto_select="approve",
+        )
+
+        response = handler.auto_select_response(prompt)
+
+        assert (response.value, response.resolved_by) == ("approve", "skip_gates")
+
+    async def test_daemon_reader_with_cancel_event_is_joined_on_cancel(self) -> None:
+        import asyncio
+        import threading
+
+        from conductor.gates.human import read_on_daemon_thread
+
+        cancel = threading.Event()
+        exited = threading.Event()
+
+        def _cooperative() -> str:
+            while not cancel.is_set():
+                cancel.wait(0.01)
+            exited.set()
+            raise RuntimeError("cancelled")
+
+        task = asyncio.create_task(read_on_daemon_thread(_cooperative, cancel_event=cancel))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert cancel.is_set()
+        assert exited.is_set()
+
+    def test_format_remaining(self) -> None:
+        from conductor.gates.human import format_deadline, format_remaining
+
+        assert format_remaining(0) == "0s"
+        assert format_remaining(59.2) == "1m 00s"
+        assert format_remaining(3725) == "1h 02m"
+        assert format_deadline(10**20, now=0) == "at an unrepresentable time"

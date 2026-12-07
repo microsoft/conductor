@@ -293,3 +293,106 @@ class TestBuildOutput:
 
         assert output["answered_any"] is False
         assert output["answers"] == {}
+
+
+class TestTimeoutFallbackHelpers:
+    """``apply_timeout_fallback`` / ``build_output`` provenance (issue #700)."""
+
+    @pytest.mark.parametrize("has_pending", [False, True])
+    def test_unknown_policy_is_rejected_without_changing_records(self, has_pending: bool) -> None:
+        from typing import cast
+
+        from conductor.executor.questions import (
+            TimeoutChoice,
+            apply_timeout_fallback,
+            describe_timeout_fallback,
+            timeout_fallback_blockers,
+            timeout_fallback_error,
+        )
+
+        order = self._order() if has_pending else []
+        records: dict[str, AnswerRecord] = {}
+        choose = cast(TimeoutChoice, "first")
+        for operation in (
+            lambda: apply_timeout_fallback(choose, order, records, agent_name="ask"),
+            lambda: timeout_fallback_blockers(choose, order, records),
+            lambda: describe_timeout_fallback(choose),
+            lambda: timeout_fallback_error(choose, [], agent_name="ask"),
+        ):
+            with pytest.raises(ExecutionError, match="Unknown.*'first'"):
+                operation()
+            assert records == {}
+
+    @pytest.mark.parametrize("choose", ["recommended", "skip_all"])
+    def test_fallback_preserves_committed_answers_and_records_defaults(self, choose) -> None:
+        from conductor.executor.questions import apply_timeout_fallback
+
+        order = self._order()
+        answered = AnswerRecord(id="b", question="B?", answer="mine", source="free_text")
+        records = {"b": answered}
+
+        outcome = apply_timeout_fallback(choose, order, records, agent_name="ask")
+
+        assert records["b"] is answered
+        assert records["a"] == AnswerRecord(
+            id="a", question="A?", answer="da", source="default", timed_out=True
+        )
+        assert outcome == ("completed" if choose == "recommended" else "skipped_remaining")
+
+    @staticmethod
+    def _order():
+        from conductor.config.schema import QuestionDef
+        from conductor.executor.questions import resolve_questions
+
+        return resolve_questions(
+            [
+                QuestionDef(id="a", text="A?", default="da"),
+                QuestionDef(id="b", text="B?", required=True),
+            ],
+            render=lambda t: t,
+            agent_name="ask",
+        )
+
+    def test_blockers_by_choice(self) -> None:
+        from conductor.executor.questions import timeout_fallback_blockers
+
+        order = self._order()
+        assert timeout_fallback_blockers("recommended", order, {}) == ["b"]
+        assert timeout_fallback_blockers("skip_all", order, {}) == ["b"]
+
+    def test_committed_answers_are_not_blockers(self) -> None:
+        from conductor.executor.questions import AnswerRecord, timeout_fallback_blockers
+
+        records = {"b": AnswerRecord(id="b", question="B?", answer="yes", source="free_text")}
+        assert timeout_fallback_blockers("recommended", self._order(), records) == []
+
+    def test_apply_refuses_a_blocked_fallback(self) -> None:
+        from conductor.exceptions import ExecutionError
+        from conductor.executor.questions import apply_timeout_fallback
+
+        with pytest.raises(ExecutionError, match="'b'"):
+            apply_timeout_fallback("recommended", self._order(), {}, agent_name="ask")
+
+    def test_output_marks_only_timeout_records(self) -> None:
+        from conductor.executor.questions import (
+            AnswerRecord,
+            apply_timeout_fallback,
+            build_output,
+        )
+
+        order = self._order()
+        records = {"b": AnswerRecord(id="b", question="B?", answer="mine", source="free_text")}
+        outcome = apply_timeout_fallback("recommended", order, records, agent_name="ask")
+        output = build_output(records, order, outcome, timed_out=True)
+
+        assert outcome == "completed"
+        assert [i.get("timed_out", False) for i in output["items"]] == [True, False]
+        assert output["answers"] == {"a": "da", "b": "mine"}
+        assert (output["timed_out"], output["resolved_by"]) == (True, "timeout")
+
+    def test_untimed_output_is_unchanged(self) -> None:
+        from conductor.executor.questions import build_output
+
+        output = build_output({}, self._order(), "completed")
+
+        assert "timed_out" not in output and "resolved_by" not in output

@@ -2224,6 +2224,199 @@ describe('workflow-store — decision steps reuse agent lifecycle events (#682)'
   });
 });
 
+describe('workflow-store — timed human gates (issue #700)', () => {
+  it.each(['gate_presented', 'questions_presented'] as const)(
+    '%s resets timeout provenance without changing completion accounting',
+    (presentation) => {
+      const { processEvent } = useWorkflowStore.getState();
+      processEvent(event('workflow_started', {
+        name: 'root',
+        agents: [{ name: 'review', type: presentation === 'gate_presented' ? 'human_gate' : 'questions' }],
+        routes: [],
+        parallel_groups: [],
+        for_each_groups: [],
+        entry_point: 'review',
+      }));
+      processEvent(event('agent_completed', { agent_name: 'review', resolved_by: 'timeout' }));
+      processEvent(event('gate_timed_out', { agent_name: 'review' }));
+      const completed = useWorkflowStore.getState().agentsCompleted;
+
+      processEvent(event(presentation, {
+        agent_name: 'review',
+        prompt_id: 'fresh-prompt',
+        activation_id: 'fresh-activation',
+        deadline: 2_000_000_000,
+        timeout: { choose: 'skip_all' },
+        total: 3,
+      }));
+      const node = useWorkflowStore.getState().nodes.review!;
+      expect(node.status).toBe('waiting');
+      expect(node.completion_resolved_by).toBeNull();
+      expect(node.resolved_by).toBeNull();
+      expect(node.gate_timed_out).toBe(false);
+      expect(node.gate_deadline).toBe(2_000_000_000);
+      expect(node.gate_timeout).toEqual({ choose: 'skip_all' });
+      expect(node.gate_activation_id).toBe('fresh-activation');
+      expect(useWorkflowStore.getState().agentsCompleted).toBe(completed);
+      if (presentation === 'gate_presented') {
+        expect(node.gate_prompt_id).toBe('fresh-prompt');
+      } else {
+        expect(node.questions_total).toBe(3);
+        expect(node.questions_answered_count).toBe(0);
+      }
+
+      processEvent(event(presentation, { agent_name: 'review', total: 1 }));
+      const untimed = useWorkflowStore.getState().nodes.review!;
+      expect(untimed.gate_deadline).toBeNull();
+      expect(untimed.gate_timeout).toBeNull();
+      expect(untimed.gate_activation_id).toBeNull();
+    },
+  );
+
+  function gateNode() {
+    return useWorkflowStore.getState().nodes['review'];
+  }
+
+  function present(promptId: string, extra: Record<string, unknown> = {}) {
+    useWorkflowStore.getState().processEvent(
+      event('gate_presented', {
+        agent_name: 'review',
+        options: ['approve', 'changes'],
+        prompt_id: promptId,
+        deadline: 2_000_000_000,
+        activation_id: `act-${promptId}`,
+        timeout: { choose: 'changes', choose_label: 'Request changes', description: 'selects "Request changes"' },
+        ...extra,
+      }),
+    );
+  }
+
+  it('stores deadline and fallback metadata on the node', () => {
+    present('review:1');
+
+    const nd = gateNode();
+    expect(nd?.status).toBe('waiting');
+    expect(nd?.gate_deadline).toBe(2_000_000_000);
+    expect(nd?.gate_activation_id).toBe('act-review:1');
+    expect(nd?.gate_timeout?.choose).toBe('changes');
+  });
+
+  it('treats gate_timed_out as explanation and gate_resolved as the single completion', () => {
+    const { processEvent } = useWorkflowStore.getState();
+    present('review:1');
+    const before = useWorkflowStore.getState().agentsCompleted;
+
+    processEvent(event('gate_timed_out', { agent_name: 'review', prompt_id: 'review:1' }));
+    expect(gateNode()?.status).toBe('waiting');
+    expect(useWorkflowStore.getState().agentsCompleted).toBe(before);
+
+    processEvent(
+      event('gate_resolved', {
+        agent_name: 'review',
+        selected_option: 'changes',
+        prompt_id: 'review:1',
+        resolved_by: 'timeout',
+      }),
+    );
+    expect(gateNode()?.status).toBe('completed');
+    expect(gateNode()?.resolved_by).toBe('timeout');
+    expect(useWorkflowStore.getState().agentsCompleted).toBe(before + 1);
+  });
+
+  it('ignores a resolution for a stale prompt', () => {
+    const { processEvent } = useWorkflowStore.getState();
+    present('review:2');
+
+    processEvent(
+      event('gate_resolved', { agent_name: 'review', selected_option: 'approve', prompt_id: 'review:1' }),
+    );
+
+    expect(gateNode()?.status).toBe('waiting');
+  });
+
+  it('keeps legacy token-less resolutions working', () => {
+    const { processEvent } = useWorkflowStore.getState();
+    processEvent(event('gate_presented', { agent_name: 'review', options: ['approve'] }));
+
+    processEvent(event('gate_resolved', { agent_name: 'review', selected_option: 'approve' }));
+
+    expect(gateNode()?.status).toBe('completed');
+    expect(gateNode()?.resolved_by).toBeNull();
+  });
+
+  it('resets timeout state on re-entry with a fresh activation', () => {
+    const { processEvent } = useWorkflowStore.getState();
+    present('review:1');
+    processEvent(event('gate_timed_out', { agent_name: 'review', prompt_id: 'review:1' }));
+    processEvent(
+      event('gate_resolved', { agent_name: 'review', prompt_id: 'review:1', resolved_by: 'timeout' }),
+    );
+
+    present('review:2', { deadline: 2_000_000_500, activation_id: 'act-2' });
+
+    const nd = gateNode();
+    expect(nd?.status).toBe('waiting');
+    expect(nd?.gate_timed_out).toBe(false);
+    expect(nd?.resolved_by).toBeNull();
+    expect(nd?.gate_deadline).toBe(2_000_000_500);
+  });
+
+  it('keeps a prompt-scoped submission rejection and clears it on the next presentation', () => {
+    const { processEvent } = useWorkflowStore.getState();
+    present('review:1');
+
+    processEvent(
+      event('gate_response_rejected', {
+        agent_name: 'review',
+        prompt_id: 'review:1',
+        error: 'The gate timed out before the response arrived.',
+        status: 409,
+      }),
+    );
+    expect(useWorkflowStore.getState().gateSubmissionError?.prompt_id).toBe('review:1');
+
+    present('review:2');
+    expect(useWorkflowStore.getState().gateSubmissionError).toBeNull();
+  });
+
+  it('preserves timeout provenance through a replayed history', () => {
+    useWorkflowStore.getState().replayState([
+      event('workflow_started', {
+        name: 'root',
+        agents: [{ name: 'review', type: 'human_gate' }],
+        routes: [],
+        parallel_groups: [],
+        for_each_groups: [],
+        entry_point: 'review',
+      }),
+      event('gate_presented', { agent_name: 'review', prompt_id: 'review:1', deadline: 10 }),
+      event('gate_timed_out', { agent_name: 'review', prompt_id: 'review:1' }),
+      event('gate_resolved', {
+        agent_name: 'review',
+        selected_option: 'changes',
+        prompt_id: 'review:1',
+        resolved_by: 'timeout',
+      }),
+    ]);
+
+    expect(gateNode()?.status).toBe('completed');
+    expect(gateNode()?.resolved_by).toBe('timeout');
+  });
+
+  it('sending a new response clears an earlier refusal', () => {
+    const send = vi.fn();
+    useWorkflowStore.setState({
+      _wsSend: send,
+      gateSubmissionError: { agent_name: 'review', prompt_id: 'review:1', error: 'late' },
+    });
+
+    useWorkflowStore.getState().sendGateResponse('review', 'approve', undefined, 'review:1');
+
+    expect(useWorkflowStore.getState().gateSubmissionError).toBeNull();
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ prompt_id: 'review:1' }));
+  });
+});
+
 describe('workflow-store processEvent — handled agent failure (on_failure)', () => {
   function startFallbackWorkflow() {
     const { processEvent } = useWorkflowStore.getState();

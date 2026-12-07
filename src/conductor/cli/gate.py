@@ -66,6 +66,10 @@ def respond(
     Sends a gate response to a running workflow's web dashboard via HTTP.
     Use this when the dashboard UI is unreachable (e.g. SSH session).
 
+    A gate with a timeout accepts only a complete response (choice plus any
+    requested --input) received before its deadline; there is no way to
+    extend the deadline.
+
     \b
     Examples:
         conductor gate respond --port 8080 --choice approve
@@ -82,6 +86,9 @@ def _gate_respond_impl(
     agent: str | None,
     input_text: str | None,
     token: str | None,
+    *,
+    prompt_id: str | None = None,
+    discover: bool = True,
 ) -> None:
     """Send a gate response to a running dashboard over HTTP.
 
@@ -99,6 +106,14 @@ def _gate_respond_impl(
     worker), temporarily redirecting ``console`` to capture its output
     instead of the real terminal, and translating a raised ``typer.Exit``
     into an in-UI result rather than letting it propagate.
+
+    The current prompt's ``prompt_id`` is discovered from ``/api/gate-status``
+    and echoed back even when ``agent`` is given, so the answer can only land
+    on the prompt that was open. A caller that showed the prompt earlier (the
+    TUI, after the operator composed text) passes the token it captured as
+    ``prompt_id`` instead: re-discovering would retarget the composed answer
+    to whatever prompt is open by then, and ``discover=False`` so a legacy
+    prompt without a token is not rediscovered either.
     """
     base_url = f"http://127.0.0.1:{port}"
 
@@ -106,38 +121,55 @@ def _gate_respond_impl(
     # file written by WebDashboard.start() (issue #397).
     resolved_token = resolve_cli_token(port, token)
 
-    # Auto-discover agent name if not provided
-    prompt_id: str | None = None
-    if agent is None:
+    # Discover the waiting prompt (and its staleness token) unless the caller
+    # already captured the token of the prompt it displayed.
+    status: dict[str, Any] = {}
+    if prompt_id is None and (discover or agent is None):
         try:
             resp = httpx.get(f"{base_url}/api/gate-status", timeout=5)
             resp.raise_for_status()
             status = resp.json()
-            if not status.get("waiting"):
-                console.print(
-                    styled("[yellow]No gate is currently waiting on port {}.[/yellow]", port)
-                )
-                raise typer.Exit(code=1)
-            agent = status["agent_name"]
-            # Echo the staleness token back. A questions node presents every
-            # question under one name, so between this GET and the POST below
-            # the node can advance — without the token the answer would land
-            # on whichever question is open by then.
-            prompt_id = status.get("prompt_id")
-        except httpx.ConnectError:
+        except httpx.ConnectError as exc:
             console.print(
                 styled(
                     "[bold red]Error:[/bold red] Cannot connect to dashboard on "
-                    "port {}. Is the workflow running with --web or --web-bg?",
+                    "port {}: {}. Check the workflow is running with --web or --web-bg "
+                    "and retry; no response was sent.",
                     port,
+                    exc,
                 )
             )
             raise typer.Exit(code=1) from None
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, ValueError) as exc:
             console.print(
                 styled("[bold red]Error:[/bold red] Failed to query gate status: {}", exc)
             )
+            console.print("Retry when gate status is available; no response was sent.")
             raise typer.Exit(code=1) from None
+        if status and not status.get("waiting"):
+            console.print(styled("[yellow]No gate is currently waiting on port {}.[/yellow]", port))
+            raise typer.Exit(code=1)
+        if agent is None:
+            agent = status["agent_name"]
+        # Echo the staleness token back, also with --agent. A questions node
+        # presents every question under one name and a loop-back reopens a
+        # gate under its old name, so between this GET and the POST below the
+        # run can advance -- without the token the answer would land on
+        # whichever prompt is open by then. A different gate's token is not
+        # borrowed; the server then refuses the mismatched agent.
+        if status.get("agent_name") == agent:
+            prompt_id = status.get("prompt_id")
+        deadline = status.get("deadline")
+        remaining = status.get("remaining_seconds")
+        if isinstance(deadline, (int, float)) and isinstance(remaining, (int, float)):
+            console.print(
+                styled(
+                    "[dim]Gate '{}' times out in {}s; only a complete response "
+                    "received before then counts.[/dim]",
+                    agent,
+                    int(remaining),
+                )
+            )
 
     # Build request body
     body: dict[str, Any] = {
@@ -185,6 +217,13 @@ def _gate_respond_impl(
     if resp.status_code == 409:
         detail = resp.json().get("error", "Gate is not waiting for this response")
         console.print(styled("[bold red]Error:[/bold red] {}", detail))
+        console.print(
+            Text.from_markup(
+                "[dim]The response was not applied: the gate already resolved, moved to "
+                "another prompt, or passed its deadline. A timed gate counts only a "
+                "complete response received before the deadline; it cannot be extended.[/dim]"
+            )
+        )
         raise typer.Exit(code=1)
     if resp.status_code == 422:
         detail = resp.json().get("error", "Validation error")

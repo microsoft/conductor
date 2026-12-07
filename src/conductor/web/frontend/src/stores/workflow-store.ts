@@ -35,6 +35,9 @@ import type {
   McpFailedData,
   GatePresentedData,
   GateResolvedData,
+  GateResponseRejectedData,
+  GateTimedOutData,
+  GateTimeoutInfo,
   GateOptionDetail,
   QuestionsPresentedData,
   QuestionsAnsweredData,
@@ -180,6 +183,17 @@ export interface NodeData {
   option_details?: GateOptionDetail[];
   /** Staleness token of the currently-presented prompt (questions nodes). */
   gate_prompt_id?: string | null;
+  /** Timed gates (issue #700): absolute Unix deadline of the open activation. */
+  gate_deadline?: number | null;
+  gate_activation_id?: string | null;
+  /** Declared timeout fallback of the open activation. */
+  gate_timeout?: GateTimeoutInfo | null;
+  /** Set once the deadline decided the activation (explanatory, not a completion). */
+  gate_timed_out?: boolean;
+  /** Which channel resolved the gate: `web`, `terminal`, `timeout`, ...; absent in older logs. */
+  resolved_by?: string | null;
+  /** Checkpoint completion provenance, independent of the submission channel. */
+  completion_resolved_by?: 'human' | 'timeout' | null;
   /** Progress + results for a `type: questions` node. */
   questions_total?: number;
   questions_answered_count?: number;
@@ -436,6 +450,12 @@ interface WorkflowState {
   isPaused: boolean;
   /** Set when the engine is blocked on a max-iterations gate (issue #134). */
   iterationLimitGate: IterationLimitReachedData | null;
+  /**
+   * The server refused this client's last gate response (duplicate, stale,
+   * past the deadline, or incomplete). Scoped by `prompt_id`; only the
+   * matching prompt shows it.
+   */
+  gateSubmissionError: GateResponseRejectedData | null;
   /** Accumulated mid-run guidance entries, in submission/application order (issue #400). */
   userGuidance: GuidanceEntry[];
 
@@ -576,6 +596,17 @@ function ensureNode(nodes: Record<string, NodeData>, name: string, type: NodeTyp
     nodes[name]!.activity = [];
   }
   return nodes[name]!;
+}
+
+function resetGateTimeout(
+  node: NodeData,
+  data: Pick<GatePresentedData, 'deadline' | 'timeout'>,
+): void {
+  node.gate_deadline = data.deadline ?? null;
+  node.gate_timeout = data.timeout ?? null;
+  node.gate_timed_out = false;
+  node.resolved_by = null;
+  node.completion_resolved_by = null;
 }
 
 function addActivity(nodes: Record<string, NodeData>, agentName: string, entry: ActivityEntry) {
@@ -912,6 +943,7 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
   lastEventTime: null,
   isPaused: false,
   iterationLimitGate: null,
+  gateSubmissionError: null,
   userGuidance: [],
   generation: 1,
   continuationEnabled: false,
@@ -936,6 +968,8 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
 
   sendGateResponse: (agentName, selectedValue, additionalInput, promptId) => {
     const send = useWorkflowStore.getState()._wsSend;
+    // A new submission supersedes any earlier refusal for this prompt.
+    set({ gateSubmissionError: null });
     if (send) {
       send({
         type: 'gate_response',
@@ -1238,6 +1272,7 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
         forEachGroups: [],
         isPaused: false,
         iterationLimitGate: null,
+        gateSubmissionError: null,
         userGuidance: [],
         lastEventTime: null,
         activeDialog: null,
@@ -1737,6 +1772,7 @@ const eventHandlers: Record<string, (state: MutableState, data: Record<string, u
     state.workflowTermination = null;
     state.isPaused = false;
     state.iterationLimitGate = null;
+    state.gateSubmissionError = null;
     state.activeDialog = null;
     state.dialogEngaged = false;
     state.userGuidance = [];
@@ -1827,6 +1863,9 @@ const eventHandlers: Record<string, (state: MutableState, data: Record<string, u
     nd.billing_mode = coerceBillingMode(data.billing_mode);
     nd.output = data.output;
     nd.output_keys = data.output_keys;
+    if (nd.type === 'human_gate' || nd.type === 'questions') {
+      nd.completion_resolved_by = data.resolved_by ?? null;
+    }
     nd.context_window_used = data.context_window_used;
     nd.context_window_max = data.context_window_max;
     if (data.context_window_used != null && data.context_window_max != null && data.context_window_max > 0) {
@@ -2226,6 +2265,11 @@ const eventHandlers: Record<string, (state: MutableState, data: Record<string, u
     nd.option_details = data.option_details;
     nd.prompt = data.prompt;
     nd.gate_prompt_id = data.prompt_id ?? null;
+    resetGateTimeout(nd, data);
+    nd.gate_activation_id = data.activation_id ?? null;
+    if (state.gateSubmissionError?.agent_name === data.agent_name) {
+      state.gateSubmissionError = null;
+    }
     replaceNode(t.nodes, data.agent_name);
   },
 
@@ -2233,12 +2277,43 @@ const eventHandlers: Record<string, (state: MutableState, data: Record<string, u
     const data = _data as unknown as GateResolvedData;
     const t = activeTarget(state, _data);
     const nd = ensureNode(t.nodes, data.agent_name);
+    // A resolution for a prompt that is no longer the open one (e.g. a late
+    // event after re-entry) must not close the newer prompt.
+    if (data.prompt_id && nd.gate_prompt_id && data.prompt_id !== nd.gate_prompt_id) {
+      return;
+    }
+    if (data.step_type === 'questions' || nd.type === 'questions') {
+      // One question of a questions step closed; the step itself completes
+      // only on `questions_completed`, which carries the authoritative counts.
+      if (data.resolved_by === 'timeout') nd.resolved_by = 'timeout';
+      replaceNode(t.nodes, data.agent_name);
+      return;
+    }
     nd.status = 'completed';
     t.incrCompleted();
     nd.selected_option = data.selected_option;
     nd.route = data.route;
     nd.additional_input = data.additional_input;
+    nd.resolved_by = data.resolved_by ?? (nd.gate_timed_out ? 'timeout' : null);
     replaceNode(t.nodes, data.agent_name);
+  },
+
+  gate_timed_out: (state, _data) => {
+    // Explanatory: the paired `gate_resolved` / `questions_completed` is the
+    // completion; this only records that the deadline decided it.
+    const data = _data as unknown as GateTimedOutData;
+    const t = activeTarget(state, _data);
+    const nd = ensureNode(t.nodes, data.agent_name);
+    if (data.prompt_id && nd.gate_prompt_id && data.prompt_id !== nd.gate_prompt_id) {
+      return;
+    }
+    nd.gate_timed_out = true;
+    nd.resolved_by = 'timeout';
+    replaceNode(t.nodes, data.agent_name);
+  },
+
+  gate_response_rejected: (state, _data) => {
+    state.gateSubmissionError = _data as unknown as GateResponseRejectedData;
   },
 
   questions_presented: (state, _data) => {
@@ -2251,6 +2326,8 @@ const eventHandlers: Record<string, (state: MutableState, data: Record<string, u
     nd.questions_skipped_count = 0;
     nd.questions_outcomes = {};
     nd.questions_outcome = undefined;
+    resetGateTimeout(nd, data);
+    nd.gate_activation_id = data.activation_id ?? null;
     replaceNode(t.nodes, data.agent_name);
   },
 
@@ -2290,6 +2367,7 @@ const eventHandlers: Record<string, (state: MutableState, data: Record<string, u
     nd.questions_answered_count = data.answered_count;
     nd.questions_skipped_count = data.skipped_count;
     nd.questions_reject_reason = null;
+    if (data.resolved_by) nd.resolved_by = data.resolved_by;
     replaceNode(t.nodes, data.agent_name);
   },
 
@@ -3068,7 +3146,10 @@ function buildLogEntry(event: WorkflowEvent): LogEntry | null {
       return { timestamp: ts, level: 'warning', source: String(d.agent_name), message: 'Waiting for human input…' };
 
     case 'gate_resolved':
-      return { timestamp: ts, level: 'success', source: String(d.agent_name), message: `Gate resolved → ${d.selected_option || 'continue'}` };
+      return { timestamp: ts, level: 'success', source: String(d.agent_name), message: `Gate resolved → ${d.selected_option || 'continue'}${d.resolved_by === 'timeout' ? ' (timeout)' : ''}` };
+
+    case 'gate_timed_out':
+      return { timestamp: ts, level: 'warning', source: String(d.agent_name), message: `Timed out — ${d.description || `fallback ${d.choose ?? ''}`}` };
 
     case 'questions_presented':
       return { timestamp: ts, level: 'warning', source: String(d.agent_name), message: `Asking ${d.total} question(s)…` };

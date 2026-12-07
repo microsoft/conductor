@@ -469,14 +469,28 @@ The server **never** passes `--skip-gates` to a launched run. A run that
 reaches a human gate reports `status: "at-gate"` with the gate's prompt,
 options, and a dashboard approval URL, and **stays there** until a human
 resolves it via the dashboard, `conductor gate respond`, or the Fleet TUI
-— indefinitely, if nobody is watching. This is intentional: a gate is a
+— indefinitely if nobody is watching, unless the workflow's author
+configured a [gate timeout](workflow-syntax.md#gate-timeouts), in which case
+the engine applies the author's declared fallback at the deadline. This is intentional: a gate is a
 control the workflow's author deliberately placed in the path, and the
 caller being a model rather than a person is the strongest argument for
 keeping it, not for removing it. `conductor_await_run` returns as soon as
 it reaches the gate rather than burning its budget waiting for one to
 resolve itself, and `conductor_list_runs(status="at-gate")` enumerates
-every parked run so none of them are silently forgotten. v1 ships no park
-timeout and no reaper.
+every parked run so none of them are silently forgotten. The server itself
+owns no timer and no reaper.
+
+For a timed gate, `conductor_run_status` adds `deadline` (Unix seconds), a
+freshly computed, never-negative `remaining_seconds`, the gate's `prompt_id`
+and its declared `timeout` fallback to the `gate` block. The status still
+comes from the run's events: `remaining_seconds: 0` with `status: "at-gate"`
+means a recorded resolution is pending; a human answer may already have won
+before the deadline, so zero remaining time does not establish a timeout.
+To let a caller choose the timeout, author it as an ordinary workflow input, for example
+`timeout: {after: "{{ workflow.input.gate_timeout }}", choose: reject}` with
+`gate_timeout` declared `default: ""` (empty disables it); the caller passes
+it like any other input. This never skips the gate: until the deadline a
+human can still answer it.
 
 ### Log tools return links, never contents (DD12)
 

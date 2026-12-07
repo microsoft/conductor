@@ -7,6 +7,7 @@ workflow YAML configuration files.
 from __future__ import annotations
 
 import functools
+import math
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Annotated, Any, Literal, get_args
 from urllib.parse import urlparse
@@ -602,6 +603,125 @@ class QuestionDef(BaseModel):
                 "and 'allow_free_text' is false. Add choices or allow free text."
             )
         return self
+
+
+def resolve_gate_timeout_seconds(value: Any) -> float | None:
+    """Turn a gate ``timeout.after`` value into seconds, or ``None`` when disabled.
+
+    An empty (or whitespace-only) string and zero disable the timeout, so a
+    templated ``after`` fed by an optional workflow input with ``default: ""``
+    keeps the gate attended. Accepts the ``wait`` step's duration syntax
+    (``conductor.duration.parse_duration``).
+
+    Args:
+        value: The literal or rendered ``after`` value.
+
+    Returns:
+        Positive seconds, or ``None`` when the timeout is disabled.
+
+    Raises:
+        ValueError: If the value is a boolean, malformed, negative or not
+            finite.
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"timeout 'after' must be a duration, not boolean: {value!r}")
+    if value is None:
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    if isinstance(value, (int, float)) and value < 0:
+        raise ValueError(f"timeout 'after' must not be negative (got {value!r})")
+    try:
+        seconds = parse_duration(value)
+    except ValueError as exc:
+        raise ValueError(f"timeout 'after' is invalid: {exc}") from exc
+    if not math.isfinite(seconds):
+        raise ValueError(f"timeout 'after' must be finite (got {value!r})")
+    if seconds < 0:
+        raise ValueError(f"timeout 'after' must not be negative (got {value!r})")
+    return seconds or None
+
+
+def _check_gate_timeout_after(value: Any) -> Any:
+    """Validate a literal ``after``; templated values are checked when the gate opens."""
+    if isinstance(value, str) and is_jinja_template(value):
+        return value
+    resolve_gate_timeout_seconds(value)
+    return value
+
+
+class HumanGateTimeout(BaseModel):
+    """Optional fallback for a ``human_gate`` nobody answers in time."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    after: str | int | float
+    """How long to wait: seconds or a duration like ``30m``. Templates allowed.
+
+    Empty and zero disable the timeout.
+    """
+
+    choose: str
+    """Value of the option selected when the timeout fires."""
+
+    additional_input: dict[str, str] | None = None
+    """Text recorded for the chosen option's ``prompt_for`` field.
+
+    Required exactly when that option declares ``prompt_for``. Values are
+    rendered as templates when the gate opens.
+    """
+
+    @field_validator("after", mode="before")
+    @classmethod
+    def validate_after(cls, value: Any) -> Any:
+        return _check_gate_timeout_after(value)
+
+    @field_validator("choose")
+    @classmethod
+    def validate_choose(cls, value: str) -> str:
+        if not value:
+            raise ValueError("timeout 'choose' must name an option value")
+        return value
+
+    @model_validator(mode="after")
+    def revalidate_after(self) -> HumanGateTimeout:
+        _check_gate_timeout_after(self.after)
+        return self
+
+
+class QuestionsTimeout(BaseModel):
+    """Optional fallback for a ``questions`` step nobody finishes in time."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    after: str | int | float
+    """How long the whole step may wait. Templates allowed; empty and zero disable."""
+
+    choose: Literal["recommended", "skip_all"]
+    """``recommended``: record each unresolved question's explicit ``default``.
+    ``skip_all``: skip unresolved questions with the usual skip semantics."""
+
+    @field_validator("after", mode="before")
+    @classmethod
+    def validate_after(cls, value: Any) -> Any:
+        return _check_gate_timeout_after(value)
+
+    @model_validator(mode="after")
+    def revalidate_after(self) -> QuestionsTimeout:
+        _check_gate_timeout_after(self.after)
+        if self.choose not in ("recommended", "skip_all"):
+            raise ValueError("timeout 'choose' must be 'recommended' or 'skip_all'")
+        return self
+
+
+def gate_timeout_is_literal_enabled(after: Any) -> bool:
+    """Whether a literal ``after`` definitely enables the timeout (no template)."""
+    if isinstance(after, str) and is_jinja_template(after):
+        return False
+    try:
+        return resolve_gate_timeout_seconds(after) is not None
+    except ValueError:
+        return False
 
 
 class ContextConfig(BaseModel):
@@ -1575,6 +1695,8 @@ class HumanGateStepDef(RoutableStepBase):
     type: Literal["human_gate"] = "human_gate"
     prompt: str
     options: list[GateOption]
+    timeout: HumanGateTimeout | None = None
+    """Optional fallback option selected when nobody answers in time."""
 
     @field_validator("prompt", mode="wrap")
     @classmethod
@@ -1587,7 +1709,32 @@ class HumanGateStepDef(RoutableStepBase):
             raise ValueError("human_gate agents require 'options'")
         if not self.prompt:
             raise ValueError("human_gate agents require 'prompt'")
+        if self.timeout is not None:
+            self._validate_timeout_fallback(self.timeout)
         return self
+
+    def _validate_timeout_fallback(self, timeout: HumanGateTimeout) -> None:
+        """Require the fallback to name an option and to supply its ``prompt_for`` text."""
+        option = next((o for o in self.options if o.value == timeout.choose), None)
+        if option is None:
+            values = [o.value for o in self.options]
+            raise ValueError(
+                f"human_gate timeout 'choose' {timeout.choose!r} does not match any "
+                f"option value {values}"
+            )
+        supplied = timeout.additional_input or {}
+        if option.prompt_for:
+            if set(supplied) != {option.prompt_for}:
+                raise ValueError(
+                    f"human_gate timeout chooses option {option.value!r}, which asks for "
+                    f"'{option.prompt_for}'; set timeout.additional_input to "
+                    f"{{{option.prompt_for}: <text>}} (got keys {sorted(supplied)})"
+                )
+        elif supplied:
+            raise ValueError(
+                f"human_gate timeout 'additional_input' is only allowed when the chosen "
+                f"option {option.value!r} declares 'prompt_for'"
+            )
 
 
 class QuestionsStepDef(RoutableStepBase):
@@ -1604,6 +1751,8 @@ class QuestionsStepDef(RoutableStepBase):
     allow_skip_all: bool | None = None
     allow_abort: bool | None = None
     abort_route: str | None = None
+    timeout: QuestionsTimeout | None = None
+    """Optional fallback applied to unresolved questions when the step times out."""
 
     @field_validator("prompt", mode="wrap")
     @classmethod
@@ -1612,6 +1761,8 @@ class QuestionsStepDef(RoutableStepBase):
 
     @model_validator(mode="after")
     def validate_source(self) -> QuestionsStepDef:
+        if self.timeout is not None:
+            QuestionsTimeout.model_validate(self.timeout)
         if not self.questions and not self.source:
             raise ValueError("questions agents require either 'questions' or 'source'")
         if self.questions and self.source:
