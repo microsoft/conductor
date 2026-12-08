@@ -635,6 +635,15 @@ def test_claude_5_5_models_do_not_inherit_claude_5_rates() -> None:
     assert calculate_cost("claude-opus-5-5", 1_000_000, 1_000_000) == 24.0
 
 
+@pytest.mark.parametrize("version", ["6", "7", "8"])
+def test_dashed_opus_4_x_ids_do_not_inherit_claude_opus_4_rates(version: str) -> None:
+    """The API id ``claude-opus-4-X`` must price like ``claude-opus-4.X``, bare or dated."""
+    expected = get_pricing(f"claude-opus-4.{version}")
+    assert expected is not None
+    assert get_pricing(f"claude-opus-4-{version}") == expected
+    assert get_pricing(f"claude-opus-4-{version}-20260101") == expected
+
+
 @pytest.mark.parametrize("model", ["claude-sonnet-5-5", "claude-sonnet-5.5"])
 def test_sonnet_5_5_cache_read_is_priced_at_published_rate(model: str) -> None:
     """A fully cached million-token prompt costs $0.10 for Sonnet 5.5."""
