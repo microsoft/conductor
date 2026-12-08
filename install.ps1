@@ -235,6 +235,51 @@ function Get-RunningConductorProcesses {
     return $results
 }
 
+function Stop-RunningConductorProcesses {
+    # Stop running Conductor processes cleanly before upgrading (issue #711).
+    # Tries `conductor stop --all --yes` first so workflows tear down their
+    # process scopes (including in-flight script steps and MCP children) via
+    # the full stop ladder instead of leaving orphans behind. Falls back to
+    # Stop-Process for any remaining conductor processes.
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Running
+    )
+    $exe = Get-FreshConductorExe
+    if (-not $exe) {
+        $cmd = Get-Command conductor -ErrorAction SilentlyContinue
+        if ($cmd) { $exe = $cmd.Source }
+    }
+
+    $remaining = $Running
+    if ($exe -and (Test-Path -LiteralPath $exe)) {
+        Write-Info "Stopping running Conductor workflows via 'conductor stop --all --yes'..."
+        $stopRes = Invoke-NativeCapture -FilePath $exe -Arguments @('stop', '--all', '--yes')
+        if ($stopRes.ExitCode -eq 0) {
+            Write-Ok "Stopped running Conductor workflows"
+        } else {
+            $fallbackRes = Invoke-NativeCapture -FilePath $exe -Arguments @('stop', '--all')
+            if ($fallbackRes.ExitCode -eq 0) {
+                Write-Ok "Stopped running Conductor workflows"
+            } else {
+                Write-Warn "'conductor stop --all' did not stop all workflows; falling back to Stop-Process."
+            }
+        }
+        $remaining = Get-RunningConductorProcesses
+    }
+
+    if ($remaining -and $remaining.Count -gt 0) {
+        foreach ($r in $remaining) {
+            try {
+                Stop-Process -Id $r.ProcessId -Force -ErrorAction Stop
+                Write-Ok "Stopped PID $($r.ProcessId)"
+            } catch {
+                Write-Warn "Could not stop PID $($r.ProcessId): $($_.Exception.Message)"
+            }
+        }
+        Start-Sleep -Seconds 1
+    }
+}
+
 function Remove-StaleOldFiles {
     param([string]$ScriptsDir)
     if (-not $ScriptsDir -or -not (Test-Path -LiteralPath $ScriptsDir)) { return }
@@ -1361,15 +1406,7 @@ function Invoke-ConductorInstall {
                 }
 
                 if ($shouldStop) {
-                    foreach ($r in $running) {
-                        try {
-                            Stop-Process -Id $r.ProcessId -Force -ErrorAction Stop
-                            Write-Ok "Stopped PID $($r.ProcessId)"
-                        } catch {
-                            Write-Warn "Could not stop PID $($r.ProcessId): $($_.Exception.Message)"
-                        }
-                    }
-                    Start-Sleep -Seconds 1
+                    Stop-RunningConductorProcesses -Running $running
                 }
             }
         }
