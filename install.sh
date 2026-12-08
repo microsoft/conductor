@@ -159,12 +159,10 @@ find_running_conductor() {
     '
 }
 
-# Stop running Conductor processes cleanly before upgrading (issue #711).
-# Tries `conductor stop --all --yes` first so workflows tear down their
-# process scopes (including in-flight script steps and MCP children) via the
-# full stop ladder (POST /api/kill -> polite signal -> forceful) instead of
-# leaving orphans behind. Falls back to `kill` for any remaining conductor
-# processes (e.g. non-workflow commands or when the CLI cannot stop them).
+# Stop running Conductor processes before upgrading (issue #711).
+# Tries `conductor stop --all --yes` first, which gives workflows that support
+# it a chance to shut down gracefully. Whatever is still running afterwards is
+# signalled directly; that is best-effort and can leave child processes behind.
 stop_running_conductor() {
     _initial="$1"
     _exe=""
@@ -176,15 +174,20 @@ stop_running_conductor() {
 
     if [ -n "$_exe" ]; then
         info "Stopping running Conductor workflows via 'conductor stop --all --yes'…"
-        if "$_exe" stop --all --yes </dev/null >/dev/null 2>&1; then
-            success "Stopped running Conductor workflows"
-        elif "$_exe" stop --all </dev/null >/dev/null 2>&1; then
+        _out=$("$_exe" stop --all --yes </dev/null 2>&1) && _rc=0 || _rc=$?
+        # Retry without --yes only for a CLI that predates the option.
+        if [ "$_rc" -eq 2 ] && printf '%s\n' "$_out" | grep -q 'No such option.*yes'; then
+            _out=$("$_exe" stop --all </dev/null 2>&1) && _rc=0 || _rc=$?
+        fi
+        if [ "$_rc" -eq 0 ]; then
             success "Stopped running Conductor workflows"
         else
-            warn "'conductor stop --all' did not stop all workflows; falling back to direct signal."
+            warn "'${_exe} stop --all' exited with status ${_rc}; falling back to direct signal."
+            printf '%s\n' "$_out" | tail -n 20 >&2
         fi
         _remaining=$(find_running_conductor || true)
     else
+        warn "No conductor executable found; stopping processes directly."
         _remaining="$_initial"
     fi
 
