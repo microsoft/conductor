@@ -11,6 +11,56 @@ Pending changes are collected as fragment files in [`changelog.d/`](changelog.d/
 and compiled into this file at release time.
 
 <!-- towncrier release notes start -->
+## [0.1.52] - 2026-12-08
+
+### Fixed
+
+- With the `claude` provider, `reasoning.effort` and
+  `runtime.default_reasoning_effort` now work on Claude 5 models and on
+  `claude-opus-4-7` / `claude-opus-4-8`. Agents and dialog turns use the
+  configured effort with adaptive thinking instead of a `budget_tokens` config.
+  A configured `temperature` is ignored when reasoning is enabled on these
+  models, avoiding API rejections. (#696)
+- The installers now try `conductor stop --all --yes` before terminating
+  processes directly when you use `install.sh --auto-stop` or
+  `install.ps1 -AutoStop`, or accept their interactive stop prompt. Workflows
+  that support it can shut down gracefully. Direct termination of anything
+  left over remains best-effort and can leave child processes running. (#711)
+- Cost estimates using built-in pricing for the Anthropic API ids
+  `claude-opus-4-6`, `claude-opus-4-7` and `claude-opus-4-8`, including dated
+  variants, now use their own rates instead of the three times higher
+  `claude-opus-4` rates. (#712)
+
+### Changed
+
+- **Breaking change:** Working directories now share a run base, including
+  across child workflows: the captured launch directory on ordinary Local, or
+  the root bundle directory in retained Local, standalone OCI, and Docker.
+  Relative paths and `.` resolve from that base, not from a child YAML.
+
+  **Agents:** Relative `working_dir` used to resolve from the workflow YAML's
+  directory on ordinary Local. Now, for providers that support it, the step
+  setting wins over the current workflow's runtime setting, and relative or
+  omitted directories use the run base.
+
+  **Scripts:** Ordinary Local scripts previously ignored `runtime.working_dir`.
+  They now use it if the script has no `working_dir` of its own. Set
+  `working_dir: "."` on a script to override the runtime setting with the base.
+
+  **Direct stdio MCP:** On ordinary Local, the server previously started in
+  the workflow YAML's directory when `runtime.working_dir` was unset. It now
+  uses the run base when unset, and resolves relative runtime values from it.
+  There is still no step-level override.
+
+  To keep targeting a subdirectory next to the current workflow YAML, use
+  `working_dir: "{{ workflow.dir }}/target-repo"` (under `workflow.runtime` for
+  direct MCP). Use `{{ workflow.dir }}` alone for the YAML directory itself.
+
+  Checkpoints created before this change (v1) are rejected by `resume` and
+  remain on disk. Resume them with the previous Conductor version, or start
+  a new run. New checkpoints preserve the original Local base. (#697)
+
+
 ## [0.1.51] - 2026-12-07
 
 ### Added
