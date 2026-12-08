@@ -113,7 +113,8 @@ def _write_checkpoint(
     workflow_hash = CheckpointManager.compute_workflow_hash(workflow_path)
 
     checkpoint = {
-        "version": 1,
+        "version": 2,
+        "working_dir_base": str(workflow_path.parent.resolve()),
         "workflow_path": str(workflow_path.resolve()),
         "workflow_hash": workflow_hash,
         "created_at": "2026-02-24T15:30:00+00:00",

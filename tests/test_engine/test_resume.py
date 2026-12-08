@@ -12,8 +12,10 @@ Tests cover:
 
 from __future__ import annotations
 
+import sys
+from collections.abc import Callable
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NoReturn
 from unittest.mock import patch
 
 import pytest
@@ -25,6 +27,7 @@ from conductor.config.schema import (
     OutputField,
     RouteDef,
     RuntimeConfig,
+    ScriptStepDef,
     WorkflowConfig,
     WorkflowDef,
 )
@@ -35,7 +38,68 @@ from conductor.engine.usage import UsageTracker
 from conductor.engine.workflow import WorkflowEngine
 from conductor.events import WorkflowEvent, WorkflowEventEmitter
 from conductor.exceptions import CheckpointError, ProviderError, TemplateError
+from conductor.execution.local import LocalRunnerBackend
+from conductor.execution.types import CommandSpec, WorkspaceLease
 from conductor.providers.copilot import CopilotProvider
+
+
+async def test_resume_uses_saved_base_and_fresh_run_recaptures_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A failure checkpoint preserves the launch cwd even if cwd changes before saving.
+    original = tmp_path / "original base"
+    failure = tmp_path / "failure cwd"
+    ambient = tmp_path / "resume cwd"
+    for folder, marker in ((original, "saved"), (failure, "failure"), (ambient, "fresh")):
+        folder.mkdir()
+        (folder / "marker").write_text(marker, encoding="utf-8")
+    wf = _write_workflow(tmp_path)
+    config = WorkflowConfig(
+        workflow=WorkflowDef(name="resume-base", entry_point="read"),
+        agents=[
+            ScriptStepDef(
+                name="read",
+                command=sys.executable,
+                args=["-c", "from pathlib import Path; print(Path('marker').read_text())"],
+                routes=[RouteDef(to="$end")],
+            )
+        ],
+        output={"marker": "{{ read.output.stdout | trim }}"},
+    )
+
+    def fail_command(
+        _spec: CommandSpec,
+        _lease: WorkspaceLease | None,
+        *,
+        diagnostics: Callable[[str], None] | None = None,
+        on_dispatch: Callable[[], None] | None = None,
+    ) -> NoReturn:
+        monkeypatch.chdir(failure)
+        raise RuntimeError("unexpected local command failure")
+
+    monkeypatch.chdir(original)
+    failed_engine = WorkflowEngine(config, workflow_path=wf)
+    with (
+        patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path),
+        patch.object(LocalRunnerBackend, "run_command", side_effect=fail_command),
+        pytest.raises(RuntimeError, match="unexpected local command failure"),
+    ):
+        await failed_engine.run({})
+
+    saved = failed_engine._last_checkpoint_path
+    assert saved is not None
+    checkpoint = CheckpointManager.load_checkpoint(saved)
+    assert checkpoint.trigger == "failure"
+
+    monkeypatch.chdir(ambient)
+    engine = WorkflowEngine(config, workflow_path=wf)
+    assert await engine.resume(checkpoint.current_agent, checkpoint=checkpoint) == {
+        "marker": "saved"
+    }
+    assert await engine.run({}) == {"marker": "fresh"}
+    monkeypatch.chdir(failure)
+    assert await engine.resume("read") == {"marker": "failure"}
+
 
 # ---------------------------------------------------------------------------
 # Fixtures

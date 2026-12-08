@@ -242,8 +242,9 @@ def _write_checkpoint_file(
     path.write_text(
         json.dumps(
             {
-                "version": 1,
-                "workflow_path": f"/tmp/{workflow_name}.yaml",
+                "version": 2,
+                "working_dir_base": str(checkpoint_dir.parent),
+                "workflow_path": str(checkpoint_dir.parent / f"{workflow_name}.yaml"),
                 "workflow_hash": "sha256:deadbeef",
                 "created_at": "2026-03-03T00:00:00",
                 "failure": {"error_type": None, "message": None},
@@ -818,7 +819,7 @@ class TestStopForegroundConfirmation:
         ):
             result = runner.invoke(app, ["stop"])
 
-        assert "periodic checkpoints found" in result.output.lower()
+        assert "resumable after stopping" in " ".join(result.output.lower().split())
 
     @pytest.mark.parametrize(
         ("checkpoint_run_id", "trigger", "resumable"),

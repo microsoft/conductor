@@ -126,6 +126,36 @@ def test_child_namespace(binding: LocalWorkspaceBinding) -> None:
     assert mapper("sub") == str(child)
 
 
+def test_templated_child_cwd_stays_in_declared_live_roots(
+    binding: LocalWorkspaceBinding, tmp_path: Path
+) -> None:
+    # Requirement: only template results can select declared staged siblings, without escapes.
+    work = Path(binding.work_root)
+    child = work / "main/child"
+    child.mkdir()
+    shared = work / "main/shared"
+    shared.mkdir()
+    (work / "skills/only").mkdir(parents=True)
+    (work / "main/link").symlink_to(tmp_path, target_is_directory=True)
+    bundle = replace(binding.bundle, agent_paths=((str(tmp_path / "skill"), "skills/only"),))
+    mapper = LocalWorkspacePathMapper(replace(binding, bundle=bundle), "main/child")
+
+    def render(suffix: str) -> str:
+        return TemplateRenderer().render(
+            "{{ workflow.dir }}/" + suffix, {"workflow": {"dir": str(child)}}
+        )
+
+    for rendered, from_template, reason in (
+        (render("../shared"), False, "undeclared_absolute_path"),
+        (render("../../skills/only"), True, "undeclared_absolute_path"),
+        (render("../link"), True, "symlink_escape"),
+    ):
+        with pytest.raises(LocalWorkspacePathError) as caught:
+            mapper.map_working_directory(rendered, from_template=from_template)
+        assert caught.value.reason == reason
+    assert mapper.map_working_directory(render("../shared"), from_template=True) == str(shared)
+
+
 @pytest.mark.parametrize(
     ("rendered", "reason"),
     [

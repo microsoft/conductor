@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import socket
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -157,21 +156,19 @@ def _place(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("working_dir", "expected_dir"),
+    "working_dir",
     [
-        pytest.param("generated", "child/generated", id="relative"),
+        pytest.param("generated", id="relative"),
         pytest.param(
             "/workspace/../shared/job",
-            "/shared/job",
             id="posix-lexical",
-            marks=pytest.mark.skipif(os.name == "nt", reason="Requires a POSIX absolute path"),
         ),
     ],
 )
 async def test_docker_relative_working_dir_does_not_require_host_directory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, working_dir: str, expected_dir: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, working_dir: str
 ) -> None:
-    # Requirement: Docker receives a normalized cwd based on the child YAML without a host check.
+    # Requirement: The engine preserves cwd spelling for Docker to resolve without a host check.
     child_dir = tmp_path / "child"
     child_dir.mkdir()
     (child_dir / "child.yaml").write_text(
@@ -215,8 +212,7 @@ agents:
 
     await engine.run({})
 
-    expected_cwd = os.path.normpath(tmp_path / expected_dir)
-    assert [spec.working_dir for spec in backend.specs] == [expected_cwd]
+    assert [spec.working_dir for spec in backend.specs] == [working_dir]
 
 
 @pytest.mark.asyncio

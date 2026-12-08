@@ -68,7 +68,7 @@ def _list_checkpoints_impl(workflow: Path | None) -> None:
             )
             raise typer.Exit(code=1)
 
-    checkpoint_list = CheckpointManager.list_checkpoints(resolved_workflow)
+    checkpoint_list = CheckpointManager.list_checkpoint_metadata(resolved_workflow)
 
     if not checkpoint_list:
         if resolved_workflow:

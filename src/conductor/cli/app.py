@@ -1465,32 +1465,32 @@ def resume(
     gate_policy = _effective_gate_policy(gates, skip_gates)
 
     # Select an OCI checkpoint before resolving any workflow name or probing its config.
-    from conductor.engine.checkpoint import CheckpointManager, _load_oci_identity
+    from conductor.engine.checkpoint import CheckpointManager
     from conductor.exceptions import CheckpointError
 
-    checkpoint_identity = None
+    background_checkpoint = None
+    expected_identity = None
     resolved_checkpoint = from_checkpoint.resolve() if from_checkpoint is not None else None
     oci_selector = workflow if workflow is not None and workflow.startswith("oci://") else None
     try:
-        expected_identity = _parse_oci_handoff(workflow, oci_handoff, web=web, web_port=web_port)
-        if expected_identity is not None and resolved_checkpoint is None:
-            raise CheckpointError("OCI background resume requires an exact checkpoint.")
         if web_bg:
             if resolved_checkpoint is None and oci_selector is not None:
-                matches = CheckpointManager.list_checkpoints(oci_ref=oci_selector)
+                matches = CheckpointManager.list_checkpoint_metadata(oci_ref=oci_selector)
                 if not matches:
                     raise CheckpointError(
                         "No OCI checkpoints match the requested workflow selector."
                     )
-                resolved_checkpoint = matches[0].file_path
-                checkpoint_identity = matches[0].workflow_source
-            elif resolved_checkpoint is not None:
-                try:
-                    checkpoint_identity = CheckpointManager.load_checkpoint(
-                        resolved_checkpoint
-                    ).workflow_source
-                except (CheckpointError, UnicodeError, RecursionError):
-                    logger.debug("Best-effort checkpoint inspection failed", exc_info=True)
+                resolved_checkpoint = matches[0].file_path.resolve()
+            if resolved_checkpoint is not None:
+                background_checkpoint = CheckpointManager.load_checkpoint(resolved_checkpoint)
+        else:
+            expected_identity = _parse_oci_handoff(
+                workflow, oci_handoff, web=web, web_port=web_port
+            )
+            if expected_identity is not None and resolved_checkpoint is None:
+                raise CheckpointError("OCI background resume requires an exact checkpoint.")
+        if background_checkpoint is not None:
+            checkpoint_identity = background_checkpoint.workflow_source
             if checkpoint_identity is None:
                 if oci_selector is not None:
                     raise CheckpointError("Workflow selector does not match the OCI checkpoint.")
@@ -1527,6 +1527,22 @@ def resume(
             print_error(e)
             raise typer.Exit(code=1) from None
 
+    try:
+        if web_bg and background_checkpoint is None:
+            assert resolved_workflow is not None
+            latest = CheckpointManager.find_latest_checkpoint(resolved_workflow)
+            if latest is None:
+                raise CheckpointError(
+                    f"No checkpoints found for workflow: {resolved_workflow.name}"
+                )
+            resolved_checkpoint = latest.resolve()
+            background_checkpoint = CheckpointManager.load_checkpoint(resolved_checkpoint)
+        if web_bg:
+            _parse_oci_handoff(workflow, oci_handoff, web=web, web_port=web_port)
+    except ConductorError as e:
+        print_error(e)
+        raise typer.Exit(code=1) from None
+
     # Resolve checkpoint path if provided
     if resolved_checkpoint is not None and not resolved_checkpoint.exists():
         console.print(
@@ -1556,30 +1572,17 @@ def resume(
 
     # Handle --web-bg: fork a background process and exit immediately
     if web_bg:
+        assert background_checkpoint is not None
+        checkpoint_identity = background_checkpoint.workflow_source
         # When the user resumes via --from <checkpoint> alone (no workflow
         # argument), resolved_workflow is None but the checkpoint records the
         # original workflow path. Read it so the human_gate notice can still
         # fire for the detached child (issue #286).
         gate_check_workflow: Path | None = resolved_workflow
-        if (
-            gate_check_workflow is None
-            and checkpoint_identity is None
-            and resolved_checkpoint is not None
-        ):
-            try:
-                ckpt_data = json.loads(resolved_checkpoint.read_text(encoding="utf-8"))
-                ckpt_workflow = (
-                    ckpt_data.get("workflow_path")
-                    if isinstance(ckpt_data, dict) and _load_oci_identity(ckpt_data) is None
-                    else None
-                )
-                if isinstance(ckpt_workflow, str):
-                    candidate = Path(ckpt_workflow)
-                    if candidate.exists():
-                        gate_check_workflow = candidate
-            except (CheckpointError, OSError, ValueError, RecursionError):
-                # Checkpoint unreadable — let the normal resume path surface it.
-                pass
+        if gate_check_workflow is None and checkpoint_identity is None:
+            candidate = Path(background_checkpoint.workflow_path)
+            if candidate.exists():
+                gate_check_workflow = candidate
         # Background human gates are now resolvable from the dashboard /
         # ``conductor gate respond`` (issue #286); compute the notice flag
         # here instead of aborting.

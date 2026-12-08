@@ -1188,6 +1188,145 @@ def _execute_bodies(log: Path) -> list[dict[str, Any]]:
 
 
 @pytest.mark.parametrize(
+    ("authored", "expected", "event_cwd", "oci"),
+    [
+        (None, "/workspace/main", None, False),
+        (".", "/workspace/main", ".", False),
+        ("{{ workflow.dir }}", "/workspace/main", None, False),
+        ("/workspace/generated", "/workspace/generated", "/workspace/***redacted***", False),
+        ("~/generated", None, "~/***redacted***", False),
+        ("/workspace", None, "/workspace", False),
+        ("/workspace/generated/..", None, "/workspace/***redacted***/..", False),
+        ("/workspace", "/workspace", "/workspace", True),
+        ("data /.", "/workspace/main/data ", "data /.", True),
+    ],
+)
+async def test_engine_docker_primary_and_grader_share_cwd_provenance(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    authored: str | None,
+    expected: str | None,
+    event_cwd: str | None,
+    oci: bool,
+) -> None:
+    # Requirement: only container candidates reach the probe without a declared host mapping.
+    from conductor.bundle.importer import import_bundle, prepare_bundle_push
+    from conductor.bundle.oci_source import OciWorkflowFiles, OciWorkflowIdentity, OciWorkflowSource
+    from conductor.config.environment import (
+        DockerProfileOptions,
+        EnvironmentDocument,
+        ProfileDefinition,
+        ResolvedEnvironment,
+    )
+    from conductor.config.loader import ConfigLoader
+    from conductor.engine.execution_resolution import BACKEND_FACTORIES
+    from conductor.engine.secrets import SecretValueCache
+    from conductor.engine.workflow import WorkflowEngine
+    from conductor.events import WorkflowEvent, WorkflowEventEmitter
+    from conductor.redaction import RunRedactor
+
+    backend, log, state = fake_realm
+    backend._cli_env.update(
+        FAKE_DOCKER_CWD_REPLY='{"status":"selected","index":0}',
+        FAKE_DOCKER_CWD_RC="0",
+        FAKE_DOCKER_FEATURES="interrupt,validator_continuation",
+        FAKE_DOCKER_SCENARIO="validator-pass",
+    )
+    monkeypatch.setitem(BACKEND_FACTORIES, "docker", lambda: backend)
+    monkeypatch.setenv("COPILOT_GITHUB_TOKEN", "fixed-test-token")
+    expanduser = Path.expanduser
+
+    def expand(path: Path) -> Path:
+        return Path("/workspace/generated") if path == Path("~/generated") else expanduser(path)
+
+    monkeypatch.setattr(Path, "expanduser", expand)
+    workflow = tmp_path / "workflow.yaml"
+    workflow.write_text(
+        "workflow: {name: docker-cwd, entry_point: writer}\n"
+        "agents:\n"
+        "  - name: writer\n"
+        "    prompt: '{{ workflow.file }}'\n"
+        "    validator: {criteria: accurate, max_retries: 0}\n"
+        "    routes: [{to: '$end'}]\n"
+        + (f"    working_dir: {json.dumps(authored)}\n" if authored is not None else ""),
+        encoding="utf-8",
+    )
+    environment = ResolvedEnvironment(
+        document=EnvironmentDocument(
+            default="docker",
+            profiles={
+                "docker": ProfileDefinition(
+                    backend="docker",
+                    docker=DockerProfileOptions(image="script:test", runner_image="runner:test"),
+                )
+            },
+        ),
+        name="test",
+        source="path",
+        path=None,
+        digest="sha256:test",
+    )
+    emitter = WorkflowEventEmitter()
+    events: list[WorkflowEvent] = []
+    emitter.subscribe(events.append)
+    redactor = RunRedactor()
+    redactor.register(["generated"])
+    files = None
+    if oci:
+        collected = collect_bundle(
+            workflow,
+            environment=environment,
+            allow_network=False,
+            on_warning=lambda _: None,
+            oci=True,
+        )
+        with prepare_bundle_push(collected) as (config, _, layer):
+            store = import_bundle(layer, config)
+        pin = "oci://registry.example/repo@sha256:" + "f" * 64
+        files = OciWorkflowFiles(
+            OciWorkflowSource(
+                OciWorkflowIdentity(pin, pin, config.bundle_digest, config.entrypoint),
+                store,
+                config.bindings,
+            )
+        )
+        workflow = files.entrypoint
+    engine = WorkflowEngine(
+        ConfigLoader(oci_files=files).load(workflow),
+        workflow_path=workflow,
+        execution_environment=environment,
+        event_emitter=emitter,
+        secret_cache=SecretValueCache(environment, redactor),
+        oci_files=files,
+    )
+    if expected is None:
+        with pytest.raises(ConfigurationError, match="outside the staged Docker bundle"):
+            await engine.run({})
+    else:
+        assert await engine.run({}) == {}
+
+    probes = [
+        json.loads(row["stdin"].split("\n", 1)[1])
+        for row in (_rows(log) if log.exists() else [])
+        if row["argv"][3:5] == ["python", "-I"]
+    ]
+    requests = _execute_bodies(log) if log.exists() else []
+    (started,) = [event for event in events if event.type == "agent_started"]
+    assert started.data["working_dir"] == event_cwd
+    if expected is None:
+        assert probes == requests == []
+    else:
+        assert probes == [[expected], [expected]]
+        assert [request["agent"]["working_dir"] for request in requests] == [expected, expected]
+        assert requests[0]["rendered_prompt"] == "/workspace/main/workflow.yaml"
+        assert "passed" in requests[1]["agent"]["output"]
+    if state.exists():
+        resources = json.loads(state.read_text(encoding="utf-8"))
+        assert resources["containers"] == resources["volumes"] == {}
+
+
+@pytest.mark.parametrize(
     ("reply", "exit_code", "diagnostic"),
     [
         pytest.param(

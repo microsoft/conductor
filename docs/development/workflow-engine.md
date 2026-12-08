@@ -251,6 +251,13 @@ human-in-the-loop surfaces (gates and the Esc/Ctrl+G interrupt listener).
 - `trigger` (`CheckpointTrigger = Literal["failure", "periodic", "continuation"]`) is additive:
   no `CHECKPOINT_VERSION` bump, and a missing/unknown on-disk value normalizes to `"failure"`.
   Keep new checkpoint fields additive the same way.
+- The narrow exception is #697: checkpoint v2 requires `working_dir_base`, the original
+  run's host base, as a native absolute path. A v1 checkpoint cannot supply a trustworthy
+  base, and defaulting it to the resume directory would be unsafe. Listings and resume
+  discovery can see v1 metadata, but executing a selected v1 is refused without falling back
+  to an older checkpoint. Automatic rotation and cleanup leave v1 files alone. Managed
+  execution still uses the verified workspace. A save is refused if redaction would change
+  the base. This does not change the additive rule for ordinary compatible additions.
 - `find_latest_checkpoint` returns the newest by microsecond `created_at`, never by filename
   (same-second periodic files would otherwise win).
 - Dashboard Stop/Kill can cancel the engine task from
@@ -522,7 +529,9 @@ User contract: [gate timeouts](../workflow-syntax.md#gate-timeouts) and
 - [ ] New invariant on a step model: after-model validator if it must survive revalidation.
 - [ ] New `LimitEnforcer` field classified persistent or transient; `to_dict`/`from_dict`,
       `resume_workflow_async` and `_CHECKPOINT_PROTOCOL_KEYS` updated as needed.
-- [ ] New checkpoint field is additive (no `CHECKPOINT_VERSION` bump) and has a load default.
+- [ ] Compatible checkpoint additions are additive (no `CHECKPOINT_VERSION` bump) and have
+      a load default. For the #697 exception, require the v2 base and reject selected v1
+      checkpoints before execution; keep them visible and exclude them from automatic cleanup.
 - [ ] Periodic checkpoint behavior changed only at the loop-top choke point; root-only gate kept.
 - [ ] New per-run state classified as reset or preserved at a continue-as-new boundary; reset
       state is rebuilt in the candidate before `_reset_generation_resources`, and the install

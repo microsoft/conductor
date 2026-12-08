@@ -3,7 +3,7 @@
 The fleet layer's first checkpoint consumer. :mod:`conductor.fleet.history`
 enumerates completed runs from retained event logs; this module joins that
 list against :func:`conductor.engine.checkpoint.CheckpointManager.
-list_checkpoints`'s on-disk checkpoints so the History screen can offer
+list_checkpoint_metadata`'s on-disk checkpoints so the History screen can offer
 ``r``/Resume on a row that has one.
 
 Kept out of ``fleet/history.py`` deliberately: that module's docstring is
@@ -78,7 +78,7 @@ rotation (``CheckpointManager.rotate_periodic_checkpoints`` /
 retention. Neither side of the join is authoritative over the other's
 lifetime.
 
-:func:`correlate_checkpoints` calls ``list_checkpoints(None)``, which
+:func:`correlate_checkpoints` calls ``list_checkpoint_metadata(None)``, which
 JSON-parses every file under ``$TMPDIR/conductor/checkpoints/`` (~495 on
 the issue author's machine) -- this must therefore only ever be invoked
 off the event loop, exactly as ``build_history_entries`` already is.
@@ -167,10 +167,10 @@ def correlate_checkpoints(entries: Sequence[HistoryEntry]) -> dict[Path, Resumab
         can't be determined at all, this returns ``{}`` for the whole scan.
 
     Raises:
-        Exception: Whatever :func:`CheckpointManager.list_checkpoints`
+        Exception: Whatever :func:`CheckpointManager.list_checkpoint_metadata`
             raises on a directory-level failure (e.g. the checkpoints
             directory cannot be listed at all). Per-file corruption is
-            already swallowed inside ``list_checkpoints`` itself. Callers
+            already swallowed inside the listing itself. Callers
             must catch this separately from the History load so a
             checkpoint-scan failure never blanks an otherwise-successful
             history listing.
@@ -206,13 +206,13 @@ def correlate_checkpoints(entries: Sequence[HistoryEntry]) -> dict[Path, Resumab
         if entry.run_id and entry.run_id not in ambiguous_run_ids:
             entries_by_run_id.setdefault(entry.run_id, entry.path)
 
-    # `list_checkpoints` already returns newest-`created_at`-first, but that
+    # The metadata listing already returns newest-`created_at`-first, but that
     # ordering is another module's implementation detail and the "newest
     # wins" rule just below depends entirely on it -- a defensive re-sort
     # here makes that dependency explicit and local rather than an
     # undeclared cross-module assumption (issue #460 review).
     checkpoints = sorted(
-        CheckpointManager.list_checkpoints(None), key=lambda c: c.created_at, reverse=True
+        CheckpointManager.list_checkpoint_metadata(None), key=lambda c: c.created_at, reverse=True
     )
 
     result: dict[Path, ResumableCheckpoint] = {}

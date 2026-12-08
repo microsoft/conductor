@@ -810,6 +810,42 @@ class TestBoundaryCheckpoints:
         assert [e for e in events if e.type == "run_continued"] == []
         assert sum(1 for e in events if e.type == "agent_started") == 1
 
+    async def test_redacted_base_preserves_previous_continuation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Requirement: a redacted base prevents publishing or installing the next generation.
+        from conductor.config import load_config
+        from conductor.exceptions import CheckpointError
+
+        base = tmp_path / "synthetic-base-secret"
+        base.mkdir()
+        monkeypatch.chdir(base)
+        path = tmp_path / "poll.yaml"
+        path.write_text(textwrap.dedent(POLL))
+        emitter = WorkflowEventEmitter()
+        events = _collect(emitter)
+        engine = WorkflowEngine(load_config(path), workflow_path=path, event_emitter=emitter)
+        previous: dict[Path, bytes] = {}
+
+        def register_after_first_save(event: WorkflowEvent) -> None:
+            if event.type == "run_continued":
+                checkpoint = Path(event.data["checkpoint_path"])
+                previous[checkpoint] = checkpoint.read_bytes()
+                engine._execution_session.redactor.register([base.name])
+
+        emitter.subscribe(register_after_first_save)
+        with pytest.raises(CheckpointError, match="continuation checkpoint for generation 3"):
+            await engine.run({})
+
+        assert engine.context.generation == 2
+        [retained] = CheckpointManager.list_checkpoints(path)
+        assert retained.generation == 2
+        assert retained.file_path.read_bytes() == previous[retained.file_path]
+        generations = [
+            event.data["generation"] for event in events if event.type == "run_continued"
+        ]
+        assert generations == [2]
+
     @pytest.mark.asyncio
     async def test_resume_from_continuation_checkpoint(self, tmp_path: Path) -> None:
         path = tmp_path / "poll.yaml"

@@ -105,9 +105,11 @@ workflow:
                                       # failing an idle Copilot session (Copilot only).
                                       # Default: 5. 0 means fail on first genuine idle.
 
-    working_dir: "/path/to/cwd"       # Optional: global default working directory for LLM agents
-                                      # and their MCP servers. Relative paths resolve against the
-                                      # parent directory of the workflow YAML file.
+    working_dir: "/path/to/cwd"       # Optional: default for this workflow's agents,
+                                      # scripts, and direct stdio MCP.
+                                      # Relative paths resolve from the run's base.
+                                      # Use "{{ workflow.dir }}/target-repo" for a
+                                      # directory next to this workflow YAML.
 ```
 
 **Workflow metadata** is included verbatim in the `workflow_started` event and lets downstream consumers (dashboards, queue runners, observability tools) adapt without parsing the YAML. CLI `--metadata key=value` flags merge on top of YAML metadata (CLI wins on conflicts).
@@ -533,7 +535,8 @@ agents:
 
 ### Working Directory
 
-Regular LLM agents (provider-backed agents) and their MCP servers run in a specific working directory:
+Provider-backed agents that support `working_dir`, script steps, and direct
+stdio MCP steps use a working directory independently of the YAML location:
 
 ```yaml
 agents:
@@ -543,14 +546,42 @@ agents:
       Examine the repository files and list any issues.
 ```
 
-The `working_dir` field can be defined globally in `workflow.runtime.working_dir` or overridden on individual agents.
-
 #### Precedence and Path Resolution
 
-1. **Precedence:** The agent-level `working_dir` overrides the global `workflow.runtime.working_dir`. If neither is configured, the current directory of the parent process (`os.getcwd()`) is used.
-2. **Jinja2 Rendering:** Both agent-level and runtime-level configurations support Jinja2 template rendering. This allows dynamic paths, such as directories derived from previous steps: `working_dir: "{{ find_repo.output.path }}"`.
-3. **Relative Paths:** Relative paths are resolved against the directory containing the workflow YAML file. When the workflow file location is unknown, relative paths resolve against the current process directory.
-4. **Lexical Normalization:** Paths are normalized lexically using `os.path.normpath`. The engine does not resolve symlinks dynamically.
+1. **Agents and scripts:** Step `working_dir`, then the current workflow's
+   `workflow.runtime.working_dir`, then the run's base directory.
+2. **Direct stdio MCP (`type: mcp`):** The current workflow's
+   `workflow.runtime.working_dir`, then the run's base. No step override.
+3. **Templates:** Conductor renders only the selected value; an empty result
+   is an error. For example, `working_dir: "{{ find_repo.output.path }}"` can
+   use a previous step's output.
+
+An omitted value uses the base. Relative paths, including `.` and `./`,
+resolve from the same base:
+
+| Execution filesystem | Base |
+|---|---|
+| Ordinary Local | Directory captured when the root run starts |
+| Retained Local or standalone OCI running locally | Root bundle directory in the writable projection |
+| Docker | Root bundle directory under `/workspace`, typically `/workspace/main` |
+
+An OCI bundle root of `.` means the projection root itself. Child workflows,
+including children invoked through `for_each`, share the base in their
+execution filesystem, not the previous step's directory or their parent's
+runtime setting. A permitted external ordinary Local child of an ephemeral
+OCI run uses the captured host base.
+
+To keep YAML-relative behavior, set `working_dir: "{{ workflow.dir }}"` or
+`working_dir: "{{ workflow.dir }}/target-repo"` (under `workflow.runtime`
+for direct MCP). Set `working_dir: "."` on a script to select the base even
+when its workflow sets a runtime default. On ordinary Local, agents and
+direct MCP expand `~` in this field; scripts do not.
+
+`workflow.dir` and `workflow.file` refer to the current workflow's own YAML.
+For managed execution they point to the staged copy when rendering working
+directories and execution fields such as agent prompts, script commands,
+arguments and stdin, and direct MCP arguments. Source lookup, includes,
+`settings_dir`, and selected skill and plugin dependencies are unchanged.
 
 For Docker-backed agents, Docker checks the mapped directory in the live
 workspace rather than on the host. An agent can therefore use a directory
@@ -558,22 +589,22 @@ created by an earlier Docker script step, even when that directory is absent
 from the host and the original bundle. See
 [Docker agent working directories](#docker-agent-working-directories).
 
-#### Symlink Semantics
-
-Because paths are normalized lexically instead of resolving to their real paths:
-- Different symlink aliases pointing to the same folder are treated as distinct paths.
-- For the Claude provider, distinct paths trigger separate MCP manager connections. This spawns separate MCP server subprocesses for each unique path alias.
-
 #### Key Restrictions and Exclusions
 
 - **Rejected Step Types:** The `working_dir` field is strictly rejected on `wait`, `set`, `terminate`, `human_gate`, `questions`, and `workflow` (sub-workflow) step types. Defining `working_dir` on these steps raises a `ValidationError` at load time.
-- **Script Steps:** `script` steps honor only their own `working_dir` field, rendered as a Jinja2 template. `workflow.runtime.working_dir` is not applied; relative paths are passed to the subprocess as-is and therefore resolve against the Conductor process cwd, not the workflow file directory; missing directories surface as subprocess startup `ExecutionError`s rather than the LLM-agent preflight working-dir check.
-- **Dialog Turns:** The working directory isn't applied to dialog turns in the current version. Multi-turn interactions run in the process default directory.
-- **Sub-Workflows:** A sub-workflow doesn't inherit the parent's working directory configuration. Instead, any relative paths in the child workflow resolve against the child workflow's own file directory.
+- **Provider support:** An explicit agent or runtime directory requires an
+  agent provider that supports it. ACA uses its separate `sandbox.working_dir`.
+- **Ordinary Local dialogs:** The primary agent, including its call after a
+  dialog, uses the resolved directory. Separate evaluator and dialog turns
+  do not use this rule.
 
 > ⚠️ **Warning: Working directory is NOT a sandbox**
 > Setting `working_dir` doesn't restrict the model's filesystem access. The model can still read and write files outside this directory if it uses absolute paths or parent directory traversals (e.g., `../`). Avoid relying on this configuration to sandbox untrusted model execution.
-> On the `claude-agent-sdk` provider the directory is also a trust boundary in the other direction: the `claude` CLI loads `CLAUDE.md` and `.claude/settings*.json` (including hooks) from wherever it runs, so pointing `working_dir` at an untrusted checkout means running that checkout's instructions.
+> With `claude-agent-sdk`, file tools and MCP Roots follow the effective cwd.
+> If project settings are already enabled, project instructions, settings and
+> hooks also follow that directory. Check which checkout is selected after
+> migrating; cwd selection does not enable a settings tier. The existing
+> concurrency guard for a shared `(session_key, cwd)` still applies.
 
 ### Target-Repository Skills (`settings_dir`)
 
@@ -692,7 +723,7 @@ does not compose with `working_dir` into "everything, anywhere":
 
 #### Resolution and restrictions
 
-- Resolved exactly like `working_dir` — Jinja2-rendered, `~`-expanded,
+- Resolved using the source context — Jinja2-rendered, `~`-expanded,
   relative paths resolved against the workflow file's directory, normalized
   with `os.path.normpath`, and existence-checked before any provider call.
 - Per-agent only. There is no `runtime.settings_dir`, because the repository
@@ -1048,7 +1079,7 @@ agents:
 | Field | Type | Description |
 |-------|------|-------------|
 | `identifier_scope` | `workflow \| agent \| item \| none` | Overrides the workflow-wide `identifier_scope` for this agent's session identifier. `None` (default) inherits the workflow setting. |
-| `working_dir` | `string` | Working directory **inside the sandbox session filesystem**. Unlike the top-level `agent.working_dir` above (a *host* path resolved against the workflow file's directory), this is interpreted container-relative — a path inside the remote ACA session, never resolved against the host. Defaults to the runner's own working directory when unset. **The directory must already exist when the session starts** (e.g. baked into the runner image, or a parent directory an earlier turn in the same reused session created) — a path that doesn't exist yet is a runtime error, not a silent fallback. See [`examples/aca-coding-agent.yaml`](../examples/aca-coding-agent.yaml) for the pattern of pointing `working_dir` at an image-provisioned parent directory and having the agent itself create a subdirectory (e.g. `git clone` into it) on first run. |
+| `working_dir` | `string` | Working directory **inside the sandbox session filesystem**. Unlike the generic `agent.working_dir` resolved from the run's base in its execution filesystem, this is interpreted container-relative — a path inside the remote ACA session, never resolved against the host. Defaults to the runner's own working directory when unset. **The directory must already exist when the session starts** (e.g. baked into the runner image, or a parent directory an earlier turn in the same reused session created) — a path that doesn't exist yet is a runtime error, not a silent fallback. See [`examples/aca-coding-agent.yaml`](../examples/aca-coding-agent.yaml) for the pattern of pointing `working_dir` at an image-provisioned parent directory and having the agent itself create a subdirectory (e.g. `git clone` into it) on first run. |
 
 
 `sandbox:` is only meaningful when the agent's effective provider is
@@ -1978,9 +2009,10 @@ as a Docker profile in the selected environment document.
 
 The server shares the run's Docker workspace volume with other Docker steps.
 Its rendered `runtime.working_dir` uses the Docker script mapping: an omitted
-value maps to `/workspace`, a relative path maps beneath the bundle's root
+value uses the root bundle directory, a relative path maps beneath that
 directory, and a POSIX absolute path stays absolute inside the container.
-Relative paths can't escape the bundle root. This mapping can refer to a
+Relative paths can't escape a non-OCI bundle root; standalone OCI paths must
+stay within the verified tree. This mapping can refer to a
 directory made by an earlier Docker step; Conductor doesn't check it on the
 host or fall back to a host-local server. Local and Docker workspace files
 aren't synchronized. See [Docker profile configuration](configuration.md#docker-profile-configuration-docker)
@@ -2015,7 +2047,9 @@ The step-level `timeout` field sets a per-call timeout in seconds for the MCP to
 
 - **Parallel groups:** MCP steps can run inside `parallel` groups. Within one engine, invocations targeting distinct server names can run concurrently; invocations targeting the same server name serialize on that engine's server slot lock.
 - **For-each groups:** MCP steps can serve as the inline agent of a `for_each` group.
-- **Working directory:** The server process inherits the workflow's `runtime.working_dir`, rendered dynamically per execution. Step-level `working_dir` is not allowed on MCP steps.
+- **Working directory:** The server process uses the current workflow's
+  rendered `runtime.working_dir`, or the run's base if unset. Step-level
+  `working_dir` is not allowed on MCP steps.
 
 **Validation rules:**
 
@@ -3114,9 +3148,8 @@ A path may point at either granularity:
 * a **skills root** — a directory of skill directories, which expands to
   every immediate child containing a `SKILL.md` (not recursive)
 
-Relative paths resolve against the **workflow file's directory**, the same
-rule `working_dir` uses, so a workflow validates and runs identically from
-any working directory. This is what lets a team version a skill next to the
+Relative skill paths resolve against the **workflow file's directory**,
+independently of `working_dir`. This lets a team version a skill next to the
 workflow that uses it, with no per-developer install step.
 
 > **Trust:** a `SKILL.md` is injected into the agent's context, so treat
@@ -3204,8 +3237,8 @@ workflow:
 > tool events. Enable this only for repositories trusted as much as the
 > workflow itself. The field is workflow-global while `working_dir` is per
 > agent, so every agent on the provider loads the tiers against its own
-> directory (agents without a `working_dir` against the directory `conductor
-> run` was launched in). An agent with an explicit `skills: []` opts out of the
+> effective working directory, including any runtime default. An agent with
+> an explicit `skills: []` opts out of the
 > tiers entirely.
 
 When the workflow names no skills of its own, enabling a tier also widens the
@@ -3834,12 +3867,15 @@ agents:
 
 #### Working Directory Mapping (`working_dir`)
 
-For script steps running on a Docker profile, `working_dir` resolves against the `/workspace` volume:
+For script steps running on a Docker profile with a non-OCI bundle:
 
-* **Omitted (`None`)**: Defaults to the workspace root `/workspace`.
-* **Relative paths** (e.g. `scripts` or `build/out`): Resolved relative to `/workspace/main/` (for example, `/workspace/main/scripts`).
+* **Omitted at both levels**: Defaults to the root bundle directory under `/workspace`.
+* **Relative paths** (e.g. `scripts` or `build/out`): Resolved against that same directory (for example, `/workspace/main/scripts` for a bundle rooted at `main`).
 * **POSIX absolute paths** (e.g. `/tmp` or `/app`): Passed verbatim to the container.
-* **Rejected paths**: Windows drive paths (such as `C:\app`), paths containing backslashes (`scripts\test.sh`), empty path strings, and relative paths using `..` to escape `/workspace/main/` are rejected with configuration errors.
+* **Rejected paths**: Windows drive paths (such as `C:\app`), paths containing backslashes (`scripts\test.sh`), empty path strings, and relative paths using `..` to escape the bundle root.
+
+Standalone OCI also starts from the root bundle directory, but paths may
+traverse within the verified tree and must not escape it.
 
 #### Mixed-Backend Workflow Warnings
 
@@ -3900,9 +3936,10 @@ session merely to resolve a remote agent's settings.
 
 #### Docker Agent Working Directories
 
-Relative agent `working_dir` values are resolved against the directory of the
-current workflow YAML, including a child workflow's YAML, before Docker maps
-them to paths in `/workspace`. When a host path matches overlapping declared
+Omitted or `.` values select the root bundle directory under `/workspace`.
+Relative agent `working_dir` values resolve against that base, even for
+child workflows. Use `{{ workflow.dir }}` to select the current YAML's
+container directory instead. When a host path matches overlapping declared
 bundle source roots, Docker checks the mapped candidates in stable order, with
 longer matching roots first. It skips missing paths, non-directories, and paths
 that resolve successfully outside `/workspace`. The first usable candidate
@@ -3912,11 +3949,8 @@ other filesystem I/O errors stop the search instead of trying another candidate.
 For a nonempty effective `working_dir` that maps successfully, Docker uses one
 additional time-bounded runner `exec` to check all candidates before provider
 dispatch. It repeats the check on each agent invocation, including resumed
-runs, rather than caching a previous result. No working-directory probe runs
-when neither the agent nor the runtime sets `working_dir`, or when mapping
-fails. When both settings are omitted, the provider uses the runner's
-`/workspace` working directory. Set `working_dir: "."` to select the workflow
-directory's mapped location (typically `/workspace/main`).
+runs, rather than caching a previous result. The probe also runs for the
+implicit base; it does not run if mapping fails.
 
 The check reflects the live workspace only at the time of the probe. It does
 not create the directory or sandbox the agent, and it cannot prevent workspace

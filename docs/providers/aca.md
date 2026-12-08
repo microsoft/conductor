@@ -759,7 +759,7 @@ agents:
 | Field | Type | Description |
 |---|---|---|
 | `identifier_scope` | `workflow \| agent \| item \| none` | Overrides the workflow-wide `identifier_scope` for this agent's session. |
-| `working_dir` | `str` | Working directory **inside the sandbox session filesystem**. Unlike the top-level `agent.working_dir` (a *host* path resolved against the workflow file's directory), this is interpreted container-relative — a path inside the remote session filesystem. Defaults to the runner's own working directory when unset; **the path must already exist when the session starts** (a path that doesn't exist in the container is a runtime error, never a silent host fallback) — point it at a directory baked into the runner image (like `/workspace`, created by `docker/aca-runner/Dockerfile`), not at a subdirectory a tool call (e.g. `git clone`) is expected to create on first run. See [`examples/aca-coding-agent.yaml`](../../examples/aca-coding-agent.yaml). |
+| `working_dir` | `str` | Working directory **inside the sandbox session filesystem**. Unlike the generic `agent.working_dir` resolved from the run's base in its execution filesystem, this is interpreted container-relative — a path inside the remote session filesystem. Defaults to the runner's own working directory when unset; **the path must already exist when the session starts** (a path that doesn't exist in the container is a runtime error, never a silent host fallback) — point it at a directory baked into the runner image (like `/workspace`, created by `docker/aca-runner/Dockerfile`), not at a subdirectory a tool call (e.g. `git clone`) is expected to create on first run. See [`examples/aca-coding-agent.yaml`](../../examples/aca-coding-agent.yaml). |
 
 ## Capability Carve-outs
 
@@ -778,7 +778,7 @@ agents:
 | `checkpoint_resume` | ❌ **`False`** | Sessions are ephemeral with no volume mount; `conductor resume` re-runs the agent rather than restoring in-sandbox state. |
 | `usage_tracking` | ✅ `True` | The runner returns token counts (and `session_seconds`) on the terminal result frame. |
 | `concurrent_safe` | ✅ `True` | Mandatory concurrency discriminator in identifier derivation. |
-| `working_dir` | ❌ **`False`** | This capability field means "applies the generic, host-resolved `agent.working_dir` / `runtime.working_dir`". `aca` never reads that field — only the separate, container-relative `sandbox.working_dir` (see above) is honored. Setting the generic field on an `aca`-backed agent fails `conductor validate`. |
+| `working_dir` | ❌ **`False`** | This capability field means "applies the generic, execution-filesystem `agent.working_dir` / `runtime.working_dir`". `aca` never reads that field — only the separate, container-relative `sandbox.working_dir` (see above) is honored. Setting the generic field on an `aca`-backed agent fails `conductor validate`. |
 
 The **notable carve-outs are `workflow_tools_passthrough=False`,
 `working_dir=False`, and `checkpoint_resume=False`**: the first two reflect

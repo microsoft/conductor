@@ -110,7 +110,8 @@ def _write_checkpoint(
 ) -> Path:
     """A minimal resumable checkpoint (mirrors test_environment_flag)."""
     checkpoint = {
-        "version": 1,
+        "version": 2,
+        "working_dir_base": str(workflow_path.parent),
         "workflow_path": str(workflow_path.resolve()),
         "workflow_hash": CheckpointManager.compute_workflow_hash(workflow_path),
         "created_at": "2026-02-24T15:30:00+00:00",

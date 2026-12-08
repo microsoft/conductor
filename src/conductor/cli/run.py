@@ -3676,10 +3676,10 @@ async def resume_workflow_async(
             verbose_log(f"Loading checkpoint: {checkpoint_path}")
             cp = CheckpointManager.load_checkpoint(checkpoint_path)
         elif workflow_selector is not None and workflow_selector.startswith("oci://"):
-            matches = CheckpointManager.list_checkpoints(oci_ref=workflow_selector)
+            matches = CheckpointManager.list_checkpoint_metadata(oci_ref=workflow_selector)
             if not matches:
                 raise CheckpointError("No OCI checkpoints match the requested workflow selector.")
-            cp = matches[0]
+            cp = CheckpointManager.load_checkpoint(matches[0].file_path)
         elif workflow_path is not None:
             verbose_log(f"Finding latest checkpoint for: {workflow_path}")
             latest = CheckpointManager.find_latest_checkpoint(workflow_path)

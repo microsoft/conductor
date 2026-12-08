@@ -1185,8 +1185,16 @@ class TestMcpRuntimeChecks:
 
         assert any(ev.type == "mcp_failed" for ev in received)
 
-    @pytest.mark.asyncio
-    async def test_templated_working_dir_value_leaks_no_values(self) -> None:
+    @pytest.mark.parametrize(
+        ("target", "error"),
+        [
+            ("", "rendered to an empty string"),
+            ("/nonexistent/SECRET_CANARY_9f13", "does not exist or is not a directory"),
+        ],
+    )
+    async def test_templated_working_dir_value_leaks_no_values(
+        self, target: str, error: str
+    ) -> None:
         # Requirement: the runtime working_dir not-a-directory check must not
         # leak the Jinja-rendered path or the raw template — both are rendered
         # from the execution context and can carry values. The propagated
@@ -1218,10 +1226,15 @@ class TestMcpRuntimeChecks:
         engine = _make_engine(config)
         received = _collect_events(engine)
 
-        with pytest.raises(ExecutionError) as excinfo:
-            await engine.run({"secret_path": f"/nonexistent/{canary}"})
+        # Requirement: neither invalid cwd can open a stdio connection.
+        with (
+            patch("conductor.mcp.manager.MCPManager") as manager,
+            pytest.raises(ExecutionError, match=error) as excinfo,
+        ):
+            await engine.run({"secret_path": target})
 
-        assert "does not exist or is not a directory" in str(excinfo.value)
+        manager.assert_not_called()
+        print(f"refusal={excinfo.value}; connections={manager.call_count}")
         assert canary not in str(excinfo.value)
         assert "{{ workflow.input.secret_path }}" not in str(excinfo.value)
 

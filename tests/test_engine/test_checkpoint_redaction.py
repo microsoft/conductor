@@ -296,7 +296,9 @@ class TestSaveCheckpointRedaction:
         wf.write_text("name: app\n", encoding="utf-8")
         ctx = _make_context({"q": "hi"}, {"agent_a": {"answer": "yes"}})
         redactor = RunRedactor()
-        redactor.register([secret])
+        redactor.register([secret, "working_dir_base"])
+        # Requirement: a secret equal to the base key cannot rename it or trim its value.
+        base = wf.parent / "literal space "
 
         path = _save(
             tmp_path,
@@ -305,6 +307,7 @@ class TestSaveCheckpointRedaction:
             inputs={"q": "hi"},
             error=RuntimeError("boom"),
             redactor=redactor,
+            working_dir_base=base,
         )
 
         data = json.loads(path.read_text())
@@ -312,6 +315,7 @@ class TestSaveCheckpointRedaction:
         assert data["workflow_path"] == str(wf.resolve())
         assert "agent_outputs" in data["context"]
         loaded = CheckpointManager.load_checkpoint(path)
+        assert loaded.working_dir_base == str(base)
         assert loaded.workflow_path == str(wf.resolve())
         assert loaded.context["agent_outputs"]["agent_a"]["answer"] == "yes"
 

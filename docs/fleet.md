@@ -383,13 +383,16 @@ The launch directory affects two things:
 - A **relative** workflow reference on the New Run screen resolves against
   it, not against wherever `conductor fleet` happened to be started.
 - A launched run's detached child inherits it as its working directory,
-  which is what its Directory column shows and what a `type: script` step
-  without an explicit `working_dir:` defaults to.
+  which is what its Directory column shows. For a fresh ordinary Local run,
+  this is the [base for omitted or relative working directories](workflow-syntax.md#working-directory)
+  of agents, scripts, and direct stdio MCP, including in child workflows.
+  Retained Local and Docker use their respective root bundle directories.
 
-It does **not** affect `runtime.working_dir` / `agent.working_dir` or a
-sub-workflow's own workflow-file reference — those always resolve against
-the *workflow file's* directory, unrelated to where the TUI itself was
-launched from or later pointed at. It is also not a filter on discovery:
+This does not change sub-workflow source lookup. Resuming a v2 checkpoint
+uses the recorded Local base rather than the current picker directory. A
+selected v1 checkpoint is refused without deleting it or trying an older
+checkpoint; use the previous Conductor version to resume it or start a new
+run. The picker is not a filter on discovery:
 Runs always collects every live run and History every retained one,
 regardless of the current launch directory. (The only way to take a live
 run off the Runs table is to [hide](#hiding-runs) it, which is per run, and

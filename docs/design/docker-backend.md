@@ -68,18 +68,24 @@ Conductor stages the complete content-addressed bundle `tree/` into the named vo
 
 ### Working Directory Resolution
 
-Step working directories resolve against the container volume:
+For script and direct stdio MCP steps with a non-OCI bundle:
 
 | Value in YAML | Resolved Container Path | Behavior |
 |---|---|---|
-| `None` (omitted) | `/workspace` | Defaults to the workspace root. |
+| `None` (omitted) | `/workspace/<root>` | Defaults to the run's root bundle directory. |
 | Relative path (e.g. `src`) | `/workspace/<root>/src` | Anchored inside the root workflow's logical directory (`main/` for local workflows, `registry/<registry>/<sha>/` for registry-hosted roots). Traversal escaping `<root>/` with `..` is rejected. |
 | POSIX absolute path (e.g. `/app`) | `/app` | Passed verbatim to the container. |
 
 Windows drive letters, backslashes, and empty path strings are rejected during validation and preflight.
 
-Direct MCP servers use the same mapping for the rendered
-`runtime.working_dir`. The directory may have been created by an earlier
+Scripts prefer a step `working_dir`; direct MCP only uses the current
+workflow's `runtime.working_dir`. Docker agents use the same base but resolve
+absolute paths and probe the live directory as described in
+[Docker agent working directories](../workflow-syntax.md#docker-agent-working-directories).
+Standalone OCI paths must stay within the verified tree. To refer to files
+next to the current workflow's staged YAML, use `{{ workflow.dir }}`.
+
+The directory may have been created by an earlier
 Docker step. Conductor doesn't probe the host for that directory or fall
 back to host execution.
 

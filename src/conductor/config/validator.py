@@ -2628,13 +2628,14 @@ def _validate_workspace_policy(
                 continue
             if definition.backend == "local":
                 has_local = True
-                try:
-                    _require_local_agent_runtime_ownership(key, step, config)
-                    _require_managed_local_consumer(key, step, config)
-                except ConfigurationError as exc:
-                    local_checks_passed = False
-                    errors.append(str(exc))
-                    continue
+                if oci_files is None:
+                    try:
+                        _require_local_agent_runtime_ownership(key, step, config)
+                        _require_managed_local_consumer(key, step, config)
+                    except ConfigurationError as exc:
+                        local_checks_passed = False
+                        errors.append(str(exc))
+                        continue
             if not isinstance(step, (AgentDef, ScriptStepDef, MCPStepDef)):
                 continue
             provider = BACKEND_CAPABILITY_PROVIDERS.get(definition.backend)
@@ -2645,13 +2646,18 @@ def _validate_workspace_policy(
                 )
         if has_local and local_checks_passed and workflow_path is not None:
             if oci_files is not None:
+                from conductor.engine.bundle_prep import packed_workflows
+
                 try:
-                    compile_run_manifest(
-                        config,
-                        workflow_path=workflow_path,
-                        environment=environment,
-                        oci_files=oci_files,
-                    )
+                    for packed, path in packed_workflows(config, workflow_path, oci_files):
+                        compile_run_manifest(
+                            packed,
+                            workflow_path=path,
+                            environment=environment,
+                            root_provider_settings=config.workflow.runtime.provider,
+                            oci_files=oci_files,
+                            _oci_root_workspace=workspace,
+                        )
                 except ConfigurationError as exc:
                     errors.append(str(exc))
                 continue

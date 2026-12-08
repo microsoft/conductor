@@ -56,6 +56,7 @@ def test_oci_resume_hint_prints_a_copyable_powershell_command() -> None:
         ("different-checkpoint", "does not match the checkpoint"),
         ("missing-identity", "Missing OCI background workflow identity"),
         ("missing-marker", "OCI handoff is only valid for a background worker"),
+        ("latest-v1", "Unsupported checkpoint version: 1"),
     ],
 )
 def test_oci_background_resume_checks_identity_before_dispatch(
@@ -104,6 +105,26 @@ def test_oci_background_resume_checks_identity_before_dispatch(
     ) as transport:
         selected = publish_artifact("selected-a", provider_probe=True).select()
         checkpoint = checkpoint_for(selected)
+        if case == "latest-v1":
+            # Requirement: discovery selects a newer v1 for the same OCI identity before refusal.
+            previous = json.loads(checkpoint.read_text())
+            previous.update(version=1, created_at="2099-01-01T00:00:00+00:00")
+            del previous["working_dir_base"]
+            checkpoint.with_name("oci-newer.json").write_text(json.dumps(previous))
+            with (
+                patch.object(bg_runner, "_spawn_detached") as spawn,
+                patch.object(WebDashboard, "start") as dashboard,
+                patch.object(WorkflowEngine, "resume") as resume,
+            ):
+                for flag in ("--web", "--web-bg"):
+                    result = runner.invoke(app, ["resume", selected.identity.authored_ref, flag])
+                    assert result.exit_code == 1, result.output
+                    assert error is not None and error in " ".join(result.output.split())
+            spawn.assert_not_called()
+            dashboard.assert_not_called()
+            resume.assert_not_called()
+            transport.assert_not_called()
+            return
         with patch.object(bg_runner, "_spawn_bg_child") as spawn:
             bg_runner.launch_background_resume(
                 workflow_path=None, checkpoint_path=checkpoint, web_port=9401
@@ -210,6 +231,62 @@ def test_explicit_oci_selector_does_not_open_an_exact_legacy_checkpoint_workflow
     assert "does not match the legacy checkpoint" in result.output
 
 
+@pytest.mark.parametrize("background", [False, True])
+def test_oci_exact_v1_refused_before_selector_match_or_dispatch(
+    tmp_path: Path, background: bool
+) -> None:
+    # Requirement: the exact checkpoint's v1 refusal takes precedence over selector mismatch.
+    checkpoint = _write_checkpoint(tmp_path, _write_workflow(tmp_path))
+    payload = json.loads(checkpoint.read_text())
+    payload["version"] = 1
+    del payload["working_dir_base"]
+    checkpoint.write_text(json.dumps(payload))
+    with (
+        patch("conductor.cli.bg_runner._spawn_detached") as spawn,
+        patch("conductor.engine.workflow.WorkflowEngine.resume") as resume,
+        patch("conductor.web.server.WebDashboard") as dashboard,
+    ):
+        result = runner.invoke(
+            app,
+            [
+                "resume",
+                "oci://registry.example/team/run:live",
+                "--from",
+                str(checkpoint),
+                "--web-bg" if background else "--web",
+            ],
+        )
+    assert result.exit_code == 1, result.output
+    assert "Unsupported checkpoint version: 1" in result.output
+    spawn.assert_not_called()
+    dashboard.assert_not_called()
+    resume.assert_not_called()
+
+
+@pytest.mark.parametrize("web_mode", ["--web", "--web-bg"])
+def test_auto_resume_refuses_latest_v1_instead_of_older_v2(tmp_path: Path, web_mode: str) -> None:
+    # Requirement: automatic local resume never falls back past an incompatible checkpoint.
+    workflow = _write_workflow(tmp_path)
+    older = _write_discoverable_checkpoint(workflow)
+    payload = json.loads(older.read_text())
+    payload.update(version=1, created_at="2026-03-01T00:00:00+00:00")
+    del payload["working_dir_base"]
+    newer = older.with_name(f"{workflow.stem}-newer.json")
+    newer.write_text(json.dumps(payload))
+    with (
+        patch("conductor.cli.bg_runner._spawn_detached") as spawn,
+        patch("conductor.web.server.WebDashboard") as dashboard,
+        patch("conductor.engine.workflow.WorkflowEngine.resume") as resume,
+    ):
+        result = runner.invoke(app, ["resume", str(workflow), web_mode])
+    assert result.exit_code == 1, result.output
+    assert "Unsupported checkpoint version: 1" in result.output
+    assert older.is_file() and newer.is_file()
+    spawn.assert_not_called()
+    dashboard.assert_not_called()
+    resume.assert_not_called()
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -263,7 +340,8 @@ def _write_checkpoint(
     outputs = agent_outputs or {}
 
     checkpoint = {
-        "version": 1,
+        "version": 2,
+        "working_dir_base": str(workflow_path.parent),
         "workflow_path": str(workflow_path.resolve()),
         "workflow_hash": workflow_hash,
         "created_at": "2026-02-24T15:30:00+00:00",
@@ -295,6 +373,10 @@ def _write_checkpoint(
     cp_path = tmp_path / f"{workflow_name}-{timestamp}.json"
     cp_path.write_text(json.dumps(checkpoint, indent=2), encoding="utf-8")
     return cp_path
+
+
+def _write_discoverable_checkpoint(workflow: Path) -> Path:
+    return _write_checkpoint(CheckpointManager.get_checkpoints_dir(), workflow)
 
 
 # ---------------------------------------------------------------------------
@@ -541,6 +623,7 @@ class TestResumeCommand:
         from conductor.cli.bg_runner import BackgroundLaunch
 
         wf_path = _write_workflow(tmp_path)
+        checkpoint = _write_discoverable_checkpoint(wf_path)
 
         with patch("conductor.cli.bg_runner.launch_background_resume") as mock_launch:
             mock_launch.return_value = BackgroundLaunch(
@@ -570,7 +653,7 @@ class TestResumeCommand:
         assert mock_launch.called
         kwargs = mock_launch.call_args[1]
         assert kwargs["workflow_path"] == wf_path.resolve()
-        assert kwargs["checkpoint_path"] is None
+        assert kwargs["checkpoint_path"] == checkpoint.resolve()
         assert kwargs["provider_override"] == "copilot"
         assert kwargs["skip_gates"] is True
         assert kwargs["web_port"] == 9092
@@ -581,6 +664,7 @@ class TestResumeCommand:
         from conductor.cli.bg_runner import BackgroundLaunch
 
         wf_path = _write_workflow(tmp_path)
+        _write_discoverable_checkpoint(wf_path)
 
         with patch("conductor.cli.bg_runner.launch_background_resume") as mock_launch:
             mock_launch.return_value = BackgroundLaunch(
@@ -606,6 +690,7 @@ class TestResumeCommand:
         from conductor.cli.bg_runner import BackgroundLaunch
 
         wf_path = _write_workflow(tmp_path)
+        _write_discoverable_checkpoint(wf_path)
 
         with patch("conductor.cli.bg_runner.launch_background_resume") as mock_launch:
             mock_launch.return_value = BackgroundLaunch(
@@ -632,6 +717,7 @@ class TestResumeCommand:
         from conductor.cli.bg_runner import BackgroundLaunch
 
         wf_path = _write_workflow(tmp_path)
+        _write_discoverable_checkpoint(wf_path)
 
         with patch("conductor.cli.bg_runner.launch_background_resume") as mock_launch:
             mock_launch.return_value = BackgroundLaunch(
@@ -655,6 +741,7 @@ class TestResumeCommand:
         from conductor.cli.bg_runner import BackgroundLaunch
 
         wf_path = _write_workflow(tmp_path)
+        _write_discoverable_checkpoint(wf_path)
 
         with patch("conductor.cli.bg_runner.launch_background_resume") as mock_launch:
             mock_launch.return_value = BackgroundLaunch(
@@ -715,6 +802,7 @@ class TestLaunchBackgroundResume:
 
         wf_path = tmp_path / "wf.yaml"
         wf_path.write_text("workflow: {name: x, entry_point: a}\nagents: []\n")
+        _write_discoverable_checkpoint(wf_path)
 
         captured: dict[str, list[str]] = {}
 
@@ -766,8 +854,7 @@ class TestLaunchBackgroundResume:
         """Test --from is forwarded when checkpoint_path is given without workflow_path."""
         from conductor.cli import bg_runner
 
-        cp_path = tmp_path / "cp.json"
-        cp_path.write_text("{}")
+        cp_path = _write_checkpoint(tmp_path, _write_workflow(tmp_path))
 
         captured: dict[str, list[str]] = {}
 
@@ -926,6 +1013,7 @@ class TestLaunchBackgroundResumeFailures:
 
         wf_path = tmp_path / "wf.yaml"
         wf_path.write_text("workflow: {name: x, entry_point: a}\nagents: []\n")
+        _write_discoverable_checkpoint(wf_path)
 
         proc = MagicMock()
         proc.pid = 4242
@@ -956,6 +1044,7 @@ class TestLaunchBackgroundResumeFailures:
 
         wf_path = tmp_path / "wf.yaml"
         wf_path.write_text("workflow: {name: x, entry_point: a}\nagents: []\n")
+        _write_discoverable_checkpoint(wf_path)
 
         proc = MagicMock()
         proc.pid = 4243
@@ -984,6 +1073,7 @@ class TestLaunchBackgroundResumeFailures:
 
         wf_path = tmp_path / "wf.yaml"
         wf_path.write_text("workflow: {name: x, entry_point: a}\nagents: []\n")
+        _write_discoverable_checkpoint(wf_path)
 
         proc = MagicMock()
         proc.pid = 4244
@@ -1016,6 +1106,7 @@ class TestLaunchBackgroundResumeFailures:
 
         wf_path = tmp_path / "wf.yaml"
         wf_path.write_text("workflow: {name: x, entry_point: a}\nagents: []\n")
+        _write_discoverable_checkpoint(wf_path)
 
         proc = MagicMock()
         proc.pid = 5555
@@ -1040,8 +1131,7 @@ class TestLaunchBackgroundResumeFailures:
         """When only checkpoint_path is given, the launch still resolves via ``run_id``."""
         from conductor.cli import bg_runner
 
-        cp_path = tmp_path / "cp.json"
-        cp_path.write_text("{}")
+        cp_path = _write_checkpoint(tmp_path, _write_workflow(tmp_path))
 
         proc = MagicMock()
         proc.pid = 5556
@@ -1077,6 +1167,7 @@ class TestLaunchBackgroundResumeFailures:
 
         wf_path = tmp_path / "wf.yaml"
         wf_path.write_text("workflow: {name: x, entry_point: a}\nagents: []\n")
+        _write_discoverable_checkpoint(wf_path)
 
         captured: dict[str, object] = {}
 
@@ -1321,32 +1412,20 @@ class TestLaunchBackgroundResumeRunIdAdoption:
 
         assert re.fullmatch(r"[0-9a-f]{8}", launch.run_id)
 
-    def test_unreadable_checkpoint_falls_back_to_fresh_id(self, tmp_path: Path) -> None:
-        """An unreadable/absent checkpoint doesn't crash the launch."""
+    def test_missing_checkpoint_refuses_before_spawn(self, tmp_path: Path) -> None:
+        # Requirement: the parent cannot launch a worker without the exact checkpoint.
         from conductor.cli import bg_runner
+        from conductor.exceptions import CheckpointError
 
-        wf_path = tmp_path / "wf.yaml"
-        wf_path.write_text("workflow: {name: x, entry_point: a}\nagents: []\n")
         missing_cp = tmp_path / "does-not-exist.json"
-
-        proc = MagicMock()
-        proc.pid = 6006
-        proc.poll.return_value = None
-
         with (
-            patch("conductor.cli.bg_runner._spawn_detached", return_value=proc),
-            patch("conductor.cli.bg_runner._wait_for_server", return_value=True),
-            patch(
-                "conductor.fleet.records.read_run_record",
-                side_effect=_record_poll_mock(proc.pid, 9215),
-            ),
-            patch("conductor.cli.bg_runner._resolve_start_timeout", return_value=0.0),
+            patch("conductor.cli.bg_runner._spawn_detached") as spawn,
+            pytest.raises(CheckpointError, match="Checkpoint file not found"),
         ):
-            launch = bg_runner.launch_background_resume(
+            bg_runner.launch_background_resume(
                 workflow_path=None, checkpoint_path=missing_cp, web_port=9215
             )
-
-        assert re.fullmatch(r"[0-9a-f]{8}", launch.run_id)
+        spawn.assert_not_called()
 
     def test_uppercase_checkpoint_run_id_is_adopted_verbatim(self, tmp_path: Path) -> None:
         """A checkpoint's uppercase ``run_id`` is adopted as-is, not folded.
@@ -1509,40 +1588,21 @@ class TestLaunchBackgroundResumeRunIdAdoption:
 
         assert re.fullmatch(r"[0-9a-f]{8}", launch.run_id)
 
-    def test_non_dict_checkpoint_content_falls_back_to_fresh_id(self, tmp_path: Path) -> None:
-        """A checkpoint file whose top-level JSON isn't an object doesn't crash.
-
-        ``CheckpointManager.load_checkpoint`` calls ``.get()`` on the parsed
-        JSON without an ``isinstance(data, dict)`` guard, so a checkpoint
-        file that is syntactically valid JSON but not an object (e.g. a bare
-        list) raises ``AttributeError`` rather than ``CheckpointError`` —
-        this must still degrade to a fresh id rather than crash the launch.
-        """
+    def test_non_dict_checkpoint_content_refuses_before_spawn(self, tmp_path: Path) -> None:
+        # Requirement: an invalid checkpoint is rejected without creating a worker.
         from conductor.cli import bg_runner
+        from conductor.exceptions import CheckpointError
 
-        wf_path = tmp_path / "wf.yaml"
-        wf_path.write_text("workflow: {name: x, entry_point: a}\nagents: []\n")
         cp_path = tmp_path / "wf-20260224-153000.json"
         cp_path.write_text(json.dumps([1, 2, 3]))
-
-        proc = MagicMock()
-        proc.pid = 6009
-        proc.poll.return_value = None
-
         with (
-            patch("conductor.cli.bg_runner._spawn_detached", return_value=proc),
-            patch("conductor.cli.bg_runner._wait_for_server", return_value=True),
-            patch(
-                "conductor.fleet.records.read_run_record",
-                side_effect=_record_poll_mock(proc.pid, 9218),
-            ),
-            patch("conductor.cli.bg_runner._resolve_start_timeout", return_value=0.0),
+            patch("conductor.cli.bg_runner._spawn_detached") as spawn,
+            pytest.raises(CheckpointError, match="must contain a JSON object"),
         ):
-            launch = bg_runner.launch_background_resume(
+            bg_runner.launch_background_resume(
                 workflow_path=None, checkpoint_path=cp_path, web_port=9218
             )
-
-        assert re.fullmatch(r"[0-9a-f]{8}", launch.run_id)
+        spawn.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -2376,7 +2436,8 @@ class TestContinuationResumeSeeding:
         cp_path.write_text(
             json.dumps(
                 {
-                    "version": 1,
+                    "version": 2,
+                    "working_dir_base": str(tmp_path),
                     "workflow_path": str(wf_path.resolve()),
                     "workflow_hash": CheckpointManager.compute_workflow_hash(wf_path),
                     "created_at": "2026-02-24T15:30:00+00:00",

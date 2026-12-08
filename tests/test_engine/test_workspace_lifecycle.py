@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Literal
 from unittest.mock import AsyncMock, patch
@@ -40,6 +41,7 @@ from conductor.events import WorkflowEvent, WorkflowEventEmitter
 from conductor.exceptions import CheckpointError, ConfigurationError, ExecutionError, TemplateError
 from conductor.execution import (
     AgentResult,
+    AgentSpec,
     BundleRef,
     CommandResult,
     CommandSpec,
@@ -50,7 +52,8 @@ from conductor.execution import (
     WorkspaceLease,
 )
 from conductor.execution import errors as execution_errors
-from conductor.execution.docker import DockerRunnerBackend
+from conductor.execution.docker import DockerRunnerBackend, _RunnerState
+from conductor.execution.docker_paths import DockerAgentPathMapping
 from conductor.execution.errors import WorkspaceAttachError
 from conductor.execution.types import McpServerSpec, McpStdioTarget
 from conductor.providers.copilot import CopilotProvider
@@ -109,8 +112,10 @@ def _engine(
 
 
 def _checkpoint(engine: WorkflowEngine) -> CheckpointData:
+    assert engine.workflow_path is not None
     return CheckpointData(
-        version=1,
+        version=2,
+        working_dir_base=str(engine.workflow_path.parent),
         workflow_path=str(engine.workflow_path),
         workflow_hash="sha256:ok",
         created_at="2026-01-01T00:00:00Z",
@@ -183,7 +188,14 @@ def _agent_bundle(tmp_path: Path) -> BundleRef:
         json.dumps({"entries": [], "skills_topology": {}, "plugins_topology": {}}),
         encoding="utf-8",
     )
-    return bundle
+    return replace(bundle, source_roots=((str(tmp_path), "main"),))
+
+
+async def _select_fake_docker_cwd(
+    _backend: DockerRunnerBackend, _runner: _RunnerState, mapping: DockerAgentPathMapping
+) -> AgentSpec:
+    """The retention fake provides a staged main root but cannot execute a Python probe."""
+    return replace(mapping.spec, working_dir=mapping.working_dir_candidates[0])
 
 
 @pytest.mark.parametrize("missing_marker", [False, True])
@@ -221,6 +233,7 @@ async def test_agent_dispatch_failure_preserves_retained_workspace_on_resume(
             return_value={"ready": True, "protocol_version": 2, "features": ["interrupt"]},
         ),
         patch("conductor.execution.docker.stream_agent", side_effect=stream),
+        patch.object(DockerRunnerBackend, "_select_agent_working_dir", _select_fake_docker_cwd),
         patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path),
     ):
         engine = _docker_agent_engine(tmp_path)
@@ -314,6 +327,7 @@ async def test_agent_grader_and_retry_record_each_dispatch(
             return_value={"ready": True, "protocol_version": 2, "features": ["interrupt"]},
         ),
         patch("conductor.execution.docker.stream_agent", side_effect=stream),
+        patch.object(DockerRunnerBackend, "_select_agent_working_dir", _select_fake_docker_cwd),
         patch.object(
             engine._execution_session,
             "record_backend_execution",
@@ -364,6 +378,22 @@ async def test_retained_resume_requires_checkpoint_and_new_contract(tmp_path: Pa
     checkpoint.resume_contract = None
     with pytest.raises(CheckpointError, match="fresh run"):
         await engine.resume("script", checkpoint=checkpoint)
+
+
+async def test_retained_v1_refused_before_attach(tmp_path: Path) -> None:
+    # Requirement: programmatic resume cannot attach a workspace from a v1 checkpoint.
+    engine = _engine(tmp_path)
+    checkpoint = replace(_checkpoint(engine), version=1, working_dir_base=None)
+    with (
+        patch("conductor.engine.workflow.acquire_workspace_claim") as claim,
+        patch.object(engine._execution_session, "prepare_leases") as attach,
+        patch.object(engine, "_execute_loop") as execute,
+        pytest.raises(CheckpointError, match="Unsupported checkpoint version: 1"),
+    ):
+        await engine.resume("script", checkpoint=checkpoint)
+    claim.assert_not_called()
+    attach.assert_not_called()
+    execute.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -766,7 +796,7 @@ async def test_failed_run_retains_docker_and_successful_resume_removes_it(
     # Requirement: a real engine failure retains a staged volume for attach and success removes it.
     backend = _RetainedDocker()
     monkeypatch.setitem(BACKEND_FACTORIES, "docker", lambda: backend)
-    bundle = BundleRef("sha256:bundle", str(tmp_path))
+    bundle = BundleRef("sha256:bundle", str(tmp_path), source_roots=((str(tmp_path), "main"),))
     engine = _engine(tmp_path, persistence="on-failure")
     with (
         patch(
@@ -901,7 +931,7 @@ async def test_precreate_verification_failure_does_not_mark_backend_executed(
     backend = VerifyBeforeCreate()
     backend.fail_command = False
     monkeypatch.setitem(BACKEND_FACTORIES, "docker", lambda: backend)
-    bundle = BundleRef("sha256:bundle", str(tmp_path))
+    bundle = BundleRef("sha256:bundle", str(tmp_path), source_roots=((str(tmp_path), "main"),))
     engine = _engine(tmp_path, persistence="on-failure")
     with (
         patch(
@@ -954,7 +984,7 @@ async def test_plain_docker_run_has_no_attempt_id_or_mint(
         execution_environment=base._execution_session.environment,
         run_context=RunContext(run_id="plain-docker"),
     )
-    bundle = BundleRef("sha256:bundle", str(tmp_path))
+    bundle = BundleRef("sha256:bundle", str(tmp_path), source_roots=((str(tmp_path), "main"),))
     with (
         patch(
             "conductor.engine.workflow.prepare_run_bundle",
@@ -976,7 +1006,7 @@ async def test_template_failure_does_not_mark_docker_executed_before_first_comma
     backend = _RetainedDocker()
     backend.fail_command = False
     monkeypatch.setitem(BACKEND_FACTORIES, "docker", lambda: backend)
-    bundle = BundleRef("sha256:bundle", str(tmp_path))
+    bundle = BundleRef("sha256:bundle", str(tmp_path), source_roots=((str(tmp_path), "main"),))
     command = "{{ workflow.input.command }}"
     engine = _engine(tmp_path, persistence="on-failure", command=command)
     with (
@@ -1031,6 +1061,7 @@ async def test_plain_workflow_failure_checkpoint_keeps_legacy_envelope(tmp_path:
     saved = json.loads(engine._last_checkpoint_path.read_text(encoding="utf-8"))
     assert set(saved) == {
         "version",
+        "working_dir_base",
         "workflow_path",
         "workflow_hash",
         "created_at",

@@ -88,6 +88,10 @@ async def test_script_agent_event_and_output_parity(
     # message text, completed output and output_keys. Realm identity, elapsed, tokens and costs are
     # intentionally excluded because execution placement changes their values.
     backend, _log, _state = fake_realm
+    backend._cli_env.update(
+        FAKE_DOCKER_CWD_REPLY='{"status":"selected","index":0}',
+        FAKE_DOCKER_CWD_RC="0",
+    )
     store = tmp_path / "bundle"
     (store / "tree/main").mkdir(parents=True)
     (store / "bundle.json").write_text(

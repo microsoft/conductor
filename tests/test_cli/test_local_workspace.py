@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import Callable
 from functools import wraps
+from hashlib import sha256
 from pathlib import Path
 from typing import Literal, assert_never
 
@@ -28,6 +30,182 @@ from tests.test_engine.test_local_workspace_lifecycle import Provider, flow
 from tests.test_engine.test_local_workspace_lifecycle import (
     retained_capability as retained_capability,
 )
+
+
+@pytest.mark.parametrize(
+    "cwd,settings",
+    [
+        (".", None),
+        ("../sibling", None),
+        ("../../sibling", None),
+        ("external-absolute", None),
+        ("impossible-live-root", None),
+        (".", "../settings"),
+        (".", "../../../settings"),
+    ],
+)
+def test_packed_child_cwd_validate_and_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cwd: str, settings: str | None
+) -> None:
+    # Requirement: retained OCI validates and runs children against the same verified tree.
+    from conductor.bundle.model import BundleEntry, BundleManifest, compute_bundle_digest
+    from conductor.bundle.oci import OciBinding, parse_oci_reference, prepare_oci_config
+    from conductor.bundle.oci_receipts import record_receipt
+    from conductor.bundle.store import publish_bundle
+
+    home = tmp_path / "conductor"
+    monkeypatch.setenv("CONDUCTOR_HOME", str(home))
+    monkeypatch.setenv("CONDUCTOR_NO_UPDATE_CHECK", "1")
+    monkeypatch.chdir(tmp_path)
+    environment = tmp_path / "local.yaml"
+    environment.write_text("default: local\nprofiles:\n  local: {backend: local}\n")
+    root = "tree/main" if settings is not None or cwd != "." else "tree"
+    marker = "verified-root-marker" if cwd == "." else "verified-sibling-marker"
+    refusal = "escapes its tree" if cwd == "../../sibling" else None
+    if cwd == "external-absolute":
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        cwd = outside.as_posix()
+        refusal = "outside its tree"
+    if cwd == "impossible-live-root":
+        # An impossible run ID is not a potential live binding, even before a run is selected.
+        cwd = (home / "workspaces" / "run:fixture" / "local" / "work" / "sibling").as_posix()
+        refusal = "outside its tree"
+    sources: dict[str, tuple[str, Literal["workflow", "subworkflow", "asset"], str]] = {
+        f"{root}/root.yaml": (
+            "workflow:\n"
+            "  name: root\n"
+            "  entry_point: call\n"
+            "  workspace: {mode: shared, persistence: durable}\n"
+            "agents:\n"
+            "  - name: call\n"
+            "    type: workflow\n"
+            "    workflow: ./nested/child.yaml\n"
+            "    routes: [{to: '$end'}]\n"
+            "output: {marker: '{{ call.output.marker }}'}\n",
+            "workflow",
+            "workflow:root",
+        ),
+        f"{root}/nested/child.yaml": (
+            "workflow: {name: child, entry_point: read}\n"
+            "agents:\n"
+            "  - name: read\n"
+            "    type: script\n"
+            f"    command: {json.dumps(sys.executable)}\n"
+            '    args: ["-c", "from pathlib import Path; '
+            "print(Path('result.txt').read_text())\"]\n"
+            f"    working_dir: {json.dumps(cwd)}\n"
+            "    routes: [{to: '$end'}]\n"
+            "output: {marker: '{{ read.output.stdout | trim }}'}\n",
+            "subworkflow",
+            "workflow:child",
+        ),
+        ("tree/result.txt" if cwd == "." else "tree/sibling/result.txt"): (
+            marker,
+            "asset",
+            "fixture",
+        ),
+    }
+    settings_dispatches: list[Path] = []
+    if settings is not None:
+        # Requirement: child settings use the child YAML base, while cwd uses the entrypoint.
+        from conductor.config.schema import AgentDef
+        from conductor.execution.types import ManagedWorkspaceContext
+        from conductor.providers.base import AgentOutput
+        from tests.test_engine.test_local_workspace_agents import RecordingProvider
+
+        if settings == "../../../settings":
+            refusal = "escapes its tree"
+
+        class SettingsProvider(RecordingProvider, abstract=True):
+            async def execute(
+                self, agent: AgentDef, *args: object, **kwargs: object
+            ) -> AgentOutput:
+                workspace = kwargs["managed_workspace"]
+                assert isinstance(workspace, ManagedWorkspaceContext)
+                live = Path(workspace.root) / "work"
+                assert agent.working_dir == str(live / "main")
+                assert agent.settings_dir == str(live / "main/settings")
+                settings_dispatches.append(live)
+                contents = (live / "main/settings/result.txt").read_text(encoding="utf-8")
+                return AgentOutput(content={"marker": contents}, raw_response="")
+
+        provider = SettingsProvider()
+
+        async def create(**kwargs: object) -> SettingsProvider:
+            return provider
+
+        monkeypatch.setattr("conductor.providers.registry.create_provider", create)
+        sources[f"{root}/root.yaml"] = (
+            sources[f"{root}/root.yaml"][0].replace(
+                "  entry_point: call\n",
+                "  entry_point: call\n  runtime: {provider: claude-agent-sdk}\n",
+            ),
+            "workflow",
+            "workflow:root",
+        )
+        sources[f"{root}/nested/child.yaml"] = (
+            "workflow: {name: child, entry_point: read}\n"
+            "agents:\n"
+            "  - name: read\n"
+            "    prompt: read fixture\n"
+            f"    settings_dir: {json.dumps(settings)}\n"
+            "    routes: [{to: '$end'}]\n"
+            "output: {marker: '{{ read.output.marker }}'}\n",
+            "subworkflow",
+            "workflow:child",
+        )
+        marker = "child-settings-marker"
+        sources[f"{root}/settings/result.txt"] = (marker, "asset", "fixture")
+        sources["tree/settings/result.txt"] = ("root-relative-decoy", "asset", "fixture")
+    files = {path: text.encode() for path, (text, _, _) in sources.items()}
+    entries = tuple(
+        BundleEntry(
+            logical_path=path,
+            kind="file",
+            size=len(files[path]),
+            digest=f"sha256:{sha256(files[path]).hexdigest()}",
+            executable=False,
+            link_target=None,
+            origin_kind=kind,
+            origin_detail=detail,
+        )
+        for path, (_, kind, detail) in sources.items()
+    )
+    manifest = BundleManifest(
+        version=1,
+        bundle_digest=compute_bundle_digest(entries, {}, {}),
+        entries=entries,
+        skills_topology={},
+        plugins_topology={},
+    )
+    publish_bundle(manifest, files, {})
+    binding = OciBinding(
+        kind="workflow",
+        owner=f"{root}/root.yaml",
+        ref_digest=f"sha256:{sha256(b'./nested/child.yaml').hexdigest()}",
+        targets=(f"{root}/nested/child.yaml",),
+    )
+    config, raw = prepare_oci_config(manifest, (binding,))
+    digest = f"sha256:{sha256(raw).hexdigest()}"
+    pin = f"oci://registry.example/packed-cwd@{digest}"
+    record_receipt(parse_oci_reference(pin), digest, config)
+
+    runner = CliRunner()
+    args = [pin, "--environment", str(environment)]
+    validation = runner.invoke(app, ["validate", *args])
+    execution = runner.invoke(app, ["--silent", "run", *args, "--no-interactive"])
+    if refusal is not None:
+        assert validation.exit_code == 1, validation.output
+        assert execution.exit_code == 1, execution.output
+        assert refusal in validation.output
+        assert refusal in execution.output
+        assert not list((home / "workspaces").glob("*/local/work"))
+        assert not settings_dispatches
+    else:
+        assert validation.exit_code == 0, validation.output
+        assert execution.exit_code == 0, execution.output
+        assert json.loads(execution.stdout) == {"marker": marker}
 
 
 @pytest.mark.usefixtures("retained_capability")

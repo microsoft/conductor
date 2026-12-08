@@ -85,7 +85,8 @@ def _write_environment(tmp_path: Path, name: str = "demo") -> Path:
 def _write_checkpoint(tmp_path: Path, workflow_path: Path) -> Path:
     """Write a minimal checkpoint for the fixture workflow (mirrors test_resume_command)."""
     checkpoint = {
-        "version": 1,
+        "version": 2,
+        "working_dir_base": str(workflow_path.parent),
         "workflow_path": str(workflow_path.resolve()),
         "workflow_hash": CheckpointManager.compute_workflow_hash(workflow_path),
         "created_at": "2026-02-24T15:30:00+00:00",
@@ -383,6 +384,7 @@ def test_resume_web_bg_forwards_environment(tmp_path: Path) -> None:
     """Requirement: `conductor resume --web-bg --environment X` passes the flag to
     launch_background_resume."""
     wf_path = _write_workflow(tmp_path)
+    _write_checkpoint(CheckpointManager.get_checkpoints_dir(), wf_path)
 
     with patch("conductor.cli.bg_runner.launch_background_resume") as mock_launch:
         mock_launch.return_value = MagicMock(
@@ -430,11 +432,12 @@ def test_web_bg_resume_argv_contains_environment(tmp_path: Path) -> None:
     from conductor.cli import bg_runner
 
     wf_path = _write_workflow(tmp_path)
+    checkpoint = _write_checkpoint(tmp_path, wf_path)
     p1, p2, p3, p4 = _patched_bg_spawn(pid=12, port=9402)
     with p1 as mock_spawn, p2, p3, p4:
         bg_runner.launch_background_resume(
             workflow_path=wf_path,
-            checkpoint_path=None,
+            checkpoint_path=checkpoint,
             web_port=9402,
             environment="demo",
         )
@@ -477,10 +480,11 @@ def test_tilde_environment_path_expanded_before_forwarding(
     assert cmd[env_idx + 1] == expected
 
     p1, p2, p3, p4 = _patched_bg_spawn(pid=14, port=9404)
+    checkpoint = _write_checkpoint(tmp_path, wf_path)
     with p1 as mock_spawn, p2, p3, p4:
         bg_runner.launch_background_resume(
             workflow_path=wf_path,
-            checkpoint_path=None,
+            checkpoint_path=checkpoint,
             web_port=9404,
             environment="~/env.yaml",
         )
@@ -529,10 +533,11 @@ def test_web_bg_empty_environment_forwarded_verbatim(tmp_path: Path) -> None:
     assert cmd[env_idx + 1] == ""
 
     p1, p2, p3, p4 = _patched_bg_spawn(pid=17, port=9407)
+    checkpoint = _write_checkpoint(tmp_path, wf_path)
     with p1 as mock_spawn, p2, p3, p4:
         bg_runner.launch_background_resume(
             workflow_path=wf_path,
-            checkpoint_path=None,
+            checkpoint_path=checkpoint,
             web_port=9407,
             environment="",
         )

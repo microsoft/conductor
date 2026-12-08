@@ -402,6 +402,12 @@ conductor resume --from <CHECKPOINT_PATH> [OPTIONS]
 
 When called with a workflow file (`conductor resume workflow.yaml`) or without arguments, Conductor resolves the latest checkpoint for that workflow. Pass `--from` to resume from a specific checkpoint file path.
 
+Checkpoint v2 records the ordinary Local working-directory base, so resuming
+from a different directory does not change that base. Existing v1 checkpoints
+do not record it: `resume` refuses them without deleting them or falling back
+to an older checkpoint. To continue from v1, use the previous Conductor
+version that created the checkpoint, or start a new run with `conductor run`.
+
 For an OCI run, use `conductor resume --from <CHECKPOINT_PATH>` to select the
 exact checkpoint. A positional OCI reference alone selects the latest matching
 checkpoint; when combined with `--from`, it must match the selector or pin
