@@ -423,6 +423,26 @@ DEFAULT_PRICING: dict[str, ModelPricing] = {
         cache_read_per_mtok=0.50,
         cache_write_per_mtok=6.25,
     ),
+    # The Anthropic API ids are dashed; without exact keys they match
+    # ``claude-opus-4`` through the versioned-suffix fallback (3x the rate).
+    "claude-opus-4-8": ModelPricing(
+        input_per_mtok=5.00,
+        output_per_mtok=25.00,
+        cache_read_per_mtok=0.50,
+        cache_write_per_mtok=6.25,
+    ),
+    "claude-opus-4-7": ModelPricing(
+        input_per_mtok=5.00,
+        output_per_mtok=25.00,
+        cache_read_per_mtok=0.50,
+        cache_write_per_mtok=6.25,
+    ),
+    "claude-opus-4-6": ModelPricing(
+        input_per_mtok=5.00,
+        output_per_mtok=25.00,
+        cache_read_per_mtok=0.50,
+        cache_write_per_mtok=6.25,
+    ),
     # Claude 4 Series
     "claude-opus-4": ModelPricing(
         input_per_mtok=15.00,
