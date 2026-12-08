@@ -235,6 +235,54 @@ function Get-RunningConductorProcesses {
     return $results
 }
 
+function Stop-RunningConductorProcesses {
+    # Stop running Conductor processes before upgrading (issue #711).
+    # Tries `conductor stop --all --yes` first, which gives workflows that
+    # support it a chance to shut down gracefully. Whatever is still running is
+    # ended with Stop-Process; that is best-effort and can leave child
+    # processes behind.
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Running
+    )
+    $exe = Get-FreshConductorExe
+    if (-not $exe) {
+        $cmd = Get-Command conductor -ErrorAction SilentlyContinue
+        if ($cmd) { $exe = $cmd.Source }
+    }
+
+    $remaining = $Running
+    if ($exe -and (Test-Path -LiteralPath $exe)) {
+        Write-Info "Stopping running Conductor workflows via 'conductor stop --all --yes'..."
+        $res = Invoke-NativeCapture -FilePath $exe -Arguments @('stop', '--all', '--yes') -CloseStdin
+        # Retry without --yes only for a CLI that predates the option.
+        if ($res.ExitCode -eq 2 -and $res.Output -match 'No such option.*yes') {
+            $res = Invoke-NativeCapture -FilePath $exe -Arguments @('stop', '--all') -CloseStdin
+        }
+        if ($res.ExitCode -eq 0) {
+            Write-Ok "Stopped running Conductor workflows"
+        } else {
+            Write-Warn "'$exe stop --all' exited with status $($res.ExitCode); falling back to Stop-Process."
+            if ($res.Output) { Write-Warn $res.Output }
+        }
+        # @() so a single survivor still has a Count on Windows PowerShell 5.1.
+        $remaining = @(Get-RunningConductorProcesses)
+    } else {
+        Write-Warn "No conductor executable found; stopping processes directly."
+    }
+
+    if ($remaining -and $remaining.Count -gt 0) {
+        foreach ($r in $remaining) {
+            try {
+                Stop-Process -Id $r.ProcessId -Force -ErrorAction Stop
+                Write-Ok "Stopped PID $($r.ProcessId)"
+            } catch {
+                Write-Warn "Could not stop PID $($r.ProcessId): $($_.Exception.Message)"
+            }
+        }
+        Start-Sleep -Seconds 1
+    }
+}
+
 function Remove-StaleOldFiles {
     param([string]$ScriptsDir)
     if (-not $ScriptsDir -or -not (Test-Path -LiteralPath $ScriptsDir)) { return }
@@ -523,11 +571,16 @@ function Get-NewShellConductorVersion {
 
 function Invoke-NativeCapture {
     # PS5.1 treats redirected native stderr as errors, even on successful exit.
-    param([string]$FilePath, [string[]]$Arguments)
+    param([string]$FilePath, [string[]]$Arguments, [switch]$CloseStdin)
     $ErrorActionPreference = 'Continue'
     $global:LASTEXITCODE = $null
     try {
-        $out = & $FilePath @Arguments 2>&1 | ForEach-Object { "$_" } | Out-String
+        if ($CloseStdin) {
+            # An empty pipeline gives the child a closed stdin, so it cannot prompt.
+            $out = $null | & $FilePath @Arguments 2>&1 | ForEach-Object { "$_" } | Out-String
+        } else {
+            $out = & $FilePath @Arguments 2>&1 | ForEach-Object { "$_" } | Out-String
+        }
     } catch {
         return @{ ExitCode = -1; Output = "$($_.Exception.Message)" }
     }
@@ -1361,15 +1414,7 @@ function Invoke-ConductorInstall {
                 }
 
                 if ($shouldStop) {
-                    foreach ($r in $running) {
-                        try {
-                            Stop-Process -Id $r.ProcessId -Force -ErrorAction Stop
-                            Write-Ok "Stopped PID $($r.ProcessId)"
-                        } catch {
-                            Write-Warn "Could not stop PID $($r.ProcessId): $($_.Exception.Message)"
-                        }
-                    }
-                    Start-Sleep -Seconds 1
+                    Stop-RunningConductorProcesses -Running $running
                 }
             }
         }

@@ -159,6 +159,51 @@ find_running_conductor() {
     '
 }
 
+# Stop running Conductor processes before upgrading (issue #711).
+# Tries `conductor stop --all --yes` first, which gives workflows that support
+# it a chance to shut down gracefully. Whatever is still running afterwards is
+# signalled directly; that is best-effort and can leave child processes behind.
+stop_running_conductor() {
+    _initial="$1"
+    _exe=""
+    if _exe=$(fresh_conductor_exe 2>/dev/null); then
+        :
+    elif need_cmd conductor; then
+        _exe=$(command -v conductor)
+    fi
+
+    if [ -n "$_exe" ]; then
+        info "Stopping running Conductor workflows via 'conductor stop --all --yes'…"
+        _out=$("$_exe" stop --all --yes </dev/null 2>&1) && _rc=0 || _rc=$?
+        # Retry without --yes only for a CLI that predates the option.
+        if [ "$_rc" -eq 2 ] && printf '%s\n' "$_out" | grep -q 'No such option.*yes'; then
+            _out=$("$_exe" stop --all </dev/null 2>&1) && _rc=0 || _rc=$?
+        fi
+        if [ "$_rc" -eq 0 ]; then
+            success "Stopped running Conductor workflows"
+        else
+            warn "'${_exe} stop --all' exited with status ${_rc}; falling back to direct signal."
+            printf '%s\n' "$_out" | tail -n 20 >&2
+        fi
+        _remaining=$(find_running_conductor || true)
+    else
+        warn "No conductor executable found; stopping processes directly."
+        _remaining="$_initial"
+    fi
+
+    if [ -n "$_remaining" ]; then
+        printf '%s\n' "$_remaining" | while IFS= read -r line; do
+            pid=$(printf '%s' "$line" | awk '{print $1}')
+            if kill "$pid" 2>/dev/null; then
+                success "Stopped PID ${pid}"
+            else
+                warn "Could not stop PID ${pid}"
+            fi
+        done
+        sleep 1
+    fi
+}
+
 # Report the package index uv will resolve against, if the environment
 # overrides the default. uv reads UV_DEFAULT_INDEX (current) and UV_INDEX_URL
 # (deprecated but still honored); it does NOT read pip's configuration.
@@ -1257,15 +1302,7 @@ main() {
             fi
 
             if [ "$should_stop" = "1" ]; then
-                printf '%s\n' "$running" | while IFS= read -r line; do
-                    pid=$(printf '%s' "$line" | awk '{print $1}')
-                    if kill "$pid" 2>/dev/null; then
-                        success "Stopped PID ${pid}"
-                    else
-                        warn "Could not stop PID ${pid}"
-                    fi
-                done
-                sleep 1
+                stop_running_conductor "$running"
             fi
         fi
     fi
