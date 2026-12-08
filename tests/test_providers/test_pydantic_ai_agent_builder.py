@@ -29,6 +29,7 @@ from conductor.providers._pydantic_ai.agent_builder import (
     DEFAULT_OPENAI_MODEL,
     build_agent,
 )
+from conductor.providers.claude import ClaudeProvider
 
 
 @pytest.fixture(autouse=True)
@@ -1038,3 +1039,206 @@ class TestToolSchemaSanitization:
         assert score_schema["minimum"] == 0
         assert score_schema["maximum"] == 10
         _assert_no_keys(schema, "ge", "le", "default")
+
+
+def _mock_anthropic_model(model_name: str, captured: list[dict[str, Any]]) -> AnthropicModel:
+    """Return an ``AnthropicModel`` that records request bodies and answers offline."""
+    import json
+
+    from anthropic import AsyncAnthropic
+    from pydantic_ai.providers.anthropic import AnthropicProvider
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        captured.append(body)
+        if body.get("tools"):
+            block = {"type": "tool_use", "id": "toolu_1", "name": "final_result", "input": {}}
+            delta = {"type": "input_json_delta", "partial_json": '{"answer": "ok"}'}
+        else:
+            block = {"type": "text", "text": ""}
+            delta = {"type": "text_delta", "text": "ok"}
+        message = {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": model_name,
+            "content": [],
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }
+        if not body.get("stream"):
+            content_block: dict[str, Any] = (
+                {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "final_result",
+                    "input": {"answer": "ok"},
+                }
+                if body.get("tools")
+                else {"type": "text", "text": "ok"}
+            )
+            return httpx.Response(
+                200,
+                json={
+                    **message,
+                    "content": [content_block],
+                    "stop_reason": "end_turn",
+                },
+            )
+        events: list[dict[str, Any]] = [
+            {"type": "message_start", "message": message},
+            {"type": "content_block_start", "index": 0, "content_block": block},
+            {"type": "content_block_delta", "index": 0, "delta": delta},
+            {"type": "content_block_stop", "index": 0},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                "usage": {"output_tokens": 1},
+            },
+            {"type": "message_stop"},
+        ]
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text="".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events),
+        )
+
+    client = AsyncAnthropic(
+        api_key="test-key",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    return AnthropicModel(model_name, provider=AnthropicProvider(anthropic_client=client))
+
+
+_ADAPTIVE_CASES = [
+    ("claude-opus-4-7", {"type": "adaptive"}),
+    ("claude-opus-4-8", {"type": "adaptive"}),
+    ("claude-opus-5-5", None),
+    ("claude-sonnet-5-5", None),
+    ("claude-haiku-5-5", None),
+    ("claude-fable-5-2", None),
+]
+
+
+class TestAnthropicAdaptiveThinking:
+    """Opus 4.7+ and Claude 5 take an effort level instead of ``budget_tokens``."""
+
+    @pytest.mark.parametrize(("model_name", "thinking"), _ADAPTIVE_CASES)
+    def test_agent_request_sends_effort(
+        self,
+        model_name: str,
+        thinking: dict[str, str] | None,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        import asyncio
+        import logging
+
+        captured: list[dict[str, Any]] = []
+        agent_def = AgentDef(
+            name="a",
+            model=model_name,
+            reasoning=ReasoningConfig(effort="xhigh"),
+            output={"answer": OutputField(type="string")},
+        )
+        with caplog.at_level(logging.WARNING):
+            pydantic_agent = build_agent(
+                agent_def, system_prompt="", rendered_prompt="hi", default_temperature=0.3
+            )
+
+        with pydantic_agent.override(model=_mock_anthropic_model(model_name, captured)):
+            result = asyncio.run(pydantic_agent.run("hi"))
+
+        assert result.output.model_dump() == {"answer": "ok"}
+        assert captured[0]["output_config"]["effort"] == "xhigh"
+        assert captured[0].get("thinking") == thinking
+        assert "temperature" not in captured[0]
+        warning_messages = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+        assert any("a" in msg and model_name in msg and "0.3" in msg for msg in warning_messages)
+
+    @pytest.mark.parametrize(("model_name", "thinking"), _ADAPTIVE_CASES)
+    def test_agent_request_uses_runtime_defaults(
+        self, model_name: str, thinking: dict[str, str] | None
+    ) -> None:
+        import asyncio
+
+        captured: list[dict[str, Any]] = []
+        agent_def = AgentDef(
+            name="a",
+            output={"answer": OutputField(type="string")},
+        )
+        pydantic_agent = build_agent(
+            agent_def,
+            system_prompt="",
+            rendered_prompt="hi",
+            default_model=model_name,
+            default_reasoning_effort="high",
+        )
+
+        with pydantic_agent.override(model=_mock_anthropic_model(model_name, captured)):
+            result = asyncio.run(pydantic_agent.run("hi"))
+
+        assert result.output.model_dump() == {"answer": "ok"}
+        assert captured[0]["output_config"]["effort"] == "high"
+        assert captured[0].get("thinking") == thinking
+
+    @pytest.mark.parametrize(("model_name", "thinking"), _ADAPTIVE_CASES)
+    def test_agent_per_agent_effort_overrides_runtime_default(
+        self, model_name: str, thinking: dict[str, str] | None
+    ) -> None:
+        import asyncio
+
+        captured: list[dict[str, Any]] = []
+        agent_def = AgentDef(
+            name="a",
+            reasoning=ReasoningConfig(effort="low"),
+            output={"answer": OutputField(type="string")},
+        )
+        pydantic_agent = build_agent(
+            agent_def,
+            system_prompt="",
+            rendered_prompt="hi",
+            default_model=model_name,
+            default_reasoning_effort="max",
+        )
+
+        with pydantic_agent.override(model=_mock_anthropic_model(model_name, captured)):
+            result = asyncio.run(pydantic_agent.run("hi"))
+
+        assert result.output.model_dump() == {"answer": "ok"}
+        assert captured[0]["output_config"]["effort"] == "low"
+        assert captured[0].get("thinking") == thinking
+
+    @pytest.mark.parametrize(("model_name", "thinking"), _ADAPTIVE_CASES)
+    def test_dialog_turn_request_sends_effort(
+        self, model_name: str, thinking: dict[str, str] | None
+    ) -> None:
+        import asyncio
+
+        captured: list[dict[str, Any]] = []
+        provider = ClaudeProvider(api_key="test-key", default_reasoning_effort="max")
+
+        with patch(
+            "conductor.providers._pydantic_ai.agent_builder._resolve_anthropic_model",
+            return_value=_mock_anthropic_model(model_name, captured),
+        ):
+            asyncio.run(provider.execute_dialog_turn("sys", "hi", model=model_name))
+
+        assert captured[0]["output_config"]["effort"] == "max"
+        assert captured[0].get("thinking") == thinking
+        assert captured[0]["max_tokens"] == 64_000
+
+    def test_budget_models_keep_budget_tokens(self) -> None:
+        import asyncio
+
+        captured: list[dict[str, Any]] = []
+        provider = ClaudeProvider(api_key="test-key", default_reasoning_effort="max")
+
+        with patch(
+            "conductor.providers._pydantic_ai.agent_builder._resolve_anthropic_model",
+            return_value=_mock_anthropic_model("claude-opus-4-6", captured),
+        ):
+            asyncio.run(provider.execute_dialog_turn("sys", "hi", model="claude-opus-4-6"))
+
+        assert captured[0]["thinking"] == {"type": "enabled", "budget_tokens": 59_904}
+        assert "output_config" not in captured[0]
