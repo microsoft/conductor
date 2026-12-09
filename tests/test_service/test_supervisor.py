@@ -11,7 +11,13 @@ from unittest.mock import patch
 
 import pytest
 
-from conductor.service.state import MonitorState, PendingLaunch, ServiceStateError, StateStore
+from conductor.service.state import (
+    MonitorState,
+    PendingLaunch,
+    ServiceStateError,
+    StateStore,
+    WorkItem,
+)
 from conductor.service.supervisor import (
     LaunchOutcome,
     LiveRun,
@@ -1539,3 +1545,1051 @@ class TestWithoutTheServiceExtra:
         # The long-lived monitor is unaffected; the scheduled one launched nothing.
         assert [name for name, _, _ in adapter.launches] == ["plain"]
         assert report.monitors["plain"].status == "running"
+
+
+# ---------------------------------------------------------------------------
+# Per-monitor control: trigger, pause and resume
+# ---------------------------------------------------------------------------
+
+
+def _control(sup: Supervisor, config, action: str, name: str = "mon", **kwargs):  # noqa: ANN001, ANN202
+    result, _report = sup.control(config, action, name, **kwargs)
+    return result
+
+
+def _schedule(store: StateStore):  # noqa: ANN202
+    st = store.load().monitors["mon"].schedule
+    assert st is not None
+    return st
+
+
+class TestTrigger:
+    @pytest.mark.parametrize("owed", [False, True])
+    def test_allocation_failure_refuses_without_admitting_manual_work(
+        self,
+        tmp_path: Path,
+        adapter: FakeAdapter,
+        store: StateStore,
+        clock: FakeClock,
+        owed: bool,
+    ) -> None:
+        config = _scheduled(tmp_path, restart="backoff_initial: 30s")
+        sup = _supervisor(adapter, store, clock)
+        t0 = clock.now
+        sup.reconcile(config)
+        if owed:
+            clock.now = t0 + 60
+            sup.reconcile(config)
+            adapter.end("run0001", "failed", ended_at=t0 + 61)
+            clock.now = t0 + 62
+            sup.reconcile(config)
+        before = store.load().monitors["mon"]
+        assert before.schedule is not None
+        clock.advance(1)
+        with patch.object(adapter, "allocate", side_effect=OSError("no free port")):
+            result = _control(sup, config, "trigger")
+        assert not result.ok and result.executed is False and "no free port" in result.message
+        after = store.load().monitors["mon"]
+        assert after.schedule is not None and after.schedule.work == before.schedule.work
+        assert after.retry_at == before.retry_at and after.failures == before.failures
+        assert after.pending is None
+        sup.reconcile(config)
+        assert len(adapter.launches) == int(owed)
+        if owed:
+            assert before.retry_at is not None
+            clock.now = before.retry_at
+            sup.reconcile(config)
+            occurrence = adapter.occurrences[-1]
+            assert occurrence is not None and occurrence.due_at == t0 + 60
+        else:
+            clock.now = t0 + 60
+            sup.reconcile(config)
+            occurrence = adapter.occurrences[-1]
+            assert occurrence is not None and occurrence.due_at == t0 + 60
+        assert len(adapter.launches) == int(owed) + 1
+
+    def test_first_use_launches_now_and_starts_the_cadence_there(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _scheduled(tmp_path)
+        sup = _supervisor(adapter, store, clock)
+        t0 = clock.now
+        result = _control(sup, config, "trigger")
+        assert result.ok and result.outcome == "launched" and result.run_id == "run0001"
+        assert result.code is None
+        occurrence = adapter.occurrences[0]
+        assert occurrence is not None and occurrence.due_at == t0 and not occurrence.missed
+        st = _schedule(store)
+        assert st.anchor == t0 and st.next_due == t0 + 60
+        assert st.work is None and st.active is not None and st.active.run_id == "run0001"
+        assert store.load().monitors["mon"].pending is None
+
+    def test_interval_cadence_is_unchanged(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _scheduled(tmp_path)
+        sup = _supervisor(adapter, store, clock)
+        t0 = clock.now
+        sup.reconcile(config)
+        clock.now = t0 + 30
+        assert _control(sup, config, "trigger").outcome == "launched"
+        st = _schedule(store)
+        assert (st.anchor, st.cursor, st.next_due) == (t0, t0, t0 + 60)
+        adapter.end("run0001", "success", ended_at=t0 + 35)
+        clock.now = t0 + 60
+        sup.reconcile(config)
+        assert [r for _, r, _ in adapter.launches] == ["run0001", "run0002"]
+        assert adapter.occurrences[1] is not None and adapter.occurrences[1].due_at == t0 + 60
+
+    def test_cron_cadence_is_unchanged(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = load(tmp_path, SCHEDULED.replace("schedule: 60s", "schedule: '*/5 * * * *'"))
+        sup = _supervisor(adapter, store, clock)
+        sup.reconcile(config)
+        before = _schedule(store)
+        clock.advance(10)
+        assert _control(sup, config, "trigger").outcome == "launched"
+        after = _schedule(store)
+        assert (after.key, after.anchor, after.cursor, after.next_due) == (
+            before.key,
+            before.anchor,
+            before.cursor,
+            before.next_due,
+        )
+
+    def test_a_just_finished_pass_does_not_block_the_trigger(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _scheduled(tmp_path)
+        sup = _supervisor(adapter, store, clock)
+        t0 = clock.now
+        sup.reconcile(config)
+        clock.now = t0 + 60
+        sup.reconcile(config)
+        adapter.end("run0001", "success", ended_at=t0 + 65)
+        clock.now = t0 + 66
+        result = _control(sup, config, "trigger")
+        assert result.outcome == "launched" and result.run_id == "run0002"
+        ms = store.load().monitors["mon"]
+        assert ms.last_exit == "success" and ms.last_counted_run_id == "run0001"
+
+    def test_skip_overlap_refuses_while_a_pass_runs(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _scheduled(tmp_path)
+        sup = _supervisor(adapter, store, clock)
+        t0 = clock.now
+        sup.reconcile(config)
+        clock.now = t0 + 60
+        sup.reconcile(config)
+        clock.now = t0 + 70
+        result = _control(sup, config, "trigger")
+        assert not result.ok and result.code == "already_running"
+        assert result.run_id == "run0001" and result.executed is False
+        assert _schedule(store).work is None
+        assert len(adapter.launches) == 1
+
+    def test_queue_overlap_coalesces_repeated_triggers_into_one_follow_up(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _scheduled(tmp_path, "overlap: queue")
+        sup = _supervisor(adapter, store, clock)
+        t0 = clock.now
+        sup.reconcile(config)
+        clock.now = t0 + 60
+        sup.reconcile(config)
+        clock.now = t0 + 70
+        first = _control(sup, config, "trigger")
+        assert first.ok and first.outcome == "queued" and first.run_id == "run0001"
+        clock.now = t0 + 75
+        second = _control(sup, config, "trigger")
+        assert second.ok and second.outcome == "queued" and "already" in second.message
+        work = _schedule(store).work
+        assert work is not None and work.manual and work.due_at == t0 + 70 and not work.missed
+        # A routine tick while the pass runs cannot overwrite the manual work.
+        clock.now = t0 + 121
+        sup.reconcile(config)
+        st = _schedule(store)
+        assert st.work is not None and st.work.manual and st.work.due_at == t0 + 70
+        assert st.cursor == t0 + 120
+        adapter.end("run0001", "success", ended_at=t0 + 125)
+        clock.now = t0 + 126
+        sup.reconcile(config)
+        assert [r for _, r, _ in adapter.launches] == ["run0001", "run0002"]
+        assert adapter.occurrences[1] is not None and adapter.occurrences[1].due_at == t0 + 70
+        assert _schedule(store).work is None
+        clock.now = t0 + 127
+        sup.reconcile(config)
+        assert len(adapter.launches) == 2
+
+    def test_trigger_coinciding_with_a_tick_launches_once(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _scheduled(tmp_path)
+        sup = _supervisor(adapter, store, clock)
+        t0 = clock.now
+        sup.reconcile(config)
+        clock.now = t0 + 60
+        assert _control(sup, config, "trigger").outcome == "launched"
+        sup.reconcile(config)
+        assert len(adapter.launches) == 1
+        st = _schedule(store)
+        assert st.cursor == t0 + 60 and st.next_due == t0 + 120 and st.work is None
+
+    def test_bypasses_backoff_once_and_a_manual_failure_retries_normally(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _scheduled(tmp_path, restart="backoff_initial: 30s")
+        sup = _supervisor(adapter, store, clock)
+        t0 = clock.now
+        sup.reconcile(config)
+        clock.now = t0 + 60
+        sup.reconcile(config)
+        adapter.end("run0001", "failed", ended_at=t0 + 61, error="boom")
+        clock.now = t0 + 62
+        sup.reconcile(config)
+        ms = store.load().monitors["mon"]
+        assert ms.failures == 1 and ms.retry_at == t0 + 91
+        clock.now = t0 + 63
+        result = _control(sup, config, "trigger")
+        assert result.outcome == "launched" and result.run_id == "run0002"
+        ms = store.load().monitors["mon"]
+        assert ms.failures == 1 and ms.last_error == "boom"
+        adapter.end("run0002", "failed", ended_at=t0 + 64)
+        clock.now = t0 + 65
+        sup.reconcile(config)
+        ms = store.load().monitors["mon"]
+        assert ms.failures == 2 and ms.retry_at == t0 + 104
+        assert ms.schedule is not None and ms.schedule.work is not None
+        assert ms.schedule.work.retry and not ms.schedule.work.manual
+        clock.now = t0 + 100
+        sup.reconcile(config)
+        assert len(adapter.launches) == 2
+        clock.now = t0 + 104
+        sup.reconcile(config)
+        assert len(adapter.launches) == 3
+
+    def test_queued_trigger_bypasses_backoff_from_the_pass_it_waited_for(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _scheduled(tmp_path, "overlap: queue", restart="backoff_initial: 30s")
+        sup = _supervisor(adapter, store, clock)
+        t0 = clock.now
+        sup.reconcile(config)
+        clock.now = t0 + 60
+        sup.reconcile(config)
+        clock.now = t0 + 65
+        assert _control(sup, config, "trigger").outcome == "queued"
+        adapter.end("run0001", "failed", ended_at=t0 + 66)
+        clock.now = t0 + 67
+        sup.reconcile(config)
+        assert [r for _, r, _ in adapter.launches] == ["run0001", "run0002"]
+        assert adapter.occurrences[1] is not None and adapter.occurrences[1].due_at == t0 + 65
+        ms = store.load().monitors["mon"]
+        assert ms.failures == 1 and ms.retry_at is None
+
+    def test_launch_failure_is_reported_with_its_queued_retry(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _scheduled(tmp_path)
+        sup = _supervisor(adapter, store, clock)
+        adapter.launch_outcomes.append(LaunchOutcome(kind="failed", error="no such workflow"))
+        result = _control(sup, config, "trigger")
+        assert not result.ok and result.code == "launch_failed" and result.outcome == "failed"
+        assert result.run_id == "run0001" and "no such workflow" in result.message
+        assert "retry is queued" in result.message
+        work = _schedule(store).work
+        assert work is not None and work.retry and not work.manual
+
+    def test_a_launch_that_succeeded_during_launch_is_reported_launched(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _scheduled(tmp_path)
+        sup = _supervisor(adapter, store, clock)
+        adapter.launch_outcomes.append(
+            LaunchOutcome(
+                kind="failed",
+                error="readiness",
+                terminal=TerminalInfo(status="success", ended_at=clock.now),
+            )
+        )
+        result = _control(sup, config, "trigger")
+        assert result.ok and result.outcome == "launched"
+
+    def test_unconfirmed_launch_is_reported_as_unknown(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _scheduled(tmp_path)
+        sup = _supervisor(adapter, store, clock)
+        adapter.launch_outcomes.append(LaunchOutcome(kind="unconfirmed", error="helper died"))
+        result = _control(sup, config, "trigger")
+        assert not result.ok and result.code == "launch_unconfirmed"
+        assert result.outcome == "unknown" and result.executed is None
+        assert result.run_id == "run0001"
+        assert store.load().monitors["mon"].pending is not None
+
+    def test_failed_intent_journal_refuses_without_launching(
+        self,
+        tmp_path: Path,
+        adapter: FakeAdapter,
+        store: StateStore,
+        clock: FakeClock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        config = _scheduled(tmp_path)
+        sup = _supervisor(adapter, store, clock)
+        sup.reconcile(config)
+
+        def _fail(state):  # type: ignore[no-untyped-def]
+            raise ServiceStateError("disk full")
+
+        monkeypatch.setattr(store, "save", _fail)
+        result = _control(sup, config, "trigger")
+        assert not result.ok and result.code == "state_error" and result.executed is False
+        assert adapter.launches == []
+
+    def test_failed_outcome_journal_still_reports_the_launch(
+        self,
+        tmp_path: Path,
+        adapter: FakeAdapter,
+        store: StateStore,
+        clock: FakeClock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        config = _scheduled(tmp_path)
+        sup = _supervisor(adapter, store, clock)
+        sup.reconcile(config)
+        real_save = store.save
+        calls = {"n": 0}
+
+        def _second_fails(state):  # type: ignore[no-untyped-def]
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                raise ServiceStateError("disk full")
+            real_save(state)
+
+        monkeypatch.setattr(store, "save", _second_fails)
+        result = _control(sup, config, "trigger")
+        assert result.ok and result.outcome == "launched" and "disk full" in result.message
+        monkeypatch.undo()
+        # The journaled intent keeps the launch from being repeated.
+        assert store.load().monitors["mon"].pending is not None
+        sup.reconcile(config)
+        assert len(adapter.launches) == 1
+
+    def test_unknown_ownership_refuses_without_losing_scheduled_work(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _scheduled(tmp_path)
+        sup = _supervisor(adapter, store, clock)
+        t0 = clock.now
+        sup.reconcile(config)
+        adapter.add_run("stranger", None, None, ownership=None)
+        clock.now = t0 + 60
+        sup.reconcile(config)
+        result = _control(sup, config, "trigger")
+        assert not result.ok and result.code == "blocked"
+        assert "ownership" in result.message
+        work = _schedule(store).work
+        assert work is not None and not work.manual and work.due_at == t0 + 60
+        assert adapter.launches == []
+
+    def test_unresolved_pending_launch_refuses(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _scheduled(tmp_path)
+        sup = _supervisor(adapter, store, clock)
+        adapter.launch_outcomes.append(LaunchOutcome(kind="unconfirmed", error="?"))
+        _control(sup, config, "trigger")
+        clock.advance(5)
+        result = _control(sup, config, "trigger")
+        assert result.code == "blocked" and result.run_id == "run0001"
+        assert len(adapter.launches) == 1
+
+    def test_incomplete_discovery_refuses(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _scheduled(tmp_path)
+        sup = _supervisor(adapter, store, clock)
+        adapter.discover_error = "corrupt record"
+        result = _control(sup, config, "trigger")
+        assert result.code == "discovery_incomplete" and result.executed is False
+        assert adapter.launches == []
+
+    def test_unreadable_terminal_evidence_refuses(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _scheduled(tmp_path)
+        sup = _supervisor(adapter, store, clock)
+        _control(sup, config, "trigger")
+        adapter.end("run0001", "success")
+        adapter.terminal_errors.add("run0001")
+        result = _control(sup, config, "trigger")
+        assert result.code == "blocked" and "corrupt" in result.message
+        assert len(adapter.launches) == 1
+
+    def test_unconfirmed_timeout_stop_refuses(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _scheduled(tmp_path, "overlap: queue\npass_timeout: 30s")
+        sup = _supervisor(adapter, store, clock)
+        t0 = clock.now
+        sup.reconcile(config)
+        clock.now = t0 + 60
+        sup.reconcile(config)
+        adapter.timeout_stop_refusals["run0001"] = "still alive"
+        clock.now = t0 + 95
+        result = _control(sup, config, "trigger")
+        assert result.code == "blocked" and "still alive" in result.message
+        assert _schedule(store).work is None
+        assert len(adapter.launches) == 1
+
+    @pytest.mark.parametrize("problem", ["stop_refused", "identity_unknown", "terminal_unreadable"])
+    def test_newly_adopted_timeout_blocker_refuses_without_replacing_owed_work(
+        self,
+        tmp_path: Path,
+        adapter: FakeAdapter,
+        store: StateStore,
+        clock: FakeClock,
+        problem: str,
+    ) -> None:
+        config = _scheduled(tmp_path, "overlap: queue\npass_timeout: 30s")
+        sup = _supervisor(adapter, store, clock)
+        sup.reconcile(config)
+        state = store.load()
+        st = state.monitors["mon"].schedule
+        assert st is not None
+        work = WorkItem(due_at=clock.now - 10, queued_at=clock.now, retry=True)
+        st.work = work
+        store.save(state)
+        adapter.add_run(
+            "adopted",
+            "mon",
+            config.monitors["mon"].spec.spec_hash,
+            started_at=clock.now - 60,
+            identity=(
+                ProcessIdentity.UNKNOWN
+                if problem == "identity_unknown"
+                else ProcessIdentity.CONFIRMED
+            ),
+        )
+        if problem == "stop_refused":
+            adapter.timeout_stop_refusals["adopted"] = "still alive"
+        elif problem == "terminal_unreadable":
+            adapter.terminal_errors.add("adopted")
+        result = _control(sup, config, "trigger")
+        assert not result.ok and result.code == "blocked" and result.executed is False
+        assert _schedule(store).work == work
+        assert adapter.launches == []
+
+    def test_newly_adopted_timed_out_pass_with_terminal_record_allows_queued_trigger(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _scheduled(tmp_path, "overlap: queue\npass_timeout: 30s")
+        sup = _supervisor(adapter, store, clock)
+        adapter.add_run(
+            "finishing",
+            "mon",
+            config.monitors["mon"].spec.spec_hash,
+            started_at=clock.now - 60,
+        )
+        adapter.terminals["finishing"] = TerminalInfo(status="success", ended_at=clock.now)
+        result = _control(sup, config, "trigger")
+        assert result.ok and result.outcome == "queued" and result.run_id == "finishing"
+        st = _schedule(store)
+        assert st.work is not None and st.work.manual
+        assert st.active is not None and st.active.stop_problem is None
+        assert adapter.timeout_stops == [] and adapter.launches == []
+
+    def test_obsolete_run_that_cannot_be_stopped_refuses(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _scheduled(tmp_path)
+        sup = _supervisor(adapter, store, clock)
+        adapter.add_run("gated", "mon", "obsolete-spec", at_gate=True)
+        result = _control(sup, config, "trigger")
+        assert result.code == "blocked" and "human gate" in result.message
+        assert adapter.launches == [] and adapter.stops == []
+
+    @pytest.mark.parametrize(
+        ("text", "name", "code"),
+        [
+            (SCHEDULED, "nope", "unknown_monitor"),
+            (
+                SCHEDULED.replace("schedule: 60s", "schedule: 60s\n    enabled: false"),
+                "mon",
+                "disabled",
+            ),
+            (CONFIG, "mon", "not_scheduled"),
+        ],
+    )
+    def test_ineligible_monitors_are_refused_without_reconciling(
+        self,
+        tmp_path: Path,
+        adapter: FakeAdapter,
+        store: StateStore,
+        clock: FakeClock,
+        text: str,
+        name: str,
+        code: str,
+    ) -> None:
+        config = load(tmp_path, text)
+        result, report = _supervisor(adapter, store, clock).control(config, "trigger", name)
+        assert result.code == code and result.executed is False
+        assert report is None
+        assert adapter.discover_calls == 0 and adapter.launches == []
+
+    def test_invalid_reload_refuses(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _scheduled(tmp_path)
+        result = _control(
+            _supervisor(adapter, store, clock), config, "trigger", config_error="bad yaml"
+        )
+        assert result.code == "config_invalid" and "bad yaml" in result.message
+        assert adapter.launches == []
+
+    def test_unavailable_schedule_refuses(
+        self,
+        tmp_path: Path,
+        adapter: FakeAdapter,
+        store: StateStore,
+        clock: FakeClock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import sys
+
+        monkeypatch.setitem(sys.modules, "croniter", None)
+        config = _scheduled(tmp_path)
+        result = _control(_supervisor(adapter, store, clock), config, "trigger")
+        assert result.code == "unavailable" and "'service' extra" in result.message
+
+    @pytest.mark.parametrize("state_directory", ["state", "discovery-state"])
+    def test_unreadable_state_refuses(
+        self, tmp_path: Path, adapter: FakeAdapter, clock: FakeClock, state_directory: str
+    ) -> None:
+        from conductor.service.supervisor import report_to_dict
+
+        store = StateStore(tmp_path / state_directory / "state.json")
+        store.path.parent.mkdir(parents=True)
+        store.path.write_text("{not json", encoding="utf-8")
+        config = _scheduled(tmp_path)
+        sup = _supervisor(adapter, store, clock)
+        for action in ("trigger", "pause", "resume"):
+            assert _control(sup, config, action).code == "state_error"
+        assert adapter.launches == []
+        report = sup.reconcile(config)
+        assert report.failure_kind == "state"
+        assert report_to_dict(report) == {
+            "started_at": clock.now,
+            "error": report.error,
+            "unknown_runs": [],
+            "interrupted": False,
+            "monitors": {},
+        }
+
+
+class TestPauseResume:
+    @pytest.mark.parametrize(
+        ("busy", "overlap", "failed_discovery"),
+        [
+            (None, "skip", False),
+            (None, "skip", True),
+            ("active", "skip", True),
+            ("active", "queue", False),
+            ("pending", "skip", False),
+            ("pending", "queue", True),
+        ],
+    )
+    def test_resume_accounts_for_unprocessed_pre_pause_ticks_without_discovery(
+        self,
+        tmp_path: Path,
+        adapter: FakeAdapter,
+        store: StateStore,
+        clock: FakeClock,
+        busy: str | None,
+        overlap: str,
+        failed_discovery: bool,
+    ) -> None:
+        config = _scheduled(tmp_path, f"overlap: {overlap}")
+        sup = _supervisor(adapter, store, clock)
+        t0 = clock.now
+        sup.reconcile(config)
+        if busy is not None:
+            clock.now = t0 + 1
+            if busy == "pending":
+                adapter.launch_outcomes.append(LaunchOutcome(kind="unconfirmed"))
+            _control(sup, config, "trigger")
+        clock.now = t0 + 61
+        _control(sup, config, "pause")
+        calls = adapter.discover_calls
+        if failed_discovery:
+            adapter.discover_error = "unreadable inventory"
+            assert sup.reconcile(config).error is not None
+            calls += 1
+        resume_at = t0 + (182 if failed_discovery else 62)
+        clock.now = resume_at
+        assert _control(sup, config, "resume").ok
+        assert adapter.discover_calls == calls
+        st = _schedule(store)
+        assert st.cursor == resume_at and st.anchor == t0
+        assert st.next_due == t0 + (240 if failed_discovery else 120)
+        assert st.blocked_streak == int(busy is not None)
+        if busy is not None and overlap == "skip":
+            assert st.work is None and st.skipped == 1
+            assert st.last_skip is not None and st.last_skip.due_at == t0 + 60
+        else:
+            assert st.work is not None and st.work.due_at == t0 + 60 and not st.work.missed
+            assert st.skipped == 0
+        adapter.discover_error = None
+        if busy is None:
+            sup.reconcile(config, resumed={"mon"})
+            assert len(adapter.launches) == 1
+            occurrence = adapter.occurrences[0]
+            assert occurrence is not None and occurrence.due_at == t0 + 60
+
+    def test_resume_keeps_existing_work_and_backoff_when_pre_pause_tick_is_unprocessed(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config, sup, t0 = self._launched(
+            tmp_path, adapter, store, clock, restart="backoff_initial: 30s"
+        )
+        adapter.end("run0001", "failed", ended_at=t0 + 110)
+        clock.now = t0 + 111
+        sup.reconcile(config)
+        before = store.load().monitors["mon"]
+        clock.now = t0 + 121
+        _control(sup, config, "pause")
+        clock.now = t0 + 122
+        _control(sup, config, "resume")
+        after = store.load().monitors["mon"]
+        assert after.schedule is not None and before.schedule is not None
+        assert after.schedule.work == before.schedule.work
+        assert after.retry_at == before.retry_at == t0 + 140
+        assert after.failures == before.failures == 1
+        sup.reconcile(config)
+        assert len(adapter.launches) == 1
+        clock.now = t0 + 140
+        sup.reconcile(config)
+        assert len(adapter.launches) == 2
+        occurrence = adapter.occurrences[-1]
+        assert occurrence is not None and occurrence.due_at == t0 + 60
+
+    @pytest.mark.parametrize("lookup", ["latest_in", "next_after"])
+    def test_resume_schedule_errors_preserve_unaccounted_ticks(
+        self,
+        tmp_path: Path,
+        adapter: FakeAdapter,
+        store: StateStore,
+        clock: FakeClock,
+        lookup: str,
+    ) -> None:
+        from conductor.service.schedule import ScheduleError
+
+        config = _scheduled(tmp_path)
+        sup = _supervisor(adapter, store, clock)
+        t0 = clock.now
+        sup.reconcile(config)
+        clock.now = t0 + 61
+        _control(sup, config, "pause")
+        before = store.load()
+        clock.now = t0 + 62
+        sc = config.monitors["mon"].scheduled
+        assert sc is not None
+        with patch.object(type(sc.schedule), lookup, side_effect=ScheduleError("cannot evaluate")):
+            result = _control(sup, config, "resume")
+        if lookup == "latest_in":
+            assert not result.ok and result.code == "blocked"
+            assert "remains paused" in result.message and "cannot evaluate" in result.message
+            assert store.load() == before
+            assert _control(sup, config, "resume").ok
+        else:
+            assert result.ok
+            assert _schedule(store).next_due is None
+        st = _schedule(store)
+        assert st.work is not None and st.work.due_at == t0 + 60
+        assert st.cursor == t0 + 62
+        sup.reconcile(config)
+        assert len(adapter.launches) == 1
+
+    def _launched(self, tmp_path, adapter, store, clock, extra="", restart=""):  # noqa: ANN001, ANN202
+        config = _scheduled(tmp_path, extra, restart=restart)
+        sup = _supervisor(adapter, store, clock)
+        t0 = clock.now
+        sup.reconcile(config)
+        clock.now = t0 + 60
+        sup.reconcile(config)
+        assert len(adapter.launches) == 1
+        return config, sup, t0
+
+    def test_pause_and_resume_are_idempotent(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _scheduled(tmp_path)
+        sup = _supervisor(adapter, store, clock)
+        sup.reconcile(config)
+        t0 = clock.now
+        assert _control(sup, config, "resume").outcome == "not_paused"
+        assert _control(sup, config, "pause").outcome == "paused"
+        clock.advance(5)
+        again = _control(sup, config, "pause")
+        assert again.ok and again.outcome == "already_paused"
+        assert store.load().monitors["mon"].paused_at == t0
+        clock.advance(500)
+        assert _control(sup, config, "resume").outcome == "resumed"
+        cursor = _schedule(store).cursor
+        assert cursor == t0 + 505
+        clock.advance(500)
+        repeat = _control(sup, config, "resume")
+        assert repeat.ok and repeat.outcome == "not_paused"
+        assert _schedule(store).cursor == cursor
+        assert adapter.discover_calls == 1  # pause and resume never scan runs
+
+    def test_pause_needs_no_run_discovery(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _scheduled(tmp_path)
+        adapter.discover_error = "corrupt"
+        sup = _supervisor(adapter, store, clock)
+        assert _control(sup, config, "pause").outcome == "paused"
+        assert _control(sup, config, "pause", name="nope").code == "unknown_monitor"
+        assert store.load().monitors["mon"].paused
+
+    def test_paused_idle_monitor_discards_ticks_and_resumes_at_the_next_one(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _scheduled(tmp_path)
+        sup = _supervisor(adapter, store, clock)
+        t0 = clock.now
+        sup.reconcile(config)
+        clock.now = t0 + 10
+        _control(sup, config, "pause")
+        for minute in (1, 2, 3, 4, 5):
+            clock.now = t0 + 60 * minute + 1
+            report = sup.reconcile(config)
+            assert report.monitors["mon"].status == "paused"
+            assert report.monitors["mon"].paused
+        st = _schedule(store)
+        assert st.work is None and st.skipped == 0 and st.blocked_streak == 0
+        assert st.anchor == t0
+        assert adapter.launches == []
+        clock.now = t0 + 330
+        assert _control(sup, config, "resume").outcome == "resumed"
+        st = _schedule(store)
+        assert st.cursor == t0 + 330 and st.next_due == t0 + 360 and st.anchor == t0
+        sup.reconcile(config, resumed={"mon"})
+        assert adapter.launches == []
+        clock.now = t0 + 360
+        sup.reconcile(config)
+        assert len(adapter.launches) == 1
+        assert adapter.occurrences[0] is not None and adapter.occurrences[0].due_at == t0 + 360
+        assert not adapter.occurrences[0].missed
+
+    @pytest.mark.parametrize("overlap", ["skip", "queue"])
+    def test_active_pass_keeps_running_and_paused_ticks_are_not_counted(
+        self,
+        tmp_path: Path,
+        adapter: FakeAdapter,
+        store: StateStore,
+        clock: FakeClock,
+        overlap: str,
+    ) -> None:
+        config, sup, t0 = self._launched(tmp_path, adapter, store, clock, f"overlap: {overlap}")
+        clock.now = t0 + 61
+        _control(sup, config, "pause")
+        for minute in (2, 3, 4, 5):
+            clock.now = t0 + 60 * minute + 1
+            report = sup.reconcile(config)
+            assert report.monitors["mon"].status == "running"
+            assert report.monitors["mon"].paused
+        st = _schedule(store)
+        assert st.work is None and st.skipped == 0 and st.blocked_streak == 0
+        assert st.active is not None and st.active.run_id == "run0001"
+        assert adapter.stops == [] and adapter.timeout_stops == []
+        adapter.end("run0001", "success", ended_at=clock.now)
+        clock.advance(1)
+        report = sup.reconcile(config)
+        assert report.monitors["mon"].status == "paused"
+        ms = store.load().monitors["mon"]
+        assert ms.last_exit == "success" and ms.schedule is not None
+        assert ms.schedule.active is None and ms.schedule.last_success_at is not None
+        assert len(adapter.launches) == 1
+
+    def test_pass_timeout_is_enforced_while_paused(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config, sup, t0 = self._launched(tmp_path, adapter, store, clock, "pass_timeout: 30s")
+        _control(sup, config, "pause")
+        clock.now = t0 + 91
+        sup.reconcile(config)
+        assert adapter.timeout_stops == ["run0001"]
+        ms = store.load().monitors["mon"]
+        assert ms.last_exit == "timeout" and ms.failures == 1
+        assert ms.schedule is not None and ms.schedule.work is not None
+        assert ms.schedule.work.retry
+        assert len(adapter.launches) == 1
+
+    @pytest.mark.parametrize("missed", ["run_once", "skip"])
+    def test_failure_during_pause_keeps_one_retry_and_its_deadline_across_restart(
+        self,
+        tmp_path: Path,
+        adapter: FakeAdapter,
+        store: StateStore,
+        clock: FakeClock,
+        missed: str,
+    ) -> None:
+        config, sup, t0 = self._launched(
+            tmp_path, adapter, store, clock, f"missed: {missed}", restart="backoff_initial: 30s"
+        )
+        clock.now = t0 + 62
+        _control(sup, config, "pause")
+        adapter.end("run0001", "failed", ended_at=t0 + 63, error="boom")
+        clock.now = t0 + 64
+        sup.reconcile(config)
+        ms = store.load().monitors["mon"]
+        assert ms.failures == 1 and ms.retry_at == t0 + 93
+        assert ms.schedule is not None and ms.schedule.work is not None
+        retry = ms.schedule.work
+        assert retry.retry and retry.due_at == t0 + 60 and not retry.manual
+        # Paused ticks, a supervisor restart and later checks add nothing.
+        for at in (t0 + 121, t0 + 400, t0 + 3700):
+            clock.now = at
+            restarted = _supervisor(adapter, store, clock)
+            restarted.reconcile(config, resumed={"mon"})
+        ms = store.load().monitors["mon"]
+        assert ms.paused and ms.retry_at == t0 + 93 and ms.failures == 1
+        assert ms.schedule is not None and ms.schedule.work == retry
+        assert ms.schedule.skipped == 0 and ms.schedule.blocked_streak == 0
+        assert len(adapter.launches) == 1
+        # The deadline elapsed while paused: resuming allows that one pass promptly.
+        _control(restarted, config, "resume")
+        restarted.reconcile(config, resumed={"mon"})
+        assert len(adapter.launches) == 2
+        occurrence = adapter.occurrences[1]
+        assert occurrence is not None and occurrence.due_at == t0 + 60
+        restarted.reconcile(config)
+        assert len(adapter.launches) == 2
+
+    def test_resume_before_backoff_expiry_does_not_launch_early(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config, sup, t0 = self._launched(
+            tmp_path, adapter, store, clock, restart="backoff_initial: 30s"
+        )
+        _control(sup, config, "pause")
+        adapter.end("run0001", "failed", ended_at=t0 + 61)
+        clock.now = t0 + 62
+        sup.reconcile(config)
+        clock.now = t0 + 70
+        result = _control(sup, config, "resume")
+        assert "backoff" in result.message
+        report = sup.reconcile(config)
+        assert report.monitors["mon"].status == "backoff"
+        assert len(adapter.launches) == 1
+        ms = store.load().monitors["mon"]
+        assert ms.retry_at == t0 + 91 and ms.schedule is not None and ms.schedule.work is not None
+        clock.now = t0 + 91
+        sup.reconcile(config)
+        assert len(adapter.launches) == 2
+
+    def test_existing_queued_pass_is_kept_rather_than_adding_a_retry(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config, sup, t0 = self._launched(
+            tmp_path, adapter, store, clock, "overlap: queue", restart="backoff_initial: 30s"
+        )
+        clock.now = t0 + 121
+        sup.reconcile(config)  # the next occurrence queues behind the running pass
+        queued = _schedule(store).work
+        assert queued is not None and queued.due_at == t0 + 120 and not queued.retry
+        _control(sup, config, "pause")
+        adapter.end("run0001", "failed", ended_at=t0 + 122)
+        clock.now = t0 + 123
+        sup.reconcile(config)
+        ms = store.load().monitors["mon"]
+        assert ms.schedule is not None and ms.schedule.work == queued
+        assert ms.retry_at == t0 + 152
+
+    def test_never_policy_invents_no_retry_during_pause(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        text = SCHEDULED.replace(
+            "  restart:\n    backoff_initial: 10s\n    backoff_max: 40s\n",
+            "  restart:\n    policy: never\n",
+        )
+        config = load(tmp_path, text)
+        sup = _supervisor(adapter, store, clock)
+        t0 = clock.now
+        sup.reconcile(config)
+        clock.now = t0 + 60
+        sup.reconcile(config)
+        _control(sup, config, "pause")
+        adapter.end("run0001", "failed", ended_at=t0 + 61)
+        clock.now = t0 + 62
+        sup.reconcile(config)
+        ms = store.load().monitors["mon"]
+        assert ms.failures == 1 and ms.retry_at is None
+        assert ms.schedule is not None and ms.schedule.work is None
+
+    def test_resume_with_no_owed_work_waits_for_the_next_occurrence(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _scheduled(tmp_path)
+        sup = _supervisor(adapter, store, clock)
+        t0 = clock.now
+        sup.reconcile(config)
+        _control(sup, config, "pause")
+        clock.now = t0 + 3600 + 30
+        result = _control(sup, config, "resume")
+        assert "next occurrence" in result.message
+        sup.reconcile(config, resumed={"mon"})
+        assert adapter.launches == []
+        assert _schedule(store).next_due == t0 + 3660
+
+    def test_manual_trigger_held_by_a_pause_keeps_its_backoff_override(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config, sup, t0 = self._launched(
+            tmp_path, adapter, store, clock, "overlap: queue", restart="backoff_initial: 30s"
+        )
+        clock.now = t0 + 61
+        assert _control(sup, config, "trigger").outcome == "queued"
+        _control(sup, config, "pause")
+        assert _control(sup, config, "trigger").code == "paused"
+        adapter.end("run0001", "failed", ended_at=t0 + 62)
+        clock.now = t0 + 63
+        sup.reconcile(config)
+        ms = store.load().monitors["mon"]
+        assert ms.retry_at == t0 + 92
+        assert ms.schedule is not None and ms.schedule.work is not None
+        assert ms.schedule.work.manual
+        clock.now = t0 + 70
+        result = _control(sup, config, "resume")
+        assert "the triggered pass retains its one-time backoff bypass" in result.message
+        assert "may run now" in result.message and "waits for" not in result.message
+        sup.reconcile(config)
+        assert len(adapter.launches) == 2
+        assert adapter.occurrences[1] is not None and adapter.occurrences[1].due_at == t0 + 61
+
+    def test_a_clock_moving_backwards_keeps_the_cursor(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _scheduled(tmp_path)
+        sup = _supervisor(adapter, store, clock)
+        t0 = clock.now
+        sup.reconcile(config)
+        _control(sup, config, "pause")
+        clock.now = t0 + 200
+        sup.reconcile(config)
+        assert _schedule(store).cursor == t0 + 200
+        clock.now = t0 + 50
+        _control(sup, config, "resume")
+        st = _schedule(store)
+        assert st.cursor == t0 + 200 and st.next_due == t0 + 240
+        sup.reconcile(config)
+        assert adapter.launches == []
+
+    def test_paused_continuous_monitor_counts_ends_and_resumes_its_policy(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _config(tmp_path)
+        sup = _supervisor(adapter, store, clock)
+        sup.reconcile(config)
+        assert _control(sup, config, "pause").outcome == "paused"
+        report = sup.reconcile(config)
+        assert report.monitors["mon"].status == "running" and report.monitors["mon"].paused
+        assert adapter.stops == []
+        adapter.end("run0001", "failed")
+        clock.advance(5)
+        report = sup.reconcile(config)
+        assert report.monitors["mon"].status == "paused"
+        ms = store.load().monitors["mon"]
+        assert ms.failures == 1 and ms.retry_at == clock.now + 10
+        clock.advance(60)
+        sup.reconcile(config)
+        assert len(adapter.launches) == 1
+        # A paused monitor's spec edit still stops its obsolete run, and launches nothing.
+        _control(sup, config, "resume")
+        sup.reconcile(config)
+        assert len(adapter.launches) == 2
+        _control(sup, config, "pause")
+        sup.reconcile(_config(tmp_path, CONFIG.replace("a/b", "c/d")))
+        assert adapter.stops == ["run0002"]
+        assert len(adapter.launches) == 2
+        assert store.load().monitors["mon"].paused
+
+    def test_resumed_continuous_monitor_waits_for_its_backoff(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _config(tmp_path)
+        sup = _supervisor(adapter, store, clock)
+        sup.reconcile(config)
+        _control(sup, config, "pause")
+        adapter.end("run0001", "failed")
+        clock.advance(1)
+        sup.reconcile(config)
+        retry_at = store.load().monitors["mon"].retry_at
+        assert retry_at is not None
+        _control(sup, config, "resume")
+        sup.reconcile(config)
+        assert len(adapter.launches) == 1
+        clock.now = retry_at
+        sup.reconcile(config)
+        assert len(adapter.launches) == 2
+
+    def test_pause_survives_a_supervisor_restart(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _scheduled(tmp_path)
+        t0 = clock.now
+        _supervisor(adapter, store, clock).reconcile(config)
+        _control(_supervisor(adapter, store, clock), config, "pause")
+        clock.now = t0 + 3600
+        report = _supervisor(adapter, store, clock).reconcile(config, resumed={"mon"})
+        assert report.monitors["mon"].status == "paused"
+        assert adapter.launches == []
+
+    def test_disable_keeps_its_existing_semantics_and_the_pause(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config, sup, t0 = self._launched(tmp_path, adapter, store, clock, "overlap: queue")
+        _control(sup, config, "pause")
+        disabled = _scheduled(tmp_path, "overlap: queue\nenabled: false")
+        sup.reconcile(disabled)
+        assert adapter.stops == ["run0001"]
+        assert store.load().monitors["mon"].paused
+        assert _control(sup, disabled, "trigger").code == "disabled"
+        sup.reconcile(config)
+        assert len(adapter.launches) == 1
+
+    def test_removal_forgets_the_pause_through_safe_state_removal(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config, sup, _t0 = self._launched(tmp_path, adapter, store, clock)
+        _control(sup, config, "pause")
+        empty = load(tmp_path, "monitors: {}\n")
+        assert _control(sup, empty, "resume").code == "unknown_monitor"
+        sup.reconcile(empty)
+        assert "mon" not in store.load().monitors
+
+    def test_status_summary_shows_the_pause_and_held_work(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        from conductor.service.supervisor import report_to_dict
+
+        config, sup, t0 = self._launched(tmp_path, adapter, store, clock)
+        _control(sup, config, "pause")
+        adapter.end("run0001", "failed", ended_at=t0 + 61)
+        clock.now = t0 + 62
+        report = sup.reconcile(config)
+        summary = report.monitors["mon"].scheduled
+        assert summary is not None
+        assert summary["paused"] is True and summary["paused_at"]
+        assert summary["next_due"] is None and summary["retry_at"]
+        assert summary["queued"]["retry"] is True and summary["queued"]["manual"] is False
+        assert report_to_dict(report)["monitors"]["mon"]["paused"] is True
+        _control(sup, config, "resume")
+        clock.advance(1)
+        report = sup.reconcile(config)
+        assert "paused" not in report_to_dict(report)["monitors"]["mon"]

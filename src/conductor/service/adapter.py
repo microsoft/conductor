@@ -354,6 +354,32 @@ class CliServiceAdapter:
             status=record.status, ended_at=parse_iso_epoch(record.ended_at), error=error
         )
 
+    def completion_hint(self, run_id: str) -> bool | None:
+        """Cheaply guess whether ``run_id`` has ended, for a queued manual pass.
+
+        Reads only this run's terminal and live records (never pruning) and asks the
+        conservative listing liveness probe; no dashboard, no full scan. ``True`` means
+        "looks ended", ``False`` "looks alive", ``None`` inconclusive. The answer only
+        prompts a strict reconciliation, never a launch or stop.
+        """
+        from conductor.cli.pid import is_process_alive
+        from conductor.fleet.records import read_run_record, read_terminal_record
+
+        try:
+            if read_terminal_record(run_id) is not None:
+                return True
+            record = read_run_record(run_id)
+        except Exception as exc:  # noqa: BLE001 - a hint failing only means "look later"
+            logger.debug("Completion hint for %s failed: %s", run_id, exc)
+            return None
+        if record is None:
+            return None
+        try:
+            return not is_process_alive(record.pid)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Liveness probe for %s failed: %s", run_id, exc)
+            return None
+
     def check_pending(self, pending: PendingLaunch) -> PendingCheck:
         """Look for any evidence of a pending launch beyond its (absent) live record."""
         try:

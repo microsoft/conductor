@@ -127,8 +127,13 @@ class FakeAdapter:
     clock: Any = None
     _counter: int = 0
     pid_counter: int = 5000
+    completion_hints: dict[str, bool | None] = field(default_factory=dict)
+    """Per-run override of :meth:`completion_hint`; by default "ended" once not live."""
+    hint_calls: list[str] = field(default_factory=list)
+    discover_calls: int = 0
 
     def discover(self, known_run_ids: Iterable[str] = ()) -> Inventory:
+        self.discover_calls += 1
         if self.discover_error:
             raise DiscoveryError(self.discover_error)
         return Inventory(runs=list(self.runs.values()))
@@ -181,6 +186,12 @@ class FakeAdapter:
                 self.runs.pop(run.run_id, None)
                 results.append(StopResult(run.run_id, True, "stopped"))
         return results
+
+    def completion_hint(self, run_id: str) -> bool | None:
+        self.hint_calls.append(run_id)
+        if run_id in self.completion_hints:
+            return self.completion_hints[run_id]
+        return run_id not in self.runs
 
     def stop_timed_out(self, run: LiveRun) -> StopResult:
         self.timeout_stops.append(run.run_id)

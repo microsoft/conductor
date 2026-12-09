@@ -441,10 +441,13 @@ monitors:
 ```bash
 conductor service install    # register and start the per-user supervisor
 conductor service status     # supervisor heartbeat and every monitor's run
+conductor service trigger nightly-triage   # run one scheduled pass now
+conductor service pause pr-monitor         # launch nothing new; its run keeps going
+conductor service resume pr-monitor        # launch again (owed work and backoff kept)
 conductor service stop       # stop supervising; runs keep going
 ```
 
-A long-lived monitor gets exactly one `--web-bg` run, restarted with capped backoff when it ends and adopted (not duplicated) when the supervisor restarts. A scheduled monitor gets a fresh single-pass run at each occurrence of its duration or cron schedule: failed passes retry with backoff, an occurrence that arrives while a pass is still running is skipped or queued, missed occurrences run once, and human gates fail the pass by default instead of waiting unattended. `conductor fleet` groups a monitor's passes into one row. Scheduled monitors need the optional `service` extra (`--extras service` with the install scripts). See [docs/service.md](docs/service.md) for the configuration reference, scheduling, restart policies, and platform notes.
+A long-lived monitor gets exactly one `--web-bg` run, restarted with capped backoff when it ends and adopted (not duplicated) when the supervisor restarts. A scheduled monitor gets a fresh single-pass run at each occurrence of its duration or cron schedule: failed passes retry with backoff, an occurrence that arrives while a pass is still running is skipped or queued, missed occurrences run once, and human gates fail the pass by default instead of waiting unattended. `trigger`, `pause` and `resume` act on one monitor through the running supervisor without editing `service.yaml`. `conductor fleet` groups a monitor's passes into one row. Scheduled monitors need the optional `service` extra (`--extras service` with the install scripts). See [docs/service.md](docs/service.md) for the configuration reference, scheduling, restart policies, and platform notes.
 
 ## Providers
 

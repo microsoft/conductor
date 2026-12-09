@@ -355,3 +355,115 @@ class TestScheduledState:
         path.write_text(json.dumps(data), encoding="utf-8")
         with pytest.raises(ServiceStateError, match=fragment):
             StateStore(path).load()
+
+
+def _paused_sample() -> ServiceState:
+    from conductor.service.state import ScheduleState, WorkItem
+
+    state = _scheduled_sample()
+    ms = state.monitors["nightly"]
+    ms.paused_at = 160.0
+    assert ms.schedule is not None
+    ms.schedule.work = WorkItem(due_at=80.0, queued_at=90.0, retry=True, manual=True)
+    state.monitors["plain"] = MonitorState(spec="x", paused_at=170.5)
+    state.monitors["held"] = MonitorState(
+        spec="y",
+        failures=3,
+        retry_at=999.0,
+        paused_at=171.0,
+        schedule=ScheduleState(
+            key="every 60s",
+            anchor=0.0,
+            cursor=120.0,
+            work=WorkItem(due_at=60.0, queued_at=61.0, missed=True, retry=True),
+        ),
+    )
+    return state
+
+
+class TestControlState:
+    def test_round_trip_keeps_pause_owed_work_and_retry_deadline(self, tmp_path: Path) -> None:
+        store = StateStore(tmp_path / "state.json")
+        store.save(_paused_sample())
+        loaded = store.load()
+        assert loaded == _paused_sample()
+        held = loaded.monitors["held"]
+        assert held.paused and held.paused_at == 171.0
+        assert held.retry_at == 999.0 and held.failures == 3
+        assert held.schedule is not None and held.schedule.work is not None
+        work = held.schedule.work
+        assert (work.due_at, work.missed, work.retry, work.manual) == (60.0, True, True, False)
+        assert loaded.monitors["nightly"].schedule is not None
+        manual = loaded.monitors["nightly"].schedule.work
+        assert manual is not None and manual.manual
+
+    def test_unset_control_fields_are_omitted(self, tmp_path: Path) -> None:
+        store = StateStore(tmp_path / "state.json")
+        store.save(_scheduled_sample())
+        before = (tmp_path / "state.json").read_bytes()
+        raw = json.loads(before)["monitors"]["nightly"]
+        assert "paused_at" not in raw
+        assert "manual" not in raw["schedule"]["work"]
+        # Loading and saving unchanged state writes the same bytes.
+        store.save(store.load())
+        assert (tmp_path / "state.json").read_bytes() == before
+
+    def test_set_control_fields_are_written(self, tmp_path: Path) -> None:
+        store = StateStore(tmp_path / "state.json")
+        store.save(_paused_sample())
+        raw = json.loads((tmp_path / "state.json").read_text())["monitors"]
+        assert raw["plain"]["paused_at"] == 170.5
+        assert raw["nightly"]["schedule"]["work"]["manual"] is True
+        assert "manual" not in raw["held"]["schedule"]["work"]
+
+    def test_legacy_state_is_unpaused(self, tmp_path: Path) -> None:
+        path = tmp_path / "state.json"
+        path.write_text(json.dumps({"version": 1, "monitors": {"m": {"spec": "a"}}}))
+        ms = StateStore(path).load().monitors["m"]
+        assert ms.paused_at is None and not ms.paused
+
+    @pytest.mark.parametrize(
+        ("mutate", "fragment"),
+        [
+            (lambda d: d["plain"].update(paused_at="yesterday"), "paused_at"),
+            (lambda d: d["plain"].update(paused_at=True), "paused_at"),
+            (lambda d: d["plain"].update(paused=True), "unrecognized"),
+            (lambda d: d["nightly"]["schedule"]["work"].update(manual="yes"), "manual"),
+            (lambda d: d["nightly"]["schedule"]["work"].update(manual=None), "manual"),
+            (lambda d: d["nightly"]["schedule"]["work"].update(manual=1), "manual"),
+            (lambda d: d["nightly"]["schedule"]["work"].update(trigger=1), "unrecognized"),
+        ],
+    )
+    def test_malformed_control_fields_fail_closed(
+        self, tmp_path: Path, mutate, fragment: str
+    ) -> None:
+        data = _paused_sample().to_dict()
+        mutate(data["monitors"])
+        path = tmp_path / "state.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        with pytest.raises(ServiceStateError, match=fragment):
+            StateStore(path).load()
+
+    def test_non_finite_pause_timestamp_fails_closed(self, tmp_path: Path) -> None:
+        path = tmp_path / "state.json"
+        path.write_text('{"version": 1, "monitors": {"m": {"paused_at": NaN}}}')
+        with pytest.raises(ServiceStateError, match="paused_at"):
+            StateStore(path).load()
+
+    def test_failed_write_keeps_the_previous_paused_state(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = StateStore(tmp_path / "svc" / "state.json")
+        store.save(_paused_sample())
+
+        def _boom(src: str, dst: object) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr(state_mod.os, "replace", _boom)
+        unpaused = _paused_sample()
+        for ms in unpaused.monitors.values():
+            ms.paused_at = None
+        with pytest.raises(ServiceStateError, match="disk full"):
+            store.save(unpaused)
+        monkeypatch.undo()
+        assert store.load() == _paused_sample()

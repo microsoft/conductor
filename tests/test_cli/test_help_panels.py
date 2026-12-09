@@ -146,11 +146,34 @@ class TestNounGroupHelp:
         result = runner.invoke(app, ["service", "--help"], env=_WIDE)
         assert result.exit_code == 0
         assert "Keep monitor workflows running in the background" in result.output
-        for sub in ("install", "status", "validate", "stop", "start", "uninstall", "run"):
+        for sub in (
+            "install",
+            "status",
+            "validate",
+            "trigger",
+            "pause",
+            "resume",
+            "stop",
+            "start",
+            "uninstall",
+            "run",
+        ):
             assert sub in result.output
 
     @pytest.mark.parametrize(
-        "sub", ["install", "status", "validate", "stop", "start", "uninstall", "run"]
+        "sub",
+        [
+            "install",
+            "status",
+            "validate",
+            "trigger",
+            "pause",
+            "resume",
+            "stop",
+            "start",
+            "uninstall",
+            "run",
+        ],
     )
     def test_service_subcommand_help(self, sub: str) -> None:
         result = runner.invoke(app, ["service", sub, "--help"], env=_WIDE)

@@ -324,6 +324,381 @@ class TestUninstall:
         assert targeted == ["tagged"]
 
 
+class TestControlCommands:
+    """``trigger``, ``pause`` and ``resume`` hand requests to the running supervisor."""
+
+    def _respond(
+        self, monkeypatch: pytest.MonkeyPatch, result: Any, request_id: str | None = "a" * 32
+    ) -> list[tuple[Path, str, str]]:
+        from conductor.service.control import ControlResponse
+
+        calls: list[tuple[Path, str, str]] = []
+
+        def _submit(sdir: Path, action: str, monitor: str, **_kw: Any) -> ControlResponse:
+            calls.append((sdir, action, monitor))
+            return ControlResponse(action, monitor, request_id, result)
+
+        monkeypatch.setattr("conductor.service.control.submit", _submit)
+        return calls
+
+    @pytest.mark.parametrize("action", ["trigger", "pause", "resume"])
+    def test_commands_submit_to_this_homes_supervisor(
+        self, action: str, home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from conductor.service.control import ControlResult
+
+        calls = self._respond(monkeypatch, ControlResult(ok=True, outcome="paused", message="x"))
+        result = runner.invoke(app, ["service", action, "mon"], env=_WIDE)
+        assert result.exit_code == 0, result.output
+        assert calls == [(service_dir(home), action, "mon")]
+
+    @pytest.mark.parametrize("action", ["trigger", "pause", "resume"])
+    def test_monitor_argument_is_required(self, action: str) -> None:
+        result = runner.invoke(app, ["service", action], env=_WIDE)
+        assert result.exit_code == 2
+
+    @pytest.mark.parametrize(
+        ("outcome", "code", "exit_code"),
+        [
+            ("launched", None, 0),
+            ("queued", None, 0),
+            ("paused", None, 0),
+            ("already_paused", None, 0),
+            ("resumed", None, 0),
+            ("not_paused", None, 0),
+            ("refused", "already_running", 1),
+            ("failed", "launch_failed", 1),
+            ("unknown", "launch_unconfirmed", 1),
+            ("unknown", "indeterminate", 1),
+        ],
+    )
+    def test_json_output_and_exit_codes(
+        self,
+        outcome: str,
+        code: str | None,
+        exit_code: int,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from conductor.service.control import ControlResult
+
+        ok = code is None
+        self._respond(
+            monkeypatch,
+            ControlResult(ok=ok, outcome=outcome, code=code, message="detail", run_id="r1"),
+        )
+        result = runner.invoke(app, ["service", "trigger", "mon", "--json"], env=_WIDE)
+        assert result.exit_code == exit_code, result.output
+        payload = json.loads(result.stdout)
+        assert payload == {
+            "ok": ok,
+            "action": "trigger",
+            "monitor": "mon",
+            "request_id": "a" * 32,
+            "outcome": outcome,
+            "run_id": "r1",
+            "code": code,
+            "message": "detail",
+            "executed": None if outcome == "unknown" else outcome != "refused",
+        }
+
+    def test_human_output_distinguishes_success_refusal_and_unknown(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from conductor.service.control import ControlResult
+
+        self._respond(
+            monkeypatch,
+            ControlResult(ok=True, outcome="launched", message="launched run r1", run_id="r1"),
+        )
+        result = runner.invoke(app, ["service", "trigger", "mon"], env=_WIDE)
+        assert result.exit_code == 0 and "Triggered" in result.output
+        assert "launched run r1" in result.output
+        self._respond(
+            monkeypatch,
+            ControlResult.refused("already_running", "pass r1 is still running", run_id="r1"),
+        )
+        result = runner.invoke(app, ["service", "trigger", "mon"], env=_WIDE)
+        assert result.exit_code == 1
+        assert "Error:" in result.output and "still running" in result.output
+        self._respond(
+            monkeypatch,
+            ControlResult(ok=False, outcome="unknown", code="indeterminate", message="no reply"),
+        )
+        result = runner.invoke(app, ["service", "trigger", "mon"], env=_WIDE)
+        assert result.exit_code == 1
+        assert "Outcome unknown" in result.output and "a run may have started" in result.output
+
+    def test_stopped_supervisor_points_to_service_start(self, home: Path) -> None:
+        result = runner.invoke(app, ["service", "trigger", "mon"], env=_WIDE)
+        assert result.exit_code == 1
+        assert "not running" in result.output
+        assert "conductor service start" in result.output
+        result = runner.invoke(app, ["service", "pause", "mon", "--json"], env=_WIDE)
+        assert result.exit_code == 1
+        payload = json.loads(result.stdout)
+        assert payload["code"] == "not_running" and payload["request_id"] is None
+        assert payload["executed"] is False
+
+    @pytest.mark.parametrize("code", ["indeterminate", "interrupted"])
+    def test_unknown_outcome_does_not_imply_a_safe_retry(
+        self, code: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from conductor.service.control import ControlResult
+
+        self._respond(
+            monkeypatch, ControlResult(ok=False, outcome="unknown", code=code, message="no reply")
+        )
+        result = runner.invoke(app, ["service", "trigger", "mon"], env=_WIDE)
+        assert result.exit_code == 1
+        output = " ".join(result.output.split())
+        assert "may have executed or may still execute" in output
+        assert "current status alone never establishes retry safety" in output
+        if code == "indeterminate":
+            assert "A timeout does not cancel a claimed request" in output
+
+    def test_older_running_supervisor_is_unsupported(self, home: Path) -> None:
+        import time
+
+        from conductor.service.state import HEARTBEAT_FILE_NAME, write_heartbeat
+
+        write_heartbeat(
+            service_dir(home) / HEARTBEAT_FILE_NAME,
+            {"updated_at_epoch": time.time(), "heartbeat_interval": 15.0, "stopping": False},
+        )
+        result = runner.invoke(app, ["service", "resume", "mon"], env=_WIDE)
+        assert result.exit_code == 1
+        assert "does not accept control requests" in result.output
+        assert "conductor service stop" in result.output
+
+    def test_stale_endpoint_is_reported(self, home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from conductor.service.control import ControlEndpoint
+
+        ControlEndpoint(service_dir(home), pid=999_999).publish()
+        monkeypatch.setattr("psutil.pid_exists", lambda pid: False)
+        result = runner.invoke(app, ["service", "trigger", "mon", "--json"], env=_WIDE)
+        assert result.exit_code == 1
+        assert json.loads(result.stdout)["code"] == "stale_endpoint"
+
+    def test_commands_never_write_state_or_configuration(self, home: Path) -> None:
+        home.mkdir(parents=True, exist_ok=True)
+        config_path(home).write_text("monitors:\n  mon:\n    workflow: ./wf.yaml\n")
+        before = config_path(home).read_bytes()
+        for action in ("trigger", "pause", "resume"):
+            runner.invoke(app, ["service", action, "mon"], env=_WIDE)
+        assert config_path(home).read_bytes() == before
+        assert not (service_dir(home) / "state.json").exists()
+
+    def test_idempotent_pause_against_a_serving_supervisor(
+        self, home: Path, manager: FakeManager, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import threading
+        import time
+
+        from conductor.service.config import load_config
+        from conductor.service.control import ControlEndpoint
+        from conductor.service.state import STATE_FILE_NAME, StateStore
+        from conductor.service.supervisor import Supervisor
+        from tests.test_service.conftest import FakeAdapter
+
+        home.mkdir(parents=True, exist_ok=True)
+        config_path(home).write_text("monitors:\n  mon:\n    workflow: ./wf.yaml\n")
+        config = load_config(config_path(home))
+        endpoint = ControlEndpoint(service_dir(home))
+        endpoint.publish()
+        store = StateStore(service_dir(home) / STATE_FILE_NAME)
+        supervisor = Supervisor(FakeAdapter(), store)
+        stop = threading.Event()
+
+        def _serve() -> None:
+            while not stop.is_set():
+                for request in endpoint.claim(8):
+                    result, _ = supervisor.control(config, request.action, request.monitor)
+                    endpoint.reply(request, result)
+                time.sleep(0.01)
+
+        server = threading.Thread(target=_serve)
+        server.start()
+        try:
+            outcomes = []
+            for action in ("pause", "pause", "resume", "resume"):
+                result = runner.invoke(app, ["service", action, "mon", "--json"], env=_WIDE)
+                assert result.exit_code == 0, result.output
+                outcomes.append(json.loads(result.stdout)["outcome"])
+        finally:
+            stop.set()
+            server.join(timeout=30)
+            endpoint.retire()
+        assert outcomes == ["paused", "already_paused", "resumed", "not_paused"]
+
+    def test_help_explains_the_preservation_rules(self) -> None:
+        result = runner.invoke(app, ["service", "resume", "--help"], env=_WIDE)
+        assert result.exit_code == 0
+        assert "backoff" in result.output and "next occurrence" in result.output
+        assert "queued manual" in result.output and "one-time backoff bypass" in result.output
+
+
+class TestPausedStatus:
+    SCHEDULED = "monitors:\n  mon:\n    workflow: ./wf.yaml\n    schedule: 15m\n"
+
+    def _state(self, home: Path, ms: MonitorState) -> None:
+        StateStore(service_dir(home) / "state.json").save(ServiceState(monitors={"mon": ms}))
+
+    def _status(self, home: Path, config: str, ms: MonitorState) -> tuple[dict[str, Any], str]:
+        home.mkdir(parents=True, exist_ok=True)
+        config_path(home).write_text(config)
+        self._state(home, ms)
+        before = (service_dir(home) / "state.json").read_bytes()
+        result = runner.invoke(app, ["service", "status", "--json"], env=_WIDE)
+        assert result.exit_code == 0, result.output
+        human = runner.invoke(app, ["service", "status"], env=_WIDE)
+        assert human.exit_code == 0, human.output
+        # Status is read-only.
+        assert (service_dir(home) / "state.json").read_bytes() == before
+        return json.loads(result.stdout)["monitors"][0], human.output
+
+    def test_paused_monitor_keeps_its_live_run_columns(
+        self, manager: FakeManager, home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import time
+
+        from conductor.service.config import load_config
+        from conductor.service.supervisor import LiveRun, Ownership, ProcessIdentity
+        from tests.test_service.conftest import make_record
+
+        home.mkdir(parents=True, exist_ok=True)
+        config_path(home).write_text("monitors:\n  mon:\n    workflow: ./wf.yaml\n")
+        spec = load_config(config_path(home)).monitors["mon"].spec.spec_hash
+        run = LiveRun(
+            make_record("live0001", started_at=time.time() - 30),
+            Ownership(True, "mon", spec),
+            ProcessIdentity.CONFIRMED,
+        )
+        monkeypatch.setattr(
+            "conductor.service.adapter.CliServiceAdapter.discover",
+            lambda self, known=(): Inventory(runs=[run]),
+        )
+        row, output = self._status(
+            home,
+            "monitors:\n  mon:\n    workflow: ./wf.yaml\n",
+            MonitorState(spec=spec, last_run_id="live0001", paused_at=time.time() - 60),
+        )
+        assert row["status"] == "paused" and row["paused"] is True and row["paused_at"]
+        assert row["runs"][0]["run_id"] == "live0001"
+        assert "paused" in output and "live0001" in output and "paused since" in output
+
+    @pytest.mark.parametrize("stop_problem", [None, "timed-out pass stop not confirmed"])
+    def test_pause_stays_visible_when_discovery_fails(
+        self,
+        manager: FakeManager,
+        home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        stop_problem: str | None,
+    ) -> None:
+        import time
+
+        from conductor.service.state import ActivePass, ScheduleState
+        from conductor.service.supervisor import DiscoveryError
+
+        def _fail(self: Any, known: Any = ()) -> Inventory:
+            raise DiscoveryError("corrupt record")
+
+        monkeypatch.setattr("conductor.service.adapter.CliServiceAdapter.discover", _fail)
+        now = time.time()
+        ms = MonitorState(
+            paused_at=now - 60,
+            schedule=ScheduleState(
+                key="every 900s",
+                anchor=now - 900,
+                cursor=now - 10,
+                active=ActivePass(
+                    run_id="run0001",
+                    due_at=now - 900,
+                    started_at=now - 900,
+                    deadline=now - 300,
+                    timeout_requested_at=now - 299 if stop_problem else None,
+                    stop_problem=stop_problem,
+                ),
+            ),
+        )
+        row, output = self._status(home, self.SCHEDULED, ms)
+        expected_status = "stop-unconfirmed" if stop_problem else "paused"
+        assert row["status"] == expected_status and row["paused"] is True
+        assert expected_status in output
+        assert row["scheduled"]["active"]["stop_problem"] == stop_problem
+        assert "Run discovery incomplete" in output and "paused since" in output
+        result = runner.invoke(app, ["service", "status", "--json"], env=_WIDE)
+        assert json.loads(result.stdout)["discovery_error"] == "corrupt record"
+
+    def test_pause_stays_visible_beside_a_reconciliation_error(
+        self, manager: FakeManager, home: Path, empty_inventory: None
+    ) -> None:
+        import time
+
+        from conductor.service.state import HEARTBEAT_FILE_NAME, write_heartbeat
+
+        service_dir(home).mkdir(parents=True, exist_ok=True)
+        write_heartbeat(
+            service_dir(home) / HEARTBEAT_FILE_NAME,
+            {
+                "updated_at_epoch": time.time(),
+                "heartbeat_interval": 15,
+                "monitor_reports": {"mon": {"status": "error", "problems": ["terminal corrupt"]}},
+            },
+        )
+        row, output = self._status(home, self.SCHEDULED, MonitorState(paused_at=time.time() - 60))
+        assert row["status"] == "error" and row["paused"] is True
+        assert "paused since" in output and "terminal corrupt" in output
+
+    def test_held_work_and_backoff_are_shown_as_held(
+        self, manager: FakeManager, home: Path, empty_inventory: None
+    ) -> None:
+        import time
+
+        from conductor.service.state import ScheduleState, WorkItem
+
+        now = time.time()
+        ms = MonitorState(
+            failures=2,
+            retry_at=now + 600,
+            paused_at=now - 60,
+            schedule=ScheduleState(
+                key="every 900s",
+                anchor=now - 3600,
+                cursor=now - 10,
+                next_due=now + 890,
+                work=WorkItem(due_at=now - 900, queued_at=now - 800, retry=True),
+            ),
+        )
+        row, output = self._status(home, self.SCHEDULED, ms)
+        assert row["status"] == "paused" and row["retry_at"]
+        scheduled = row["scheduled"]
+        assert scheduled["paused"] is True and scheduled["next_due"] is None
+        assert scheduled["queued"]["retry"] is True and scheduled["retry_at"]
+        assert "held retry" in output and "backoff held until" in output
+        assert "retry in" not in output and "next 20" not in output
+
+    def test_queued_manual_pass_is_labelled(
+        self, manager: FakeManager, home: Path, empty_inventory: None
+    ) -> None:
+        import time
+
+        from conductor.service.state import ScheduleState, WorkItem
+
+        now = time.time()
+        ms = MonitorState(
+            schedule=ScheduleState(
+                key="every 900s",
+                anchor=now - 900,
+                cursor=now - 10,
+                next_due=now + 890,
+                work=WorkItem(due_at=now - 5, queued_at=now - 5, manual=True),
+            )
+        )
+        row, output = self._status(home, self.SCHEDULED, ms)
+        assert row["scheduled"]["queued"]["manual"] is True and row["paused"] is False
+        assert "queued triggered pass" in output
+
+
 class TestValidate:
     def test_valid(self, home: Path) -> None:
         home.mkdir(parents=True, exist_ok=True)

@@ -444,6 +444,58 @@ Implementation parity:
     and `conductor_service_missed` (`"true"`/`"false"`), launched with `gates=` and
     `exit_on_completion=True`; long-lived launches pass neither. Reserved keys and decoding live
     in `src/conductor/service/metadata.py`.
+- **Per-monitor control (#720).** `conductor service trigger|pause|resume` are clients of
+  `src/conductor/service/control.py`, a private file channel; the supervisor stays the *only*
+  writer of `state.json` and the only launcher. Contract:
+  - The daemon publishes `service/control.json` (pid + random session) only after taking the
+    lock and loading its configuration, never for `run --once`, and retires it before releasing
+    the lock. Requests are UUID-named files under `service/control/requests/`, bound to that
+    session; claiming is an atomic rename into `claimed/` and client withdrawal an unlink of the
+    same file, so exactly one wins. Replies go to `replies/` only after the state write or launch
+    outcome. Admission (30 s) and completion (180 s) waits are separate: only confirmed withdrawal
+    before admission permits `admission_timeout` and "not executed"; failed withdrawal remains
+    uncertain and may be `indeterminate`. A claimed request without a reply is `indeterminate`,
+    never retried. A timeout does not cancel a claim: it may have executed or may still execute,
+    and current status alone never establishes retry safety. A new session answers
+    earlier-session requests `stale_session` and abandoned claims
+    `interrupted`, never replaying them. Liveness is the descriptor's pid (and a fresh heartbeat
+    without a descriptor means an older supervisor, `unsupported`), never a probe of
+    `supervisor.lock`, which could make a starting daemon exit with `EXIT_LOCKED`.
+  - `Supervisor.control` handles pause/resume by load-and-save of state alone (no discovery).
+    A trigger runs an ordinary `reconcile(due={name}, trigger=TriggerIntent)`; the decision is
+    `_admit_trigger` inside `_reconcile_scheduled`, after pending resolution, end accounting,
+    timeout enforcement, stops and `_advance_schedule`. Blockers (unresolved launch, unknown
+    ownership, unconfirmed stops, incomplete discovery) refuse the requested manual pass without
+    making it executable or discarding owed work; ordinary reconciliation can still change state.
+    `executed` classifies the requested action's outcome, not mutations. The
+    accepted pass is `WorkItem(manual=True, due_at=acceptance, missed=False)`, coalescing with
+    owed work; `_owe` keeps ticks from replacing it; it bypasses `retry_at` once and is consumed
+    in `_launch`'s existing intent write. A running pass refuses (`overlap: skip`) or queues.
+  - Pause (`MonitorState.paused_at`) is a launch and schedule-production guard, not an early
+    return: pending resolution, adoption, `_record_end` accounting (one retry under
+    `always`/`on-failure`, none under `never`, existing work kept) and `pass_timeout` continue.
+    `_advance_schedule(paused_at=...)` produces work only for ticks before the pause and moves
+    the cursor through `now`, so paused ticks never become work, skips, degradation or
+    missed-occurrence catch-up. Without discovery, `Supervisor._unpause` accounts for unconsumed
+    pre-pause occurrences using persisted active/pending and overlap state, then advances the
+    cursor monotonically through the resume instant and recomputes `next_due` from the unchanged
+    anchor in the same write that clears `paused_at`; existing owed work, failures and the absolute
+    `retry_at` are untouched.
+    Disable/removal semantics are unchanged; removal forgets the pause via `_forgettable`.
+  - `daemon.state_deadlines` keeps only an active pass's timeout for a paused monitor. The loop
+    waits in `CONTROL_POLL_SECONDS` steps (each passed to `note_sleep`), serves at most
+    `CONTROL_BATCH` requests before ordinary scheduling, routes a trigger's report through
+    `_Daemon._absorb` (the same bookkeeping as `iterate`), and forces resumed/paused monitors
+    due after dropping their blocked deadlines. A manual pass queued behind a known active pass
+    polls `ServiceAdapter.completion_hint` (terminal record, non-pruning `read_run_record`,
+    `is_process_alive`) at most once a second, backing off on inconclusive or unconfirmed
+    hints; a hint only forces a strict reconciliation.
+  - Regression tests: `tests/test_service/test_control.py` (transport),
+    `tests/test_service/test_supervisor.py::TestTrigger` and `::TestPauseResume`,
+    `tests/test_service/test_daemon.py::TestControlRequests`,
+    `tests/test_service/test_adapter.py::TestCompletionHint`,
+    `tests/test_service/test_control_integration.py` (real CLI and supervisor, portable) and
+    `tests/test_cli/test_service.py::TestControlCommands` / `::TestPausedStatus`.
 - **The `service` extra.** Schedules need `croniter`/`tzlocal` from the optional `service`
   extra (also in the `dev` group so tests have them). Parsing never requires them: without them
   a scheduled monitor's schedule is only syntax-checked (`parse_schedule(syntax_only=True)`) and
@@ -614,7 +666,8 @@ Implementation parity:
 
 - [ ] Change to `conductor service` launch or stop behavior: keep the strict discovery, strict
       identity and journaled-launch rules above, and keep every new background-launch option
-      opt-in.
+      opt-in. A new way to start a pass goes through the supervisor (see per-monitor control),
+      never a direct launch or state edit from the CLI.
 - [ ] New command: choose flat vs sub-app, set `rich_help_panel`, update
       `tests/test_cli/test_help_panels.py` and [CLI reference](../cli-reference.md).
 - [ ] New sub-app with heavy imports: import them inside the command body; extend the lazy-import

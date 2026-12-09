@@ -25,6 +25,7 @@ from conductor.console import make_console, styled
 
 if TYPE_CHECKING:
     from conductor.service.config import ServiceConfig
+    from conductor.service.control import ControlResponse
     from conductor.service.platforms import ManagerStatus
     from conductor.service.state import ServiceState
     from conductor.service.supervisor import Inventory
@@ -456,6 +457,9 @@ def _monitor_rows(
             "pending": None,
             "last_error": ms.last_error if ms else None,
             "last_exit": ms.last_exit if ms else None,
+            "paused": bool(ms and ms.paused),
+            "paused_at": _stamp(ms.paused_at) if ms else None,
+            "retry_at": _stamp(ms.retry_at) if ms and ms.retry_at and ms.retry_at > now else None,
         }
         for run in sorted(runs, key=lambda r: r.run_id):
             started = parse_iso_epoch(run.record.started_at)
@@ -495,9 +499,21 @@ def _monitor_rows(
             row["health"] = summary["health"]
         if inventory is not None:
             row["status"] = _monitor_status(row, monitor, ms, spec, runs)
+        elif monitor is not None and monitor.enabled:
+            active = (row.get("scheduled") or {}).get("active") or {}
+            if active.get("stop_problem"):
+                row["status"] = "stop-unconfirmed"
+            elif row["paused"]:
+                row["status"] = "paused"
         rows.append(row)
     unknown_ids = sorted(run.run_id or f"pid {run.record.pid}" for run in unknown)
     return rows, unknown_ids
+
+
+def _stamp(value: float | None) -> str | None:
+    from conductor.service.metadata import format_due_at
+
+    return None if value is None else format_due_at(value)
 
 
 def _monitor_status(
@@ -505,6 +521,10 @@ def _monitor_status(
 ) -> str:
     if monitor is not None and monitor.enabled and monitor.unavailable is not None:
         return "error"
+    if row["paused"] and monitor is not None and monitor.enabled:
+        active = (row.get("scheduled") or {}).get("active") or {}
+        # A timed-out pass that could not be stopped is a problem a pause does not hide.
+        return "stop-unconfirmed" if active.get("stop_problem") else "paused"
     scheduled = row.get("scheduled")
     if scheduled is not None and monitor is not None and monitor.enabled:
         return _scheduled_status(row, scheduled, runs)
@@ -548,6 +568,7 @@ def _scheduled_status(row: dict[str, Any], scheduled: dict[str, Any], runs: list
 def _scheduled_notes(scheduled: dict[str, Any]) -> list[str]:
     """Human notes for a scheduled monitor's status row."""
     notes: list[str] = []
+    paused = bool(scheduled.get("paused"))
     if scheduled.get("degraded_reason"):
         notes.append(f"degraded: {scheduled['degraded_reason']}")
     active = scheduled.get("active")
@@ -558,8 +579,17 @@ def _scheduled_notes(scheduled: dict[str, Any]) -> list[str]:
             notes.append(f"recovering missed occurrence {active.get('due_at')}")
     queued = scheduled.get("queued")
     if queued:
-        kind = "retry" if queued.get("retry") else "missed" if queued.get("missed") else "pass"
-        notes.append(f"queued {kind} for {queued.get('due_at')}")
+        kind = (
+            "triggered pass"
+            if queued.get("manual")
+            else "retry"
+            if queued.get("retry")
+            else "missed"
+            if queued.get("missed")
+            else "pass"
+        )
+        held = "held " if paused else "queued "
+        notes.append(f"{held}{kind} for {queued.get('due_at')}")
     if scheduled.get("next_due"):
         notes.append(f"next {scheduled['next_due']}")
     if scheduled.get("last_success_at"):
@@ -634,7 +664,11 @@ def _render_status(payload: dict[str, Any]) -> None:
     for row in payload["monitors"]:
         run = row["runs"][0] if row["runs"] else {}
         notes = []
-        if row["retry"]:
+        if row.get("paused"):
+            notes.append(f"paused since {row.get('paused_at')}; nothing new is launched")
+            if row.get("retry_at"):
+                notes.append(f"backoff held until {row['retry_at']}")
+        elif row["retry"]:
             notes.append(row["retry"])
         if row["pending"]:
             notes.append(
@@ -669,6 +703,137 @@ def _render_status(payload: dict[str, Any]) -> None:
                 ", ".join(payload["unknown_runs"]),
             )
         )
+
+
+_MonitorArg = Annotated[str, typer.Argument(help="Name of the monitor in service.yaml.")]
+_JsonOpt = Annotated[
+    bool, typer.Option("--json", help="Print one machine-readable JSON object to stdout.")
+]
+
+
+@service_app.command("trigger")
+def trigger(monitor: _MonitorArg, json_output: _JsonOpt = False) -> None:
+    """Run one pass of a scheduled monitor now, through the running supervisor.
+
+    The pass uses the monitor's launch specification and metadata and is
+    journaled like a scheduled pass; the cadence is not changed. It skips
+    restart backoff once. While a pass runs, `overlap: skip` refuses the
+    trigger (exit 1) and `overlap: queue` queues one follow-up pass.
+    Continuous, disabled and paused monitors are refused. Needs a running
+    supervisor (`conductor service start` or `conductor service run`).
+
+    \b
+    Examples:
+        conductor service trigger digest
+        conductor service trigger digest --json
+    """
+    _run_control("trigger", monitor, json_output)
+
+
+@service_app.command("pause")
+def pause(monitor: _MonitorArg, json_output: _JsonOpt = False) -> None:
+    """Stop launching a monitor until it is resumed (survives restarts).
+
+    A running pass or run keeps running and is still tracked, and its
+    pass_timeout still applies. A queued pass or retry and its backoff
+    deadline are kept; schedule occurrences that come due while paused are
+    discarded. Pausing a paused monitor succeeds without change. Needs a
+    running supervisor.
+    """
+    _run_control("pause", monitor, json_output)
+
+
+@service_app.command("resume")
+def resume(monitor: _MonitorArg, json_output: _JsonOpt = False) -> None:
+    """Let a paused monitor launch again.
+
+    Does not start a pass by itself: a pass still owed from before the
+    pause runs once its backoff (if any) has elapsed, except a queued manual
+    pass keeps its one-time backoff bypass. With nothing owed, the monitor
+    waits for its next occurrence. A continuous monitor resumes its restart
+    policy. Resuming a monitor that is not paused succeeds without change.
+    Needs a running supervisor.
+    """
+    _run_control("resume", monitor, json_output)
+
+
+_CONTROL_DONE = {
+    "launched": "[green]Triggered[/green] {}: {}.",
+    "queued": "[green]Queued[/green] {}: {}.",
+    "paused": "[green]Paused[/green] {}: {}.",
+    "already_paused": "[dim]Unchanged[/dim] {}: {}.",
+    "resumed": "[green]Resumed[/green] {}: {}.",
+    "not_paused": "[dim]Unchanged[/dim] {}: {}.",
+}
+
+_CONTROL_HINTS = {
+    "not_running": (
+        "Start it with `conductor service start` (or `conductor service run` in the "
+        "foreground); see `conductor service status`."
+    ),
+    "stale_endpoint": "Start it with `conductor service start`; see `conductor service status`.",
+    "unsupported": (
+        "Restart the supervisor so it runs this Conductor version: `conductor service stop` "
+        "then `conductor service start`."
+    ),
+    "admission_timeout": (
+        "The request was withdrawn before admission; the requested action was not executed. "
+        "Try again once the supervisor is less busy."
+    ),
+    "supervisor_stopped": (
+        "The requested action was not executed; check `conductor service status`."
+    ),
+    "indeterminate": (
+        "A timeout does not cancel a claimed request: it may have executed or may still execute; "
+        "a run may have started. Check `conductor service status` (and `conductor list`) "
+        "for evidence, but current status alone never establishes retry safety."
+    ),
+    "interrupted": (
+        "The request may have executed or may still execute; a run may have started. "
+        "Check `conductor service status` for evidence, but current status alone never "
+        "establishes retry safety."
+    ),
+    "launch_unconfirmed": (
+        "The supervisor keeps waiting for evidence and will not launch another pass until "
+        "this one is resolved; see `conductor service status`."
+    ),
+    "paused": "Resume it with `conductor service resume`.",
+    "config_invalid": "Fix it (see `conductor service validate`) and try again.",
+}
+
+
+def _run_control(action: str, monitor: str, json_output: bool) -> None:
+    from conductor.service.config import service_dir
+    from conductor.service.control import submit
+
+    response = submit(service_dir(_home()), action, monitor)
+    if json_output:
+        output_console.print_json(json.dumps(response.to_dict()), ensure_ascii=True)
+    else:
+        _render_control(response)
+    if not response.ok:
+        raise typer.Exit(code=1)
+
+
+def _render_control(response: ControlResponse) -> None:
+    result = response.result
+    if result.ok:
+        template = _CONTROL_DONE.get(result.outcome, "[green]Done[/green] {}: {}.")
+        console.print(styled(template, response.monitor, result.message or result.outcome))
+        return
+    label = "Outcome unknown" if result.executed is None else "Error"
+    console.print(
+        styled(
+            "[bold red]{}:[/bold red] {} {}: {}",
+            label,
+            response.action,
+            response.monitor,
+            result.message or result.code or "failed",
+        )
+    )
+    hint = _CONTROL_HINTS.get(result.code or "")
+    if hint:
+        console.print(styled("[dim]{}[/dim]", hint))
 
 
 @service_app.command("stop")
