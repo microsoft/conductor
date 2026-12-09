@@ -265,6 +265,71 @@ class TestResumeWorkingDirectory:
         assert any("working directory changed" in r.message for r in caplog.records)
 
     @pytest.mark.asyncio
+    async def test_changed_cwd_consumes_the_legacy_entry(self, tmp_path: Any) -> None:
+        """Requirement: a skipped resume is consumed, so a later call cannot reuse it."""
+        other_dir = tmp_path / "other"
+        other_dir.mkdir()
+        resume_session = AsyncMock(return_value=_make_idle_session("sid-old"))
+        create_session, _ = _capture_create()
+        provider = _make_provider_with_client(
+            create_session=create_session, resume_session=resume_session
+        )
+        provider.set_resume_session_ids({"a1": "sid-old"})
+        provider.set_resume_session_cwds({"a1": str(tmp_path)})
+
+        await _execute(provider, _make_agent("a1", working_dir=str(other_dir)))
+        await _execute(provider, _make_agent("a1", working_dir=str(tmp_path)))
+
+        resume_session.assert_not_called()
+        assert create_session.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_changed_cwd_consumes_a_scoped_candidate(
+        self, tmp_path: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Requirement: a scoped candidate refused for its cwd is never reused later."""
+        from conductor.session_resume import InvocationIdentity, ResumeRecord, invocation_scope
+
+        other_dir = tmp_path / "other"
+        other_dir.mkdir()
+        resume_session = AsyncMock(return_value=_make_idle_session("sid-old"))
+        create_session, _ = _capture_create()
+        provider = _make_provider_with_client(
+            create_session=create_session, resume_session=resume_session
+        )
+        scope = InvocationIdentity(workflow="wf", generation=1, step="a1", iteration=0)
+        provider.restore_resume_records(
+            [
+                ResumeRecord(
+                    "copilot",
+                    scope,
+                    "sid-old",
+                    {
+                        "cwd": str(tmp_path),
+                        "model": "gpt-4o",
+                        "reasoning_effort": None,
+                        "context_tier": None,
+                    },
+                )
+            ]
+        )
+
+        with (
+            caplog.at_level(logging.WARNING, logger="conductor.providers.copilot"),
+            invocation_scope(scope),
+        ):
+            await _execute(provider, _make_agent("a1", working_dir=str(other_dir)))
+        with invocation_scope(scope):
+            await _execute(provider, _make_agent("a1", working_dir=str(tmp_path)))
+
+        resume_session.assert_not_called()
+        assert create_session.call_count == 2
+        assert any(
+            f"working directory changed from {tmp_path} to {other_dir}" in r.message
+            for r in caplog.records
+        )
+
+    @pytest.mark.asyncio
     async def test_unknown_previous_cwd_resumes_by_id(self, tmp_path: Any) -> None:
         """Requirement: legacy checkpoints have no cwd record — resume by session id as before."""
         resumed = _make_idle_session("sess-resumed")

@@ -2679,6 +2679,115 @@ class TestCopilotProviderResolvedModel:
         assert result.model == self._RESOLVED_MODEL_FROM_SDK
 
     @pytest.mark.asyncio
+    async def test_concrete_model_mismatch_is_warned_without_changing_attribution(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A different answering model is reported; pricing keeps the configured name."""
+        provider = CopilotProvider(retry_config=RetryConfig(max_attempts=1))
+        provider._client = self._FakeClient()
+        agent = AgentDef(name="a", model=self._PRICEABLE_MODEL, prompt="p")
+        events: list[tuple[str, dict[str, Any]]] = []
+
+        async def fake_send(*args: Any, **kwargs: Any) -> SDKResponse:
+            return SDKResponse(
+                content='{"result":"ok"}',
+                resolved_model=self._UNPRICEABLE_RESOLVED_MODEL,
+                models=(self._UNPRICEABLE_RESOLVED_MODEL,),
+            )
+
+        async def noop() -> None:
+            return None
+
+        monkeypatch.setattr(provider, "_ensure_client_started", noop)
+        monkeypatch.setattr(provider, "_send_and_wait", fake_send)
+
+        with caplog.at_level(logging.WARNING, logger="conductor.providers.copilot"):
+            result = await provider.execute(
+                agent=agent,
+                context={},
+                rendered_prompt="p",
+                event_callback=lambda kind, data: events.append((kind, data)),
+            )
+
+        assert result.model == self._PRICEABLE_MODEL
+        ((kind, data),) = events
+        assert kind == "agent_routing_warning"
+        assert data["reason"] == "model_mismatch"
+        assert data["configured_model"] == self._PRICEABLE_MODEL
+        assert data["observed_models"] == [self._UNPRICEABLE_RESOLVED_MODEL]
+        assert "not the configured model gpt-4o" in caplog.text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("configured", "observed"),
+        [("gpt-4o", "gpt-4o"), ("GPT-4o", "gpt-4o"), ("auto", "claude-sonnet-4"), ("gpt-4o", None)],
+    )
+    async def test_matching_or_routed_models_are_not_warned(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        configured: str,
+        observed: str | None,
+    ) -> None:
+        provider = CopilotProvider(retry_config=RetryConfig(max_attempts=1))
+        provider._client = self._FakeClient()
+        agent = AgentDef(name="a", model=configured, prompt="p")
+        events: list[str] = []
+
+        async def fake_send(*args: Any, **kwargs: Any) -> SDKResponse:
+            return SDKResponse(
+                content='{"result":"ok"}',
+                resolved_model=observed,
+                models=(observed,) if observed else (),
+            )
+
+        async def noop() -> None:
+            return None
+
+        monkeypatch.setattr(provider, "_ensure_client_started", noop)
+        monkeypatch.setattr(provider, "_send_and_wait", fake_send)
+
+        with caplog.at_level(logging.WARNING, logger="conductor.providers.copilot"):
+            await provider.execute(
+                agent=agent,
+                context={},
+                rendered_prompt="p",
+                event_callback=lambda kind, data: events.append(kind),
+            )
+
+        assert events == []
+        assert "not the configured model" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_followup_model_mismatch_is_warned(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        provider = CopilotProvider(retry_config=RetryConfig(max_attempts=1))
+        events: list[dict[str, Any]] = []
+
+        async def fake_send(*args: Any, **kwargs: Any) -> SDKResponse:
+            return SDKResponse(
+                content='{"result":"ok"}',
+                resolved_model=self._UNPRICEABLE_RESOLVED_MODEL,
+                models=(self._UNPRICEABLE_RESOLVED_MODEL,),
+            )
+
+        monkeypatch.setattr(provider, "_send_and_wait", fake_send)
+
+        with caplog.at_level(logging.WARNING, logger="conductor.providers.copilot"):
+            result = await provider.send_followup(
+                self._FakeSession(),
+                guidance="continue",
+                agent_name="a",
+                agent_model=self._PRICEABLE_MODEL,
+                event_callback=lambda kind, data: events.append(data),
+            )
+
+        assert result.model == self._PRICEABLE_MODEL
+        assert [event["reason"] for event in events] == ["model_mismatch"]
+        assert "not the configured model gpt-4o" in caplog.text
+
+    @pytest.mark.asyncio
     async def test_send_and_wait_captures_model_from_usage_event(self) -> None:
         """_send_and_wait extracts event.data.model from assistant.usage into resolved_model."""
         from unittest.mock import Mock as _Mock
@@ -2969,8 +3078,10 @@ class TestGithubTokenSessionAuth:
 
         mock_client.resume_session.assert_called_once_with(
             "sess-old-123",
+            model="gpt-4o",
             permissions={"on_request": CopilotProvider._default_permission_handler},
             working_directory=os.getcwd(),
+            events={"streaming": True},
             tools={"large_output": {"enabled": True, "max_size_bytes": 50000}},
             github={"token": "gh-token-value"},
         )

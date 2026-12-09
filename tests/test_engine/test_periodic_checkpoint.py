@@ -745,3 +745,131 @@ class TestHandledFailurePeriodicCheckpoint:
         assert len(at_handler) == 1
         assert at_handler[0].current_agent == "fallback"
         assert at_handler[0].context["agent_errors"]["analyzer"]["kind"] == "provider_error"
+
+
+class TestPeriodicCheckpointProviderSessions:
+    """Boundary checkpoints never carry completed provider sessions (#722)."""
+
+    _WORKFLOW = """
+workflow:
+  name: periodic-sessions
+  entry_point: seed
+  runtime:
+    provider: copilot
+    default_model: gpt-5
+    checkpoint:
+      every_agent: true
+  limits:
+    max_iterations: 30
+agents:
+  - name: seed
+    type: set
+    values:
+      ready: "yes"
+    routes:
+      - to: work
+  - name: work
+    prompt: "TASK:work"
+    routes:
+      - to: gate
+  - name: gate
+    type: human_gate
+    prompt: Again?
+    options:
+      - label: Again
+        value: again
+        route: work
+      - label: Done
+        value: done
+        route: $end
+output:
+  finished: "yes"
+"""
+
+    @staticmethod
+    def _answer(engine: WorkflowEngine, answers: list[str]) -> None:
+        from conductor.gates.human import GateResponse
+
+        async def prompt(_gate: Any) -> GateResponse:
+            value = answers.pop(0)
+            return GateResponse(value=value, label=value)
+
+        engine.gate_handler.prompt = prompt  # type: ignore[method-assign]
+
+    async def test_loop_back_boundaries_export_no_completed_sessions(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from conductor.config.loader import load_workflow
+        from tests.test_providers.copilot_session_harness import (
+            ScriptedCopilotClient,
+            scripted_provider,
+        )
+
+        workflow = tmp_path / "workflow.yaml"
+        workflow.write_text(self._WORKFLOW, encoding="utf-8")
+        client = ScriptedCopilotClient()
+        engine = WorkflowEngine(
+            load_workflow(workflow), scripted_provider(client, monkeypatch), workflow_path=workflow
+        )
+        self._answer(engine, ["again", "again", "done"])
+        save = CheckpointManager.save_checkpoint
+
+        with (
+            patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path),
+            patch.object(CheckpointManager, "save_checkpoint", wraps=save) as spy,
+        ):
+            await engine.run({})
+
+        periodic = [c.kwargs for c in spy.call_args_list if c.kwargs["trigger"] == "periodic"]
+        assert {kwargs["current_agent"] for kwargs in periodic} >= {"work", "gate"}
+        assert all(kwargs["provider_resume_sessions"] == [] for kwargs in periodic)
+        assert all(kwargs["copilot_session_ids"] == {} for kwargs in periodic)
+        assert len(client.creates) == 3
+
+    async def test_unconsumed_restored_candidate_survives_a_boundary_save(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from conductor.cli.run import _run_with_stop_signal
+        from conductor.config.loader import load_workflow
+        from conductor.exceptions import ExecutionError
+        from tests.test_providers.copilot_session_harness import (
+            ScriptedCopilotClient,
+            StopWhen,
+            load_latest,
+            resumed_engine,
+            scripted_provider,
+        )
+
+        workflow = tmp_path / "workflow.yaml"
+        workflow.write_text(self._WORKFLOW, encoding="utf-8")
+        client = ScriptedCopilotClient()
+        client.hang_once.add("work")
+        engine = WorkflowEngine(
+            load_workflow(workflow), scripted_provider(client, monkeypatch), workflow_path=workflow
+        )
+        with (
+            patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path),
+            pytest.raises(ExecutionError, match="stopped by user"),
+        ):
+            await _run_with_stop_signal(engine, {}, StopWhen(client.hung))
+        checkpoint = load_latest(engine)
+        (record,) = checkpoint.provider_resume_sessions
+
+        resumed = resumed_engine(
+            workflow, checkpoint, provider=scripted_provider(client, monkeypatch)
+        )
+        self._answer(resumed, ["done"])
+        save = CheckpointManager.save_checkpoint
+        with (
+            patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path),
+            patch.object(CheckpointManager, "save_checkpoint", wraps=save) as spy,
+        ):
+            await resumed.resume(checkpoint.current_agent, checkpoint=checkpoint)
+
+        periodic = [c.kwargs for c in spy.call_args_list if c.kwargs["trigger"] == "periodic"]
+        # Written at the loop top before the step dispatched: still recoverable.
+        assert periodic[0]["current_agent"] == "work"
+        assert periodic[0]["provider_resume_sessions"] == [record]
+        # Once the step completed, nothing is exported.
+        assert all(kwargs["provider_resume_sessions"] == [] for kwargs in periodic[1:])
+        assert [sid for sid, _ in client.resumes] == [record["session"]]

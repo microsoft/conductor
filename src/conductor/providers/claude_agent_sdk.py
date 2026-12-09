@@ -38,6 +38,7 @@ from conductor.providers.base import (
 )
 from conductor.providers.capabilities import ProviderCapabilities
 from conductor.providers.reasoning import ReasoningEffort, resolve_reasoning_effort
+from conductor.session_resume import CLAUDE_SESSION_KEY_NAMESPACE
 
 if TYPE_CHECKING:
     from claude_agent_sdk import SdkPluginConfig  # ty: ignore[unresolved-import]
@@ -577,8 +578,9 @@ SettingSource = Literal["user", "project", "local"]
 _ALL_TOOLS: Final[str] = "*"
 
 # Prefix for our entries in the checkpoint session map, a flat dict shared by
-# every provider — see :meth:`ClaudeAgentSdkProvider.get_session_ids`.
-_SESSION_KEY_NAMESPACE: Final[str] = "claude-agent-sdk:"
+# every provider — see :meth:`ClaudeAgentSdkProvider.get_session_ids`. Shared
+# with resume, which keeps these explicit entries and drops bare agent names.
+_SESSION_KEY_NAMESPACE: Final[str] = CLAUDE_SESSION_KEY_NAMESPACE
 
 # Message types whose ``session_id`` is the conversation's own. Hook and other
 # auxiliary frames carry unrelated ids — see the capture site in ``execute``.

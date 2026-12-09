@@ -8,6 +8,7 @@ Tests cover:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from typing import Any
@@ -17,6 +18,15 @@ import pytest
 
 from conductor.config.schema import AgentDef
 from conductor.providers.copilot import CopilotProvider
+from conductor.session_resume import (
+    InvocationIdentity,
+    ResumeRecord,
+    invocation_scope,
+)
+from tests.test_providers.copilot_session_harness import (
+    ScriptedCopilotClient,
+    scripted_provider,
+)
 
 
 def _make_agent(name: str = "test_agent") -> AgentDef:
@@ -164,8 +174,10 @@ class TestSessionResumeFallback:
 
         mock_client.resume_session.assert_called_once_with(
             resumed_sid,
+            model="gpt-4o",
             permissions={"on_request": CopilotProvider._default_permission_handler},
             working_directory=os.getcwd(),
+            events={"streaming": True},
             tools={"large_output": {"enabled": True, "max_size_bytes": 50000}},
         )
 
@@ -223,8 +235,10 @@ class TestSessionResumeFallback:
 
         mock_client.resume_session.assert_called_once_with(
             resumed_sid,
+            model="gpt-4o",
             permissions={"on_request": CopilotProvider._default_permission_handler},
             working_directory=os.getcwd(),
+            events={"streaming": True},
             tools={"large_output": {"enabled": True, "max_size_bytes": 50000}},
         )
         mock_client.create_session.assert_not_called()
@@ -273,8 +287,10 @@ class TestSessionResumeFallback:
 
         mock_client.resume_session.assert_called_once_with(
             "stale-sid",
+            model="gpt-4o",
             permissions={"on_request": CopilotProvider._default_permission_handler},
             working_directory=os.getcwd(),
+            events={"streaming": True},
             tools={"large_output": {"enabled": True, "max_size_bytes": 50000}},
         )
         mock_client.create_session.assert_called_once()
@@ -441,3 +457,217 @@ class TestSessionResumeFallback:
 
         mock_client.resume_session.assert_not_called()
         mock_client.create_session.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Invocation-scoped checkpoint recovery (#722)
+# ---------------------------------------------------------------------------
+
+
+def _scope(step: str = "researcher", iteration: int = 0, **extra: Any) -> Any:
+    return InvocationIdentity(workflow="wf", generation=1, step=step, iteration=iteration, **extra)
+
+
+def _candidate(scope: Any, session: str = "sid-old", **settings: Any) -> Any:
+    recorded: dict[str, Any] = {
+        "cwd": os.getcwd(),
+        "model": "gpt-4o",
+        "reasoning_effort": None,
+        "context_tier": None,
+    }
+    recorded.update(settings)
+    return ResumeRecord(provider="copilot", identity=scope, session=session, settings=recorded)
+
+
+async def _scoped_execute(provider: CopilotProvider, agent: AgentDef, scope: Any) -> Any:
+    with invocation_scope(scope):
+        return await provider.execute(agent, {}, "TASK:x")
+
+
+class TestScopedRecovery:
+    async def test_one_resume_then_fresh_sessions_for_the_same_agent(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = ScriptedCopilotClient()
+        provider = scripted_provider(client, monkeypatch, model="gpt-4o")
+        scope = _scope()
+        provider.restore_resume_records([_candidate(scope)])
+
+        for _ in range(3):
+            await _scoped_execute(provider, _make_agent("researcher"), scope)
+
+        assert [sid for sid, _ in client.resumes] == ["sid-old"]
+        assert len(client.creates) == 2
+        # A complete result finishes the invocation: nothing left to export.
+        assert provider.get_resume_records() == []
+
+    async def test_candidate_for_another_invocation_is_not_used(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = ScriptedCopilotClient()
+        provider = scripted_provider(client, monkeypatch, model="gpt-4o")
+        provider.restore_resume_records([_candidate(_scope(iteration=0))])
+
+        await _scoped_execute(provider, _make_agent("researcher"), _scope(iteration=2))
+
+        assert client.resumes == []
+        # Still exported: the invocation it belongs to has not run yet.
+        assert [r.identity for r in provider.get_resume_records()] == [_scope(iteration=0)]
+
+    async def test_scoped_call_never_falls_back_to_the_agent_name_map(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = ScriptedCopilotClient()
+        provider = scripted_provider(client, monkeypatch, model="gpt-4o")
+        provider.set_resume_session_ids({"researcher": "sid-legacy"})
+
+        await _scoped_execute(provider, _make_agent("researcher"), _scope())
+
+        assert client.resumes == []
+
+    async def test_failed_resume_consumes_the_candidate(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = ScriptedCopilotClient()
+        client.resume_error = RuntimeError("gone")
+        provider = scripted_provider(client, monkeypatch, model="gpt-4o")
+        scope = _scope()
+        provider.restore_resume_records([_candidate(scope)])
+
+        await _scoped_execute(provider, _make_agent("researcher"), scope)
+        await _scoped_execute(provider, _make_agent("researcher"), scope)
+
+        assert [sid for sid, _ in client.resumes] == ["sid-old"]
+        assert len(client.creates) == 2
+
+    @pytest.mark.parametrize(
+        ("recorded", "agent_kwargs", "reason"),
+        [
+            ({"model": "gpt-5"}, {}, "model changed from 'gpt-5' to 'gpt-4o'"),
+            ({"reasoning_effort": "high"}, {}, "reasoning_effort changed from 'high' to None"),
+            (
+                {},
+                {"reasoning": {"effort": "low"}},
+                "reasoning_effort changed from None to 'low'",
+            ),
+            ({"context_tier": "long_context"}, {}, "context_tier changed"),
+            ({"cwd": "/elsewhere"}, {}, "working directory changed from /elsewhere"),
+        ],
+    )
+    async def test_changed_settings_start_fresh_with_a_warning(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        recorded: dict[str, Any],
+        agent_kwargs: dict[str, Any],
+        reason: str,
+    ) -> None:
+        client = ScriptedCopilotClient()
+        provider = scripted_provider(client, monkeypatch, model="gpt-4o")
+        monkeypatch.setattr(provider, "_validate_reasoning_effort_for_model", AsyncMock())
+        scope = _scope()
+        provider.restore_resume_records([_candidate(scope, **recorded)])
+        agent = AgentDef(name="researcher", model="gpt-4o", prompt="p", **agent_kwargs)
+
+        with caplog.at_level(logging.WARNING, logger="conductor.providers.copilot"):
+            await _scoped_execute(provider, agent, scope)
+
+        assert client.resumes == []
+        assert len(client.creates) == 1
+        assert reason in caplog.text
+        # Consumed: a retry of the invocation does not reconsider it.
+        assert provider.get_resume_records() == []
+
+    async def test_unrecorded_settings_are_never_assumed_compatible(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client = ScriptedCopilotClient()
+        provider = scripted_provider(client, monkeypatch, model="gpt-4o")
+        scope = _scope()
+        provider.restore_resume_records(
+            [ResumeRecord("copilot", scope, "sid-old", {"cwd": os.getcwd(), "model": "gpt-4o"})]
+        )
+
+        with caplog.at_level(logging.WARNING, logger="conductor.providers.copilot"):
+            await _scoped_execute(provider, _make_agent("researcher"), scope)
+
+        assert client.resumes == []
+        assert "reasoning_effort was not recorded" in caplog.text
+
+    async def test_resume_resends_every_resolved_create_option(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = ScriptedCopilotClient()
+        provider = scripted_provider(client, monkeypatch, model="gpt-4o")
+        monkeypatch.setattr(provider, "_validate_reasoning_effort_for_model", AsyncMock())
+        agent = AgentDef(
+            name="researcher",
+            model="gpt-4o",
+            prompt="p",
+            system_prompt="be brief",
+            reasoning={"effort": "high"},
+            context_tier="long_context",
+        )
+        scope = _scope()
+
+        # The first invocation records its settings; a second provider instance
+        # resumes it with the same declaration.
+        client.hang_once.add("x")
+        with invocation_scope(scope):
+            task = asyncio.ensure_future(provider.execute(agent, {}, "TASK:x"))
+            await client.hung.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        (record,) = provider.get_resume_records()
+
+        resumed = scripted_provider(client, monkeypatch, model="gpt-4o")
+        monkeypatch.setattr(resumed, "_validate_reasoning_effort_for_model", AsyncMock())
+        resumed.restore_resume_records([record])
+        await _scoped_execute(resumed, agent, scope)
+
+        ((sid, options),) = client.resumes
+        (_, created) = client.creates[0]
+        assert sid == record.session
+        # Identical to the create options: nothing the runtime does not keep
+        # across resume is dropped.
+        assert options == created
+        assert options["model"] == "gpt-4o"
+        assert options["inference"] == {"reasoning_effort": "high", "context_tier": "long_context"}
+        assert options["events"] == {"streaming": True}
+        assert options["system_message"] == {"mode": "replace", "content": "be brief"}
+
+    async def test_interrupted_call_stays_recoverable_after_cancellation(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = ScriptedCopilotClient()
+        client.hang_once.add("x")
+        provider = scripted_provider(client, monkeypatch, model="gpt-4o")
+        scope = _scope()
+        with invocation_scope(scope):
+            task = asyncio.ensure_future(provider.execute(_make_agent("researcher"), {}, "TASK:x"))
+        await client.hung.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        (record,) = provider.get_resume_records()
+        assert record.identity == scope
+        assert record.session == "sid-1"
+        assert record.settings == {
+            "cwd": os.getcwd(),
+            "model": "gpt-4o",
+            "reasoning_effort": None,
+            "context_tier": None,
+        }
+
+    async def test_legacy_hook_is_one_shot(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = ScriptedCopilotClient()
+        provider = scripted_provider(client, monkeypatch, model="gpt-4o")
+        provider.set_resume_session_ids({"researcher": "sid-legacy"})
+
+        await provider.execute(_make_agent("researcher"), {}, "TASK:x")
+        await provider.execute(_make_agent("researcher"), {}, "TASK:x")
+
+        assert [sid for sid, _ in client.resumes] == ["sid-legacy"]
+        assert len(client.creates) == 1

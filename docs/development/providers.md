@@ -267,6 +267,36 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
   and MUST never be serialized to checkpoints or event logs. The executor refuses state from a
   provider without support: `src/conductor/executor/agent.py`.
 
+### Checkpoint session recovery (#722)
+
+- Automatic recovery is one-shot and invocation-scoped, never keyed by agent name. The engine
+  names a root step invocation with
+  `src/conductor/session_resume.py::InvocationIdentity` (workflow, generation, step, iteration
+  and, in groups, member or for-each key/index) and passes it as `recovery_invocation` to
+  `AgentExecutor.execute()`, which binds it with `invocation_scope()` only around
+  `provider.execute()`. Providers read it with `current_invocation()`; it never reaches the
+  prompt, YAML models or synthetic grader/dialog calls, and nested engines never pass one.
+- A recovering provider (`copilot`, `hermes`) keeps a `RecoveryLedger`:
+  `restore_resume_records()` installs restored candidates, `take()` consumes the exact
+  invocation's candidate synchronously before any resume `await` (even when the resume is then
+  refused or fails), `track()` records the session right after creation or resumption, and only a
+  complete, non-partial result calls `complete()`. Interrupted, failed and cancelled calls stay
+  tracked until the engine's next checkpoint; never clear them in cancellation cleanup.
+  `get_resume_records()` exports unconsumed candidates and unfinished sessions, and
+  `reset_for_generation()` clears the ledger. Records carry no runtime handles or credentials.
+- Settings are part of the record. A missing setting is unknown, an explicit `None` is a recorded
+  unset value, and any difference (including explicit-to-default) starts a fresh session with a
+  warning. Copilot compares cwd, resolved model, reasoning effort and context tier and re-sends
+  every resolved create option on resume. Hermes replays history with the current model and effort.
+- The engine exports only records of the checkpoint's current step at the current iteration and
+  generation, minus invocations it settled (accepted group members, handled failures). The
+  low-level `set_resume_session_ids()` hooks of Copilot and Hermes remain one-shot compatibility
+  hooks for unscoped calls only; their per-agent-name maps are never checkpoint state.
+- Explicit `session_key` continuity (`claude-agent-sdk`, `session_continuity=True`) is separate: it
+  keeps its namespaced `get_session_ids()` map, which the engine still merges into
+  `copilot_session_ids` and resume still restores. Tests: `tests/test_session_resume.py`,
+  `tests/test_integration/test_checkpoint_session_isolation.py`.
+
 ### Generation reset (continue-as-new, #669)
 
 - A root `$continue` route starts a new generation of the same run. At that boundary the engine
@@ -289,8 +319,8 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
   `ProviderRegistry.generation_reset_refusals()` maps ACTIVE provider types to reasons; for providers
   not yet created use `capabilities.py::generation_reset_supported` or
   `ProviderRegistry.supports_generation_reset`, which read settings without instantiating.
-- Per provider: Copilot clears histories, session and cwd maps, `_fusion_session_ids` and the
-  interrupted session, then strictly stops an owned spawned runtime so the next call spawns a fresh
+- Per provider: Copilot clears histories, session and cwd maps, recovery records,
+  `_fusion_session_ids` and the interrupted session, then strictly stops an owned spawned runtime so the next call spawns a fresh
   one lazily; it refuses an external `runtime_url`/`COPILOT_PROVIDER_RUNTIME_URL` and an injected
   client (one that is not `_owned_legacy_client`), and keeps `mock_handler`. `claude`/`openai`
   clear `_retry_history` and strictly close the per-cwd MCP pool via
@@ -298,7 +328,8 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
   in-flight connect; a manager whose close failed stays pooled for terminal `close()`).
   `claude-agent-sdk` clears current and restored `session_key` maps and the `settings_dir` warning
   latch, refusing while a keyed session is in flight. `hermes` drops current and restored
-  conversation references but never calls `cleanup_sessions()` (the directory is shared).
+  conversation references and recovery records but never calls `cleanup_sessions()` (the
+  directory is shared and earlier checkpoints may reference its snapshots).
 - Distinct from in-memory continuation (`supports_continuation`, one execution's validator retry),
   session continuity and checkpoint resume (which deliberately carry sessions forward), and
   terminal `close()` (end of run, best effort for some providers). Tests:
@@ -362,8 +393,10 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
 
 - Experimental; `mcp_tools=False` (so `tools: []` genuinely disables tools and stays valid),
   `interrupt=False`, `reasoning_effort` without `max` (re-checked at execute time), skills via eager
-  injection. It keys session ids by bare agent name, like Copilot, so the two can still shadow each
-  other in a merged checkpoint map (known limitation). See [Hermes](../providers/hermes.md).
+  injection. Checkpoint recovery follows the contract above: history is saved only for an
+  unfinished scoped invocation that captured messages, as a uniquely named snapshot published by an
+  atomic rename (never `<agent>.json`); a call interrupted before any history was captured restarts
+  fresh. See [Hermes](../providers/hermes.md).
 
 ### ACA provider
 

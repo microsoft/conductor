@@ -21,9 +21,12 @@ from conductor.providers.factory import create_provider
 from conductor.providers.resolution import provider_type_for_agent
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from conductor.config.schema import AgentDef, ProviderSettings, RuntimeConfig, WorkflowConfig
     from conductor.execution.types import ManagedWorkspaceContext
     from conductor.redaction import RunRedactor
+    from conductor.session_resume import ResumeRecord
 
 
 ProviderType = ProviderName
@@ -118,6 +121,10 @@ class ProviderRegistry:
         self._default_provider_type: ProviderType = config.workflow.runtime.provider.name
         self._resume_session_ids: dict[str, str] = {}
         self._resume_session_cwds: dict[str, str] = {}
+        # Restored automatic-recovery records for providers not created yet,
+        # by provider type. Handed over (and removed) when the provider is
+        # created, so a consumed record can never be reinstalled from here.
+        self._pending_resume_records: dict[str, list[ResumeRecord]] = {}
         self._workspace_releases: dict[str, _WorkspaceRelease] = {}
         self._close_tasks: set[asyncio.Task[None]] = set()
 
@@ -267,6 +274,9 @@ class ProviderRegistry:
                 provider.set_resume_session_ids(self._resume_session_ids)  # type: ignore[union-attr]
             if self._resume_session_cwds and hasattr(provider, "set_resume_session_cwds"):
                 provider.set_resume_session_cwds(self._resume_session_cwds)  # type: ignore[union-attr]
+            seeded = self._pending_resume_records.pop(provider_type, None)
+            if seeded:
+                self._forward_resume_records(provider_type, provider, seeded)
 
             self._providers[provider_type] = provider
             return provider
@@ -558,6 +568,49 @@ class ProviderRegistry:
             if hasattr(provider, "set_resume_session_cwds"):
                 provider.set_resume_session_cwds(cwds)  # type: ignore[union-attr]
 
+    def restore_resume_records(self, records: Iterable[ResumeRecord]) -> None:
+        """Restore automatic-recovery records from a checkpoint.
+
+        Each record goes to the provider type it names: directly to an
+        already-active provider, otherwise held until that provider is
+        created. Replaces any records still held from an earlier restore.
+
+        Args:
+            records: Validated records of the checkpoint's unfinished invocations.
+        """
+        grouped: dict[str, list[ResumeRecord]] = {}
+        for record in records:
+            grouped.setdefault(record.provider, []).append(record)
+        self._pending_resume_records = {}
+        for provider_type, items in grouped.items():
+            active = self._providers.get(cast(ProviderType, provider_type))
+            if active is None:
+                self._pending_resume_records[provider_type] = items
+            else:
+                self._forward_resume_records(provider_type, active, items)
+
+    def pending_resume_records(self) -> list[ResumeRecord]:
+        """Return restored records still held for providers not created yet.
+
+        A checkpoint written before such a provider runs must keep them.
+        """
+        return [record for items in self._pending_resume_records.values() for record in items]
+
+    @staticmethod
+    def _forward_resume_records(
+        provider_type: str, provider: AgentProvider, records: list[ResumeRecord]
+    ) -> None:
+        restore = getattr(provider, "restore_resume_records", None)
+        if callable(restore):
+            restore(records)
+            return
+        logger.warning(
+            "Provider %r cannot resume checkpoint sessions; %d interrupted "
+            "invocation(s) will start fresh sessions",
+            provider_type,
+            len(records),
+        )
+
     def supports_generation_reset(self, provider_type: str) -> bool:
         """Return whether ``provider_type`` can reset for a continue-as-new boundary.
 
@@ -598,8 +651,9 @@ class ProviderRegistry:
         """Reset every active provider and drop restored resume seeds for a new generation.
 
         Holds the creation lock throughout, so no provider is constructed with
-        stale seeds mid-reset. The pending resume id and cwd maps are cleared,
-        including seeds meant for providers not yet created. Only already-active
+        stale seeds mid-reset. The pending resume id and cwd maps and held
+        recovery records are cleared, including seeds meant for providers not
+        yet created. Only already-active
         providers are reset; none is instantiated, and none is closed. Every
         provider is attempted before the first failure is raised, with the
         others attached as notes.
@@ -610,6 +664,7 @@ class ProviderRegistry:
         async with self._provider_lock:
             self._resume_session_ids = {}
             self._resume_session_cwds = {}
+            self._pending_resume_records = {}
             active = list(self._providers.items())
             seen: set[int] = set()
             errors: list[tuple[str, Exception]] = []

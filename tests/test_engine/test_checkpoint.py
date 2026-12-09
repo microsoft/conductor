@@ -431,6 +431,53 @@ class TestSaveCheckpoint:
         cp = CheckpointManager.load_checkpoint(path)
         assert cp.copilot_session_cwds == {}
 
+    def test_provider_resume_sessions_round_trip(self, tmp_path: Path) -> None:
+        """Requirement: structured resume records persist through save+load (#722)."""
+        from conductor.session_resume import InvocationIdentity, ResumeRecord
+
+        record = ResumeRecord(
+            "copilot",
+            InvocationIdentity(
+                workflow="wf", generation=2, step="fan", iteration=4, member="w", item_key="k"
+            ),
+            "sid-9",
+            {"cwd": "/repo", "model": "gpt-5", "reasoning_effort": None},
+        ).to_dict()
+        wf = _write_workflow(tmp_path)
+
+        with patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path):
+            path = CheckpointManager.save_checkpoint(
+                wf,
+                _make_context(),
+                _make_limits(),
+                "fan",
+                RuntimeError("err"),
+                {},
+                provider_resume_sessions=[record],
+            )
+
+        assert path is not None
+        cp = CheckpointManager.load_checkpoint(path)
+        assert cp.provider_resume_sessions == [record]
+        (parsed,) = [ResumeRecord.from_dict(item) for item in cp.provider_resume_sessions]
+        # An explicitly unset setting stays distinct from a missing one.
+        assert parsed.settings["reasoning_effort"] is None
+        assert "context_tier" not in parsed.settings
+
+    def test_provider_resume_sessions_omitted_when_empty(self, tmp_path: Path) -> None:
+        wf = _write_workflow(tmp_path)
+
+        with patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path):
+            path = CheckpointManager.save_checkpoint(
+                wf, _make_context(), _make_limits(), "a", None, {}, provider_resume_sessions=[]
+            )
+
+        assert path is not None
+        data = json.loads(path.read_text())
+        assert "provider_resume_sessions" not in data
+        assert data["version"] == CheckpointManager.CHECKPOINT_VERSION
+        assert CheckpointManager.load_checkpoint(path).provider_resume_sessions == []
+
     def test_run_id_and_event_log_path_included(self, tmp_path: Path) -> None:
         """``run_id`` and ``event_log_path`` round-trip through save+load.
 
@@ -635,6 +682,38 @@ class TestLoadCheckpoint:
         cp = CheckpointManager.load_checkpoint(legacy)
         assert cp.copilot_session_ids == {"a": "sid-1"}
         assert cp.copilot_session_cwds == {}
+        # Additive field: an older supported checkpoint has no resume records.
+        assert cp.provider_resume_sessions == []
+
+    @pytest.mark.parametrize("value", [{"a": 1}, "junk", [1, "x"]])
+    def test_malformed_provider_resume_sessions_load_empty_with_a_warning(
+        self, tmp_path: Path, value: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Requirement: an unusable optional field never blocks the resume itself."""
+        path = tmp_path / "malformed.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "working_dir_base": str(tmp_path),
+                    "workflow_path": "/x.yaml",
+                    "workflow_hash": "sha256:abc",
+                    "created_at": "2026-01-01T00:00:00+00:00",
+                    "failure": {"error_type": "X", "message": "m", "agent": "a", "iteration": 0},
+                    "inputs": {},
+                    "current_agent": "a",
+                    "context": {"workflow_inputs": {}, "agent_outputs": {}},
+                    "limits": {"current_iteration": 0, "max_iterations": 10},
+                    "provider_resume_sessions": value,
+                }
+            )
+        )
+
+        with caplog.at_level(logging.WARNING, logger="conductor.engine.checkpoint"):
+            cp = CheckpointManager.load_checkpoint(path)
+
+        assert cp.provider_resume_sessions == []
+        assert "malformed provider_resume_sessions" in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -1899,3 +1978,87 @@ class TestActiveGateField:
 
         assert "active_gate" not in json.loads(legacy.read_text())
         assert CheckpointManager.load_checkpoint(legacy).active_gate is None
+
+
+# ---------------------------------------------------------------------------
+# Engine collection of provider resume records (#722)
+# ---------------------------------------------------------------------------
+
+
+class TestEngineResumeRecordCollection:
+    @staticmethod
+    def _engine(tmp_path: Path, providers: dict[str, Any]) -> Any:
+        from unittest.mock import Mock
+
+        from conductor.config.schema import AgentDef, WorkflowConfig, WorkflowDef
+        from conductor.engine.workflow import WorkflowEngine
+
+        config = WorkflowConfig(
+            workflow=WorkflowDef(name="wf", entry_point="a"),
+            agents=[AgentDef(name="a", prompt="p")],
+        )
+        registry = Mock()
+        registry.get_active_providers.return_value = providers
+        registry.pending_resume_records.return_value = []
+        engine = WorkflowEngine(config, registry=registry, workflow_path=_write_workflow(tmp_path))
+        engine._current_agent_name = "a"
+        return engine
+
+    @staticmethod
+    def _provider(records: list[Any] | Exception) -> Any:
+        class _Recovering:
+            def get_resume_records(self) -> list[Any]:
+                if isinstance(records, Exception):
+                    raise records
+                return records
+
+        return _Recovering()
+
+    def test_a_failing_provider_costs_only_its_own_records(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from conductor.session_resume import InvocationIdentity, ResumeRecord
+
+        identity = InvocationIdentity(workflow="wf", generation=1, step="a", iteration=0)
+        good = ResumeRecord("copilot", identity, "sid-1", {"model": None})
+        engine = self._engine(
+            tmp_path,
+            {
+                "hermes": self._provider(RuntimeError("exploded")),
+                "copilot": self._provider([good]),
+            },
+        )
+
+        with (
+            patch.object(CheckpointManager, "save_checkpoint") as save,
+            caplog.at_level(logging.WARNING),
+        ):
+            engine._write_checkpoint(None, "periodic")
+
+        assert save.call_args.kwargs["provider_resume_sessions"] == [good.to_dict()]
+        assert "'hermes'" in caplog.text
+
+    def test_only_the_current_steps_unsettled_records_are_written(self, tmp_path: Path) -> None:
+        from conductor.session_resume import InvocationIdentity, ResumeRecord
+
+        def record(**identity: Any) -> ResumeRecord:
+            fields: dict[str, Any] = {"workflow": "wf", "generation": 1, "step": "a"}
+            fields.update({"iteration": 0, **identity})
+            return ResumeRecord("copilot", InvocationIdentity(**fields), "sid", {})
+
+        current = record()
+        settled = record(member="done")
+        stale = [
+            record(iteration=1),
+            record(step="b"),
+            record(generation=2),
+            record(workflow="other"),
+            record(phase="retry"),
+        ]
+        engine = self._engine(tmp_path, {"copilot": self._provider([current, settled, *stale])})
+        engine._settle_invocation(settled.identity)
+
+        with patch.object(CheckpointManager, "save_checkpoint") as save:
+            engine._write_checkpoint(None, "periodic")
+
+        assert save.call_args.kwargs["provider_resume_sessions"] == [current.to_dict()]

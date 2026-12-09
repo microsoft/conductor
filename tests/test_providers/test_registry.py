@@ -1191,3 +1191,89 @@ class TestRootProvider:
 
         assert root is agent_provider
         assert seam.calls == 1
+
+
+class RecoveringProvider(MockProvider, abstract=True):
+    """A provider with structured checkpoint recovery backed by a real ledger."""
+
+    def __init__(self, provider_type: str) -> None:
+        from conductor.session_resume import RecoveryLedger
+
+        super().__init__(provider_type)
+        self.ledger = RecoveryLedger(provider_type)
+        self.restored: list[list[Any]] = []
+
+    def restore_resume_records(self, records: Iterable[Any]) -> None:
+        records = list(records)
+        self.restored.append(records)
+        self.ledger.restore(records)
+
+    def get_resume_records(self) -> list[Any]:
+        return self.ledger.export()
+
+
+def _resume_record(provider: str, step: str = "test_agent") -> Any:
+    from conductor.session_resume import InvocationIdentity, ResumeRecord
+
+    identity = InvocationIdentity(workflow="wf", generation=1, step=step, iteration=0)
+    return ResumeRecord(provider, identity, f"{provider}-sid", {"model": None})
+
+
+class TestResumeRecords:
+    """Structured automatic-recovery records are routed per provider (#722)."""
+
+    async def test_active_provider_receives_only_its_records(self) -> None:
+        registry = ProviderRegistry(create_test_config())
+        copilot = RecoveringProvider("copilot")
+        registry._providers["copilot"] = copilot
+
+        registry.restore_resume_records([_resume_record("copilot"), _resume_record("hermes")])
+
+        assert copilot.restored == [[_resume_record("copilot")]]
+        # Held for the provider that does not exist yet.
+        assert registry.pending_resume_records() == [_resume_record("hermes")]
+
+    async def test_lazy_provider_is_seeded_once_and_never_reseeded(self) -> None:
+        registry = ProviderRegistry(create_test_config())
+        registry.restore_resume_records([_resume_record("copilot")])
+        assert registry.pending_resume_records() == [_resume_record("copilot")]
+        provider = RecoveringProvider("copilot")
+        agent = AgentDef.model_validate({"name": "test_agent", "prompt": "work"})
+
+        with patch("conductor.providers.registry.create_provider", return_value=provider):
+            assert await registry.get_provider(agent) is provider
+            provider.ledger.take(_resume_record("copilot").identity)
+            await registry.get_provider(agent)
+
+        assert provider.restored == [[_resume_record("copilot")]]
+        assert registry.pending_resume_records() == []
+        # The consumed record is gone everywhere, not reinstalled from a copy.
+        assert provider.get_resume_records() == []
+
+    async def test_provider_without_recovery_drops_its_records_with_a_warning(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        registry = ProviderRegistry(create_test_config())
+        registry._providers["copilot"] = MockProvider("copilot")
+
+        with caplog.at_level("WARNING", logger="conductor.providers.registry"):
+            registry.restore_resume_records([_resume_record("copilot")])
+
+        assert "cannot resume checkpoint sessions" in caplog.text
+        assert registry.pending_resume_records() == []
+
+    async def test_generation_reset_clears_held_records(self) -> None:
+        registry = ProviderRegistry(create_test_config())
+        registry.restore_resume_records([_resume_record("hermes")])
+
+        await registry.reset_for_generation()
+
+        assert registry.pending_resume_records() == []
+
+    async def test_explicit_session_ids_stay_separate(self) -> None:
+        registry = ProviderRegistry(create_test_config())
+        registry.set_resume_session_ids({"claude-agent-sdk:x": "sid"})
+        registry.restore_resume_records([_resume_record("copilot")])
+
+        assert registry._resume_session_ids == {"claude-agent-sdk:x": "sid"}
+        assert registry.pending_resume_records() == [_resume_record("copilot")]

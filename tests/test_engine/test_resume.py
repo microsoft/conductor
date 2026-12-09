@@ -15,7 +15,7 @@ from __future__ import annotations
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from typing import Literal, NoReturn
+from typing import Any, Literal, NoReturn
 from unittest.mock import patch
 
 import pytest
@@ -31,13 +31,13 @@ from conductor.config.schema import (
     WorkflowConfig,
     WorkflowDef,
 )
-from conductor.engine.checkpoint import CheckpointManager
+from conductor.engine.checkpoint import CheckpointData, CheckpointManager
 from conductor.engine.context import WorkflowContext
 from conductor.engine.limits import LimitEnforcer
 from conductor.engine.usage import UsageTracker
 from conductor.engine.workflow import WorkflowEngine
 from conductor.events import WorkflowEvent, WorkflowEventEmitter
-from conductor.exceptions import CheckpointError, ProviderError, TemplateError
+from conductor.exceptions import CheckpointError, ExecutionError, ProviderError, TemplateError
 from conductor.execution.local import LocalRunnerBackend
 from conductor.execution.types import CommandSpec, WorkspaceLease
 from conductor.providers.copilot import CopilotProvider
@@ -1352,3 +1352,201 @@ class TestHandledFailureResume:
         assert result == {"summary": "recovered"}
         assert calls == ["fallback"]  # the source is not re-executed
         assert prompts == ["Recover from provider_error: HTTP 503 from model"] * 2
+
+
+class TestProviderSessionRecovery:
+    """Which provider sessions a checkpoint lets ``resume`` continue (#722)."""
+
+    _WORKFLOW = """
+workflow:
+  name: recovery
+  entry_point: work
+  runtime:
+    provider: copilot
+    default_model: gpt-5
+  limits:
+    max_iterations: 20
+agents:
+  - name: work
+    prompt: "TASK:work"
+    on_failure:
+      to: work
+    routes:
+      - to: done
+        when: "{when}"
+  - name: done
+    type: set
+    values:
+      ok: "yes"
+    routes:
+      - to: $end
+output:
+  finished: "yes"
+"""
+
+    @pytest.fixture(autouse=True)
+    def _checkpoints(self, tmp_path: Path) -> Any:
+        directory = tmp_path / "checkpoints"
+        directory.mkdir()
+        with patch.object(CheckpointManager, "get_checkpoints_dir", return_value=directory):
+            yield
+
+    def _workflow(self, tmp_path: Path, when: str = "{{ true }}") -> Path:
+        path = tmp_path / "workflow.yaml"
+        path.write_text(self._WORKFLOW.replace("{when}", when), encoding="utf-8")
+        return path
+
+    async def _interrupted(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **engine_kwargs: Any
+    ) -> tuple[Path, Any, CheckpointData]:
+        from conductor.cli.run import _run_with_stop_signal
+        from conductor.config.loader import load_workflow
+        from tests.test_providers.copilot_session_harness import (
+            ScriptedCopilotClient,
+            StopWhen,
+            load_latest,
+            scripted_provider,
+        )
+
+        workflow = self._workflow(tmp_path)
+        client = ScriptedCopilotClient()
+        client.hang_once.add("work")
+        engine = WorkflowEngine(
+            load_workflow(workflow), scripted_provider(client, monkeypatch), workflow_path=workflow
+        )
+        with pytest.raises(ExecutionError, match="stopped by user"):
+            await _run_with_stop_signal(engine, {}, StopWhen(client.hung))
+        return workflow, client, load_latest(engine)
+
+    async def test_single_provider_engine_restores_the_record(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tests.test_providers.copilot_session_harness import resumed_engine, scripted_provider
+
+        workflow, client, checkpoint = await self._interrupted(tmp_path, monkeypatch)
+        provider = scripted_provider(client, monkeypatch)
+        engine = resumed_engine(workflow, checkpoint, provider=provider)
+
+        await engine.resume(checkpoint.current_agent, checkpoint=checkpoint)
+
+        assert [sid for sid, _ in client.resumes] == ["sid-1"]
+        assert provider.get_resume_records() == []
+
+    async def test_registry_engine_restores_the_record_lazily(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from conductor.config.loader import load_workflow
+        from conductor.providers.registry import ProviderRegistry
+        from tests.test_providers.copilot_session_harness import resumed_engine, scripted_provider
+
+        workflow, client, checkpoint = await self._interrupted(tmp_path, monkeypatch)
+        registry = ProviderRegistry(load_workflow(workflow))
+        engine = resumed_engine(workflow, checkpoint, registry=registry)
+        provider = scripted_provider(client, monkeypatch)
+
+        with patch("conductor.providers.registry.create_provider", return_value=provider):
+            await engine.resume(checkpoint.current_agent, checkpoint=checkpoint)
+
+        assert [sid for sid, _ in client.resumes] == ["sid-1"]
+        assert registry.pending_resume_records() == []
+
+    async def test_failure_before_session_creation_keeps_the_candidate(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tests.test_providers.copilot_session_harness import (
+            load_latest,
+            resumed_engine,
+            scripted_provider,
+        )
+
+        workflow, client, checkpoint = await self._interrupted(tmp_path, monkeypatch)
+        provider = scripted_provider(client, monkeypatch)
+
+        async def runtime_down() -> None:
+            raise ProviderError("runtime unavailable", is_retryable=False)
+
+        monkeypatch.setattr(provider, "_ensure_client_started", runtime_down)
+        engine = resumed_engine(workflow, checkpoint, provider=provider)
+        with pytest.raises(ProviderError, match="runtime unavailable"):
+            await engine.resume(checkpoint.current_agent, checkpoint=checkpoint)
+
+        # The provider never reached the candidate, so the next resume can.
+        assert load_latest(engine).provider_resume_sessions == checkpoint.provider_resume_sessions
+        assert client.resumes == []
+
+    async def test_post_completion_routing_failure_exports_no_session(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from conductor.config.loader import load_workflow
+        from tests.test_providers.copilot_session_harness import (
+            ScriptedCopilotClient,
+            load_latest,
+            scripted_provider,
+        )
+
+        workflow = self._workflow(tmp_path, when="{{ work.output.missing.deeper > 1 }}")
+        client = ScriptedCopilotClient()
+        engine = WorkflowEngine(
+            load_workflow(workflow), scripted_provider(client, monkeypatch), workflow_path=workflow
+        )
+
+        with pytest.raises(Exception):  # noqa: B017 - any routing failure
+            await engine.run({})
+
+        checkpoint = load_latest(engine)
+        assert checkpoint.current_agent == "work"
+        # The agent's call completed; only the routing after it failed.
+        assert checkpoint.provider_resume_sessions == []
+
+    async def test_handled_failure_session_is_never_resumed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from conductor.cli.run import _run_with_stop_signal
+        from conductor.config.loader import load_workflow
+        from tests.test_providers.copilot_session_harness import (
+            ScriptedCopilotClient,
+            StopWhen,
+            load_latest,
+            scripted_provider,
+        )
+
+        workflow = self._workflow(tmp_path)
+        client = ScriptedCopilotClient()
+        # The first call fails and is routed back to ``work`` by on_failure;
+        # the handler invocation is then interrupted.
+        client.fail_once.add("work")
+        client.hang_once.add("work")
+        engine = WorkflowEngine(
+            load_workflow(workflow), scripted_provider(client, monkeypatch), workflow_path=workflow
+        )
+        with pytest.raises(ExecutionError, match="stopped by user"):
+            await _run_with_stop_signal(engine, {}, StopWhen(client.hung))
+
+        (record,) = load_latest(engine).provider_resume_sessions
+        assert record["session"] == "sid-2"
+        assert record["identity"]["iteration"] == 1
+
+    async def test_second_interruption_after_resume_exports_the_session_again(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from conductor.cli.run import _resume_with_stop_signal
+        from tests.test_providers.copilot_session_harness import (
+            StopWhen,
+            load_latest,
+            resumed_engine,
+            scripted_provider,
+        )
+
+        workflow, client, checkpoint = await self._interrupted(tmp_path, monkeypatch)
+        client.hang_once.add("work")
+        client.hung.clear()
+        engine = resumed_engine(
+            workflow, checkpoint, provider=scripted_provider(client, monkeypatch)
+        )
+
+        with pytest.raises(ExecutionError, match="stopped by user"):
+            await _resume_with_stop_signal(
+                engine, checkpoint.current_agent, StopWhen(client.hung), checkpoint=checkpoint
+            )
+
+        assert load_latest(engine).provider_resume_sessions == checkpoint.provider_resume_sessions

@@ -371,7 +371,11 @@ class WebDashboard:
 
         @app.post("/api/kill")
         async def kill_workflow() -> JSONResponse:
-            """Hard-stop the workflow (no resume possible)."""
+            """Hard-stop the current run.
+
+            The engine is cancelled and then attempts a checkpoint, so the run
+            can usually be continued with ``conductor resume``.
+            """
             self._stop_event.set()
             self._kill_event.set()
             self._bg_event.set()

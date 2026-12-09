@@ -252,6 +252,53 @@ async def test_resume_and_dialog_use_fresh_clients(
         assert session_rpc["params"]["workingDirectory"] == str(selected_cwd)
 
 
+async def test_scoped_recovery_resumes_once_in_a_fresh_owned_runtime(
+    workspace: ManagedWorkspaceContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: a restored checkpoint session is resumed only by its own invocation,
+    # in a new owned runtime with the recorded cwd; later invocations start fresh and
+    # every runtime is still released.
+    from conductor.session_resume import InvocationIdentity, ResumeRecord, invocation_scope
+
+    monkeypatch.setenv("COPILOT_FIXTURE_MODE", "history")
+    provider = CopilotProvider()
+    definition = agent()
+    scope = InvocationIdentity(workflow="wf", generation=1, step="a", iteration=0)
+    with invocation_scope(scope):
+        await provider.execute(definition, {}, "first", managed_workspace=workspace)
+    # A complete result is never recoverable state.
+    assert provider.get_resume_records() == []
+    provider.restore_resume_records(
+        [
+            ResumeRecord(
+                "copilot",
+                scope,
+                provider.get_session_ids()["a"],
+                {
+                    "cwd": provider.get_session_cwds()["a"],
+                    "model": provider._default_model,
+                    "reasoning_effort": None,
+                    "context_tier": None,
+                },
+            )
+        ]
+    )
+    with invocation_scope(scope):
+        second = await provider.execute(definition, {}, "second", managed_workspace=workspace)
+        third = await provider.execute(definition, {}, "third", managed_workspace=workspace)
+    await provider.release_workspace(workspace.root)
+
+    assert json.loads(second.content["result"]) == {"history": ["first", "second"]}
+    assert json.loads(third.content["result"]) == {"history": ["third"]}
+    wires = receipts(tmp_path)
+    assert len(wires) == 3
+    assert sum(any(item.get("method") == "session.resume" for item in wire) for wire in wires) == 1
+    proofs = workspace.process_scopes.proofs
+    assert len({proof.invocation_id for proof in proofs}) == 3
+    assert all(proof.kernel_empty and proof.custodian_reaped for proof in proofs)
+    assert provider._client is None
+
+
 async def test_retry_joins_first_native_attempt_before_starting_second(
     workspace: ManagedWorkspaceContext,
     monkeypatch: pytest.MonkeyPatch,
@@ -923,7 +970,8 @@ async def test_model_budgets_reach_wire_on_create_resume_and_dialog(
     assert creates.keys() == {"conductor/small", "conductor/org/large-model"}
     create, dialog = creates["conductor/small"], creates["conductor/org/large-model"]
     _assert_budgets(create, "small", _WIRE_SMALL)
-    assert "model" not in resume["params"]
+    # Checkpoint resume re-selects the current model, qualified like create.
+    assert resume["params"]["model"] == "conductor/small"
     _assert_budgets(resume, "small", _WIRE_SMALL)
     _assert_budgets(dialog, "org/large-model", _WIRE_LARGE)
 

@@ -448,6 +448,34 @@ the environment configuration, start a fresh run with `conductor run`.
 | `--web-port PORT` | | Port for web dashboard (0 = auto-select) |
 | `--no-interactive` | | Disable Esc-to-interrupt capability |
 
+### Provider Sessions on Resume
+
+Resuming restores every saved workflow input and step output. Provider
+conversations are reused much more narrowly:
+
+- Only an agent call that was still running when the run stopped (for
+  example, stopped mid-agent, or killed while its turn was in flight) can
+  continue its previous Copilot or Hermes conversation, and only once. Every
+  later call, including a loop back to an agent with the same name, starts a
+  new session with that agent's own model and settings.
+- For Copilot, if the agent's working directory, model, reasoning effort or
+  context tier changed since the checkpoint, the interrupted call also starts
+  a new session, with a warning. Hermes replays the saved conversation with
+  the agent's current model and reasoning effort.
+- In a parallel or for-each group, each unfinished member or item can
+  continue its own session. Members that had already finished run again with
+  new sessions.
+- A sub-workflow (`type: workflow`) restarts from its entry point, so its
+  agents start new sessions.
+- Checkpoints written by older Conductor versions recorded sessions by agent
+  name only. Those cannot be matched to a specific call, so `resume` prints one
+  warning and starts those agents with new sessions. Their saved outputs are
+  kept.
+- Authored `session_key` continuity (`claude-agent-sdk`) is restored as before.
+
+Stopping at a human gate saves no provider session to reuse: every agent call
+before the gate had finished.
+
 ### Execution Environment on Resume
 
 When resuming with `--environment`, Conductor resolves execution profiles

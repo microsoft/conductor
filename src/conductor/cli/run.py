@@ -1974,6 +1974,34 @@ async def _run_with_stop_signal(
     return await _execute_with_stop_signal(engine.run(inputs), dashboard, engine=engine)
 
 
+def _explicit_resume_sessions(cp: Any) -> dict[str, str]:
+    """Return the checkpoint's explicit session continuity map.
+
+    Older checkpoints also recorded automatic sessions keyed only by agent
+    name. Those cannot be matched to the invocation that created them, so
+    reusing one could continue the wrong conversation; they are dropped with
+    one warning and the affected agents start fresh sessions. Saved workflow
+    inputs and outputs are unaffected.
+
+    Args:
+        cp: The loaded checkpoint.
+
+    Returns:
+        The explicit (namespaced ``session_key``) entries.
+    """
+    from conductor.session_resume import partition_legacy_session_map
+
+    explicit, discarded = partition_legacy_session_map(cp.copilot_session_ids or {})
+    if discarded:
+        message = (
+            f"Checkpoint records {len(discarded)} automatic provider session(s) by agent "
+            "name only; they cannot be matched to a specific invocation and will not be "
+            "reused. Those agents start fresh sessions (saved workflow outputs are kept)."
+        )
+        _verbose_console.print(styled("[bold yellow]⚠ Warning:[/bold yellow] {}", message))
+    return explicit
+
+
 async def _resume_with_stop_signal(
     engine: Any,
     current_agent: str,
@@ -3893,15 +3921,12 @@ async def resume_workflow_async(
         async with ProviderRegistry(config, mcp_servers=mcp_servers) as registry:
             verbose_log("Starting resumed workflow execution...")
 
-            # Pass the checkpoint's merged session map so every provider that
-            # supports session resume can pick out its own entries.
-            if cp.copilot_session_ids:
-                registry.set_resume_session_ids(cp.copilot_session_ids)
-            # Pass the sessions' original working directories so the provider
-            # can skip resuming a session whose cwd changed since creation.
-            # Pre-cwd checkpoints carry an empty mapping (legacy behavior).
-            if cp.copilot_session_cwds:
-                registry.set_resume_session_cwds(cp.copilot_session_cwds)
+            # Only explicit ``session_key`` continuity is restored from the
+            # legacy session map. Automatic sessions are restored per
+            # invocation by ``engine.resume(checkpoint=...)``.
+            explicit_sessions = _explicit_resume_sessions(cp)
+            if explicit_sessions:
+                registry.set_resume_session_ids(explicit_sessions)
 
             # Set up interrupt listener if interactive mode is enabled
             # Disabled in --web mode since the CLI isn't used for interaction
