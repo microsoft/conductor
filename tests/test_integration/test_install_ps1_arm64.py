@@ -234,7 +234,9 @@ def run_helpers(shell: str, tmp_path: Path, body: str, data: object = None) -> o
         f"$Data = Get-Content -LiteralPath '{str(data_path).replace(chr(39), chr(39) * 2)}' "
         "-Raw | ConvertFrom-Json\n"
         "$Result = & {\n" + body + "\n}\n"
-        "ConvertTo-Json -InputObject $Result -Depth 4 -Compress | Set-Content -LiteralPath "
+        # Windows PowerShell 5.1 emits nothing for a top-level null.
+        "ConvertTo-Json -InputObject @{ Result = $Result } -Depth 4 -Compress | "
+        "Set-Content -LiteralPath "
         f"'{str(result_path).replace(chr(39), chr(39) * 2)}' -Encoding ASCII\n",
         encoding="utf-8-sig",
     )
@@ -248,7 +250,11 @@ def run_helpers(shell: str, tmp_path: Path, body: str, data: object = None) -> o
         check=False,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    return json.loads(result_path.read_text(encoding="ascii"))
+    return json.loads(result_path.read_text(encoding="ascii"))["Result"]
+
+
+def test_helper_results_preserve_null(shell: str, tmp_path: Path) -> None:
+    assert run_helpers(shell, tmp_path, "$null") is None
 
 
 # Turns ``$Data`` into the hashtable Get-HostArchitectureEvidence returns.
@@ -316,14 +322,12 @@ def test_an_unavailable_probe_is_unknown_not_fatal(shell: str, tmp_path: Path) -
     assert result == {"Arch": None, "Arm64": False}
 
 
-def test_the_real_probe_reads_the_emulation_variable(
-    shell: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("PROCESSOR_ARCHITEW6432", "ARM64")
-
+def test_the_real_probe_reads_the_emulation_variable(shell: str, tmp_path: Path) -> None:
     result = run_helpers(
         shell,
         tmp_path,
+        # Windows initializes architecture variables when the child process starts.
+        "$env:PROCESSOR_ARCHITEW6432 = 'ARM64'\n"
         "$e = Get-HostArchitectureEvidence\n"
         "@{ W6432 = $e.ProcessorArchiteW6432; IsWindows = $e.IsWindows; "
         "Arch = (Get-WindowsHostArchitecture) }",
