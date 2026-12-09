@@ -11,6 +11,56 @@ Pending changes are collected as fragment files in [`changelog.d/`](changelog.d/
 and compiled into this file at release time.
 
 <!-- towncrier release notes start -->
+## [0.1.53] - 2026-12-09
+
+### Added
+
+- **Per-monitor control for `conductor service`**: `conductor service trigger
+  NAME` runs one pass of a scheduled monitor now through the running supervisor
+  (queued behind a running pass under `overlap: queue`, without moving the
+  cadence), and `conductor service pause NAME` / `resume NAME` stop and restart
+  launches for one monitor without stopping its run or editing `service.yaml`.
+  A pause persists across restarts, keeps the monitor's owed pass and backoff
+  deadline, and discards occurrences that come due while paused. All three
+  accept `--json`, and `conductor service status` shows paused monitors and
+  their held work. All three require a supervisor running this Conductor
+  version. Before downgrading to an older version, clear pauses and drain queued
+  manual triggers so it can read the service state. See `docs/service.md`. (#720)
+- `service.yaml` monitors accept an optional `description`, reported in
+  `conductor service status --json` so dashboards can show what each monitor
+  does. Editing it never relaunches a run. (#721)
+
+### Fixed
+
+- `conductor doctor` now reports OpenAI reasoning-effort support for recognized
+  reasoning models instead of showing it as unknown. Configuring
+  `reasoning.effort` on legacy non-reasoning `gpt-4*`, `gpt-3.5*` or
+  `chatgpt-4o*` models now fails early on the default OpenAI endpoint. Unknown
+  models and custom `base_url` endpoints still skip this capability check. (#715)
+- **Windows ARM64 installs no longer pull in `tiktoken`**: Conductor no longer
+  requests the `openai` extra of `pydantic-ai-slim`, whose unused `tiktoken`
+  tokenizer has no Windows ARM64 wheels and failed to build without Rust. OpenAI
+  chat still works through the direct `openai` dependency. `cryptography` still
+  has to be built from source on an ARM64 Python, so native Windows ARM64
+  installs remain unsupported: when such a build fails, the Windows installer now
+  explains how to install with an x64 Python by setting `UV_PYTHON` (see the
+  README's "Windows ARM64" section). (#716)
+- `conductor resume` no longer reuses one Copilot or Hermes conversation for
+  every later agent with the same name. Only interrupted agent calls, including
+  unfinished parallel or for-each members, can continue their own sessions,
+  once. Later visits, completed group members and agents in restarted
+  sub-workflows start fresh with their own models. Copilot can recover a session
+  even if interrupted before sending the turn, but starts fresh with a warning
+  if its working directory, model, reasoning effort or context tier changed.
+  Hermes replays only captured history, using the current model and reasoning
+  effort, and starts fresh if no history was captured. Copilot also warns when a
+  concrete configured model is answered by a different model. Older checkpoints'
+  sessions saved only by agent name are ignored with a warning; saved workflow
+  inputs and outputs are kept. Explicit `claude-agent-sdk` `session_key`
+  continuity is unchanged. See
+  `docs/cli-reference.md#provider-sessions-on-resume`. (#722)
+
+
 ## [0.1.52] - 2026-12-08
 
 ### Fixed
