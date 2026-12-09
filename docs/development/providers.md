@@ -250,7 +250,9 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
   max=59904, i.e. 64000 minus 4096 answer headroom), and
   `src/conductor/providers/_pydantic_ai/agent_builder.py::_coerce_for_thinking` forces temperature
   to 1.0 and raises `max_tokens` above the budget. OpenAI checks the model profile's
-  `openai_supports_reasoning` at agent-build time; an unavailable attribute skips the check.
+  `openai_supports_reasoning` at agent-build time; the check is tri-state and
+  only rejects (`False`) legacy `gpt-4*`/`gpt-3.5*`/`chatgpt-4o*` models on the default endpoint;
+  unknown models and any custom `base_url` skip it.
 
 ### In-memory continuation
 

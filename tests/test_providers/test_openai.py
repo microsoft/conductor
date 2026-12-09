@@ -754,10 +754,7 @@ class TestConnectionHelpers:
         """Requirement: reasoning-capable models advertise the provider effort tuple."""
 
         def _fake_profile(model: str) -> Any:
-            class Profile:
-                openai_supports_reasoning = True
-
-            return Profile()
+            return {"openai_supports_reasoning": True}
 
         monkeypatch.setattr("pydantic_ai.profiles.openai.openai_model_profile", _fake_profile)
         caps = await provider.get_model_capabilities("o3-mini")
@@ -775,10 +772,7 @@ class TestConnectionHelpers:
         """Requirement: non-reasoning models advertise no supported reasoning efforts."""
 
         def _fake_profile(model: str) -> Any:
-            class Profile:
-                openai_supports_reasoning = False
-
-            return Profile()
+            return {"openai_supports_reasoning": False}
 
         monkeypatch.setattr("pydantic_ai.profiles.openai.openai_model_profile", _fake_profile)
         caps = await provider.get_model_capabilities("gpt-4o")
@@ -792,15 +786,33 @@ class TestConnectionHelpers:
         """Requirement: 'openai/gpt-4o-mini' must not be misclassified as reasoning."""
 
         def _fake_profile(model: str) -> Any:
-            class Profile:
-                openai_supports_reasoning = False
-
-            return Profile()
+            return {"openai_supports_reasoning": False}
 
         monkeypatch.setattr("pydantic_ai.profiles.openai.openai_model_profile", _fake_profile)
         caps = await provider.get_model_capabilities("openai/gpt-4o-mini")
         assert caps is not None
         assert caps.supported_reasoning_efforts == []
+
+    @pytest.mark.asyncio
+    async def test_get_model_capabilities_real_profile_tri_state(
+        self, provider: OpenAIProvider
+    ) -> None:
+        """Requirement: the real (dict-shaped) pydantic-ai profile is read correctly (#715)."""
+        o3 = await provider.get_model_capabilities("o3-mini")
+        assert o3 is not None
+        assert o3.supported_reasoning_efforts == ["low", "medium", "high"]
+        gpt4 = await provider.get_model_capabilities("gpt-4o")
+        assert gpt4 is not None
+        assert gpt4.supported_reasoning_efforts == []
+        # Closed-world profile says False for unknown names: report unknown instead.
+        assert await provider.get_model_capabilities("gpt-6") is None
+
+    @pytest.mark.asyncio
+    async def test_get_model_capabilities_custom_base_url_is_unknown(self) -> None:
+        """Requirement: a custom base_url never yields a definite non-reasoning answer."""
+        p = OpenAIProvider(api_key="test-key", base_url="http://localhost:11434/v1")
+        assert await p.get_model_capabilities("gpt-4o") is None
+        assert await p.get_model_capabilities("qwen3:8b") is None
 
     @pytest.mark.asyncio
     async def test_get_model_capabilities_returns_none_when_profile_attr_missing(
@@ -809,10 +821,7 @@ class TestConnectionHelpers:
         """Requirement: missing profile support attribute yields unknown capabilities."""
 
         def _fake_profile(model: str) -> Any:
-            class Profile:
-                pass
-
-            return Profile()
+            return {}
 
         monkeypatch.setattr("pydantic_ai.profiles.openai.openai_model_profile", _fake_profile)
         caps = await provider.get_model_capabilities("some-model")

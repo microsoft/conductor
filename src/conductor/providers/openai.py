@@ -686,14 +686,11 @@ class OpenAIProvider(AgentProvider):
         reasoning-effort capability is inferred from the pydantic-ai model profile.
         Returns ``None`` when the profile cannot be queried.
         """
-        from pydantic_ai.profiles.openai import openai_model_profile
+        from conductor.providers._pydantic_ai.agent_builder import (
+            _openai_model_supports_reasoning,
+        )
 
-        try:
-            profile = openai_model_profile(model)
-        except Exception:  # noqa: BLE001 - profile lookup is a best-effort capability probe
-            return None
-
-        supports_reasoning = getattr(profile, "openai_supports_reasoning", None)
+        supports_reasoning = _openai_model_supports_reasoning(model, self._base_url)
         if supports_reasoning is None:
             return None
         supported = list(_OPENAI_REASONING_EFFORTS) if supports_reasoning else []
@@ -974,7 +971,7 @@ class OpenAIProvider(AgentProvider):
                         "Copilot or Claude provider for 'max'."
                     ),
                 )
-            supports_reasoning = _openai_model_supports_reasoning(resolved_model)
+            supports_reasoning = _openai_model_supports_reasoning(resolved_model, self._base_url)
             if supports_reasoning is False:
                 raise ValidationError(
                     f"Model {resolved_model!r} does not support reasoning.effort, but "
