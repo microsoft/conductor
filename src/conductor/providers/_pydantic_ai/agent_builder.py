@@ -422,7 +422,7 @@ def _openai_model_supports_reasoning(model_name: str, base_url: str | None = Non
         return True
     if flag is None:
         return None
-    if model_name.lower().startswith(_OPENAI_NON_REASONING_PREFIXES):
+    if model_name.rsplit("/", 1)[-1].lower().startswith(_OPENAI_NON_REASONING_PREFIXES):
         return False
     return None
 
