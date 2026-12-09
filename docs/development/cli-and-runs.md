@@ -552,9 +552,10 @@ Implementation parity:
 - `install.ps1` diagnoses a Windows ARM64 dependency-build failure (#716) only from concrete
   evidence: a Windows ARM64 host (native evidence such as `PROCESSOR_ARCHITEW6432`, never this
   shell's bitness) AND uv output showing a failed source build of `tiktoken` or `cryptography`.
-  A package name alone is not evidence. Only a missing Rust toolchain cuts the retry schedule
-  short; lock recovery and the network/git diagnoses keep precedence, and the final attempt
-  decides. Its advice names uv's `UV_PYTHON`; the installer MUST NOT set or change it, and
+  A package name alone is not evidence. The ARM64 build classifier shortens retries only for
+  missing Rust. Existing definitive-index early exits, lock recovery, and network/git diagnostic
+  precedence remain unchanged, and the final attempt decides. Its advice names uv's `UV_PYTHON`;
+  the installer MUST NOT set or change it, and
   `conductor update --apply` forwards it. User instructions live in the README's
   [Windows ARM64](../../README.md#windows-arm64) section. Pinned by
   `tests/test_integration/test_install_ps1_arm64.py`.

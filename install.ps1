@@ -588,7 +588,8 @@ function Get-NativeBuildFailure {
     param([string]$Output)
     if (-not $Output) { return $null }
     $pkg = '[`''"]?(tiktoken|cryptography)(?![\w-])'
-    $failedRe = '(?i)(?:failed to (?:build|download and build|prepare metadata for)|failed building wheel for|error building wheel for)\s+' + $pkg
+    $failurePrefix = '(?i)(?:failed to (?:build|download and build|prepare metadata for)|failed building wheel for|error building wheel for)\s+'
+    $failedRe = $failurePrefix + $pkg
     $buildingRe = '(?i)(?:building wheel for|building)\s+' + $pkg
     $lower = $Output.ToLowerInvariant()
     $missingRust = $false
@@ -604,7 +605,7 @@ function Get-NativeBuildFailure {
     }
     $packages = @()
     foreach ($m in [regex]::Matches($Output, $failedRe)) { $packages += $m.Groups[1].Value.ToLowerInvariant() }
-    if ($packages.Count -eq 0 -and $missingRust) {
+    if ($packages.Count -eq 0 -and $missingRust -and -not [regex]::IsMatch($Output, $failurePrefix + '[`''"]?[\w-]+')) {
         foreach ($m in [regex]::Matches($Output, $buildingRe)) { $packages += $m.Groups[1].Value.ToLowerInvariant() }
     }
     if ($packages.Count -eq 0) { return $null }
@@ -1724,6 +1725,10 @@ function Invoke-ConductorInstall {
                 $finalOutput = $lastStderr + $lastStdout
                 $buildFailure = Get-NativeBuildFailure -Output $finalOutput
                 if ($buildFailure) {
+                    if (Test-LockError -Output $finalOutput) {
+                        Write-Info "Check permissions on the reported path and close processes holding it open."
+                        Write-Info "Use Task Manager or 'Get-Process conductor' to check for running Conductor processes."
+                    }
                     Write-Arm64BuildGuidance -Packages $buildFailure.Packages -TargetsArm64:(Test-OutputTargetsArm64 -Output $finalOutput)
                     Write-Err "uv tool install failed: $($buildFailure.Packages -join ', ') could not be built from source on Windows ARM64"
                 }

@@ -114,6 +114,9 @@ OTHER_PACKAGE_NO_RUST = """\
       error: can't find Rust compiler
 """
 
+MIXED_PACKAGE_NO_RUST = "   Building cryptography==46.0.3\n" + OTHER_PACKAGE_NO_RUST
+CRYPTOGRAPHY_ACCESS_DENIED = CRYPTOGRAPHY_LINKER + "\nerror: Access is denied: C:\\uv\\cache\n"
+
 INDEX_BLOCKED = """\
 error: Request failed after 3 retries
   Caused by: Failed to fetch: `https://files.pythonhosted.org/packages/tiktoken-0.9.0.tar.gz`
@@ -124,6 +127,8 @@ GIT_BLOCKED = """\
 error: Git operation failed
   Caused by: failed to fetch into: C:\\Users\\me\\AppData\\Local\\uv\\cache\\git-v0\\db
 """
+
+TRANSIENT_NETWORK = "error: error sending request: connection reset\n"
 
 INTEGRITY = """\
 error: Hash mismatch for `tiktoken==0.9.0`
@@ -144,8 +149,13 @@ OUTPUTS = {
     "cryptography-win-arm64": CRYPTOGRAPHY_WIN_ARM64,
     "package-name-only": PACKAGE_NAME_ONLY,
     "other-package-rust": OTHER_PACKAGE_NO_RUST,
+    "mixed-package-rust": MIXED_PACKAGE_NO_RUST,
+    "cryptography-access-denied": CRYPTOGRAPHY_ACCESS_DENIED,
     "index": INDEX_BLOCKED,
     "git": GIT_BLOCKED,
+    "rust-and-index": CRYPTOGRAPHY_NO_CARGO + INDEX_BLOCKED,
+    "rust-and-git": CRYPTOGRAPHY_NO_CARGO + GIT_BLOCKED,
+    "rust-and-network": CRYPTOGRAPHY_NO_CARGO + TRANSIENT_NETWORK,
     "integrity": INTEGRITY,
     "unrelated": UNRELATED,
 }
@@ -226,7 +236,7 @@ def run_helpers(shell: str, tmp_path: Path, body: str, data: object = None) -> o
         "$Result = & {\n" + body + "\n}\n"
         "ConvertTo-Json -InputObject $Result -Depth 4 -Compress | Set-Content -LiteralPath "
         f"'{str(result_path).replace(chr(39), chr(39) * 2)}' -Encoding ASCII\n",
-        encoding="ascii",
+        encoding="utf-8-sig",
     )
     proc = subprocess.run(
         [shell, "-NoProfile", "-NonInteractive", "-File", str(script)],
@@ -334,6 +344,7 @@ def test_the_real_probe_reads_the_emulation_variable(
         ("cryptography-linker", ["cryptography"], False),
         ("package-name-only", None, None),
         ("other-package-rust", None, None),
+        ("mixed-package-rust", None, None),
         ("index", None, None),
         ("git", None, None),
         ("integrity", None, None),
@@ -392,6 +403,20 @@ def test_unicode_uv_output_is_classified(shell: str, tmp_path: Path) -> None:
     assert result == {"Packages": ["tiktoken"], "MissingRust": True}
 
 
+def test_helpers_support_unicode_paths(
+    shell: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "José"
+    root.mkdir()
+    source = root / "install.ps1"
+    shutil.copyfile(harness.INSTALL_PS1, source)
+    monkeypatch.setattr(harness, "INSTALL_PS1", source)
+
+    result = run_helpers(shell, root, "Get-NativeBuildFailure -Output $Data", TIKTOKEN_NO_RUST)
+
+    assert result == {"Packages": ["tiktoken"], "MissingRust": True}
+
+
 def test_both_packages_are_reported(shell: str, tmp_path: Path) -> None:
     result = run_helpers(
         shell,
@@ -424,27 +449,8 @@ def test_the_build_target_comes_from_uv_output(
 # The orchestration: Invoke-ConductorInstall against fake boundaries
 # ---------------------------------------------------------------------------
 
-# Inserted into the service harness ahead of its Invoke-ConductorInstall
-# call: architecture evidence comes from the test, and a "out:<name>" uv mode
-# returns a canned failure. Every other mode reaches the harness's own fake.
 ARM64_OVERRIDES = r"""
 $global:Arm = Get-Content -LiteralPath '__ARM__' -Raw | ConvertFrom-Json
-$global:BaseUvInstall = ${function:Invoke-UvInstall}
-function Invoke-UvInstall {
-    param([string]$InstallSource, [string]$ConstraintsFile, [string]$LogDir)
-    $global:Ops.Add("UV_PYTHON=$env:UV_PYTHON")
-    $next = $global:UvAttempt + 1
-    $modes = @($global:Fake.Uv)
-    $mode = [string]$modes[[Math]::Min($next, $modes.Count) - 1]
-    if ($mode.StartsWith('out:')) {
-        $global:UvAttempt = $next
-        $global:Ops.Add("uv tool install $next")
-        $text = $global:Arm.Outputs.($mode.Substring(4))
-        return @{ ExitCode = 2; Stdout = ''; Stderr = [string]$text }
-    }
-    return & $global:BaseUvInstall -InstallSource $InstallSource `
-        -ConstraintsFile $ConstraintsFile -LogDir $LogDir
-}
 function Get-HostArchitectureEvidence {
     $global:Ops.Add('architecture probe')
     if ($global:Arm.ProbeFails) { throw 'architecture information unavailable' }
@@ -459,24 +465,15 @@ function Get-HostArchitectureEvidence {
 }
 """
 
-HARNESS_CALL = "\ntry {\n    Invoke-ConductorInstall"
-
 
 class Arm64World:
     """A sandboxed Windows user whose uv fails the way the test says."""
 
-    def __init__(self, root: Path, shell: str, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.ps = harness.PsWorld(root)
+    def __init__(self, root: Path, shell: str) -> None:
         self.root = root
         self.arm_path = root / "arm64.json"
-        assert HARNESS_CALL in harness.PS_SERVICE_HARNESS
         overrides = ARM64_OVERRIDES.replace("__ARM__", str(self.arm_path).replace("'", "''"))
-        monkeypatch.setattr(
-            harness,
-            "PS_SERVICE_HARNESS",
-            harness.PS_SERVICE_HARNESS.replace(HARNESS_CALL, overrides + HARNESS_CALL),
-        )
-        monkeypatch.setattr(harness, "PWSH", shell)
+        self.ps = harness.PsWorld(root, shell=shell, overrides=overrides)
 
     def run(
         self,
@@ -486,17 +483,17 @@ class Arm64World:
         enabled_service: bool = True,
     ) -> harness.PsRun:
         self.arm_path.write_text(
-            json.dumps({"Arch": arch or {}, "ProbeFails": arch is None, "Outputs": OUTPUTS}),
+            json.dumps({"Arch": arch or {}, "ProbeFails": arch is None}),
             encoding="ascii",
         )
         interpreter = self.ps.seed_env()
         xml = self.ps.xml(interpreter, self.ps.conductor_home, enabled=enabled_service)
-        return self.ps.run(task_xml=xml, instances=int(enabled_service), uv=uv)
+        return self.ps.run(task_xml=xml, instances=int(enabled_service), uv=uv, uv_failures=OUTPUTS)
 
 
 @pytest.fixture()
-def arm(tmp_path: Path, shell: str, monkeypatch: pytest.MonkeyPatch) -> Arm64World:
-    return Arm64World(tmp_path, shell, monkeypatch)
+def arm(tmp_path: Path, shell: str) -> Arm64World:
+    return Arm64World(tmp_path, shell)
 
 
 def attempts(result: harness.PsRun) -> int:
@@ -574,6 +571,36 @@ def test_an_ambiguous_build_failure_keeps_retrying(arm: Arm64World) -> None:
     assert_service_recovered(result, arm)
 
 
+def test_build_access_errors_retain_file_access_guidance(arm: Arm64World) -> None:
+    result = arm.run(arch=NATIVE_ARM64, uv=("out:cryptography-access-denied",))
+
+    assert result.returncode == 1, result.out
+    assert attempts(result) == 4
+    assert "Access is denied: C:\\uv\\cache" in result.out
+    assert "Check permissions on the reported path" in result.out
+    assert "close processes holding it open" in result.out
+    assert_guidance(result)
+    assert_service_recovered(result, arm)
+
+
+def test_installer_harness_supports_unicode_paths(
+    shell: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "José"
+    root.mkdir()
+    source = root / "install.ps1"
+    shutil.copyfile(harness.INSTALL_PS1, source)
+    monkeypatch.setattr(harness, "INSTALL_PS1", source)
+    world = Arm64World(root, shell)
+
+    result = world.run(arch=NATIVE_ARM64, uv=("out:tiktoken-rust",))
+
+    assert result.returncode == 1, result.out
+    assert attempts(result) == 1
+    assert_guidance(result)
+    assert_service_recovered(result, world)
+
+
 def test_a_retry_that_succeeds_is_an_ordinary_install(arm: Arm64World) -> None:
     result = arm.run(arch=NATIVE_ARM64, uv=("out:cryptography-linker", "ok"))
 
@@ -618,10 +645,14 @@ def test_other_hosts_keep_the_existing_diagnosis(
     [
         ("package-name-only", 4, GENERIC_ADVICE),
         ("other-package-rust", 4, GENERIC_ADVICE),
+        ("mixed-package-rust", 4, GENERIC_ADVICE),
         ("integrity", 4, GENERIC_ADVICE),
         ("unrelated", 4, GENERIC_ADVICE),
         ("index", 1, "A package index this installer needs could not be reached"),
         ("git", 4, "Conductor's source repository could not be reached"),
+        ("rust-and-index", 1, "A package index this installer needs could not be reached"),
+        ("rust-and-git", 4, "Conductor's source repository could not be reached"),
+        ("rust-and-network", 4, "A package index this installer needs could not be reached"),
     ],
 )
 def test_unrelated_failures_on_arm64_are_not_misdiagnosed(

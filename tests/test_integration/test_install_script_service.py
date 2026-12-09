@@ -1050,9 +1050,14 @@ function Invoke-Schtasks {
 }
 function Invoke-UvInstall {
     param([string]$InstallSource, [string]$ConstraintsFile, [string]$LogDir)
+    $global:Ops.Add("UV_PYTHON=$env:UV_PYTHON")
     $global:UvAttempt++
     $global:Ops.Add("uv tool install $($global:UvAttempt)")
     $mode = @($global:Fake.Uv)[[Math]::Min($global:UvAttempt, @($global:Fake.Uv).Count) - 1]
+    if ($mode.StartsWith('out:')) {
+        $text = $global:Fake.UvFailures.($mode.Substring(4))
+        return @{ ExitCode = 2; Stdout = ''; Stderr = [string]$text }
+    }
     $envDir = Join-Path $global:Fake.Tools 'conductor-cli'
     if ($mode -eq 'lock') {
         $lock = 'error: failed to remove directory: used by another process'
@@ -1108,6 +1113,8 @@ function Invoke-NativeCapture {
     return @{ ExitCode = 0; Output = 'Installed the Conductor service' }
 }
 
+__OVERRIDES__
+
 try {
     Invoke-ConductorInstall -Source 'fake-source' -SkipPathUpdate -Force:([bool]$global:Fake.Force)
 } finally {
@@ -1148,8 +1155,10 @@ class PsRun:
 class PsWorld:
     """A sandboxed Windows user, as far as install.ps1 can tell."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, shell: str | None = None, overrides: str = "") -> None:
         self.root = root
+        self.shell = shell or PWSH
+        self.overrides = overrides
         self.profile = root / "profile"
         self.tools = root / "tools"
         self.profile.mkdir()
@@ -1191,6 +1200,7 @@ class PsWorld:
         task_xml: str | None,
         instances: int = 0,
         uv: tuple[str, ...] = ("ok",),
+        uv_failures: dict[str, str] | None = None,
         fail: tuple[str, ...] = (),
         no_start: bool = True,
         new_service: bool = True,
@@ -1198,12 +1208,13 @@ class PsWorld:
         running_process: bool = False,
         conductor_home: Path | None = None,
     ) -> PsRun:
-        assert PWSH is not None
+        assert self.shell is not None
         home = conductor_home or self.conductor_home
         config = {
             "TaskXml": task_xml,
             "Instances": instances,
             "Uv": list(uv),
+            "UvFailures": uv_failures or {},
             "Fail": list(fail),
             "NoStart": no_start,
             "NewService": new_service,
@@ -1216,19 +1227,20 @@ class PsWorld:
             "NewXmlDisabled": self.xml(self.new_interpreter, home, enabled=False),
         }
         config_path = self.root / "config.json"
-        config_path.write_text(json.dumps(config), encoding="utf-8")
+        config_path.write_text(json.dumps(config), encoding="ascii")
         result_path = self.root / "result.json"
         result_path.unlink(missing_ok=True)
         script = (
             PS_SERVICE_HARNESS.replace("__SCRIPT__", str(INSTALL_PS1).replace("'", "''"))
             .replace("__CONFIG__", str(config_path).replace("'", "''"))
             .replace("__RESULT__", str(result_path).replace("'", "''"))
+            .replace("__OVERRIDES__", self.overrides)
         )
         harness = self.root / "harness.ps1"
         tmp = str(self.root)
-        harness.write_text(script, encoding="utf-8")
+        harness.write_text(script, encoding="utf-8-sig")
         proc = subprocess.run(
-            [PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness)],
+            [self.shell, "-NoProfile", "-NonInteractive", "-File", str(harness)],
             capture_output=True,
             text=True,
             timeout=180,
