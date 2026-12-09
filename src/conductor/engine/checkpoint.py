@@ -308,16 +308,14 @@ class CheckpointData:
             to run (periodic) when the checkpoint was taken.
         context: Serialized ``WorkflowContext`` state.
         limits: Serialized ``LimitEnforcer`` state.
-        copilot_session_ids: Merged session map from every active provider —
-            provider-defined keys to provider session IDs (the field name is
-            historical). Copilot keys are agent names; ``claude-agent-sdk``
-            keys are namespaced ``claude-agent-sdk:["<key>", "<cwd>"]``. Only
-            providers interpret these keys, and each ignores the rest.
-        copilot_session_cwds: Mapping of agent names to the working directory
-            their Copilot session was created with. Persisted so resume can
-            detect a changed cwd and start a fresh session instead of
-            resuming into the wrong directory. Empty for checkpoints written
-            by a version of Conductor that predated this field.
+        copilot_session_ids: Compatibility session map carrying explicit
+            ``claude-agent-sdk`` continuity under namespaced keys
+            ``claude-agent-sdk:["<key>", "<cwd>"]``. Per-agent-name Copilot
+            and Hermes maps are low-level compatibility hooks, not automatic
+            checkpoint recovery state.
+        copilot_session_cwds: Compatibility mapping of agent names to Copilot
+            session working directories. Automatic checkpoint recovery uses
+            ``provider_resume_sessions`` records, not this map.
         provider_resume_sessions: Serialized
             :class:`conductor.session_resume.ResumeRecord` mappings, one per
             unfinished provider invocation of the checkpoint's current step.
@@ -653,12 +651,12 @@ class CheckpointManager:
             error: The exception that triggered the checkpoint, or ``None``
                 for a periodic / non-failure checkpoint.
             inputs: Workflow inputs.
-            copilot_session_ids: Optional merged provider session map; see
+            copilot_session_ids: Optional compatibility session map for explicit
+                session continuity, not automatic checkpoint recovery; see
                 :class:`CheckpointData`.
-            copilot_session_cwds: Optional mapping of agent names to the
-                working directory their session was created with. Persisted
-                alongside the session IDs so resume can skip stale sessions
-                whose cwd no longer matches the agent's resolved cwd.
+            copilot_session_cwds: Optional compatibility mapping of agent names
+                to Copilot session working directories. Automatic checkpoint
+                recovery uses ``ResumeRecord`` entries in ``provider_resume_sessions``.
             system_metadata: Optional system metadata captured at workflow start.
             instructions_preamble: Optional workspace instructions preamble to persist.
             run_id: Original run identifier (from ``EventLogSubscriber``).

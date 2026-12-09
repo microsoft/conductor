@@ -79,8 +79,9 @@ class TestIdentity:
         # "a.b" + "c" and "a" + "b.c" would collide if delimiter-joined.
         assert _identity(step="a.b", member="c") != _identity(step="a", member="b.c")
 
-    def test_round_trip(self) -> None:
-        identity = _identity(member="m", item_key="k", item_index=2)
+    @pytest.mark.parametrize("item_key", ["k", ""])
+    def test_round_trip(self, item_key: str) -> None:
+        identity = _identity(member="m", item_key=item_key, item_index=2)
         assert InvocationIdentity.from_dict(identity.to_dict()) == identity
 
     def test_describe_names_the_slot(self) -> None:
@@ -143,6 +144,20 @@ class TestRecordValidation:
 
 
 class TestSettings:
+    def test_mutation_cannot_change_recorded_compatibility(self) -> None:
+        settings: dict[str, str | None] = {"model": "gpt-5"}
+        record = ResumeRecord("copilot", _identity(), "sid", settings)
+        settings["model"] = "other"
+        serialized = record.to_dict()
+        serialized["settings"]["model"] = "other"
+
+        with pytest.raises(TypeError):
+            record.settings["model"] = "other"  # type: ignore[index]
+
+        assert settings_mismatch(record.settings, {"model": "gpt-5"}) is None
+        assert settings_mismatch(record.settings, {"model": "other"}) is not None
+        assert ResumeRecord.from_dict(record.to_dict()) == record
+
     def test_missing_metadata_is_unknown_not_a_match(self) -> None:
         reason = settings_mismatch({"cwd": "/repo"}, {"cwd": "/repo", "model": "gpt-5"})
         assert reason is not None and "model was not recorded" in reason
@@ -235,6 +250,16 @@ class TestLedger:
         ledger = RecoveryLedger("copilot")
         ledger.restore([_record(provider="hermes")])
         assert ledger.take(_identity()) is None
+
+    def test_track_refuses_other_providers_without_replacing_owned_session(self) -> None:
+        ledger = RecoveryLedger("copilot")
+        owned = _record()
+        ledger.track(owned)
+
+        with pytest.raises(ValueError, match="cannot track a record for 'hermes'"):
+            ledger.track(_record(provider="hermes"))
+
+        assert ledger.export() == [owned]
 
     def test_export_keeps_unconsumed_and_unfinished(self) -> None:
         ledger = RecoveryLedger("copilot")

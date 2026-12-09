@@ -1530,10 +1530,6 @@ class CopilotProvider(AgentProvider):
 
             # Detect partial result from mid-agent interrupt
             is_partial = sdk_response.partial if sdk_response else False
-            # A complete result finishes the invocation; an interrupted one
-            # stays recoverable until the engine moves past it.
-            if not is_partial and (scope := current_invocation()) is not None:
-                self._recovery.complete(scope)
             self._report_model_mismatch(agent.name, agent.model, sdk_response, event_callback)
 
             return AgentOutput(
@@ -1553,10 +1549,14 @@ class CopilotProvider(AgentProvider):
             attempt_started = False
             try:
                 if managed_workspace is not None:
-                    return await self._managed_call(
+                    output = await self._managed_call(
                         managed_workspace, agent.working_dir, execute_attempt
                     )
-                return await execute_attempt()
+                else:
+                    output = await execute_attempt()
+                if not output.partial and (scope := current_invocation()) is not None:
+                    self._recovery.complete(scope)
+                return output
             except ProviderError as e:
                 if getattr(e, "_copilot_disconnect_unconfirmed", False):
                     raise
@@ -1898,11 +1898,12 @@ class CopilotProvider(AgentProvider):
             resume_sid = self._take_resume_session(agent, scope, recovery_settings)
             session: Any = None
             if resume_sid is not None:
+                if scope is not None:
+                    self._recovery.track(
+                        ResumeRecord("copilot", scope, resume_sid, recovery_settings)
+                    )
                 try:
-                    # Every resolved create option is re-sent: model, streaming,
-                    # reasoning, context tier, BYOK registration and budgets,
-                    # authentication, tools, prompt, skills, plugin agents and
-                    # routing. The runtime keeps none of them for a resumed session.
+                    # Re-send resolved options without relying on runtime persistence.
                     resume_kwargs = dict(session_kwargs)
                     if "byok_model_limits" in resume_kwargs:
                         resume_kwargs["byok_model_limits"] = dict(
@@ -1915,6 +1916,8 @@ class CopilotProvider(AgentProvider):
                     )
                     logger.info(f"Resumed Copilot session {resume_sid} for agent '{agent.name}'")
                 except Exception as exc:
+                    if scope is not None:
+                        self._recovery.complete(scope)
                     logger.warning(
                         f"Could not resume session {resume_sid} for agent "
                         f"'{agent.name}': {exc}. Falling back to new session."
@@ -5096,50 +5099,31 @@ class CopilotProvider(AgentProvider):
             logger.warning("Could not deliver Copilot model mismatch warning", exc_info=True)
 
     def get_session_ids(self) -> dict[str, str]:
-        """Get tracked session IDs for all executed agents.
+        """Return a copy of the compatibility map of agent names to session IDs.
 
-        Returns a copy of the mapping from agent name to Copilot session ID.
-        Session IDs are captured after ``create_session()`` and remain valid
-        even after ``session.destroy()`` (which only releases local resources).
-
-        Returns:
-            Dict mapping agent names to their Copilot session IDs.
+        Automatic checkpoint recovery uses :class:`ResumeRecord`, not this map.
         """
         return self._session_ids.copy()
 
     def set_resume_session_ids(self, ids: dict[str, str]) -> None:
-        """Set session IDs to attempt resuming on next execution.
+        """Install one-shot compatibility candidates for unscoped calls.
 
-        When executing an agent, the provider will check this mapping
-        for a stored session ID and attempt ``client.resume_session()``
-        before falling back to ``create_session()``.
-
-        Args:
-            ids: Mapping of agent names to session IDs from a checkpoint.
+        Scoped automatic recovery uses :meth:`restore_resume_records` instead.
         """
         self._resume_session_ids = dict(ids)
 
     def get_session_cwds(self) -> dict[str, str]:
-        """Get the resolved working directory per executed agent.
+        """Return a copy of the compatibility map of agent names to directories.
 
-        Mirrors :meth:`get_session_ids` — the engine persists this mapping in
-        the checkpoint (``copilot_session_cwds``) so a later resume can detect
-        when the resolved cwd changed since session creation and start a fresh
-        session instead of resuming into the wrong directory.
-
-        Returns:
-            Dict mapping agent names to their session's working directory.
+        Automatic checkpoint recovery stores directories in :class:`ResumeRecord`.
         """
         return self._session_cwds.copy()
 
     def set_resume_session_cwds(self, cwds: dict[str, str]) -> None:
-        """Set session working directories restored from a checkpoint.
+        """Install directory guards for one-shot unscoped compatibility candidates.
 
-        Args:
-            cwds: Mapping of agent names to the working directory their
-                stored session was created with. Agents missing from this
-                mapping (pre-cwd checkpoints) keep the legacy resume-by-id
-                behavior.
+        Missing directories permit resume by ID; automatic recovery instead
+        validates the settings in :class:`ResumeRecord`.
         """
         self._resume_session_cwds = dict(cwds)
 

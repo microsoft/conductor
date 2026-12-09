@@ -573,7 +573,8 @@ class ProviderRegistry:
 
         Each record goes to the provider type it names: directly to an
         already-active provider, otherwise held until that provider is
-        created. Replaces any records still held from an earlier restore.
+        created. Replaces restored candidates, including on active providers
+        omitted from ``records``.
 
         Args:
             records: Validated records of the checkpoint's unfinished invocations.
@@ -582,12 +583,9 @@ class ProviderRegistry:
         for record in records:
             grouped.setdefault(record.provider, []).append(record)
         self._pending_resume_records = {}
-        for provider_type, items in grouped.items():
-            active = self._providers.get(cast(ProviderType, provider_type))
-            if active is None:
-                self._pending_resume_records[provider_type] = items
-            else:
-                self._forward_resume_records(provider_type, active, items)
+        for provider_type, active in self._providers.items():
+            self._forward_resume_records(provider_type, active, grouped.pop(provider_type, []))
+        self._pending_resume_records = grouped
 
     def pending_resume_records(self) -> list[ResumeRecord]:
         """Return restored records still held for providers not created yet.
@@ -603,6 +601,8 @@ class ProviderRegistry:
         restore = getattr(provider, "restore_resume_records", None)
         if callable(restore):
             restore(records)
+            return
+        if not records:
             return
         logger.warning(
             "Provider %r cannot resume checkpoint sessions; %d interrupted "

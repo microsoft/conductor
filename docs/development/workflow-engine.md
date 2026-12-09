@@ -248,7 +248,8 @@ human-in-the-loop surfaces (gates and the Esc/Ctrl+G interrupt listener).
   registry and single-provider engines. Malformed, redacted or ineligible records are dropped with
   a warning and those invocations start fresh; nothing ever authorizes reuse by agent name. Nested
   workflows restart from their entry point on resume, so sub-workflow engines never get recovery
-  identities and their agents always start fresh sessions. `_reset_generation_resources` clears
+  identities and their agents start fresh Copilot/Hermes sessions; explicit Claude `session_key`
+  continuity is still restored. `_reset_generation_resources` clears
   settled invocations and providers clear their ledgers at a continue-as-new boundary. Recovery
   stays at-least-once: a resumed session can repeat tool side effects.
 - Periodic checkpoints (`runtime.checkpoint`, `CheckpointConfig`; off unless `every_agent` or

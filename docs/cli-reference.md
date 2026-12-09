@@ -455,26 +455,34 @@ conversations are reused much more narrowly:
 
 - Only an agent call that was still running when the run stopped (for
   example, stopped mid-agent, or killed while its turn was in flight) can
-  continue its previous Copilot or Hermes conversation, and only once. Every
-  later call, including a loop back to an agent with the same name, starts a
-  new session with that agent's own model and settings.
+  continue its previous Copilot or Hermes conversation, and only once.
+  Copilot tracks the session before sending the turn; Hermes can recover only
+  history it has captured, so an interruption before any history is captured
+  starts fresh. Every later Copilot or Hermes call, including a loop back to
+  an agent with the same name, starts a new session with that agent's own
+  model and settings.
 - For Copilot, if the agent's working directory, model, reasoning effort or
   context tier changed since the checkpoint, the interrupted call also starts
-  a new session, with a warning. Hermes replays the saved conversation with
-  the agent's current model and reasoning effort.
-- In a parallel or for-each group, each unfinished member or item can
-  continue its own session. Members that had already finished run again with
-  new sessions.
+  a new session, with a warning. Hermes instead replays captured history with
+  the agent's current model and reasoning effort, without requiring the saved
+  settings to match.
+- In a parallel or for-each group, each unfinished member or item can use
+  automatic Copilot or Hermes recovery for its own session, subject to the
+  conditions above. Members that had already finished run again with new
+  Copilot or Hermes sessions.
 - A sub-workflow (`type: workflow`) restarts from its entry point, so its
-  agents start new sessions.
+  agents start new Copilot or Hermes sessions rather than using automatic
+  recovery.
 - Checkpoints written by older Conductor versions recorded sessions by agent
   name only. Those cannot be matched to a specific call, so `resume` prints one
   warning and starts those agents with new sessions. Their saved outputs are
   kept.
-- Authored `session_key` continuity (`claude-agent-sdk`) is restored as before.
+- Authored `session_key` continuity (`claude-agent-sdk`) is separate and is
+  restored as before, including for sub-workflows.
 
-Stopping at a human gate saves no provider session to reuse: every agent call
-before the gate had finished.
+Stopping at a human gate saves no automatic Copilot or Hermes recovery
+session: every agent call before the gate had finished. Explicit Claude
+`session_key` continuity remains available after the gate.
 
 ### Execution Environment on Resume
 

@@ -23,6 +23,7 @@ import threading
 from collections.abc import Iterable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Final, cast
 
 PRIMARY_PHASE: Final[str] = "primary"
@@ -96,7 +97,7 @@ class InvocationIdentity:
             step=_text(data["step"], "step"),
             iteration=_count(data["iteration"], "iteration", minimum=0),
             member=_optional_text(data["member"], "member"),
-            item_key=_optional_text(data["item_key"], "item_key"),
+            item_key=_optional_text(data["item_key"], "item_key", allow_empty=True),
             item_index=(
                 None
                 if data["item_index"] is None
@@ -123,7 +124,7 @@ class ResumeRecord:
         provider: Provider type that owns the session (``copilot``, ``hermes``).
         identity: The invocation the session belongs to.
         session: Provider session reference (a session id or a snapshot path).
-        settings: Resolved session settings. A key that is absent was never
+        settings: Immutable snapshot of resolved settings. An absent key was never
             recorded (unknown); a key mapped to ``None`` was recorded as unset.
     """
 
@@ -131,6 +132,9 @@ class ResumeRecord:
     identity: InvocationIdentity
     session: str
     settings: Mapping[str, str | None] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "settings", MappingProxyType(dict(self.settings)))
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a JSON-safe mapping."""
@@ -302,7 +306,11 @@ class RecoveryLedger:
             return self._pending.pop(identity, None)
 
     def track(self, record: ResumeRecord) -> None:
-        """Record the session of an invocation that has not finished yet."""
+        """Record an unfinished session; raise ``ValueError`` for another provider."""
+        if record.provider != self._provider:
+            raise ValueError(
+                f"ledger for {self._provider!r} cannot track a record for {record.provider!r}"
+            )
         with self._lock:
             self._tracked[record.identity] = record
 

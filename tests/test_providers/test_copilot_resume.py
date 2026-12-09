@@ -485,6 +485,72 @@ async def _scoped_execute(provider: CopilotProvider, agent: AgentDef, scope: Any
 
 
 class TestScopedRecovery:
+    async def test_cancelled_attachment_remains_exportable_but_not_claimable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = ScriptedCopilotClient()
+        provider = scripted_provider(client, monkeypatch, model="gpt-4o")
+        scope = _scope()
+        candidate = _candidate(scope)
+        provider.restore_resume_records([candidate])
+        attaching = asyncio.Event()
+
+        async def attach(*args: Any, **kwargs: Any) -> None:
+            attaching.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(client, "resume_session", attach)
+        task = asyncio.create_task(_scoped_execute(provider, _make_agent("researcher"), scope))
+        await asyncio.wait_for(attaching.wait(), timeout=5)
+        assert provider.get_resume_records() == [candidate]
+        assert provider._recovery.take(scope) is None
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert provider.get_resume_records() == [candidate]
+
+        restored_client = ScriptedCopilotClient()
+        restored = scripted_provider(restored_client, monkeypatch, model="gpt-4o")
+        restored.restore_resume_records(provider.get_resume_records())
+        await _scoped_execute(restored, _make_agent("researcher"), scope)
+        assert [sid for sid, _ in restored_client.resumes] == [candidate.session]
+        assert restored.get_resume_records() == []
+
+    async def test_failed_attachment_is_discarded_before_fresh_creation(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = ScriptedCopilotClient()
+        client.resume_error = RuntimeError("gone")
+        provider = scripted_provider(client, monkeypatch, model="gpt-4o")
+        scope = _scope()
+        provider.restore_resume_records([_candidate(scope)])
+        creating = asyncio.Event()
+        create = client.create_session
+
+        async def blocked_create(**kwargs: Any) -> Any:
+            creating.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(client, "create_session", blocked_create)
+        task = asyncio.create_task(_scoped_execute(provider, _make_agent("researcher"), scope))
+        await asyncio.wait_for(creating.wait(), timeout=5)
+        assert provider.get_resume_records() == []
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        monkeypatch.setattr(client, "create_session", create)
+        client.hang_once.add("x")
+        task = asyncio.create_task(_scoped_execute(provider, _make_agent("researcher"), scope))
+        await asyncio.wait_for(client.hung.wait(), timeout=5)
+        (replacement,) = provider.get_resume_records()
+        assert replacement.session == "sid-1"
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert provider.get_resume_records() == [replacement]
+
     async def test_one_resume_then_fresh_sessions_for_the_same_agent(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

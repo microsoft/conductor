@@ -1222,6 +1222,34 @@ def _resume_record(provider: str, step: str = "test_agent") -> Any:
 class TestResumeRecords:
     """Structured automatic-recovery records are routed per provider (#722)."""
 
+    @pytest.mark.parametrize("replacement", [[], [_resume_record("hermes")]])
+    async def test_restore_clears_omitted_active_provider_candidates(
+        self, replacement: list[Any]
+    ) -> None:
+        registry = ProviderRegistry(create_test_config())
+        copilot = RecoveringProvider("copilot")
+        registry._providers["copilot"] = copilot
+        registry.restore_resume_records(
+            [_resume_record("copilot"), _resume_record("hermes", "old")]
+        )
+
+        registry.restore_resume_records(replacement)
+
+        assert copilot.restored == [[_resume_record("copilot")], []]
+        assert copilot.get_resume_records() == []
+        assert registry.pending_resume_records() == replacement
+
+    async def test_empty_restore_does_not_warn_for_provider_without_recovery(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        registry = ProviderRegistry(create_test_config())
+        registry._providers["copilot"] = MockProvider("copilot")
+
+        with caplog.at_level("WARNING", logger="conductor.providers.registry"):
+            registry.restore_resume_records([])
+
+        assert "cannot resume checkpoint sessions" not in caplog.text
+
     async def test_active_provider_receives_only_its_records(self) -> None:
         registry = ProviderRegistry(create_test_config())
         copilot = RecoveringProvider("copilot")

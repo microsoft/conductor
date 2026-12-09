@@ -1384,6 +1384,54 @@ class TestHermesCheckpointRecovery:
             "reasoning_effort": None,
         }
 
+    @pytest.mark.parametrize("failure", ["failed", "no_response", "exhausted"])
+    async def test_parse_recovery_preserves_latest_history_for_resume(
+        self, provider: HermesProvider, failure: str
+    ) -> None:
+        from conductor.config.schema import RetryPolicy
+        from conductor.session_resume import invocation_scope
+
+        initial_messages = [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "not json"},
+        ]
+        recovery_messages = [
+            *initial_messages,
+            {"role": "user", "content": "return valid JSON"},
+            {"role": "assistant", "content": "still not json"},
+        ]
+        initial = _make_result(final_response="not json")
+        initial["messages"] = initial_messages
+        recovery = _make_result(final_response="still not json", failed=failure == "failed")
+        recovery["messages"] = recovery_messages
+        if failure == "no_response":
+            recovery["final_response"] = None
+        agent = _make_agent(name="writer", output={"answer": OutputField(type="string")})
+        agent.retry = RetryPolicy(max_parse_recovery_attempts=1)
+        scope = self._scope()
+
+        with patch("conductor.providers.hermes.AIAgent") as mock_cls:
+            mock_cls.return_value.run_conversation.side_effect = [initial, recovery]
+            with invocation_scope(scope), pytest.raises(ProviderError):
+                await provider.execute(agent, {}, "go")
+
+        records = provider.get_resume_records()
+        (record,) = records
+        assert json.loads(Path(record.session).read_text(encoding="utf-8")) == recovery_messages
+        with (
+            patch("conductor.providers.hermes.HERMES_SDK_AVAILABLE", True),
+            patch("conductor.providers.hermes.AIAgent"),
+        ):
+            restored = HermesProvider(model="anthropic/claude-sonnet-4")
+        restored._session_dir = provider._session_dir
+        restored.restore_resume_records(records)
+        captured: list[dict[str, Any]] = []
+
+        await self._execute(restored, scope, [_make_result()], captured)
+
+        assert captured[0]["conversation_history"] == recovery_messages
+        assert restored.get_resume_records() == []
+
     async def test_snapshots_are_never_overwritten_by_later_runs(
         self, provider: HermesProvider
     ) -> None:

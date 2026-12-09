@@ -44,7 +44,7 @@ from conductor.session_resume import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
     from conductor.config.schema import AgentDef, OutputField
     from conductor.execution.types import ManagedWorkspaceContext
@@ -517,6 +517,11 @@ class HermesProvider(AgentProvider):
             ) from e
 
         messages = result.get("messages")
+
+        def update_recovery_messages(latest: list[dict[str, Any]]) -> None:
+            nonlocal messages
+            messages = latest
+
         try:
             output = await self._finish_run(
                 agent,
@@ -527,6 +532,7 @@ class HermesProvider(AgentProvider):
                 conversation_history,
                 loop,
                 event_callback,
+                update_recovery_messages,
             )
         except BaseException:
             self._capture_unfinished(scope, agent.name, messages, recovery_settings)
@@ -547,6 +553,7 @@ class HermesProvider(AgentProvider):
         conversation_history: list[dict[str, Any]] | None,
         loop: asyncio.AbstractEventLoop,
         event_callback: EventCallback | None,
+        on_recovery_messages: Callable[[list[dict[str, Any]]], None],
     ) -> AgentOutput:
         """Turn a finished hermes run into an ``AgentOutput``.
 
@@ -583,6 +590,7 @@ class HermesProvider(AgentProvider):
                 conversation_history,
                 loop,
                 event_callback,
+                on_recovery_messages,
             )
 
         # Populate token counts from the result dict when available.
@@ -686,6 +694,7 @@ class HermesProvider(AgentProvider):
         conversation_history: list[dict[str, Any]] | None,
         loop: asyncio.AbstractEventLoop,
         event_callback: EventCallback | None = None,
+        on_recovery_messages: Callable[[list[dict[str, Any]]], None] | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Parse response as JSON, retrying via conversation if parsing fails.
 
@@ -779,6 +788,12 @@ class HermesProvider(AgentProvider):
                     failure_kind=api_failure_kind(e),
                 ) from e
 
+            latest_messages = recovery_result.get("messages")
+            if latest_messages:
+                messages = latest_messages
+                if on_recovery_messages is not None:
+                    on_recovery_messages(messages)
+
             if recovery_result.get("failed"):
                 error_msg = recovery_result.get("error") or "hermes agent run failed"
                 raise ProviderError(
@@ -794,7 +809,6 @@ class HermesProvider(AgentProvider):
                 )
 
             response = final_response
-            messages = recovery_result.get("messages", [])
             recovered = True
 
         # A schema-shape failure keeps its own error: it names the offending

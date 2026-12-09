@@ -24,11 +24,13 @@ import pytest
 from conductor.cli.run import _resume_with_stop_signal, _run_with_stop_signal
 from conductor.config.loader import load_workflow
 from conductor.engine.checkpoint import CheckpointData, CheckpointManager
+from conductor.engine.validator import OutputValidator, ValidationOutcome, ValidatorInterrupted
 from conductor.engine.workflow import WorkflowEngine
 from conductor.exceptions import ExecutionError, ProviderError
 from conductor.gates.human import GateResponse
 from conductor.providers.hermes import HermesProvider
 from conductor.providers.registry import ProviderRegistry
+from conductor.session_resume import ResumeRecord
 from tests.test_providers.copilot_session_harness import (
     ScriptedCopilotClient,
     StopWhen,
@@ -452,6 +454,116 @@ class TestRootInvocationRecovery:
 
 
 class TestGroupSlots:
+    async def test_restart_retires_accepted_session_before_replacement_is_tracked(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        workflow = _write(tmp_path, _GROUPS)
+        provider = scripted_provider(ScriptedCopilotClient(), monkeypatch)
+        engine = WorkflowEngine(load_workflow(workflow), provider, workflow_path=workflow)
+        engine._current_agent_name = "team"
+        identity = engine._recovery_identity("team", member="alpha")
+        assert identity is not None
+        provider._recovery.track(ResumeRecord("copilot", identity, "accepted-partial-session"))
+        engine._settle_invocation(identity)
+
+        engine._restart_settled_invocation(identity)
+        engine._save_checkpoint_on_failure(RuntimeError("replacement has not created a session"))
+
+        assert load_latest(engine).provider_resume_sessions == []
+        assert provider.get_resume_records()[0].session == "accepted-partial-session"
+
+        replacement = ResumeRecord("copilot", identity, "replacement-session")
+        provider._recovery.track(replacement)
+        engine._save_checkpoint_on_failure(RuntimeError("replacement interrupted"))
+
+        assert load_latest(engine).provider_resume_sessions == [replacement.to_dict()]
+
+    @pytest.mark.parametrize(
+        ("group_name", "member", "marker", "validator_member", "item_index"),
+        [
+            ("team", "alpha", "alpha", "beta", None),
+            ("fan", "worker", "item-a", "worker[1]", 0),
+        ],
+        ids=["parallel", "for-each"],
+    )
+    async def test_validator_restart_keeps_replacement_member_recoverable(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        group_name: str,
+        member: str,
+        marker: str,
+        validator_member: str,
+        item_index: int | None,
+    ) -> None:
+        text = _GROUPS.replace(
+            '    prompt: "TASK:beta"',
+            '    prompt: "TASK:beta"\n    validator:\n      criteria: Check the result',
+        ).replace(
+            '      prompt: "TASK:item-{{ item }}"',
+            '      prompt: "TASK:item-{{ item }}"\n'
+            "      validator:\n        criteria: Check the result",
+        )
+        workflow = _write(tmp_path, text)
+        client = ScriptedCopilotClient()
+        engine = WorkflowEngine(
+            load_workflow(workflow),
+            scripted_provider(client, monkeypatch),
+            workflow_path=workflow,
+        )
+        settled = asyncio.Event()
+        original_settle = engine._settle_invocation
+        interrupted_iteration: int | None = None
+        restarts = 0
+
+        def settle(identity: Any) -> None:
+            original_settle(identity)
+            if (
+                identity is not None
+                and identity.step == group_name
+                and identity.member == member
+                and identity.item_index == item_index
+            ):
+                settled.set()
+
+        async def validate(self: Any, agent: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal interrupted_iteration
+            if agent.name == validator_member and restarts == 0:
+                await asyncio.wait_for(settled.wait(), timeout=5)
+                interrupted_iteration = engine.context.current_iteration
+                raise ValidatorInterrupted
+            return ValidationOutcome(passed=True)
+
+        async def restart(step_name: str) -> str:
+            nonlocal restarts
+            assert step_name == group_name
+            assert engine.context.current_iteration == interrupted_iteration
+            restarts += 1
+            client.hang_once.add(marker)
+            return step_name
+
+        monkeypatch.setattr(engine, "_settle_invocation", settle)
+        monkeypatch.setattr(engine, "_resume_interrupted_step", restart)
+        monkeypatch.setattr(OutputValidator, "validate", validate)
+
+        checkpoint = await asyncio.wait_for(_stop_run(engine, client.hung), timeout=10)
+
+        assert restarts == 1
+        assert checkpoint.current_agent == group_name
+        assert checkpoint.context["current_iteration"] == interrupted_iteration
+        (record,) = checkpoint.provider_resume_sessions
+        identity = record["identity"]
+        assert (identity["step"], identity["member"], identity["item_index"]) == (
+            group_name,
+            member,
+            item_index,
+        )
+        assert identity["iteration"] == interrupted_iteration
+        (completed_sid,) = _answered_sessions(client, marker)
+        assert record["session"] != completed_sid
+        assert record["session"] in client.sessions
+        assert client.sessions[record["session"]].prompts
+
     async def test_parallel_member_slots_recover_independently(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

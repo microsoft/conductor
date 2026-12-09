@@ -279,15 +279,19 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
 - A recovering provider (`copilot`, `hermes`) keeps a `RecoveryLedger`:
   `restore_resume_records()` installs restored candidates, `take()` consumes the exact
   invocation's candidate synchronously before any resume `await` (even when the resume is then
-  refused or fails), `track()` records the session right after creation or resumption, and only a
-  complete, non-partial result calls `complete()`. Interrupted, failed and cancelled calls stay
-  tracked until the engine's next checkpoint; never clear them in cancellation cleanup.
+  refused or fails). Copilot tracks new sessions before sending the turn and compatible restored
+  candidates before awaiting attachment; Hermes tracks only captured conversation history, so an
+  interruption before any history is captured starts fresh. Only a complete, non-partial result
+  returned after any managed shutdown and release verification calls `complete()`.
+  Interrupted, failed and cancelled calls retain any tracked state until the engine's next
+  checkpoint; never clear it in cancellation cleanup.
   `get_resume_records()` exports unconsumed candidates and unfinished sessions, and
   `reset_for_generation()` clears the ledger. Records carry no runtime handles or credentials.
-- Settings are part of the record. A missing setting is unknown, an explicit `None` is a recorded
-  unset value, and any difference (including explicit-to-default) starts a fresh session with a
-  warning. Copilot compares cwd, resolved model, reasoning effort and context tier and re-sends
-  every resolved create option on resume. Hermes replays history with the current model and effort.
+- Copilot settings are part of the record. A missing setting is unknown, an explicit `None` is a
+  recorded unset value, and any difference (including explicit-to-default) starts a fresh session
+  with a warning. Copilot compares cwd, resolved model, reasoning effort and context tier and
+  re-sends every resolved create option on resume. Hermes instead replays captured history with
+  the current model and reasoning effort; it does not require the saved settings to match.
 - The engine exports only records of the checkpoint's current step at the current iteration and
   generation, minus invocations it settled (accepted group members, handled failures). The
   low-level `set_resume_session_ids()` hooks of Copilot and Hermes remain one-shot compatibility

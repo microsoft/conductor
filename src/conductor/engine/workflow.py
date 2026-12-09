@@ -1208,6 +1208,7 @@ class WorkflowEngine:
         # Invocations that finished (a member's accepted output, a handled
         # failure): their provider sessions are never exported for recovery.
         self._settled_invocations: set[InvocationIdentity] = set()
+        self._retired_resume_records: dict[tuple[str, InvocationIdentity], ResumeRecord] = {}
         self._explicit_terminal_failure = False
         # Idempotency flag for handle_dashboard_stop (issue #245). Tracked
         # separately from _last_checkpoint_path because periodic checkpoints
@@ -5347,6 +5348,7 @@ class WorkflowEngine:
         # Only the interrupted invocations of the resumed step may continue
         # their provider sessions; everything else starts fresh.
         self._settled_invocations.clear()
+        self._retired_resume_records.clear()
         if checkpoint is not None and self._subworkflow_depth == 0:
             self._restore_resume_records(checkpoint, current_agent_name)
 
@@ -5869,6 +5871,16 @@ class WorkflowEngine:
         if identity is not None:
             self._settled_invocations.add(identity)
 
+    def _restart_settled_invocation(self, identity: InvocationIdentity | None) -> None:
+        """Retire a settled slot's session before its replacement can checkpoint."""
+        if identity is None or identity not in self._settled_invocations:
+            return
+        _, _, records = self._collect_provider_sessions()
+        for record in records:
+            if record.identity == identity:
+                self._retired_resume_records[(record.provider, identity)] = record
+        self._settled_invocations.discard(identity)
+
     def _collect_provider_sessions(
         self,
     ) -> tuple[dict[str, str], dict[str, str], list[ResumeRecord]]:
@@ -5942,6 +5954,7 @@ class WorkflowEngine:
                 and identity.iteration == self.context.current_iteration
                 and identity.phase == PRIMARY_PHASE
                 and identity not in self._settled_invocations
+                and record != self._retired_resume_records.get((record.provider, identity))
             ):
                 eligible[(record.provider, identity)] = record
         return list(eligible.values())
@@ -6442,6 +6455,7 @@ class WorkflowEngine:
                 await result
         self._execution_session.discard_completed_generation_views()
         self._settled_invocations.clear()
+        self._retired_resume_records.clear()
         self._pricing_resolved.clear()
         self._pricing_locks.clear()
         self.usage_tracker.clear_provider_pricing()
@@ -11722,6 +11736,7 @@ class WorkflowEngine:
                     iteration=context_snapshot.current_iteration,
                     member=agent.name,
                 )
+                self._restart_settled_invocation(recovery)
                 output, validated = await self._execute_primary_agent(
                     resolved_agent,
                     executor,
@@ -12423,6 +12438,7 @@ class WorkflowEngine:
                     item_key=str(key),
                     item_index=index,
                 )
+                self._restart_settled_invocation(recovery)
                 output, validated = await self._execute_primary_agent(
                     qualified_agent,
                     executor,
