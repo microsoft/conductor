@@ -50,6 +50,8 @@ curl -sSfL https://aka.ms/conductor/install.sh | sh
 irm https://aka.ms/conductor/install.ps1 | iex
 ```
 
+On Windows on ARM64, install with an x64 Python instead; see [Windows ARM64](#windows-arm64).
+
 The installer checks for [uv](https://docs.astral.sh/uv/) (installs it if missing), fetches the latest release with pinned dependencies, and verifies integrity via SHA-256 checksum.
 
 ### Updating
@@ -239,6 +241,50 @@ use the system trust store. For uv versions older than 0.11, use the legacy
 `HTTPS_PROXY` / `NO_PROXY` as well as the index URL. Do not work around the
 block by disabling security tooling; ask your IT or platform team for the
 approved index endpoint.
+
+### Windows ARM64
+
+Conductor does not install natively on Windows on ARM64 yet. Install it with
+an x64 Python instead, which Windows 11 runs under emulation.
+
+Some of Conductor's dependencies publish no Windows ARM64 wheels, so with an
+ARM64 Python uv has to compile them from source, which needs a Rust toolchain
+and native build tools. Release 0.1.52 failed this way on `tiktoken`
+(`error: can't find Rust compiler`), pulled in through
+`pydantic-ai-slim[openai]`. Conductor never used it, and later releases no
+longer depend on it. `cryptography` remains a blocker: `mcp` needs it (through
+`pyjwt[crypto]`), and the ACA/MSAL dependency chain keeps it below version 51,
+whose locked release has no Windows ARM64 wheel. Installing Rust alone is not a
+complete toolchain fix.
+
+Select an x64 Python with uv's own `UV_PYTHON` setting, then run the installer:
+
+```powershell
+$env:UV_PYTHON = 'cpython-3.12-windows-x86_64-none'
+irm https://aka.ms/conductor/install.ps1 | iex
+```
+
+uv downloads that x64 CPython if it is not already installed. To use an x64
+Python you already have, give its absolute path, quoted:
+
+```powershell
+$env:UV_PYTHON = 'C:\Program Files\Python312\python.exe'
+irm https://aka.ms/conductor/install.ps1 | iex
+```
+
+- `UV_PYTHON` selects the interpreter uv installs Conductor with, not whichever
+  `python` happens to be on `PATH`.
+- `$env:UV_PYTHON` lasts for the current shell only. Set it again for later
+  upgrades, or persist it with `setx UV_PYTHON "cpython-3.12-windows-x86_64-none"`
+  and open a new terminal. `conductor update --apply` passes it on to the
+  installer it launches.
+- Setting it does not migrate an existing install. If the installer reports
+  that Conductor is already up to date, it has changed nothing, and the
+  installed environment keeps the architecture it was built with.
+
+When an install on an ARM64 machine fails while building one of these packages,
+the Windows installer prints the uv output followed by these steps. It never
+changes your Python selection on its own.
 
 ### Use the Conductor skill in Claude Code or Copilot CLI
 

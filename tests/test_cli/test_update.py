@@ -829,6 +829,7 @@ class TestRunUpdateApply:
         "CONDUCTOR_INSTALL_EXTRAS": "tui",
         "CONDUCTOR_INSTALL_NO_PRESERVE_EXTRAS": "1",
         "UV_DEFAULT_INDEX": "internal=https://mirror.example/simple/",
+        "UV_PYTHON": "cpython-3.12-windows-x86_64-none",
     }
 
     @pytest.fixture()
