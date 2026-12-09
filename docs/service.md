@@ -51,6 +51,7 @@ defaults:                     # optional; inherited by every monitor
 monitors:
   pr-monitor:                 # 1-64 letters, digits, '-' or '_'
     workflow: ./workflows/pr-monitor.yaml
+    description: Reviews new pull requests in my-repo.
     cwd: ~/src/my-repo
     inputs:
       repo: owner/name
@@ -71,6 +72,7 @@ monitors:
 | Field | Meaning |
 | --- | --- |
 | `workflow` | A workflow file path, a registry reference (`name@registry#ref`), or an `oci://` reference. Required. |
+| `description` | What the monitor does, in plain text (at most 2000 characters). Reported as `description` in `status --json` for dashboards. It isn't part of the launch, so editing it never restarts or relaunches a run. |
 | `cwd` | The run's working directory. Relative paths are relative to the directory containing `service.yaml`; the default is that directory. |
 | `inputs` | Workflow inputs. Values keep their YAML types (`"true"` stays a string, `5` stays a number) and must be JSON-compatible. |
 | `metadata` | String metadata merged over the workflow's own, as with `--metadata`. Keys starting with `conductor_service` are reserved. |
@@ -417,7 +419,8 @@ problems can remain.
 was produced, even when it reports an unhealthy service. Automation should
 inspect `status --json`, including `manager`, `supervisor`, `config_error`,
 `discovery_error`, `problems`, `unknown_runs` and each monitor's status,
-pending launch and errors.
+pending launch and errors. Each monitor row also carries its `description`
+(`null` when none is set).
 
 ## Platforms
 

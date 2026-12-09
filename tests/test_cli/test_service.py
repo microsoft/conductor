@@ -443,6 +443,20 @@ class TestStatus:
         assert row["retry"].startswith("retry in")
         assert payload["manager"]["enabled"] is False
 
+    def test_status_json_reports_each_monitor_description(
+        self, manager: FakeManager, home: Path, empty_inventory: None
+    ) -> None:
+        home.mkdir(parents=True, exist_ok=True)
+        config_path(home).write_text(
+            "monitors:\n  a:\n    workflow: ./wf.yaml\n    description: Merges PRs.\n"
+            "  b:\n    workflow: ./wf.yaml\n"
+        )
+        result = runner.invoke(app, ["service", "status", "--json"], env=_WIDE)
+        assert result.exit_code == 0, result.output
+        rows = {row["name"]: row for row in json.loads(result.stdout)["monitors"]}
+        assert rows["a"]["description"] == "Merges PRs."
+        assert rows["b"]["description"] is None
+
 
 class TestScheduledStatus:
     CONFIG = (

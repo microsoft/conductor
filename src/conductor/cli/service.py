@@ -447,6 +447,7 @@ def _monitor_rows(
         row: dict[str, Any] = {
             "name": name,
             "configured": monitor is not None,
+            "description": monitor.description if monitor else None,
             "enabled": monitor.enabled if monitor else None,
             "status": "unknown" if inventory is None else "not running",
             "runs": [],
