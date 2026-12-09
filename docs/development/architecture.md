@@ -85,6 +85,7 @@ The bundled `conductor` skill and plugin manifest under `plugins/conductor/` are
   `src/conductor/templating.py`, `src/conductor/file_string.py`,
   `src/conductor/gate_policy.py`,
   `src/conductor/gate_resolution.py` (stdlib only),
+  `src/conductor/session_resume.py` (stdlib only),
   `src/conductor/console.py` (stdlib plus rich) and `src/conductor/frontmatter.py` (stdlib plus
   ruamel.yaml).
 - `src/conductor/service/` reaches the CLI only through `src/conductor/service/adapter.py`,
@@ -121,6 +122,12 @@ The bundled `conductor` skill and plugin manifest under `plugins/conductor/` are
   engine, so it carries no `conductor` import; contract in
   [workflow engine](workflow-engine.md#gate-timeouts-and-response-arbitration). Pinned by
   `tests/test_gate_resolution.py::TestLeafModule`.
+- `src/conductor/session_resume.py` holds the checkpoint session-recovery protocol shared by the
+  engine, executor, providers, checkpoint manager and CLI: invocation identities, validated
+  resume records, the task-local `invocation_scope()` and the per-provider `RecoveryLedger`. It
+  carries no `conductor` import so every layer can use it without cycles; contract in
+  [providers](providers.md#checkpoint-session-recovery-722). Pinned by
+  `tests/test_session_resume.py::TestLeafModule`.
 - `src/conductor/duration.py::parse_duration` accepts `int`/`float` seconds or a string with an
   optional `ms`/`s`/`m`/`h` suffix, rejects booleans, and raises `ValueError` so it nests inside
   a Pydantic validation error. Bounds (positive, caps) belong in the caller.

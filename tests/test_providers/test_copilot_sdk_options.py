@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import os
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -99,6 +100,66 @@ def test_the_installed_sdk_accepts_every_translated_option(method: str) -> None:
         assert connection.keys() <= NamedProviderConfig.__annotations__.keys()
     for model in translated["inference"]["models"]:
         assert model.keys() <= ProviderModelConfig.__annotations__.keys()
+
+
+def test_resume_session_accepts_model_reasoning_context_and_streaming() -> None:
+    """Checkpoint resume re-sends these settings; the installed SDK must accept them."""
+    parameters = inspect.signature(CopilotClient.resume_session).parameters
+    assert "model" in parameters
+    assert {"reasoning_effort", "context_tier"} <= SessionInferenceOptions.__annotations__.keys()
+    assert "streaming" in SessionEventOptions.__annotations__
+    for name in ("inference", "events"):
+        assert name in parameters
+
+
+async def test_provider_resume_call_matches_the_installed_sdk_signature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from conductor.config.schema import AgentDef
+    from conductor.session_resume import InvocationIdentity, ResumeRecord, invocation_scope
+    from tests.test_providers.copilot_session_harness import (
+        ScriptedCopilotClient,
+        scripted_provider,
+    )
+
+    client = ScriptedCopilotClient()
+    provider = scripted_provider(client, monkeypatch, model="gpt-5")
+    monkeypatch.setattr(provider, "_validate_reasoning_effort_for_model", AsyncMock())
+    scope = InvocationIdentity(workflow="wf", generation=1, step="a", iteration=0)
+    agent = AgentDef(
+        name="a",
+        model="gpt-5",
+        prompt="p",
+        reasoning={"effort": "high"},
+        context_tier="long_context",
+    )
+    provider.restore_resume_records(
+        [
+            ResumeRecord(
+                "copilot",
+                scope,
+                "sid-old",
+                {
+                    "cwd": os.getcwd(),
+                    "model": "gpt-5",
+                    "reasoning_effort": "high",
+                    "context_tier": "long_context",
+                },
+            )
+        ]
+    )
+    with invocation_scope(scope):
+        await provider.execute(agent, {}, "TASK:a")
+
+    ((_, options),) = client.resumes
+    parameters = inspect.signature(CopilotClient.resume_session).parameters
+    for key, value in options.items():
+        assert key in parameters, key
+        if key in _SDK_GROUPS:
+            assert value.keys() <= _SDK_GROUPS[key].__annotations__.keys(), key
+    assert options["model"] == "gpt-5"
+    assert options["events"] == {"streaming": True}
+    assert options["inference"] == {"reasoning_effort": "high", "context_tier": "long_context"}
 
 
 def test_custom_routing_becomes_the_only_default_connection() -> None:

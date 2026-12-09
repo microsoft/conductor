@@ -225,7 +225,33 @@ human-in-the-loop surfaces (gates and the Esc/Ctrl+G interrupt listener).
 
 - Failure checkpoints are written from the engine's exception handlers
   (`_save_checkpoint_on_failure`); periodic and failure saves share `_write_checkpoint`, which
-  must never raise (it guards provider `get_session_ids()`).
+  must never raise (`_collect_provider_sessions` isolates each provider's `get_session_ids()` /
+  `get_resume_records()` so one raising provider costs only its own sessions).
+- Provider sessions (#722). `provider_resume_sessions` holds serialized
+  `src/conductor/session_resume.py::ResumeRecord`s, written only for unfinished invocations of the
+  checkpoint's current step (`_eligible_resume_records`: same root workflow, generation, step,
+  `WorkflowContext.current_iteration` and primary phase, not in `_settled_invocations`). A
+  completed step has already advanced the iteration, so a gate, a later step or a loop-back to a
+  same-named agent never exports an earlier invocation's session. Identities come from
+  `_recovery_identity` at dispatch (sequential agents, parallel members by name, for-each items by
+  key and index) and only the first `_execute_primary_agent` dispatch carries one; validator,
+  dialog and guidance re-runs never do. Group members whose output the group accepted, and
+  `on_failure`-handled failures, are settled. `copilot_session_ids` now only carries explicit
+  `session_key` continuity; providers with structured recovery never contribute their
+  per-agent-name maps.
+- Cancellation lifetime: a Stop/Kill unwinds the provider call before `handle_dashboard_stop`
+  saves, so unfinished records MUST survive task teardown; nothing clears them on cancellation.
+  A restored record not yet consumed (the step has not dispatched) is re-exported by the next
+  checkpoint, including the loop-top periodic save; records for providers the registry has not
+  created yet come from `ProviderRegistry.pending_resume_records()`.
+- `WorkflowEngine.resume(checkpoint=...)` restores records through `_restore_resume_records` for
+  registry and single-provider engines. Malformed, redacted or ineligible records are dropped with
+  a warning and those invocations start fresh; nothing ever authorizes reuse by agent name. Nested
+  workflows restart from their entry point on resume, so sub-workflow engines never get recovery
+  identities and their agents start fresh Copilot/Hermes sessions; explicit Claude `session_key`
+  continuity is still restored. `_reset_generation_resources` clears
+  settled invocations and providers clear their ledgers at a continue-as-new boundary. Recovery
+  stays at-least-once: a resumed session can repeat tool side effects.
 - Periodic checkpoints (`runtime.checkpoint`, `CheckpointConfig`; off unless `every_agent` or
   `every_seconds` is set) are saved ONLY from `_maybe_save_periodic_checkpoint()` at the top of
   `WorkflowEngine._execute_loop`. At that point prior outputs are committed and
@@ -270,6 +296,9 @@ human-in-the-loop surfaces (gates and the Esc/Ctrl+G interrupt listener).
 - Any new top-level checkpoint key or `to_dict()` key MUST be added to
   `src/conductor/engine/checkpoint.py::_CHECKPOINT_PROTOCOL_KEYS`, or secret scrubbing can rename
   it and make the checkpoint unloadable (`tests/test_engine/test_checkpoint_redaction.py`).
+  `provider_resume_sessions` is additive (no `CHECKPOINT_VERSION` bump, omitted when empty, loads
+  as `[]`; a malformed value loads as `[]` with a warning) and is a preserve-all-keys path, so
+  its record keys keep their names while values are scrubbed.
 - Workspace lifecycle fields (`workspace`, `resume_contract`, `interrupted_step`) are additive
   and omitted for legacy runs. On retained resume, `WorkflowEngine.resume(checkpoint=...)`
   validates workflow, environment, manifest and bundle digests before attaching a workspace or

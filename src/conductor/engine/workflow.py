@@ -169,8 +169,14 @@ from conductor.providers.copilot_decisions import (
     DecisionProvider,
     decision_failure,
 )
-from conductor.redaction import RunRedactor
+from conductor.redaction import REDACTED_MARKER, RunRedactor
 from conductor.run_id import new_run_id
+from conductor.session_resume import (
+    PRIMARY_PHASE,
+    InvocationIdentity,
+    ResumeRecord,
+    parse_records,
+)
 from conductor.telemetry import guards
 from conductor.templating import is_jinja_template
 
@@ -319,7 +325,7 @@ MAX_SUBWORKFLOW_DEPTH = 10
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine, Mapping
+    from collections.abc import Callable, Coroutine, Iterable, Mapping
 
     from conductor.config.schema import (
         ForEachDef,
@@ -380,6 +386,7 @@ class _RealmKwargs(TypedDict, total=False):
     on_dispatch: Callable[[], None] | None
     validation_cycle: AgentValidationCycle
     continue_remote: bool
+    recovery_invocation: InvocationIdentity
 
 
 class _ManagedDialogKwargs(TypedDict, total=False):
@@ -1198,6 +1205,10 @@ class WorkflowEngine:
         self._current_agent_name: str | None = None
         self._last_checkpoint_path: Path | None = None
         self._in_flight_attempts: dict[str, str] = {}
+        # Invocations that finished (a member's accepted output, a handled
+        # failure): their provider sessions are never exported for recovery.
+        self._settled_invocations: set[InvocationIdentity] = set()
+        self._retired_resume_records: dict[tuple[str, InvocationIdentity], ResumeRecord] = {}
         self._explicit_terminal_failure = False
         # Idempotency flag for handle_dashboard_stop (issue #245). Tracked
         # separately from _last_checkpoint_path because periodic checkpoints
@@ -2077,8 +2088,11 @@ class WorkflowEngine:
         *,
         continue_remote: bool = False,
         primary_prompts: list[str] | None = None,
+        recovery: InvocationIdentity | None = None,
     ) -> _RealmKwargs:
         kwargs = _realm_kwargs(realm, validation_cycle, continue_remote=continue_remote)
+        if recovery is not None:
+            kwargs["recovery_invocation"] = recovery
         if self._uses_ordinary_agent_cwd(agent, realm):
             guard = self._ambient_cwd_guard(agent, executor)
             if guard is not None:
@@ -5331,6 +5345,13 @@ class WorkflowEngine:
         self._dashboard_stop_handled = False
         self._dashboard_stop_workspace = None
 
+        # Only the interrupted invocations of the resumed step may continue
+        # their provider sessions; everything else starts fresh.
+        self._settled_invocations.clear()
+        self._retired_resume_records.clear()
+        if checkpoint is not None and self._subworkflow_depth == 0:
+            self._restore_resume_records(checkpoint, current_agent_name)
+
         # A questions node restores its partial answers only here. On an
         # ordinary loop-back the node must ask its new questions, not replay
         # the previous pass's answers under the same positional ids.
@@ -5675,11 +5696,11 @@ class WorkflowEngine:
     ) -> Path | None:
         """Serialize the current workflow state to a checkpoint file.
 
-        Shared by the on-failure and periodic checkpoint paths. Collects
-        session IDs from every provider that records them — Copilot per agent
-        name, ``claude-agent-sdk`` per namespaced ``session_key`` — and
-        delegates to :meth:`CheckpointManager.save_checkpoint`, which never
-        raises.
+        Shared by the on-failure and periodic checkpoint paths. Collects the
+        explicit ``session_key`` continuity maps (``claude-agent-sdk``) and the
+        automatic-recovery records of the current step's unfinished
+        invocations, and delegates to :meth:`CheckpointManager.save_checkpoint`,
+        which never raises.
 
         Args:
             error: The exception that triggered the save, or ``None`` for a
@@ -5710,63 +5731,34 @@ class WorkflowEngine:
             logger.debug("No workflow_path set; skipping checkpoint save")
             return None
 
-        # Collect session IDs from provider if available. Best-effort: a
-        # provider raising here must not break the (failure or periodic)
-        # checkpoint save, so the "never raises" contract holds for both paths.
-        copilot_session_ids: dict[str, str] | None = None
-        copilot_session_cwds: dict[str, str] | None = None
-        try:
-            provider = self._single_provider
-            if snapshot is not None:
-                # A new generation starts without any provider session.
-                provider = None
-                copilot_session_ids = {}
-                copilot_session_cwds = {}
-            if provider is not None and hasattr(provider, "get_session_ids"):
-                copilot_session_ids = provider.get_session_ids()  # type: ignore[union-attr]
-                if hasattr(provider, "get_session_cwds"):
-                    copilot_session_cwds = provider.get_session_cwds()  # type: ignore[union-attr]
-            elif snapshot is None and self._registry is not None:
-                # Merge every active provider rather than stopping at the
-                # first, which dropped the others' sessions depending on which
-                # agent ran earliest. (copilot and hermes both key by bare
-                # agent name and can still shadow each other — pre-existing.)
-                merged_ids: dict[str, str] = {}
-                merged_cwds: dict[str, str] = {}
-                for pname, p in self._registry.get_active_providers().items():
-                    if not hasattr(p, "get_session_ids"):
-                        continue
-                    # Per provider, so one that raises costs only its own
-                    # sessions. A single try around the loop sent every
-                    # provider's map to the outer handler, which discards the
-                    # lot — losing Copilot's sessions to a Claude failure.
-                    try:
-                        merged_ids.update(p.get_session_ids())  # type: ignore[union-attr]
-                        if hasattr(p, "get_session_cwds"):
-                            merged_cwds.update(p.get_session_cwds())  # type: ignore[union-attr]
-                    except Exception as exc:
-                        logger.warning(
-                            "Failed to collect session IDs from provider '%s' for "
-                            "checkpoint; its sessions will not resume (%s: %s)",
-                            pname,
-                            type(exc).__name__,
-                            exc,
-                        )
-                        logger.debug("Session ID collection traceback", exc_info=True)
-                # Assigned unconditionally, matching the single-provider branch
-                # above; ``save_checkpoint`` normalises an empty map with
-                # ``or {}``.
-                copilot_session_ids = merged_ids
-                copilot_session_cwds = merged_cwds
-        except Exception as exc:
-            logger.warning(
-                "Failed to collect provider session IDs for checkpoint (%s: %s)",
-                type(exc).__name__,
-                exc,
-            )
-            logger.debug("Session ID collection traceback", exc_info=True)
-            copilot_session_ids = None
-            copilot_session_cwds = None
+        # Collect provider session state. Best-effort: a provider raising here
+        # must not break the (failure or periodic) checkpoint save, so the
+        # "never raises" contract holds for both paths. A new generation
+        # (``snapshot``) starts without any provider session.
+        copilot_session_ids: dict[str, str] | None = {}
+        copilot_session_cwds: dict[str, str] | None = {}
+        resume_sessions: list[dict[str, Any]] = []
+        if snapshot is None:
+            try:
+                (
+                    copilot_session_ids,
+                    copilot_session_cwds,
+                    records,
+                ) = self._collect_provider_sessions()
+                resume_sessions = [
+                    record.to_dict()
+                    for record in self._eligible_resume_records(records, self._current_agent_name)
+                ]
+            except Exception as exc:
+                logger.warning(
+                    "Failed to collect provider sessions for checkpoint (%s: %s)",
+                    type(exc).__name__,
+                    exc,
+                )
+                logger.debug("Session ID collection traceback", exc_info=True)
+                copilot_session_ids = None
+                copilot_session_cwds = None
+                resume_sessions = []
 
         persistence = self._workspace_persistence()
         if self._dashboard_stop_handled and self._dashboard_stop_workspace is not None:
@@ -5805,6 +5797,7 @@ class WorkflowEngine:
             inputs=context.workflow_inputs,
             copilot_session_ids=copilot_session_ids,
             copilot_session_cwds=copilot_session_cwds,
+            provider_resume_sessions=resume_sessions,
             system_metadata=self._system_metadata,
             service_metadata=self.config.workflow.metadata,
             instructions_preamble=self._instructions_preamble,
@@ -5835,6 +5828,170 @@ class WorkflowEngine:
             workflow_source=self.oci_identity,
             active_gate=active_gate,
         )
+
+    def _recovery_identity(
+        self,
+        step: str,
+        *,
+        iteration: int | None = None,
+        member: str | None = None,
+        item_key: str | None = None,
+        item_index: int | None = None,
+    ) -> InvocationIdentity | None:
+        """Name a root step invocation for checkpoint session recovery.
+
+        Sub-workflow engines restart from their entry point on resume, so their
+        invocations are never eligible; nor is a run that cannot checkpoint.
+
+        Args:
+            step: The top-level step (agent, parallel group or for-each group).
+            iteration: Iteration the invocation was dispatched in; defaults to
+                the context's current iteration.
+            member: Parallel member or for-each inline agent name.
+            item_key: For-each item key.
+            item_index: For-each item index.
+
+        Returns:
+            The identity, or ``None`` when the invocation is not recoverable.
+        """
+        if self._subworkflow_depth != 0 or self.workflow_path is None:
+            return None
+        return InvocationIdentity(
+            workflow=self.config.workflow.name,
+            generation=self.context.generation,
+            step=step,
+            iteration=self.context.current_iteration if iteration is None else iteration,
+            member=member,
+            item_key=item_key,
+            item_index=item_index,
+        )
+
+    def _settle_invocation(self, identity: InvocationIdentity | None) -> None:
+        """Mark an invocation finished so its session is never exported."""
+        if identity is not None:
+            self._settled_invocations.add(identity)
+
+    def _restart_settled_invocation(self, identity: InvocationIdentity | None) -> None:
+        """Retire a settled slot's session before its replacement can checkpoint."""
+        if identity is None or identity not in self._settled_invocations:
+            return
+        _, _, records = self._collect_provider_sessions()
+        for record in records:
+            if record.identity == identity:
+                self._retired_resume_records[(record.provider, identity)] = record
+        self._settled_invocations.discard(identity)
+
+    def _collect_provider_sessions(
+        self,
+    ) -> tuple[dict[str, str], dict[str, str], list[ResumeRecord]]:
+        """Gather explicit continuity maps and automatic-recovery records.
+
+        A provider with structured recovery (``get_resume_records``) exports
+        only those records: its historical per-agent-name session map is never
+        recovery state. Other providers contribute their explicit
+        ``get_session_ids`` map. Each provider is isolated, so one that raises
+        costs only its own sessions.
+
+        Returns:
+            The merged session map, the merged cwd map and every record.
+        """
+        providers: dict[str, Any] = {}
+        records: list[ResumeRecord] = []
+        if self._single_provider is not None:
+            providers[type(self._single_provider).__name__] = self._single_provider
+        elif self._registry is not None:
+            for ptype, active in self._registry.get_active_providers().items():
+                providers[ptype] = active
+            # Restored records for providers not created yet must survive a
+            # checkpoint written before those providers run.
+            pending = getattr(self._registry, "pending_resume_records", None)
+            if callable(pending):
+                records.extend(pending())
+        merged_ids: dict[str, str] = {}
+        merged_cwds: dict[str, str] = {}
+        for pname, provider in providers.items():
+            try:
+                get_records = getattr(provider, "get_resume_records", None)
+                if callable(get_records):
+                    records.extend(get_records())
+                    continue
+                if not hasattr(provider, "get_session_ids"):
+                    continue
+                merged_ids.update(provider.get_session_ids())
+                if hasattr(provider, "get_session_cwds"):
+                    merged_cwds.update(provider.get_session_cwds())
+            except Exception as exc:
+                logger.warning(
+                    "Failed to collect session IDs from provider '%s' for "
+                    "checkpoint; its sessions will not resume (%s: %s)",
+                    pname,
+                    type(exc).__name__,
+                    exc,
+                )
+                logger.debug("Session ID collection traceback", exc_info=True)
+        return merged_ids, merged_cwds, records
+
+    def _eligible_resume_records(
+        self, records: Iterable[ResumeRecord], current_agent: str | None
+    ) -> list[ResumeRecord]:
+        """Keep only records of ``current_agent``'s unfinished invocations.
+
+        A record qualifies when it belongs to this root workflow and generation,
+        to the step a resume re-runs, at the current iteration, and was not
+        settled. A step that completed has already advanced the iteration, so
+        an earlier visit of a same-named agent never qualifies.
+        """
+        if self._subworkflow_depth != 0 or current_agent is None:
+            return []
+        workflow = self.config.workflow.name
+        eligible: dict[tuple[str, InvocationIdentity], ResumeRecord] = {}
+        for record in records:
+            identity = record.identity
+            if (
+                identity.workflow == workflow
+                and identity.generation == self.context.generation
+                and identity.step == current_agent
+                and identity.iteration == self.context.current_iteration
+                and identity.phase == PRIMARY_PHASE
+                and identity not in self._settled_invocations
+                and record != self._retired_resume_records.get((record.provider, identity))
+            ):
+                eligible[(record.provider, identity)] = record
+        return list(eligible.values())
+
+    def _restore_resume_records(self, checkpoint: CheckpointData, current_agent: str) -> None:
+        """Hand the checkpoint's recoverable sessions to their providers.
+
+        Invalid or redacted records never authorize reuse: they are dropped
+        with a warning and the affected invocations start fresh sessions.
+        """
+        records, invalid = parse_records(
+            getattr(checkpoint, "provider_resume_sessions", None), reject_marker=REDACTED_MARKER
+        )
+        if invalid:
+            logger.warning(
+                "Checkpoint has %d unusable provider session record(s) (malformed or "
+                "redacted); the interrupted agents start fresh provider sessions",
+                invalid,
+            )
+        eligible = self._eligible_resume_records(records, current_agent)
+        if len(eligible) != len(records):
+            logger.warning(
+                "Ignoring %d provider session record(s) that do not belong to the "
+                "resumed step %r; those agents start fresh provider sessions",
+                len(records) - len(eligible),
+                current_agent,
+            )
+        target = self._registry if self._registry is not None else self._single_provider
+        restore = getattr(target, "restore_resume_records", None)
+        if callable(restore):
+            restore(eligible)
+        elif eligible:
+            logger.warning(
+                "Provider cannot resume checkpoint sessions; %d interrupted "
+                "invocation(s) start fresh sessions",
+                len(eligible),
+            )
 
     def _save_checkpoint_on_failure(self, error: BaseException) -> Path | None:
         """Attempt to save a checkpoint after a failure.
@@ -6297,6 +6454,8 @@ class WorkflowEngine:
             if asyncio.iscoroutine(result) or isinstance(result, asyncio.Future):
                 await result
         self._execution_session.discard_completed_generation_views()
+        self._settled_invocations.clear()
+        self._retired_resume_records.clear()
         self._pricing_resolved.clear()
         self._pricing_locks.clear()
         self.usage_tracker.clear_provider_pricing()
@@ -8210,6 +8369,7 @@ class WorkflowEngine:
                             agent_name=agent.name,
                             agent_model=agent.model,
                             managed_workspace=realm.binding.runtime_context,
+                            event_callback=self._make_event_callback(agent.name),
                         )
                     )
                 return await provider.send_followup(
@@ -8217,6 +8377,7 @@ class WorkflowEngine:
                     guidance_text,
                     agent_name=agent.name,
                     agent_model=agent.model,
+                    event_callback=self._make_event_callback(agent.name),
                 )
         return None
 
@@ -8493,8 +8654,14 @@ class WorkflowEngine:
         primary_prompts: list[str] | None = None,
         interrupt_signal: asyncio.Event | None = None,
         usage_label: str | None = None,
+        recovery: InvocationIdentity | None = None,
     ) -> tuple[AgentOutput, bool]:
-        """Run the primary, owning any backend reservation through validation."""
+        """Run the primary, owning any backend reservation through validation.
+
+        ``recovery`` names the invocation for checkpoint session recovery. Only
+        a step's first dispatch passes it; re-runs (guidance, dialog, validator
+        retries) never do, so they cannot claim the primary's session.
+        """
 
         async def primary(cycle: AgentValidationCycle | None = None) -> AgentOutput:
             return await self._execute_with_agent_timeout(
@@ -8506,7 +8673,12 @@ class WorkflowEngine:
                     event_callback=event_callback,
                     interrupt_signal=interrupt_signal,
                     **self._primary_dispatch_kwargs(
-                        agent, executor, realm, cycle, primary_prompts=primary_prompts
+                        agent,
+                        executor,
+                        realm,
+                        cycle,
+                        primary_prompts=primary_prompts,
+                        recovery=recovery,
                     ),
                 ),
             )
@@ -10243,6 +10415,7 @@ class WorkflowEngine:
                         # A classified failure of an agent declaring
                         # on_failure is routed to its handler instead.
                         primary_prompts: list[str] = []
+                        recovery = self._recovery_identity(agent.name)
                         try:
                             executor = await self._get_executor_for_agent(
                                 resolved_agent, agent_realm
@@ -10262,6 +10435,7 @@ class WorkflowEngine:
                                 started_at=_agent_start,
                                 interrupt_signal=self._interrupt_event,
                                 primary_prompts=primary_prompts,
+                                recovery=recovery,
                             )
                         except ValidatorInterrupted:
                             current_agent_name = await self._resume_interrupted_step(agent.name)
@@ -10272,6 +10446,7 @@ class WorkflowEngine:
                             )
                             if failure_target is None:
                                 raise
+                            self._settle_invocation(recovery)
                         if failure_target is not None:
                             next_step = await self._take_failure_route(agent.name, failure_target)
                             if next_step is None:
@@ -11556,6 +11731,12 @@ class WorkflowEngine:
                 event_callback = self._make_event_callback(agent.name)
                 guidance_section = self.context.get_guidance_prompt_section()
                 primary_prompts: list[str] = []
+                recovery = self._recovery_identity(
+                    parallel_group.name,
+                    iteration=context_snapshot.current_iteration,
+                    member=agent.name,
+                )
+                self._restart_settled_invocation(recovery)
                 output, validated = await self._execute_primary_agent(
                     resolved_agent,
                     executor,
@@ -11565,6 +11746,7 @@ class WorkflowEngine:
                     realm,
                     started_at=_agent_start,
                     primary_prompts=primary_prompts,
+                    recovery=recovery,
                 )
                 output_for_error = output
                 _agent_elapsed = _time.time() - _agent_start
@@ -11617,6 +11799,10 @@ class WorkflowEngine:
                         **await self._context_window_fields(resolved_agent, output, realm),
                     },
                 )
+
+                # The group accepts this member's output (even a partial one),
+                # so a replay of the group must not resume its session.
+                self._settle_invocation(recovery)
 
                 # Individual parallel agents are counted toward iteration limit
                 # at the parallel group level after all agents complete
@@ -12245,6 +12431,14 @@ class WorkflowEngine:
                 event_callback = _item_callback if self._event_emitter else None
                 guidance_section = self.context.get_guidance_prompt_section()
                 primary_prompts: list[str] = []
+                recovery = self._recovery_identity(
+                    for_each_group.name,
+                    iteration=context_snapshot.current_iteration,
+                    member=inline_agent.name,
+                    item_key=str(key),
+                    item_index=index,
+                )
+                self._restart_settled_invocation(recovery)
                 output, validated = await self._execute_primary_agent(
                     qualified_agent,
                     executor,
@@ -12255,6 +12449,7 @@ class WorkflowEngine:
                     started_at=_item_start,
                     usage_label=f"{for_each_group.name}[{key}]",
                     primary_prompts=primary_prompts,
+                    recovery=recovery,
                 )
                 _item_elapsed = _time.time() - _item_start
 
@@ -12305,6 +12500,9 @@ class WorkflowEngine:
                     },
                 )
 
+                # The group accepts this item's output; a replay of the group
+                # must not resume its session.
+                self._settle_invocation(recovery)
                 return (key, output.content)
             except ValidatorInterrupted:
                 raise

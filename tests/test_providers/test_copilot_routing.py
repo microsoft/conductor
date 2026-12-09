@@ -729,6 +729,79 @@ class TestAttribution:
         assert output.partial
         assert output.model == "auto"
 
+    async def test_concrete_model_mismatch_reaches_the_routing_warning_channel(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = _FakeClient(turns=[[_usage("gpt-4.1", 1, 1, "c1"), _message("x"), _IDLE]])
+        provider = _provider(client, monkeypatch)
+        events: list[tuple[str, dict[str, Any]]] = []
+
+        output = await provider.execute(
+            _agent(model="gpt-5"),
+            {},
+            "p",
+            event_callback=lambda kind, data: events.append((kind, data)),
+        )
+
+        assert output.model == "gpt-5"
+        warnings = [data for kind, data in events if kind == "agent_routing_warning"]
+        assert [(w["reason"], w["observed_models"]) for w in warnings] == [
+            ("model_mismatch", ["gpt-4.1"])
+        ]
+
+    @pytest.mark.parametrize(
+        ("model", "tier", "turn", "attributed"),
+        [
+            ("auto", {}, [_usage("gpt-5", 1, 1, "c1"), _message("x"), _IDLE], "gpt-5"),
+            (
+                "auto",
+                {},
+                [_usage("gpt-5", 1, 1, "c1"), _usage("gpt-4.1", 1, 1, "c2"), _message("x"), _IDLE],
+                "auto",
+            ),
+            (
+                "fusion",
+                {"fusion_tier": "high"},
+                [_usage("gpt-5", 1, 1, "c1"), _usage("o3", 1, 1, "c2"), _message("x"), _IDLE],
+                "fusion",
+            ),
+            (
+                "gpt-5",
+                {},
+                [
+                    _event("session.fusion_started"),
+                    _usage("gpt-5", 1, 1, "c1"),
+                    _usage("o3", 1, 1, "c2"),
+                    _message("x"),
+                    _IDLE,
+                ],
+                "gpt-5",
+            ),
+        ],
+    )
+    async def test_routed_constituent_models_are_not_flagged(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        model: str,
+        tier: dict[str, str],
+        turn: list[Any],
+        attributed: str,
+    ) -> None:
+        client = _FakeClient(turns=[turn])
+        provider = _provider(client, monkeypatch)
+        events: list[tuple[str, dict[str, Any]]] = []
+
+        output = await provider.execute(
+            _agent(model=model, **tier),
+            {},
+            "p",
+            event_callback=lambda kind, data: events.append((kind, data)),
+        )
+
+        assert not [data for kind, data in events if data.get("reason") == "model_mismatch"]
+        # Attribution (and so pricing) is unchanged by the warning.
+        assert output.model == attributed
+
     async def test_followup_on_fusion_session_keeps_selector(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -799,6 +872,8 @@ class TestAttribution:
             with pytest.raises(ProviderError, match="routing preference rejected"):
                 await provider.execute(_agent(model="auto", auto_tier="efficiency"), {}, "p")
             assert sid in provider._fusion_session_ids
+            # The resume hook is one-shot; re-arm it for the interrupted call.
+            provider.set_resume_session_ids({"writer": sid})
 
         events = [] if replacement in ("unconfirmed", "rejected") else [confirmation]
         client.turns = [

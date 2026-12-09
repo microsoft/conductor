@@ -45,6 +45,7 @@ from conductor.providers.copilot_routing import (
     resolve_routing_preference,
 )
 from conductor.providers.reasoning import ReasoningEffort, resolve_reasoning_effort
+from conductor.session_resume import InvocationIdentity, invocation_scope
 from conductor.skills import BYTES_PER_TOKEN_ESTIMATE
 from conductor.templating import is_jinja_template
 
@@ -462,6 +463,7 @@ class AgentExecutor:
         validation_cycle: AgentValidationCycle | None = None,
         continue_remote: bool = False,
         on_task_prompt: Callable[[str], None] | None = None,
+        recovery_invocation: InvocationIdentity | None = None,
     ) -> AgentOutput:
         """Execute an agent with the given context.
 
@@ -499,6 +501,9 @@ class AgentExecutor:
                 that declares :attr:`AgentProvider.supports_continuation`;
                 anything else raises ``ExecutionError`` before the prompt is
                 discarded.
+            recovery_invocation: Engine-internal identity of this invocation
+                for checkpoint session recovery. Bound only around the
+                provider call and never rendered into the prompt.
 
         Returns:
             Validated agent output.
@@ -738,19 +743,20 @@ class AgentExecutor:
                 raise ConfigurationError("Remote executor cannot execute an agent on the host.")
             if execution_backend is None and on_dispatch is not None:
                 on_dispatch()
-            return await self.provider.execute(
-                agent=agent,
-                context=context,
-                rendered_prompt=rendered_prompt,
-                tools=resolved_tools,
-                interrupt_signal=interrupt_signal,
-                event_callback=event_callback,
-                skill_directories=skill_dirs,
-                custom_agents=custom_agents,
-                extra_mcp_servers=extra_mcp_servers,
-                continuation_state=continuation_state,
-                **managed_kwargs,
-            )
+            with invocation_scope(recovery_invocation):
+                return await self.provider.execute(
+                    agent=agent,
+                    context=context,
+                    rendered_prompt=rendered_prompt,
+                    tools=resolved_tools,
+                    interrupt_signal=interrupt_signal,
+                    event_callback=event_callback,
+                    skill_directories=skill_dirs,
+                    custom_agents=custom_agents,
+                    extra_mcp_servers=extra_mcp_servers,
+                    continuation_state=continuation_state,
+                    **managed_kwargs,
+                )
 
         if execution_backend is None:
             output = await execute_provider()

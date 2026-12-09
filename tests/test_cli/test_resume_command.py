@@ -2196,6 +2196,90 @@ class TestResumeWiring:
 # ---------------------------------------------------------------------------
 
 
+class TestResumeProviderSessions:
+    """``conductor resume`` restores explicit continuity, never bare agent names (#722)."""
+
+    async def _resume_with(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], **checkpoint_fields: Any
+    ) -> tuple[MagicMock, MagicMock, str]:
+        from conductor.cli.run import resume_workflow_async
+
+        wf_path = _write_workflow(tmp_path)
+        cp_path = _write_checkpoint(tmp_path, wf_path)
+        data = json.loads(cp_path.read_text(encoding="utf-8"))
+        data.update(checkpoint_fields)
+        cp_path.write_text(json.dumps(data), encoding="utf-8")
+
+        mock_registry, mock_engine = _make_resume_mocks()
+        mock_registry.set_resume_session_cwds = MagicMock()
+        with (
+            patch("conductor.cli.run.ProviderRegistry", return_value=mock_registry),
+            patch("conductor.cli.run.WorkflowEngine", return_value=mock_engine),
+            patch(
+                "conductor.cli.run._build_mcp_servers",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+        ):
+            await resume_workflow_async(checkpoint_path=cp_path)
+        return mock_registry, mock_engine, capsys.readouterr().err
+
+    @pytest.mark.asyncio
+    async def test_legacy_agent_name_sessions_are_dropped_with_one_warning(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        explicit = 'claude-agent-sdk:["investigation", "/repo"]'
+        registry, _, err = await self._resume_with(
+            tmp_path,
+            capsys,
+            copilot_session_ids={"greeter": "sid-old", "reviewer": "sid-x", explicit: "c"},
+            copilot_session_cwds={"greeter": "/repo"},
+        )
+
+        # Only the authored session_key continuity is handed to providers.
+        registry.set_resume_session_ids.assert_called_once_with({explicit: "c"})
+        registry.set_resume_session_cwds.assert_not_called()
+        assert err.count("Warning:") == 1
+        assert "2 automatic provider session(s)" in err
+        assert "start fresh sessions" in err
+
+    @pytest.mark.asyncio
+    async def test_no_warning_without_legacy_sessions(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        registry, _, err = await self._resume_with(tmp_path, capsys)
+
+        registry.set_resume_session_ids.assert_not_called()
+        assert "automatic provider session" not in err
+
+    @pytest.mark.asyncio
+    async def test_structured_records_reach_the_engine_through_the_checkpoint(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        record = {
+            "provider": "copilot",
+            "identity": {
+                "workflow": "test-workflow",
+                "generation": 1,
+                "step": "greeter",
+                "iteration": 0,
+                "member": None,
+                "item_key": None,
+                "item_index": None,
+                "phase": "primary",
+            },
+            "session": "sid-1",
+            "settings": {"cwd": "/repo", "model": "gpt-4"},
+        }
+        registry, engine, _ = await self._resume_with(
+            tmp_path, capsys, provider_resume_sessions=[record]
+        )
+
+        registry.set_resume_session_ids.assert_not_called()
+        checkpoint = engine.resume.await_args.kwargs["checkpoint"]
+        assert checkpoint.provider_resume_sessions == [record]
+
+
 class TestResumeReplaysIntoDashboard:
     """Verify resume_workflow_async seeds the web dashboard with prior events."""
 

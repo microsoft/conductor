@@ -390,3 +390,108 @@ async def test_stop_during_cleanup_keeps_the_accepted_answer(tmp_path: Path) -> 
     assert cp.active_gate is not None
     assert cp.active_gate["selected"]["selected_value"] == "approve"
     assert cp.active_gate["selected"]["resolved_by"] == "web"
+
+
+_PROVIDER_WORKFLOW = """
+workflow:
+  name: kill-provider-step
+  entry_point: draft
+  runtime:
+    provider: copilot
+    default_model: gpt-5
+  limits:
+    max_iterations: 10
+agents:
+  - name: draft
+    prompt: "TASK:draft"
+    routes:
+      - to: review
+  - name: review
+    prompt: "TASK:review"
+    routes:
+      - to: gate
+  - name: gate
+    type: human_gate
+    prompt: Ship it?
+    options:
+      - label: Ship
+        value: ship
+        route: $end
+output:
+  finished: "yes"
+"""
+
+
+@pytest.mark.asyncio
+async def test_kill_mid_provider_call_keeps_its_session_recoverable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement (#722): cancellation unwinds the provider call before the
+    # dashboard stop saves the checkpoint; the interrupted invocation's
+    # session must survive that teardown, and only that one is exported.
+    from conductor.config.loader import load_workflow
+    from tests.test_providers.copilot_session_harness import (
+        ScriptedCopilotClient,
+        StopWhen,
+        load_latest,
+        scripted_provider,
+    )
+
+    workflow = tmp_path / "workflow.yaml"
+    workflow.write_text(_PROVIDER_WORKFLOW, encoding="utf-8")
+    client = ScriptedCopilotClient()
+    client.hang_once.add("review")
+    engine = WorkflowEngine(
+        load_workflow(workflow), scripted_provider(client, monkeypatch), workflow_path=workflow
+    )
+
+    with (
+        patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path),
+        pytest.raises(ExecutionError, match="stopped by user"),
+    ):
+        await _run_with_stop_signal(engine, {}, StopWhen(client.hung))
+
+    checkpoint = load_latest(engine)
+    assert checkpoint.current_agent == "review"
+    (record,) = checkpoint.provider_resume_sessions
+    assert record["identity"]["step"] == "review"
+    assert record["session"] == "sid-2"
+    assert checkpoint.copilot_session_ids == {}
+
+
+@pytest.mark.asyncio
+async def test_kill_at_a_gate_exports_no_earlier_agent_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from conductor.config.loader import load_workflow
+    from tests.test_providers.copilot_session_harness import (
+        ScriptedCopilotClient,
+        StopWhen,
+        load_latest,
+        scripted_provider,
+    )
+
+    workflow = tmp_path / "workflow.yaml"
+    workflow.write_text(_PROVIDER_WORKFLOW, encoding="utf-8")
+    client = ScriptedCopilotClient()
+    engine = WorkflowEngine(
+        load_workflow(workflow), scripted_provider(client, monkeypatch), workflow_path=workflow
+    )
+    reached = asyncio.Event()
+
+    async def blocked_gate(_prompt: object) -> None:
+        reached.set()
+        await asyncio.Event().wait()
+
+    engine.gate_handler.prompt = blocked_gate  # type: ignore[method-assign,assignment]
+
+    with (
+        patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path),
+        pytest.raises(ExecutionError, match="stopped by user"),
+    ):
+        await _run_with_stop_signal(engine, {}, StopWhen(reached))
+
+    checkpoint = load_latest(engine)
+    assert checkpoint.current_agent == "gate"
+    assert checkpoint.provider_resume_sessions == []
+    assert checkpoint.copilot_session_ids == {}

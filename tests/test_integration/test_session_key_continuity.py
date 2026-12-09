@@ -33,7 +33,9 @@ from conductor.providers.claude_agent_sdk import (  # noqa: E402
     _SESSION_KEY_NAMESPACE,
     ClaudeAgentSdkProvider,
 )
+from conductor.providers.copilot import CopilotProvider  # noqa: E402
 from conductor.providers.registry import ProviderRegistry  # noqa: E402
+from conductor.session_resume import ResumeRecord  # noqa: E402
 from tests.test_providers.claude_sdk_harness import (
     ShimClient,  # noqa: E402
     patch_sdk,  # noqa: E402
@@ -188,41 +190,90 @@ class TestCheckpointWiring:
         assert provider._resume_session_ids == {("investigation", "/repo"): "sess-1"}
 
 
-class TestMixedProviderCheckpoint:
-    """A second provider exposing ``get_session_ids`` must not evict the first."""
+class _ExplicitMapProvider:
+    """A provider exposing only an explicit ``get_session_ids`` continuity map."""
 
-    async def test_both_providers_maps_survive(self, workflow_file: Path) -> None:
+    def __init__(self, ids: dict[str, str] | Exception) -> None:
+        self._ids = ids
+
+    def get_session_ids(self) -> dict[str, str]:
+        if isinstance(self._ids, Exception):
+            raise self._ids
+        return dict(self._ids)
+
+
+def _copilot_with_history(engine: WorkflowEngine) -> CopilotProvider:
+    """A Copilot provider holding a historical session and one unfinished invocation."""
+    copilot = CopilotProvider(mock_handler=lambda agent, prompt, context: {})
+    # Historical per-agent-name tracking is never recovery state.
+    copilot._session_ids["investigate"] = "copilot-historical-sid"
+    copilot._session_cwds["investigate"] = "/repo"
+    identity = engine._recovery_identity("investigate")
+    assert identity is not None
+    copilot._recovery.track(
+        ResumeRecord(
+            provider="copilot",
+            identity=identity,
+            session="copilot-unfinished-sid",
+            settings={"cwd": "/repo", "model": "gpt-5", "reasoning_effort": None},
+        )
+    )
+    return copilot
+
+
+class TestMixedProviderCheckpoint:
+    """Explicit continuity and automatic recovery are collected separately."""
+
+    async def test_explicit_map_and_scoped_record_coexist(self, workflow_file: Path) -> None:
         config = load_workflow(workflow_file)
 
         claude = ClaudeAgentSdkProvider()
         claude._session_ids[("investigate", "/repo")] = "claude-sid"
 
-        # A Copilot-shaped provider: agent-name keys, plus the cwd hook.
-        copilot = Mock()
-        copilot.get_session_ids.return_value = {"investigate": "copilot-sid"}
-        copilot.get_session_cwds.return_value = {"investigate": "/repo"}
-
         registry = Mock()
+        engine = WorkflowEngine(config, registry=registry, workflow_path=workflow_file)
+        engine._current_agent_name = "investigate"
+        copilot = _copilot_with_history(engine)
         registry.get_active_providers.return_value = {
             "claude-agent-sdk": claude,
             "copilot": copilot,
         }
+        registry.pending_resume_records.return_value = []
 
-        engine = WorkflowEngine(config, registry=registry, workflow_path=workflow_file)
         with patch("conductor.engine.checkpoint.CheckpointManager.save_checkpoint") as save:
             save.return_value = Path("/tmp/cp.json")
             engine._write_checkpoint(error=None, trigger="periodic")
 
-        ids = save.call_args.kwargs["copilot_session_ids"]
-        cwds = save.call_args.kwargs["copilot_session_cwds"]
-
-        # Copilot's agent-name key and ours coexist: namespacing keeps the
-        # identical label "investigate" from colliding.
-        assert ids == {
-            "investigate": "copilot-sid",
+        # Only the authored session_key continuity survives in the shared map;
+        # Copilot's historical agent-name session is not exported.
+        assert save.call_args.kwargs["copilot_session_ids"] == {
             f'{_SESSION_KEY_NAMESPACE}["investigate", "/repo"]': "claude-sid",
         }
-        assert cwds == {"investigate": "/repo"}
+        assert save.call_args.kwargs["copilot_session_cwds"] == {}
+        records = save.call_args.kwargs["provider_resume_sessions"]
+        assert [(r["provider"], r["session"]) for r in records] == [
+            ("copilot", "copilot-unfinished-sid")
+        ]
+        assert records[0]["identity"]["step"] == "investigate"
+
+    async def test_records_of_another_step_are_not_exported(self, workflow_file: Path) -> None:
+        config = load_workflow(workflow_file)
+        registry = Mock()
+        engine = WorkflowEngine(config, registry=registry, workflow_path=workflow_file)
+        engine._current_agent_name = "investigate"
+        copilot = _copilot_with_history(engine)
+        registry.get_active_providers.return_value = {"copilot": copilot}
+        registry.pending_resume_records.return_value = []
+        # The checkpoint now stops at a later step: the earlier invocation is
+        # not the one a resume re-runs.
+        engine._current_agent_name = "summarize"
+
+        with patch("conductor.engine.checkpoint.CheckpointManager.save_checkpoint") as save:
+            save.return_value = Path("/tmp/cp.json")
+            engine._write_checkpoint(error=None, trigger="periodic")
+
+        assert save.call_args.kwargs["provider_resume_sessions"] == []
+        assert save.call_args.kwargs["copilot_session_ids"] == {}
 
     async def test_each_provider_ignores_the_others_entries(self) -> None:
         claude = ClaudeAgentSdkProvider()
@@ -232,41 +283,66 @@ class TestMixedProviderCheckpoint:
     async def test_a_raising_provider_costs_only_its_own_sessions(
         self, workflow_file: Path
     ) -> None:
-        """One bad provider must not discard every provider's map.
+        """One bad provider must not discard every provider's sessions.
 
         A single ``try`` around the merge loop sent the first raise to the
-        outer handler, which sets ``copilot_session_ids = None`` — so a Claude
-        failure silently took Copilot's resumable sessions with it, and the
-        partially merged local was thrown away.
+        outer handler, which discarded every map — so one provider's failure
+        silently took the others' resumable sessions with it.
         """
         config = load_workflow(workflow_file)
-
-        broken = Mock()
-        broken.get_session_ids.side_effect = RuntimeError("provider exploded")
-
-        copilot = Mock()
-        copilot.get_session_ids.return_value = {"investigate": "copilot-sid"}
-        copilot.get_session_cwds.return_value = {"investigate": "/repo"}
-
         registry = Mock()
-        registry.get_active_providers.return_value = {"broken": broken, "copilot": copilot}
-
         engine = WorkflowEngine(config, registry=registry, workflow_path=workflow_file)
+        engine._current_agent_name = "investigate"
+        copilot = _copilot_with_history(engine)
+        explicit = _ExplicitMapProvider({f"{_SESSION_KEY_NAMESPACE}x": "kept"})
+        registry.get_active_providers.return_value = {
+            "broken": _ExplicitMapProvider(RuntimeError("provider exploded")),
+            "copilot": copilot,
+            "claude-agent-sdk": explicit,
+        }
+        registry.pending_resume_records.return_value = []
+
         with patch("conductor.engine.checkpoint.CheckpointManager.save_checkpoint") as save:
             save.return_value = Path("/tmp/cp.json")
             engine._write_checkpoint(error=None, trigger="periodic")
 
-        assert save.call_args.kwargs["copilot_session_ids"] == {"investigate": "copilot-sid"}
-        assert save.call_args.kwargs["copilot_session_cwds"] == {"investigate": "/repo"}
+        assert save.call_args.kwargs["copilot_session_ids"] == {
+            f"{_SESSION_KEY_NAMESPACE}x": "kept"
+        }
+        records = save.call_args.kwargs["provider_resume_sessions"]
+        assert [r["session"] for r in records] == ["copilot-unfinished-sid"]
+
+    async def test_a_raising_record_source_costs_only_its_own_records(
+        self, workflow_file: Path
+    ) -> None:
+        config = load_workflow(workflow_file)
+        registry = Mock()
+        engine = WorkflowEngine(config, registry=registry, workflow_path=workflow_file)
+        engine._current_agent_name = "investigate"
+        broken = Mock()
+        broken.get_resume_records.side_effect = RuntimeError("records exploded")
+        registry.get_active_providers.return_value = {
+            "hermes": broken,
+            "copilot": _copilot_with_history(engine),
+        }
+        registry.pending_resume_records.return_value = []
+
+        with patch("conductor.engine.checkpoint.CheckpointManager.save_checkpoint") as save:
+            save.return_value = Path("/tmp/cp.json")
+            engine._write_checkpoint(error=None, trigger="periodic")
+
+        records = save.call_args.kwargs["provider_resume_sessions"]
+        assert [r["session"] for r in records] == ["copilot-unfinished-sid"]
 
     async def test_the_failure_names_the_provider_that_raised(
         self, workflow_file: Path, caplog: Any
     ) -> None:
         config = load_workflow(workflow_file)
-        broken = Mock()
-        broken.get_session_ids.side_effect = RuntimeError("provider exploded")
         registry = Mock()
-        registry.get_active_providers.return_value = {"broken": broken}
+        registry.get_active_providers.return_value = {
+            "broken": _ExplicitMapProvider(RuntimeError("provider exploded"))
+        }
+        registry.pending_resume_records.return_value = []
 
         engine = WorkflowEngine(config, registry=registry, workflow_path=workflow_file)
         with (

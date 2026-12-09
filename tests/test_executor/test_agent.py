@@ -1438,3 +1438,85 @@ class TestFinalResponseFailureClassification:
         with pytest.raises(ValidationError) as exc_info:
             await AgentExecutor(provider, workflow_tools=[]).execute(agent, {})
         assert failure_kind_of(exc_info.value) is None
+
+
+class _ScopeRecordingProvider(_StubProvider, abstract=True):
+    """Records the recovery identity visible during each provider call."""
+
+    def __init__(self, gate: asyncio.Event | None = None) -> None:
+        self.seen: list[tuple[str, Any]] = []
+        self._gate = gate
+
+    async def execute(
+        self, agent: AgentDef, context: dict[str, Any], rendered_prompt: str, **_: Any
+    ):  # type: ignore[override]
+        from conductor.session_resume import current_invocation
+
+        if self._gate is not None:
+            await self._gate.wait()
+        self.seen.append((rendered_prompt, current_invocation()))
+        return AgentOutput(content={"answer": "ok"}, raw_response="")
+
+
+class TestRecoveryInvocationScope:
+    """The engine's invocation identity reaches only the provider call (#722)."""
+
+    @staticmethod
+    def _identity(step: str) -> Any:
+        from conductor.session_resume import InvocationIdentity
+
+        return InvocationIdentity(workflow="wf", generation=1, step=step, iteration=2)
+
+    async def test_identity_reaches_the_provider_after_rendering(self) -> None:
+        from conductor.session_resume import current_invocation
+
+        provider = _ScopeRecordingProvider()
+        executor = AgentExecutor(provider)
+        agent = AgentDef(name="writer", prompt="Write about {{ workflow.input.topic }}")
+        identity = self._identity("writer")
+
+        await executor.execute(
+            agent, {"workflow": {"input": {"topic": "tides"}}}, recovery_invocation=identity
+        )
+
+        ((prompt, seen),) = provider.seen
+        assert seen == identity
+        # Engine-internal metadata is never rendered into the prompt.
+        assert prompt == "Write about tides"
+        assert "generation" not in prompt and "iteration" not in prompt
+        assert current_invocation() is None
+
+    async def test_identity_does_not_leak_to_later_or_concurrent_calls(self) -> None:
+        gate = asyncio.Event()
+        provider = _ScopeRecordingProvider(gate)
+        executor = AgentExecutor(provider)
+        scoped = AgentDef(name="scoped", prompt="scoped")
+        unscoped = AgentDef(name="unscoped", prompt="unscoped")
+        identity = self._identity("scoped")
+
+        first = asyncio.create_task(executor.execute(scoped, {}, recovery_invocation=identity))
+        second = asyncio.create_task(executor.execute(unscoped, {}))
+        await asyncio.sleep(0)
+        gate.set()
+        await asyncio.gather(first, second)
+        await executor.execute(unscoped, {})
+
+        assert sorted(provider.seen, key=lambda item: item[0]) == [
+            ("scoped", identity),
+            ("unscoped", None),
+            ("unscoped", None),
+        ]
+
+    async def test_identity_is_reset_when_the_provider_raises(self) -> None:
+        from conductor.session_resume import current_invocation
+
+        class _Failing(_StubProvider, abstract=True):
+            async def execute(self, *args: Any, **kwargs: Any) -> AgentOutput:  # type: ignore[override]
+                raise RuntimeError("boom")
+
+        executor = AgentExecutor(_Failing())
+        with pytest.raises(RuntimeError, match="boom"):
+            await executor.execute(
+                AgentDef(name="a", prompt="p"), {}, recovery_invocation=self._identity("a")
+            )
+        assert current_invocation() is None

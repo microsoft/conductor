@@ -734,3 +734,94 @@ class TestHandledFailureRedaction:
         restored = WorkflowContext.from_dict(loaded.context)
         assert restored.agent_errors["agent_a"]["kind"] == kind
         assert ctx.agent_errors["agent_a"]["kind"] == kind
+
+
+class TestProviderResumeSessionsRedaction:
+    """Structured provider resume records (#722)."""
+
+    @staticmethod
+    def _record(model: str = "gpt-5", session: str = "sid-1") -> dict[str, Any]:
+        return {
+            "provider": "copilot",
+            "identity": {
+                "workflow": "wf",
+                "generation": 1,
+                "step": "agent_b",
+                "iteration": 1,
+                "member": None,
+                "item_key": None,
+                "item_index": None,
+                "phase": "primary",
+            },
+            "session": session,
+            "settings": {
+                "cwd": "/repo",
+                "model": model,
+                "reasoning_effort": None,
+                "context_tier": None,
+            },
+        }
+
+    def test_protocol_keys_survive_secrets_named_like_them(self, tmp_path: Path) -> None:
+        redactor = RunRedactor()
+        redactor.register(
+            [
+                "provider_resume_sessions",
+                "provider",
+                "identity",
+                "session",
+                "settings",
+                "member",
+                "item_key",
+                "item_index",
+                "phase",
+                "reasoning_effort",
+                "context_tier",
+            ]
+        )
+
+        # The base is explicit: the ambient cwd may contain a registered word.
+        path = _save(
+            tmp_path,
+            redactor=redactor,
+            working_dir_base=tmp_path,
+            provider_resume_sessions=[self._record()],
+        )
+
+        loaded = CheckpointManager.load_checkpoint(path)
+        (record,) = loaded.provider_resume_sessions
+        assert set(record) == set(self._record())
+        assert set(record["identity"]) == set(self._record()["identity"])
+        assert set(record["settings"]) == set(self._record()["settings"])
+
+    @pytest.mark.parametrize("secret", ["gpt-5-secret", "sid-secret"])
+    def test_scrubbed_values_never_authorize_reuse(self, tmp_path: Path, secret: str) -> None:
+        from conductor.config.schema import AgentDef, WorkflowConfig, WorkflowDef
+        from conductor.engine.workflow import WorkflowEngine
+
+        redactor = RunRedactor()
+        redactor.register([secret])
+        record = self._record(model="gpt-5-secret", session="sid-secret")
+
+        path = _save(tmp_path, redactor=redactor, provider_resume_sessions=[record])
+
+        data = json.loads(path.read_text())
+        assert secret not in json.dumps(data["provider_resume_sessions"])
+        loaded = CheckpointManager.load_checkpoint(path)
+
+        class _Provider:
+            restored: list[Any] | None = None
+
+            def restore_resume_records(self, records: Any) -> None:
+                self.restored = list(records)
+
+        provider = _Provider()
+        config = WorkflowConfig(
+            workflow=WorkflowDef(name="wf", entry_point="agent_b"),
+            agents=[AgentDef(name="agent_b", prompt="p")],
+        )
+        engine = WorkflowEngine(config, provider, workflow_path=tmp_path / "wf.yaml")  # type: ignore[arg-type]
+        engine.set_context(WorkflowContext.from_dict(loaded.context))
+        engine._restore_resume_records(loaded, "agent_b")
+
+        assert provider.restored == []

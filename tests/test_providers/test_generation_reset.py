@@ -167,15 +167,24 @@ def test_copilot_external_runtime_is_not_supported(monkeypatch: pytest.MonkeyPat
     assert generation_reset_supported("copilot", None, resolve_environment=False)
 
 
+def _recovery_record(provider: str, session: str, iteration: int = 0) -> Any:
+    from conductor.session_resume import InvocationIdentity, ResumeRecord
+
+    identity = InvocationIdentity(workflow="wf", generation=1, step="a", iteration=iteration)
+    return ResumeRecord(provider, identity, session, {"model": None})
+
+
 class TestRegistry:
     async def test_clears_dormant_seeds_without_instantiating(self) -> None:
         registry = ProviderRegistry(_config())
         registry.set_resume_session_ids({"a": "old-session"})
         registry.set_resume_session_cwds({"a": "/old"})
+        registry.restore_resume_records([_recovery_record("copilot", "old-session")])
         with patch("conductor.providers.registry.create_provider") as create:
             await registry.reset_for_generation()
         create.assert_not_called()
         assert registry.get_active_providers() == {}
+        assert registry.pending_resume_records() == []
 
         fresh = _Provider()
         with patch("conductor.providers.registry.create_provider", return_value=fresh):
@@ -237,6 +246,8 @@ class TestCopilot:
         provider._resume_session_cwds["a"] = "/w"
         provider._fusion_session_ids.add("s1")
         provider._interrupted_session = MagicMock()
+        provider.restore_resume_records([_recovery_record("copilot", "s0")])
+        provider._recovery.track(_recovery_record("copilot", "s1", iteration=1))
 
     @staticmethod
     def _assert_cleared(provider: CopilotProvider) -> None:
@@ -245,6 +256,7 @@ class TestCopilot:
         assert provider._session_cwds == {} and provider._resume_session_cwds == {}
         assert provider._fusion_session_ids == set()
         assert provider._interrupted_session is None
+        assert provider.get_resume_records() == []
 
     async def test_mock_handler_reset_keeps_handler(self) -> None:
         provider = CopilotProvider(mock_handler=lambda agent, prompt, ctx: {"result": "ok"})
@@ -453,9 +465,13 @@ async def test_hermes_drops_references_but_keeps_session_files(tmp_path: Path) -
     provider._save_session("a", [{"role": "user", "content": "hi"}])
     saved = Path(provider.get_session_ids()["a"])
     provider.set_resume_session_ids({"a": str(saved)})
+    provider.restore_resume_records([_recovery_record("hermes", str(saved))])
+    provider._recovery.track(_recovery_record("hermes", str(saved), iteration=1))
 
     await provider.reset_for_generation()
 
     assert provider.get_session_ids() == {}
     assert provider._resume_session_ids == {}
+    assert provider.get_resume_records() == []
+    # A snapshot an earlier checkpoint may reference is never deleted.
     assert saved.exists()

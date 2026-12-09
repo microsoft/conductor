@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from pathlib import Path
 from threading import Event
@@ -1250,3 +1251,268 @@ class TestHermesBuildPromptSchema:
         _build_prompt_schema({"matrix": nested_array_chain(_MAX_SCHEMA_DEPTH)})
         with pytest.raises(ValidationError, match="exceeds maximum"):
             _build_prompt_schema({"matrix": nested_array_chain(_MAX_SCHEMA_DEPTH + 1)})
+
+
+class TestHermesCheckpointRecovery:
+    """Invocation-scoped, one-shot conversation recovery (#722)."""
+
+    @pytest.fixture()
+    def provider(self, tmp_path: Path) -> HermesProvider:
+        with (
+            patch("conductor.providers.hermes.HERMES_SDK_AVAILABLE", True),
+            patch("conductor.providers.hermes.AIAgent"),
+        ):
+            provider = HermesProvider(model="anthropic/claude-sonnet-4", max_agent_iterations=10)
+        provider._session_dir = tmp_path / "hermes-sessions"
+        return provider
+
+    @staticmethod
+    def _scope(iteration: int = 0) -> Any:
+        from conductor.session_resume import InvocationIdentity
+
+        return InvocationIdentity(workflow="wf", generation=1, step="writer", iteration=iteration)
+
+    @staticmethod
+    def _snapshot(tmp_path: Path, messages: list[dict[str, Any]]) -> Path:
+        path = tmp_path / "snapshot.json"
+        path.write_text(json.dumps(messages), encoding="utf-8")
+        return path
+
+    @staticmethod
+    def _record(scope: Any, path: Path | str) -> Any:
+        from conductor.session_resume import ResumeRecord
+
+        return ResumeRecord(
+            "hermes", scope, str(path), {"model": "old-model", "reasoning_effort": None}
+        )
+
+    @staticmethod
+    async def _execute(
+        provider: HermesProvider,
+        scope: Any,
+        results: list[dict[str, Any]],
+        captured: list[dict[str, Any]],
+        **kwargs: Any,
+    ) -> Any:
+        from conductor.session_resume import invocation_scope
+
+        def run_conversation(prompt: str, **call: Any) -> dict[str, Any]:
+            captured.append(call)
+            return results.pop(0)
+
+        with patch("conductor.providers.hermes.AIAgent") as mock_cls:
+            instance = Mock()
+            instance.run_conversation.side_effect = run_conversation
+            mock_cls.return_value = instance
+            with invocation_scope(scope):
+                output = await provider.execute(_make_agent(name="writer"), {}, "go", **kwargs)
+            captured[-1]["agent_kwargs"] = mock_cls.call_args.kwargs
+        return output
+
+    async def test_restored_history_is_used_once(
+        self, provider: HermesProvider, tmp_path: Path
+    ) -> None:
+        history = [{"role": "user", "content": "earlier"}]
+        scope = self._scope()
+        provider.restore_resume_records([self._record(scope, self._snapshot(tmp_path, history))])
+        captured: list[dict[str, Any]] = []
+
+        await self._execute(provider, scope, [_make_result()], captured)
+        await self._execute(provider, scope, [_make_result()], captured)
+
+        assert [call["conversation_history"] for call in captured] == [history, None]
+        # The resumed call runs with the current model, not the recorded one.
+        assert captured[0]["agent_kwargs"]["model"] == "anthropic/claude-sonnet-4"
+        assert provider.get_resume_records() == []
+
+    async def test_a_record_for_another_invocation_is_not_used(
+        self, provider: HermesProvider, tmp_path: Path
+    ) -> None:
+        provider.restore_resume_records(
+            [self._record(self._scope(0), self._snapshot(tmp_path, [{"role": "user"}]))]
+        )
+        captured: list[dict[str, Any]] = []
+
+        await self._execute(provider, self._scope(2), [_make_result()], captured)
+
+        assert captured[0]["conversation_history"] is None
+        assert [r.identity for r in provider.get_resume_records()] == [self._scope(0)]
+
+    async def test_continuation_state_wins_and_consumes_the_candidate(
+        self, provider: HermesProvider, tmp_path: Path
+    ) -> None:
+        scope = self._scope()
+        provider.restore_resume_records(
+            [self._record(scope, self._snapshot(tmp_path, [{"role": "user"}]))]
+        )
+        newer = [{"role": "user", "content": "newer"}]
+        captured: list[dict[str, Any]] = []
+
+        await self._execute(provider, scope, [_make_result()], captured, continuation_state=newer)
+        await self._execute(provider, scope, [_make_result()], captured)
+
+        assert [call["conversation_history"] for call in captured] == [newer, None]
+
+    async def test_interrupted_call_without_history_is_not_recoverable(
+        self, provider: HermesProvider
+    ) -> None:
+        captured: list[dict[str, Any]] = []
+        with pytest.raises(ProviderError):
+            await self._execute(
+                provider, self._scope(), [_make_result(failed=True, error="x")], captured
+            )
+
+        # The failed run captured no messages, so there is nothing to resume.
+        assert provider.get_resume_records() == []
+
+    async def test_failed_call_with_messages_is_recoverable_from_an_immutable_snapshot(
+        self, provider: HermesProvider
+    ) -> None:
+        messages = [{"role": "user", "content": "go"}, {"role": "assistant", "content": "..."}]
+        failed = _make_result(failed=True, error="x")
+        failed["messages"] = messages
+        captured: list[dict[str, Any]] = []
+        with pytest.raises(ProviderError):
+            await self._execute(provider, self._scope(), [failed], captured)
+
+        (record,) = provider.get_resume_records()
+        snapshot = Path(record.session)
+        assert json.loads(snapshot.read_text(encoding="utf-8")) == messages
+        assert snapshot.name != "writer.json"
+        assert record.settings == {
+            "model": "anthropic/claude-sonnet-4",
+            "reasoning_effort": None,
+        }
+
+    @pytest.mark.parametrize("failure", ["failed", "no_response", "exhausted"])
+    async def test_parse_recovery_preserves_latest_history_for_resume(
+        self, provider: HermesProvider, failure: str
+    ) -> None:
+        from conductor.config.schema import RetryPolicy
+        from conductor.session_resume import invocation_scope
+
+        initial_messages = [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "not json"},
+        ]
+        recovery_messages = [
+            *initial_messages,
+            {"role": "user", "content": "return valid JSON"},
+            {"role": "assistant", "content": "still not json"},
+        ]
+        initial = _make_result(final_response="not json")
+        initial["messages"] = initial_messages
+        recovery = _make_result(final_response="still not json", failed=failure == "failed")
+        recovery["messages"] = recovery_messages
+        if failure == "no_response":
+            recovery["final_response"] = None
+        agent = _make_agent(name="writer", output={"answer": OutputField(type="string")})
+        agent.retry = RetryPolicy(max_parse_recovery_attempts=1)
+        scope = self._scope()
+
+        with patch("conductor.providers.hermes.AIAgent") as mock_cls:
+            mock_cls.return_value.run_conversation.side_effect = [initial, recovery]
+            with invocation_scope(scope), pytest.raises(ProviderError):
+                await provider.execute(agent, {}, "go")
+
+        records = provider.get_resume_records()
+        (record,) = records
+        assert json.loads(Path(record.session).read_text(encoding="utf-8")) == recovery_messages
+        with (
+            patch("conductor.providers.hermes.HERMES_SDK_AVAILABLE", True),
+            patch("conductor.providers.hermes.AIAgent"),
+        ):
+            restored = HermesProvider(model="anthropic/claude-sonnet-4")
+        restored._session_dir = provider._session_dir
+        restored.restore_resume_records(records)
+        captured: list[dict[str, Any]] = []
+
+        await self._execute(restored, scope, [_make_result()], captured)
+
+        assert captured[0]["conversation_history"] == recovery_messages
+        assert restored.get_resume_records() == []
+
+    async def test_snapshots_are_never_overwritten_by_later_runs(
+        self, provider: HermesProvider
+    ) -> None:
+        def failed(content: str) -> dict[str, Any]:
+            result = _make_result(failed=True, error="x")
+            result["messages"] = [{"role": "user", "content": content}]
+            return result
+
+        captured: list[dict[str, Any]] = []
+        with pytest.raises(ProviderError):
+            await self._execute(provider, self._scope(0), [failed("first")], captured)
+        with (
+            patch("conductor.providers.hermes.HERMES_SDK_AVAILABLE", True),
+            patch("conductor.providers.hermes.AIAgent"),
+        ):
+            other = HermesProvider(model="anthropic/claude-sonnet-4")
+        other._session_dir = provider._session_dir
+        with pytest.raises(ProviderError):
+            await self._execute(other, self._scope(1), [failed("second")], captured)
+
+        (first,) = provider.get_resume_records()
+        (second,) = other.get_resume_records()
+        assert first.session != second.session
+        assert json.loads(Path(first.session).read_text())[0]["content"] == "first"
+        assert json.loads(Path(second.session).read_text())[0]["content"] == "second"
+
+    async def test_unreadable_snapshot_starts_fresh_with_a_warning(
+        self, provider: HermesProvider, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        broken = tmp_path / "broken.json"
+        broken.write_text("{not json", encoding="utf-8")
+        scope = self._scope()
+        provider.restore_resume_records([self._record(scope, broken)])
+        captured: list[dict[str, Any]] = []
+
+        with caplog.at_level("WARNING", logger="conductor.providers.hermes"):
+            await self._execute(provider, scope, [_make_result()], captured)
+
+        assert captured[0]["conversation_history"] is None
+        assert "Could not load conversation history" in caplog.text
+
+    async def test_resumed_history_stays_recoverable_after_a_second_failure(
+        self, provider: HermesProvider, tmp_path: Path
+    ) -> None:
+        history = [{"role": "user", "content": "earlier"}]
+        snapshot = self._snapshot(tmp_path, history)
+        scope = self._scope()
+        provider.restore_resume_records([self._record(scope, snapshot)])
+        captured: list[dict[str, Any]] = []
+
+        with pytest.raises(ProviderError):
+            await self._execute(
+                provider, scope, [_make_result(failed=True, error="again")], captured
+            )
+
+        (record,) = provider.get_resume_records()
+        assert record.session == str(snapshot)
+
+    async def test_failed_snapshot_write_publishes_nothing(
+        self, provider: HermesProvider, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        failed = _make_result(failed=True, error="x")
+        failed["messages"] = [{"role": "user", "content": "go"}]
+        captured: list[dict[str, Any]] = []
+        with (
+            patch("conductor.providers.hermes.os.replace", side_effect=OSError("disk full")),
+            caplog.at_level("WARNING", logger="conductor.providers.hermes"),
+            pytest.raises(ProviderError),
+        ):
+            await self._execute(provider, self._scope(), [failed], captured)
+
+        assert provider.get_resume_records() == []
+        assert "Failed to save hermes conversation history" in caplog.text
+        assert list(provider._session_dir.iterdir()) == []
+
+    async def test_completed_calls_save_no_snapshot(self, provider: HermesProvider) -> None:
+        result = _make_result()
+        result["messages"] = [{"role": "user", "content": "go"}]
+        captured: list[dict[str, Any]] = []
+
+        await self._execute(provider, self._scope(), [result], captured)
+
+        assert provider.get_resume_records() == []
+        assert not provider._session_dir.exists() or not any(provider._session_dir.iterdir())

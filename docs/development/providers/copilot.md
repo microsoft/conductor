@@ -66,6 +66,26 @@ runtime, dead-runtime recovery, usage and pricing, and per-agent tool allowlists
   `conductor/<name>`, so usage attribution and `cost.pricing` keys are unaffected.
 - Tests: `tests/test_providers/test_copilot_sdk_options.py`.
 
+### Checkpoint resume (#722)
+
+- `_execute_sdk_call` resumes a checkpointed session only through `_take_resume_session`: a scoped
+  call (see [providers](../providers.md#checkpoint-session-recovery-722)) consumes the candidate
+  restored for exactly its invocation, once, and resumes it only when the recorded cwd, resolved
+  model, reasoning effort and context tier equal the current ones. An unrecorded or changed
+  setting (including a return to the default) logs `Skipping resume of Copilot session ...` and
+  creates a fresh session: transport support for changing settings on resume does not prove a warm
+  runtime applies them. A scoped call never falls back to the per-agent-name map; unscoped calls
+  use `set_resume_session_ids()` once (legacy cwd check included).
+- The resume kwargs are a copy of the resolved create kwargs: `model`, `streaming`,
+  `reasoning_effort`, `context_tier`, BYOK registration and budgets, `github_token`, tools,
+  system prompt, MCP servers, skills, plugin agents and `capi`. A failed resume consumes the
+  candidate and falls back to create with the same options.
+- The session is recorded in the recovery ledger immediately after create/resume, and only a
+  complete result marks the invocation finished; partial, failed and cancelled calls stay
+  recoverable. Tests: `tests/test_providers/test_copilot_resume.py`,
+  `tests/test_providers/test_copilot_working_dir.py`,
+  `tests/test_integration/test_checkpoint_session_isolation.py`.
+
 ### BYOK model budgets (`model_limits`, #603)
 
 - `ProviderSettings.model_limits` maps exact model IDs to complete `CopilotModelLimits` profiles
@@ -86,9 +106,9 @@ runtime, dead-runtime recovery, usage and pricing, and per-agent tool allowlists
   merges its three fields into the registered `byok_model` entry; budgets without a registered
   BYOK model raise. Shared settings are never mutated.
 - The runtime does not persist model budgets across `resume_session`; a resume that omits them
-  falls back to 128,000. Create, checkpoint resume (whose kwargs omit `model`), failed-resume
-  fallback to create, dialog turns and `_ManagedCopilotSession.resume_kwargs` (managed
-  continuation) all carry the same validated profile.
+  falls back to 128,000. Create, checkpoint resume, failed-resume fallback to create, dialog turns
+  and `_ManagedCopilotSession.resume_kwargs` (managed continuation) all carry the same validated
+  profile.
 - `get_max_prompt_tokens` / `get_max_output_tokens` return configured values for an exact match
   before any catalog lookup, routing-selector handling, mock or runtime start; an unlisted model
   under `model_limits` returns `None` and never raises. Without `model_limits` they keep the
@@ -201,6 +221,12 @@ runtime, dead-runtime recovery, usage and pricing, and per-agent tool allowlists
   retains the session's Fusion preference until a replacement is confirmed. Fusion
   attribution uses the configured selector (`fusion` or `auto`); a `cost.pricing` override must
   use that selector as its key.
+- `_report_model_mismatch` warns (log plus an `agent_routing_warning` event with
+  `reason: "model_mismatch"`, `configured_model` and `observed_models`) when a concrete configured
+  model is not among the models `assistant.usage` reported, on agent turns and follow-ups. Routing
+  selectors, composite turns and a missing usage model are never flagged, a `conductor/` BYOK
+  prefix and case are ignored, and attribution is unchanged: a pricing alias still prices under
+  the configured name.
 - `session.fusion_completed` aggregate counts are a fallback used only when a turn produced no
   `assistant.usage`; they cover the same calls, so adding them would double-count. Never convert
   `total_nano_aiu` into a cost. A `degraded_reason` or `session.fusion_route_failed` logs a warning.

@@ -515,7 +515,9 @@ class TestSendGuidanceFollowup:
 
         followup_output = AgentOutput(content={"plan": "final"}, raw_response="ok")
 
-        async def fake_send_followup(session, guidance_text, *, agent_name, agent_model):
+        async def fake_send_followup(
+            session, guidance_text, *, agent_name, agent_model, event_callback=None
+        ):
             assert session is fake_session
             assert guidance_text == "more guidance"
             return followup_output

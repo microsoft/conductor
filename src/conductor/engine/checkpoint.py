@@ -58,6 +58,7 @@ _CHECKPOINT_PROTOCOL_KEYS: frozenset[str] = frozenset(
         "limits",
         "copilot_session_ids",
         "copilot_session_cwds",
+        "provider_resume_sessions",
         "system",
         "instructions_preamble",
         "run_id",
@@ -138,12 +139,14 @@ _CHECKPOINT_PROTOCOL_KEYS: frozenset[str] = frozenset(
 # secret equal to one of its key names (``profile``, ``environment``,
 # ``ref``, ``scope``, ...) or to a step name must not corrupt the persisted
 # audit manifest. The session maps key provider session ids by agent name,
-# which resume reads back verbatim.
+# which resume reads back verbatim; provider resume records hold structured
+# invocation identities and setting names that resume matches exactly.
 _PRESERVE_ALL_KEYS_PATHS: frozenset[tuple[str, ...]] = frozenset(
     {
         ("system", "execution_manifest"),
         ("copilot_session_ids",),
         ("copilot_session_cwds",),
+        ("provider_resume_sessions",),
         ("workspace",),
         ("resume_contract",),
         ("interrupted_step",),
@@ -305,16 +308,18 @@ class CheckpointData:
             to run (periodic) when the checkpoint was taken.
         context: Serialized ``WorkflowContext`` state.
         limits: Serialized ``LimitEnforcer`` state.
-        copilot_session_ids: Merged session map from every active provider —
-            provider-defined keys to provider session IDs (the field name is
-            historical). Copilot keys are agent names; ``claude-agent-sdk``
-            keys are namespaced ``claude-agent-sdk:["<key>", "<cwd>"]``. Only
-            providers interpret these keys, and each ignores the rest.
-        copilot_session_cwds: Mapping of agent names to the working directory
-            their Copilot session was created with. Persisted so resume can
-            detect a changed cwd and start a fresh session instead of
-            resuming into the wrong directory. Empty for checkpoints written
-            by a version of Conductor that predated this field.
+        copilot_session_ids: Compatibility session map carrying explicit
+            ``claude-agent-sdk`` continuity under namespaced keys
+            ``claude-agent-sdk:["<key>", "<cwd>"]``. Per-agent-name Copilot
+            and Hermes maps are low-level compatibility hooks, not automatic
+            checkpoint recovery state.
+        copilot_session_cwds: Compatibility mapping of agent names to Copilot
+            session working directories. Automatic checkpoint recovery uses
+            ``provider_resume_sessions`` records, not this map.
+        provider_resume_sessions: Serialized
+            :class:`conductor.session_resume.ResumeRecord` mappings, one per
+            unfinished provider invocation of the checkpoint's current step.
+            Validated when resumed, not here; a malformed field loads empty.
         file_path: Path where the checkpoint file is stored.
         instructions_preamble: Workspace instructions preamble that was
             active during the original run, or ``None``.
@@ -343,6 +348,7 @@ class CheckpointData:
     limits: dict[str, Any]
     copilot_session_ids: dict[str, str] = field(default_factory=dict)
     copilot_session_cwds: dict[str, str] = field(default_factory=dict)
+    provider_resume_sessions: list[dict[str, Any]] = field(default_factory=list)
     file_path: Path = field(default_factory=lambda: Path())
     instructions_preamble: str | None = None
     """Workspace instructions preamble that was active during the original run."""
@@ -393,6 +399,26 @@ class CheckpointData:
         """The run's original inputs (continuation-enabled checkpoints only)."""
         value = self.context.get("original_inputs")
         return value if isinstance(value, dict) else None
+
+
+def _load_provider_resume_sessions(data: dict[str, Any], path: Path) -> list[dict[str, Any]]:
+    """Return the optional resume records, or none when the field is unusable.
+
+    The field only lets a resumed step continue a session; it never decides
+    whether the checkpoint can be resumed. A malformed value is dropped with a
+    warning so the step starts fresh instead of refusing the checkpoint.
+    """
+    raw = data.get("provider_resume_sessions")
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not all(isinstance(item, dict) for item in raw):
+        logger.warning(
+            "Checkpoint %s has malformed provider_resume_sessions; resumed agents "
+            "start fresh provider sessions",
+            path,
+        )
+        return []
+    return raw
 
 
 def _validate_agent_errors(checkpoint: dict[str, Any]) -> None:
@@ -605,6 +631,7 @@ class CheckpointManager:
         workflow_source: OciWorkflowIdentity | None = None,
         active_gate: dict[str, Any] | None = None,
         service_metadata: dict[str, Any] | None = None,
+        provider_resume_sessions: list[dict[str, Any]] | None = None,
     ) -> Path | None:
         """Serialize workflow state to a checkpoint file.
 
@@ -624,12 +651,12 @@ class CheckpointManager:
             error: The exception that triggered the checkpoint, or ``None``
                 for a periodic / non-failure checkpoint.
             inputs: Workflow inputs.
-            copilot_session_ids: Optional merged provider session map; see
+            copilot_session_ids: Optional compatibility session map for explicit
+                session continuity, not automatic checkpoint recovery; see
                 :class:`CheckpointData`.
-            copilot_session_cwds: Optional mapping of agent names to the
-                working directory their session was created with. Persisted
-                alongside the session IDs so resume can skip stale sessions
-                whose cwd no longer matches the agent's resolved cwd.
+            copilot_session_cwds: Optional compatibility mapping of agent names
+                to Copilot session working directories. Automatic checkpoint
+                recovery uses ``ResumeRecord`` entries in ``provider_resume_sessions``.
             system_metadata: Optional system metadata captured at workflow start.
             instructions_preamble: Optional workspace instructions preamble to persist.
             run_id: Original run identifier (from ``EventLogSubscriber``).
@@ -664,6 +691,8 @@ class CheckpointManager:
             active_gate: State of a timed gate activation that is waiting (or
                 whose winner is not yet committed); omitted when ``None``.
             service_metadata: Metadata whose reserved service string tags are persisted.
+            provider_resume_sessions: Serialized provider resume records of
+                the current step's unfinished invocations; omitted when empty.
 
         Returns:
             Path to the saved checkpoint file, or ``None`` if saving failed.
@@ -737,6 +766,10 @@ class CheckpointManager:
                 checkpoint["accounting"] = _make_json_serializable(accounting)
             if active_gate is not None:
                 checkpoint["active_gate"] = _make_json_serializable(active_gate)
+            if provider_resume_sessions:
+                checkpoint["provider_resume_sessions"] = _make_json_serializable(
+                    provider_resume_sessions
+                )
             service_snapshot = service_metadata_snapshot(service_metadata)
             if service_snapshot:
                 checkpoint["service_metadata"] = service_snapshot
@@ -902,6 +935,7 @@ class CheckpointManager:
             # Backward compatible: pre-cwd checkpoints have no such key and
             # load with an empty mapping (legacy resume-by-id behavior).
             copilot_session_cwds=data.get("copilot_session_cwds", {}),
+            provider_resume_sessions=_load_provider_resume_sessions(data, checkpoint_path),
             file_path=checkpoint_path,
             instructions_preamble=data.get("instructions_preamble"),
             run_id=data.get("run_id", "") or "",

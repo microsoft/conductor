@@ -17,9 +17,11 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
+from uuid import uuid4
 
 from conductor.exceptions import ProviderError, ValidationError, classify_failure
 from conductor.executor.output import parse_json_output, validate_output
@@ -34,8 +36,16 @@ from conductor.providers._schema import (
 from conductor.providers.base import AgentOutput, AgentProvider, EventCallback
 from conductor.providers.capabilities import ProviderCapabilities
 from conductor.providers.reasoning import ReasoningEffort, resolve_reasoning_effort
+from conductor.session_resume import (
+    InvocationIdentity,
+    RecoveryLedger,
+    ResumeRecord,
+    current_invocation,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
+
     from conductor.config.schema import AgentDef, OutputField
     from conductor.execution.types import ManagedWorkspaceContext
 
@@ -201,10 +211,13 @@ class HermesProvider(AgentProvider):
         self._default_max_session_seconds = max_session_seconds
         self._default_reasoning_effort = default_reasoning_effort
 
-        # Session state for checkpoint resume. Maps agent name → path to a
-        # JSON file containing the conversation history from the last run.
+        # Low-level session hooks: agent name -> path of the latest history
+        # snapshot this provider saved, and one-shot paths to resume.
         self._session_ids: dict[str, str] = {}
         self._resume_session_ids: dict[str, str] = {}
+        # Invocation-scoped checkpoint recovery: an unfinished invocation's
+        # immutable history snapshot, consumed at most once on resume.
+        self._recovery = RecoveryLedger("hermes")
         self._session_dir = Path(tempfile.gettempdir()) / "conductor" / "hermes-sessions"
 
     async def execute(
@@ -385,31 +398,39 @@ class HermesProvider(AgentProvider):
             )
 
         # Resolve the conversation history: in-memory continuation state from
-        # this run wins over the checkpoint-resume file, the same precedence
-        # claude_agent_sdk's session map uses — it is strictly newer.
+        # this run wins over the checkpoint-resume snapshot, the same
+        # precedence claude_agent_sdk's session map uses — it is strictly
+        # newer. A restored candidate is consumed either way (one-shot), so no
+        # later invocation can pick it up.
+        scope = current_invocation()
+        recovery_settings: dict[str, str | None] = {
+            "model": resolved_model,
+            "reasoning_effort": effort,
+        }
+        if scope is not None:
+            candidate = self._recovery.take(scope)
+            resume_path = candidate.session if candidate is not None else None
+        else:
+            resume_path = self._resume_session_ids.pop(agent.name, None)
         conversation_history: list[dict[str, Any]] | None = None
-        resume_path = (
-            None if continuation_state is not None else self._resume_session_ids.get(agent.name)
-        )
         if continuation_state is not None:
             # ``object`` at the AgentOutput boundary because the value is
             # provider-opaque; here it can only be the ``messages`` list a
             # prior execute() on this provider returned.
             conversation_history = cast("list[dict[str, Any]]", continuation_state)
         elif resume_path:
-            try:
-                conversation_history = json.loads(Path(resume_path).read_text())
-                logger.info(
-                    "Resuming agent '%s' with %d prior messages",
-                    agent.name,
-                    len(conversation_history),
-                )
-            except (OSError, json.JSONDecodeError) as e:
-                logger.warning(
-                    "Could not load conversation history for '%s' from %s: %s",
-                    agent.name,
-                    resume_path,
-                    e,
+            conversation_history = self._load_history(agent.name, resume_path)
+            if conversation_history is not None and scope is not None:
+                # The restored snapshot stays this invocation's recoverable
+                # history until the call completes, so a second interruption
+                # resumes it again.
+                self._recovery.track(
+                    ResumeRecord(
+                        provider="hermes",
+                        identity=scope,
+                        session=resume_path,
+                        settings=recovery_settings,
+                    )
                 )
 
         loop = asyncio.get_running_loop()
@@ -495,6 +516,51 @@ class HermesProvider(AgentProvider):
                 failure_kind=api_failure_kind(e),
             ) from e
 
+        messages = result.get("messages")
+
+        def update_recovery_messages(latest: list[dict[str, Any]]) -> None:
+            nonlocal messages
+            messages = latest
+
+        try:
+            output = await self._finish_run(
+                agent,
+                result,
+                resolved_model,
+                schema_for_prompt,
+                agent_kwargs,
+                conversation_history,
+                loop,
+                event_callback,
+                update_recovery_messages,
+            )
+        except BaseException:
+            self._capture_unfinished(scope, agent.name, messages, recovery_settings)
+            raise
+        if output.partial:
+            self._capture_unfinished(scope, agent.name, messages, recovery_settings)
+        elif scope is not None:
+            self._recovery.complete(scope)
+        return output
+
+    async def _finish_run(
+        self,
+        agent: AgentDef,
+        result: dict[str, Any],
+        resolved_model: str | None,
+        schema_for_prompt: dict[str, Any] | None,
+        agent_kwargs: dict[str, Any],
+        conversation_history: list[dict[str, Any]] | None,
+        loop: asyncio.AbstractEventLoop,
+        event_callback: EventCallback | None,
+        on_recovery_messages: Callable[[list[dict[str, Any]]], None],
+    ) -> AgentOutput:
+        """Turn a finished hermes run into an ``AgentOutput``.
+
+        Raises:
+            ProviderError: If the run failed or returned no final response.
+            ValidationError: If the output does not match the declared schema.
+        """
         # Surface library-level failures as ProviderError
         if result.get("failed"):
             error_msg = result.get("error") or "hermes agent run failed"
@@ -524,6 +590,7 @@ class HermesProvider(AgentProvider):
                 conversation_history,
                 loop,
                 event_callback,
+                on_recovery_messages,
             )
 
         # Populate token counts from the result dict when available.
@@ -549,10 +616,7 @@ class HermesProvider(AgentProvider):
         # Use the actual model reported by hermes (may differ from requested)
         actual_model = result.get("model") or resolved_model
 
-        # Persist conversation history for checkpoint resume
         messages = result.get("messages")
-        if messages:
-            self._save_session(agent.name, messages)
 
         # Offer the completed run's own messages as resumable continuation
         # state. Withheld on a partial run (no completed conversation to
@@ -609,10 +673,12 @@ class HermesProvider(AgentProvider):
         """Drop conversation references so the next generation starts new conversations.
 
         Session files are left in place: the session directory is shared, not
-        owned by this run, so :meth:`cleanup_sessions` is deliberately not used.
+        owned by this run, and an earlier checkpoint may still reference a
+        snapshot, so :meth:`cleanup_sessions` is deliberately not used.
         """
         self._session_ids.clear()
         self._resume_session_ids.clear()
+        self._recovery.clear()
 
     # ------------------------------------------------------------------
     # Structured output: parse with recovery (mirrors Copilot pattern)
@@ -628,6 +694,7 @@ class HermesProvider(AgentProvider):
         conversation_history: list[dict[str, Any]] | None,
         loop: asyncio.AbstractEventLoop,
         event_callback: EventCallback | None = None,
+        on_recovery_messages: Callable[[list[dict[str, Any]]], None] | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Parse response as JSON, retrying via conversation if parsing fails.
 
@@ -721,6 +788,12 @@ class HermesProvider(AgentProvider):
                     failure_kind=api_failure_kind(e),
                 ) from e
 
+            latest_messages = recovery_result.get("messages")
+            if latest_messages:
+                messages = latest_messages
+                if on_recovery_messages is not None:
+                    on_recovery_messages(messages)
+
             if recovery_result.get("failed"):
                 error_msg = recovery_result.get("error") or "hermes agent run failed"
                 raise ProviderError(
@@ -736,7 +809,6 @@ class HermesProvider(AgentProvider):
                 )
 
             response = final_response
-            messages = recovery_result.get("messages", [])
             recovered = True
 
         # A schema-shape failure keeps its own error: it names the offending
@@ -822,23 +894,103 @@ class HermesProvider(AgentProvider):
     # Session state for checkpoint resume
     # ------------------------------------------------------------------
 
-    def _save_session(self, agent_name: str, messages: list[dict[str, Any]]) -> None:
-        """Persist conversation history to a temp file for checkpoint resume."""
-        self._session_dir.mkdir(parents=True, exist_ok=True)
-        session_file = self._session_dir / f"{agent_name}.json"
+    def _load_history(self, agent_name: str, path: str) -> list[dict[str, Any]] | None:
+        """Read a saved history snapshot, or ``None`` (with a warning) when unusable."""
         try:
-            session_file.write_text(json.dumps(messages, ensure_ascii=False))
-            self._session_ids[agent_name] = str(session_file)
-        except OSError as e:
-            logger.warning("Failed to save hermes session for '%s': %s", agent_name, e)
+            history = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as e:
+            logger.warning(
+                "Could not load conversation history for '%s' from %s: %s; "
+                "starting a fresh conversation",
+                agent_name,
+                path,
+                e,
+            )
+            return None
+        if not isinstance(history, list) or not all(isinstance(m, dict) for m in history):
+            logger.warning(
+                "Conversation history for '%s' in %s is not a message list; "
+                "starting a fresh conversation",
+                agent_name,
+                path,
+            )
+            return None
+        logger.info("Resuming agent '%s' with %d prior messages", agent_name, len(history))
+        return history
+
+    def _capture_unfinished(
+        self,
+        scope: InvocationIdentity | None,
+        agent_name: str,
+        messages: object,
+        settings: dict[str, str | None],
+    ) -> None:
+        """Keep the history of an invocation that did not complete, for resume.
+
+        Only a scoped invocation with captured messages is recoverable. When
+        the snapshot cannot be written, any earlier recoverable history of
+        the invocation is kept rather than replaced by an unusable reference.
+        """
+        if scope is None or not isinstance(messages, list) or not messages:
+            return
+        path = self._save_session(agent_name, cast("list[dict[str, Any]]", messages))
+        if path is not None:
+            self._recovery.track(
+                ResumeRecord(provider="hermes", identity=scope, session=path, settings=settings)
+            )
+
+    def _save_session(self, agent_name: str, messages: list[dict[str, Any]]) -> str | None:
+        """Publish an immutable history snapshot and return its path.
+
+        Every snapshot gets a unique name and is published by an atomic
+        rename, so a checkpoint never references a file that a later run of
+        the same agent overwrote or half-wrote.
+
+        Returns:
+            The snapshot path, or ``None`` (with a warning) when saving failed.
+        """
+        session_file = self._session_dir / f"{uuid4().hex}.json"
+        tmp_file = session_file.with_suffix(".tmp")
+        try:
+            self._session_dir.mkdir(parents=True, exist_ok=True)
+            fd = os.open(tmp_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(messages, handle, ensure_ascii=False)
+            os.replace(tmp_file, session_file)
+        except (OSError, TypeError, ValueError) as e:
+            with contextlib.suppress(OSError):
+                tmp_file.unlink(missing_ok=True)
+            logger.warning(
+                "Failed to save hermes conversation history for '%s'; an interrupted "
+                "invocation will restart without it: %s",
+                agent_name,
+                e,
+            )
+            return None
+        self._session_ids[agent_name] = str(session_file)
+        return str(session_file)
 
     def get_session_ids(self) -> dict[str, str]:
-        """Return mapping of agent names to session file paths."""
+        """Return mapping of agent names to their latest history snapshot path."""
         return self._session_ids.copy()
 
     def set_resume_session_ids(self, ids: dict[str, str]) -> None:
-        """Set session file paths for resuming conversations on next execution."""
+        """Set history snapshot paths to resume once, for calls without an invocation scope."""
         self._resume_session_ids = dict(ids)
+
+    def restore_resume_records(self, records: Iterable[ResumeRecord]) -> None:
+        """Restore checkpoint records of interrupted invocations.
+
+        Each record can be consumed once, by the invocation it names.
+
+        Args:
+            records: Restored records; ones for other providers are ignored.
+        """
+        self._recovery.restore(records)
+
+    def get_resume_records(self) -> list[ResumeRecord]:
+        """Return unfinished invocations with captured history and unconsumed records."""
+        return self._recovery.export()
 
     def cleanup_sessions(self) -> None:
         """Remove all saved session files."""

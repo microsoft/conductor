@@ -1253,7 +1253,7 @@ class TestModelLimits:
         provider._ensure_client_started.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_resume_reregisters_budgets_without_a_model_option(self) -> None:
+    async def test_resume_reregisters_budgets_and_reselects_the_model(self) -> None:
         from conductor.config.schema import AgentDef
 
         provider, client = _limited_provider()
@@ -1262,7 +1262,9 @@ class TestModelLimits:
         await provider.execute(AgentDef(name="solo", model="small", prompt="hi"), {}, "hi")
         ((method, kwargs),) = client.calls
         assert method == "resume"
-        assert "model" not in kwargs
+        # The resumed session is told the current model, qualified exactly as
+        # create_session would be, alongside the re-registered budgets.
+        assert kwargs["model"] == "conductor/small"
         assert _model_entry(kwargs) == {"provider": "conductor", "id": "small", **_SMALL}
 
     @pytest.mark.asyncio
