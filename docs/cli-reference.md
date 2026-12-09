@@ -1120,7 +1120,7 @@ conductor service COMMAND [OPTIONS]
 | `validate [PATH]` | Check a service configuration offline; nothing is launched or fetched. |
 | `trigger NAME [--json]` | Run one pass of a scheduled monitor now, through the running supervisor, without changing its cadence; bypasses restart backoff once. While a pass runs, `overlap: skip` refuses it and `overlap: queue` queues one follow-up. |
 | `pause NAME [--json]` | Stop launching the monitor until resumed (persists across restarts). Its run keeps going, its `pass_timeout` still applies, and its owed pass and backoff deadline are kept; occurrences while paused are discarded. |
-| `resume NAME [--json]` | Let a paused monitor launch again. Does not start a pass by itself: an owed pass runs once its backoff has elapsed (immediately if it elapsed while paused), otherwise the next occurrence. |
+| `resume NAME [--json]` | Let a paused monitor launch again. Does not start a pass by itself: an owed pass runs once its backoff has elapsed (immediately if it elapsed while paused), except a queued manual pass keeps its one-time backoff bypass. With nothing owed, wait for the next occurrence. |
 | `stop` | Stop and persistently disable the supervisor. Monitor runs keep running. |
 | `start` | Re-enable and start the supervisor. |
 | `uninstall [--stop-runs] [--force]` | Remove the registration. `--stop-runs` waits for the supervisor to exit, then stops every run the service launched. Configuration, state and logs are kept. |
@@ -1141,9 +1141,15 @@ themselves. They exit `0` for a launched or queued pass and for a stored (or
 already in effect) pause or resume, and `1` when the request was refused, the
 launch failed, or its outcome is unknown. `--json` prints one object with
 `ok`, `action`, `monitor`, `request_id`, `outcome`, `run_id`, `code`,
-`message` and `executed` (`false` when nothing was done, `null` when unknown).
-A request not taken within 30 seconds is withdrawn (`admission_timeout`);
-one taken but unanswered within 180 seconds is `indeterminate`. The full rules
+`message` and `executed` (an outcome classification, not a mutation indicator:
+`false` for refusal, `null` when unknown, `true` otherwise). A refused manual
+pass is not executable, but ordinary reconciliation may still have side effects.
+A request not taken within 30 seconds is reported as `admission_timeout` and
+not executed only after confirmed withdrawal; failed withdrawal leaves the
+outcome uncertain and may be `indeterminate`. One taken but unanswered within
+180 seconds is `indeterminate`. A timeout does not cancel a claimed request:
+it may have executed or may still execute. Current status alone never establishes
+retry safety. The full rules
 (queueing, backoff, held work, timeouts and error codes) are in
 [Pausing, resuming and triggering](service.md#pausing-resuming-and-triggering).
 

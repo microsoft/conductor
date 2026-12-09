@@ -439,6 +439,23 @@ class TestControlCommands:
         assert payload["code"] == "not_running" and payload["request_id"] is None
         assert payload["executed"] is False
 
+    @pytest.mark.parametrize("code", ["indeterminate", "interrupted"])
+    def test_unknown_outcome_does_not_imply_a_safe_retry(
+        self, code: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from conductor.service.control import ControlResult
+
+        self._respond(
+            monkeypatch, ControlResult(ok=False, outcome="unknown", code=code, message="no reply")
+        )
+        result = runner.invoke(app, ["service", "trigger", "mon"], env=_WIDE)
+        assert result.exit_code == 1
+        output = " ".join(result.output.split())
+        assert "may have executed or may still execute" in output
+        assert "current status alone never establishes retry safety" in output
+        if code == "indeterminate":
+            assert "A timeout does not cancel a claimed request" in output
+
     def test_older_running_supervisor_is_unsupported(self, home: Path) -> None:
         import time
 
@@ -517,6 +534,7 @@ class TestControlCommands:
         result = runner.invoke(app, ["service", "resume", "--help"], env=_WIDE)
         assert result.exit_code == 0
         assert "backoff" in result.output and "next occurrence" in result.output
+        assert "queued manual" in result.output and "one-time backoff bypass" in result.output
 
 
 class TestPausedStatus:
@@ -568,20 +586,48 @@ class TestPausedStatus:
         assert row["runs"][0]["run_id"] == "live0001"
         assert "paused" in output and "live0001" in output and "paused since" in output
 
+    @pytest.mark.parametrize("stop_problem", [None, "timed-out pass stop not confirmed"])
     def test_pause_stays_visible_when_discovery_fails(
-        self, manager: FakeManager, home: Path, monkeypatch: pytest.MonkeyPatch
+        self,
+        manager: FakeManager,
+        home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        stop_problem: str | None,
     ) -> None:
         import time
 
+        from conductor.service.state import ActivePass, ScheduleState
         from conductor.service.supervisor import DiscoveryError
 
         def _fail(self: Any, known: Any = ()) -> Inventory:
             raise DiscoveryError("corrupt record")
 
         monkeypatch.setattr("conductor.service.adapter.CliServiceAdapter.discover", _fail)
-        row, output = self._status(home, self.SCHEDULED, MonitorState(paused_at=time.time() - 60))
-        assert row["status"] == "paused" and row["paused"] is True
+        now = time.time()
+        ms = MonitorState(
+            paused_at=now - 60,
+            schedule=ScheduleState(
+                key="every 900s",
+                anchor=now - 900,
+                cursor=now - 10,
+                active=ActivePass(
+                    run_id="run0001",
+                    due_at=now - 900,
+                    started_at=now - 900,
+                    deadline=now - 300,
+                    timeout_requested_at=now - 299 if stop_problem else None,
+                    stop_problem=stop_problem,
+                ),
+            ),
+        )
+        row, output = self._status(home, self.SCHEDULED, ms)
+        expected_status = "stop-unconfirmed" if stop_problem else "paused"
+        assert row["status"] == expected_status and row["paused"] is True
+        assert expected_status in output
+        assert row["scheduled"]["active"]["stop_problem"] == stop_problem
         assert "Run discovery incomplete" in output and "paused since" in output
+        result = runner.invoke(app, ["service", "status", "--json"], env=_WIDE)
+        assert json.loads(result.stdout)["discovery_error"] == "corrupt record"
 
     def test_pause_stays_visible_beside_a_reconciliation_error(
         self, manager: FakeManager, home: Path, empty_inventory: None

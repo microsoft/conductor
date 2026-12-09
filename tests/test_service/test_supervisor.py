@@ -11,7 +11,13 @@ from unittest.mock import patch
 
 import pytest
 
-from conductor.service.state import MonitorState, PendingLaunch, ServiceStateError, StateStore
+from conductor.service.state import (
+    MonitorState,
+    PendingLaunch,
+    ServiceStateError,
+    StateStore,
+    WorkItem,
+)
 from conductor.service.supervisor import (
     LaunchOutcome,
     LiveRun,
@@ -1558,6 +1564,50 @@ def _schedule(store: StateStore):  # noqa: ANN202
 
 
 class TestTrigger:
+    @pytest.mark.parametrize("owed", [False, True])
+    def test_allocation_failure_refuses_without_admitting_manual_work(
+        self,
+        tmp_path: Path,
+        adapter: FakeAdapter,
+        store: StateStore,
+        clock: FakeClock,
+        owed: bool,
+    ) -> None:
+        config = _scheduled(tmp_path, restart="backoff_initial: 30s")
+        sup = _supervisor(adapter, store, clock)
+        t0 = clock.now
+        sup.reconcile(config)
+        if owed:
+            clock.now = t0 + 60
+            sup.reconcile(config)
+            adapter.end("run0001", "failed", ended_at=t0 + 61)
+            clock.now = t0 + 62
+            sup.reconcile(config)
+        before = store.load().monitors["mon"]
+        assert before.schedule is not None
+        clock.advance(1)
+        with patch.object(adapter, "allocate", side_effect=OSError("no free port")):
+            result = _control(sup, config, "trigger")
+        assert not result.ok and result.executed is False and "no free port" in result.message
+        after = store.load().monitors["mon"]
+        assert after.schedule is not None and after.schedule.work == before.schedule.work
+        assert after.retry_at == before.retry_at and after.failures == before.failures
+        assert after.pending is None
+        sup.reconcile(config)
+        assert len(adapter.launches) == int(owed)
+        if owed:
+            assert before.retry_at is not None
+            clock.now = before.retry_at
+            sup.reconcile(config)
+            occurrence = adapter.occurrences[-1]
+            assert occurrence is not None and occurrence.due_at == t0 + 60
+        else:
+            clock.now = t0 + 60
+            sup.reconcile(config)
+            occurrence = adapter.occurrences[-1]
+            assert occurrence is not None and occurrence.due_at == t0 + 60
+        assert len(adapter.launches) == int(owed) + 1
+
     def test_first_use_launches_now_and_starts_the_cadence_there(
         self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
     ) -> None:
@@ -1895,6 +1945,63 @@ class TestTrigger:
         assert _schedule(store).work is None
         assert len(adapter.launches) == 1
 
+    @pytest.mark.parametrize("problem", ["stop_refused", "identity_unknown", "terminal_unreadable"])
+    def test_newly_adopted_timeout_blocker_refuses_without_replacing_owed_work(
+        self,
+        tmp_path: Path,
+        adapter: FakeAdapter,
+        store: StateStore,
+        clock: FakeClock,
+        problem: str,
+    ) -> None:
+        config = _scheduled(tmp_path, "overlap: queue\npass_timeout: 30s")
+        sup = _supervisor(adapter, store, clock)
+        sup.reconcile(config)
+        state = store.load()
+        st = state.monitors["mon"].schedule
+        assert st is not None
+        work = WorkItem(due_at=clock.now - 10, queued_at=clock.now, retry=True)
+        st.work = work
+        store.save(state)
+        adapter.add_run(
+            "adopted",
+            "mon",
+            config.monitors["mon"].spec.spec_hash,
+            started_at=clock.now - 60,
+            identity=(
+                ProcessIdentity.UNKNOWN
+                if problem == "identity_unknown"
+                else ProcessIdentity.CONFIRMED
+            ),
+        )
+        if problem == "stop_refused":
+            adapter.timeout_stop_refusals["adopted"] = "still alive"
+        elif problem == "terminal_unreadable":
+            adapter.terminal_errors.add("adopted")
+        result = _control(sup, config, "trigger")
+        assert not result.ok and result.code == "blocked" and result.executed is False
+        assert _schedule(store).work == work
+        assert adapter.launches == []
+
+    def test_newly_adopted_timed_out_pass_with_terminal_record_allows_queued_trigger(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config = _scheduled(tmp_path, "overlap: queue\npass_timeout: 30s")
+        sup = _supervisor(adapter, store, clock)
+        adapter.add_run(
+            "finishing",
+            "mon",
+            config.monitors["mon"].spec.spec_hash,
+            started_at=clock.now - 60,
+        )
+        adapter.terminals["finishing"] = TerminalInfo(status="success", ended_at=clock.now)
+        result = _control(sup, config, "trigger")
+        assert result.ok and result.outcome == "queued" and result.run_id == "finishing"
+        st = _schedule(store)
+        assert st.work is not None and st.work.manual
+        assert st.active is not None and st.active.stop_problem is None
+        assert adapter.timeout_stops == [] and adapter.launches == []
+
     def test_obsolete_run_that_cannot_be_stopped_refuses(
         self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
     ) -> None:
@@ -1958,9 +2065,13 @@ class TestTrigger:
         result = _control(_supervisor(adapter, store, clock), config, "trigger")
         assert result.code == "unavailable" and "'service' extra" in result.message
 
+    @pytest.mark.parametrize("state_directory", ["state", "discovery-state"])
     def test_unreadable_state_refuses(
-        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+        self, tmp_path: Path, adapter: FakeAdapter, clock: FakeClock, state_directory: str
     ) -> None:
+        from conductor.service.supervisor import report_to_dict
+
+        store = StateStore(tmp_path / state_directory / "state.json")
         store.path.parent.mkdir(parents=True)
         store.path.write_text("{not json", encoding="utf-8")
         config = _scheduled(tmp_path)
@@ -1968,9 +2079,140 @@ class TestTrigger:
         for action in ("trigger", "pause", "resume"):
             assert _control(sup, config, action).code == "state_error"
         assert adapter.launches == []
+        report = sup.reconcile(config)
+        assert report.failure_kind == "state"
+        assert report_to_dict(report) == {
+            "started_at": clock.now,
+            "error": report.error,
+            "unknown_runs": [],
+            "interrupted": False,
+            "monitors": {},
+        }
 
 
 class TestPauseResume:
+    @pytest.mark.parametrize(
+        ("busy", "overlap", "failed_discovery"),
+        [
+            (None, "skip", False),
+            (None, "skip", True),
+            ("active", "skip", True),
+            ("active", "queue", False),
+            ("pending", "skip", False),
+            ("pending", "queue", True),
+        ],
+    )
+    def test_resume_accounts_for_unprocessed_pre_pause_ticks_without_discovery(
+        self,
+        tmp_path: Path,
+        adapter: FakeAdapter,
+        store: StateStore,
+        clock: FakeClock,
+        busy: str | None,
+        overlap: str,
+        failed_discovery: bool,
+    ) -> None:
+        config = _scheduled(tmp_path, f"overlap: {overlap}")
+        sup = _supervisor(adapter, store, clock)
+        t0 = clock.now
+        sup.reconcile(config)
+        if busy is not None:
+            clock.now = t0 + 1
+            if busy == "pending":
+                adapter.launch_outcomes.append(LaunchOutcome(kind="unconfirmed"))
+            _control(sup, config, "trigger")
+        clock.now = t0 + 61
+        _control(sup, config, "pause")
+        calls = adapter.discover_calls
+        if failed_discovery:
+            adapter.discover_error = "unreadable inventory"
+            assert sup.reconcile(config).error is not None
+            calls += 1
+        resume_at = t0 + (182 if failed_discovery else 62)
+        clock.now = resume_at
+        assert _control(sup, config, "resume").ok
+        assert adapter.discover_calls == calls
+        st = _schedule(store)
+        assert st.cursor == resume_at and st.anchor == t0
+        assert st.next_due == t0 + (240 if failed_discovery else 120)
+        assert st.blocked_streak == int(busy is not None)
+        if busy is not None and overlap == "skip":
+            assert st.work is None and st.skipped == 1
+            assert st.last_skip is not None and st.last_skip.due_at == t0 + 60
+        else:
+            assert st.work is not None and st.work.due_at == t0 + 60 and not st.work.missed
+            assert st.skipped == 0
+        adapter.discover_error = None
+        if busy is None:
+            sup.reconcile(config, resumed={"mon"})
+            assert len(adapter.launches) == 1
+            occurrence = adapter.occurrences[0]
+            assert occurrence is not None and occurrence.due_at == t0 + 60
+
+    def test_resume_keeps_existing_work_and_backoff_when_pre_pause_tick_is_unprocessed(
+        self, tmp_path: Path, adapter: FakeAdapter, store: StateStore, clock: FakeClock
+    ) -> None:
+        config, sup, t0 = self._launched(
+            tmp_path, adapter, store, clock, restart="backoff_initial: 30s"
+        )
+        adapter.end("run0001", "failed", ended_at=t0 + 110)
+        clock.now = t0 + 111
+        sup.reconcile(config)
+        before = store.load().monitors["mon"]
+        clock.now = t0 + 121
+        _control(sup, config, "pause")
+        clock.now = t0 + 122
+        _control(sup, config, "resume")
+        after = store.load().monitors["mon"]
+        assert after.schedule is not None and before.schedule is not None
+        assert after.schedule.work == before.schedule.work
+        assert after.retry_at == before.retry_at == t0 + 140
+        assert after.failures == before.failures == 1
+        sup.reconcile(config)
+        assert len(adapter.launches) == 1
+        clock.now = t0 + 140
+        sup.reconcile(config)
+        assert len(adapter.launches) == 2
+        occurrence = adapter.occurrences[-1]
+        assert occurrence is not None and occurrence.due_at == t0 + 60
+
+    @pytest.mark.parametrize("lookup", ["latest_in", "next_after"])
+    def test_resume_schedule_errors_preserve_unaccounted_ticks(
+        self,
+        tmp_path: Path,
+        adapter: FakeAdapter,
+        store: StateStore,
+        clock: FakeClock,
+        lookup: str,
+    ) -> None:
+        from conductor.service.schedule import ScheduleError
+
+        config = _scheduled(tmp_path)
+        sup = _supervisor(adapter, store, clock)
+        t0 = clock.now
+        sup.reconcile(config)
+        clock.now = t0 + 61
+        _control(sup, config, "pause")
+        before = store.load()
+        clock.now = t0 + 62
+        sc = config.monitors["mon"].scheduled
+        assert sc is not None
+        with patch.object(type(sc.schedule), lookup, side_effect=ScheduleError("cannot evaluate")):
+            result = _control(sup, config, "resume")
+        if lookup == "latest_in":
+            assert not result.ok and result.code == "blocked"
+            assert "remains paused" in result.message and "cannot evaluate" in result.message
+            assert store.load() == before
+            assert _control(sup, config, "resume").ok
+        else:
+            assert result.ok
+            assert _schedule(store).next_due is None
+        st = _schedule(store)
+        assert st.work is not None and st.work.due_at == t0 + 60
+        assert st.cursor == t0 + 62
+        sup.reconcile(config)
+        assert len(adapter.launches) == 1
+
     def _launched(self, tmp_path, adapter, store, clock, extra="", restart=""):  # noqa: ANN001, ANN202
         config = _scheduled(tmp_path, extra, restart=restart)
         sup = _supervisor(adapter, store, clock)
@@ -2223,7 +2465,9 @@ class TestPauseResume:
         assert ms.schedule is not None and ms.schedule.work is not None
         assert ms.schedule.work.manual
         clock.now = t0 + 70
-        _control(sup, config, "resume")
+        result = _control(sup, config, "resume")
+        assert "the triggered pass retains its one-time backoff bypass" in result.message
+        assert "may run now" in result.message and "waits for" not in result.message
         sup.reconcile(config)
         assert len(adapter.launches) == 2
         assert adapter.occurrences[1] is not None and adapter.occurrences[1].due_at == t0 + 61

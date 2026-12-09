@@ -452,9 +452,12 @@ Implementation parity:
     the lock. Requests are UUID-named files under `service/control/requests/`, bound to that
     session; claiming is an atomic rename into `claimed/` and client withdrawal an unlink of the
     same file, so exactly one wins. Replies go to `replies/` only after the state write or launch
-    outcome. Admission (30 s) and completion (180 s) waits are separate: an unclaimed timeout is
-    withdrawn and "not executed"; a claimed request without a reply is `indeterminate`, never
-    retried. A new session answers earlier-session requests `stale_session` and abandoned claims
+    outcome. Admission (30 s) and completion (180 s) waits are separate: only confirmed withdrawal
+    before admission permits `admission_timeout` and "not executed"; failed withdrawal remains
+    uncertain and may be `indeterminate`. A claimed request without a reply is `indeterminate`,
+    never retried. A timeout does not cancel a claim: it may have executed or may still execute,
+    and current status alone never establishes retry safety. A new session answers
+    earlier-session requests `stale_session` and abandoned claims
     `interrupted`, never replaying them. Liveness is the descriptor's pid (and a fresh heartbeat
     without a descriptor means an older supervisor, `unsupported`), never a probe of
     `supervisor.lock`, which could make a starting daemon exit with `EXIT_LOCKED`.
@@ -462,7 +465,9 @@ Implementation parity:
     A trigger runs an ordinary `reconcile(due={name}, trigger=TriggerIntent)`; the decision is
     `_admit_trigger` inside `_reconcile_scheduled`, after pending resolution, end accounting,
     timeout enforcement, stops and `_advance_schedule`. Blockers (unresolved launch, unknown
-    ownership, unconfirmed stops, incomplete discovery) refuse without touching owed work. The
+    ownership, unconfirmed stops, incomplete discovery) refuse the requested manual pass without
+    making it executable or discarding owed work; ordinary reconciliation can still change state.
+    `executed` classifies the requested action's outcome, not mutations. The
     accepted pass is `WorkItem(manual=True, due_at=acceptance, missed=False)`, coalescing with
     owed work; `_owe` keeps ticks from replacing it; it bypasses `retry_at` once and is consumed
     in `_launch`'s existing intent write. A running pass refuses (`overlap: skip`) or queues.
@@ -471,9 +476,11 @@ Implementation parity:
     `always`/`on-failure`, none under `never`, existing work kept) and `pass_timeout` continue.
     `_advance_schedule(paused_at=...)` produces work only for ticks before the pause and moves
     the cursor through `now`, so paused ticks never become work, skips, degradation or
-    missed-occurrence catch-up. `Supervisor._unpause` advances the cursor monotonically through
-    the resume instant and recomputes `next_due` from the unchanged anchor in the same write
-    that clears `paused_at`; owed work, failures and the absolute `retry_at` are untouched.
+    missed-occurrence catch-up. Without discovery, `Supervisor._unpause` accounts for unconsumed
+    pre-pause occurrences using persisted active/pending and overlap state, then advances the
+    cursor monotonically through the resume instant and recomputes `next_due` from the unchanged
+    anchor in the same write that clears `paused_at`; existing owed work, failures and the absolute
+    `retry_at` are untouched.
     Disable/removal semantics are unchanged; removal forgets the pause via `_forgettable`.
   - `daemon.state_deadlines` keeps only an active pass's timeout for a paused monitor. The loop
     waits in `CONTROL_POLL_SECONDS` steps (each passed to `note_sleep`), serves at most

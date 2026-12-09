@@ -17,13 +17,15 @@ state. The commands hand it a request through files under ``$CONDUCTOR_HOME/serv
   write or launch.
 
 A client waits a bounded time for its request to be claimed (*admission*) and, once
-claimed, a bounded time for the reply (*completion*). An admission timeout withdraws
-the request and is reported as definitely not executed; a missing reply after the claim
-is *indeterminate* (a run may have started) and is never retried automatically.
+claimed, a bounded time for the reply (*completion*). Confirmed withdrawal on admission
+timeout means not executed; failed withdrawal or a missing reply after the claim is
+*indeterminate*. A timeout does not cancel a claimed request: it may have executed or may
+still execute. Current status alone cannot establish retry safety; never retry automatically.
 
 Request ids are validated UUIDs and the only part of a file name taken from input;
-payloads are size-bounded and type-checked, and symlinks or other non-regular files are
-discarded unread. POSIX directories are owner-only; Windows relies on the inherited
+payloads are size-bounded and type-checked. Requests reject non-regular paths before
+claiming; all reads require regular opened files and reject final symlinks on platforms
+with ``O_NOFOLLOW``. POSIX directories are owner-only; Windows relies on inherited
 filesystem ACLs, and renames and unlinks are retried briefly on a sharing violation.
 
 This module has no CLI or fleet dependencies, so the commands can import it cheaply.
@@ -149,8 +151,8 @@ class ControlResult:
     Attributes:
         ok: Whether the request succeeded (including an idempotent no-op).
         outcome: ``launched``, ``queued``, ``paused``, ``already_paused``, ``resumed``,
-            ``not_paused``, ``refused`` (nothing was done), ``failed`` (a launch was
-            attempted and failed) or ``unknown`` (whether a run started is not known).
+            ``not_paused``, ``refused`` (the requested action was rejected), ``failed``
+            (a launch was attempted and failed) or ``unknown`` (execution is uncertain).
         code: Stable error code when not ``ok``.
         message: Human-readable detail.
         run_id: The run launched, attempted or waited for, when there is one.
@@ -164,12 +166,12 @@ class ControlResult:
 
     @classmethod
     def refused(cls, code: str, message: str, run_id: str | None = None) -> ControlResult:
-        """A refusal: nothing was changed or launched."""
+        """Reject the requested action; trigger reconciliation may still change state."""
         return cls(ok=False, outcome="refused", code=code, message=message, run_id=run_id)
 
     @property
     def executed(self) -> bool | None:
-        """``False`` when nothing was done, ``None`` when unknown, else ``True``."""
+        """Outcome classification, not a mutation indicator; ``None`` means unknown."""
         if self.outcome == "unknown":
             return None
         return not (self.outcome == "refused" or self.code in _NOT_EXECUTED_CODES)
@@ -240,7 +242,10 @@ class Descriptor:
 def _number(value: Any, where: str) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise ControlError(f"{where} must be a number")
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ControlError(f"{where} must be finite") from exc
     if number != number or number in (float("inf"), float("-inf")):
         raise ControlError(f"{where} must be finite")
     return number
@@ -327,7 +332,11 @@ def result_from_dict(data: Any, request_id: str) -> ControlResult:
         raise ControlError(f"unsupported reply version {data['version']!r}")
     if data["id"] != request_id:
         raise ControlError("reply is for another request")
-    if not isinstance(data["ok"], bool) or data["outcome"] not in _OUTCOMES:
+    if (
+        not isinstance(data["ok"], bool)
+        or not isinstance(data["outcome"], str)
+        or data["outcome"] not in _OUTCOMES
+    ):
         raise ControlError("reply outcome is not valid")
     for name in ("code", "run_id"):
         if data[name] is not None and not isinstance(data[name], str):
@@ -344,7 +353,7 @@ def result_from_dict(data: Any, request_id: str) -> ControlResult:
 
 
 def _read_bounded(path: Path, limit: int) -> bytes:
-    """Read a regular file without following a final symlink; raise on anything else."""
+    """Read a regular file, rejecting final symlinks when ``O_NOFOLLOW`` is available."""
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     fd = os.open(path, flags)
     try:
@@ -461,15 +470,7 @@ class ControlEndpoint:
                     ),
                 )
             _unlink(path)
-        for request_id, path in self._entries(self.requests):
-            if not self._claim(request_id, path):
-                continue
-            self.reply_id(
-                request_id,
-                ControlResult.refused(
-                    STALE_SESSION, "the supervisor restarted before handling this request"
-                ),
-            )
+        self.refuse_pending(STALE_SESSION, "the supervisor restarted before handling this request")
         self.cleanup(force=True)
         atomic_write_json(
             descriptor_path(self.service_dir),
@@ -566,29 +567,33 @@ class ControlEndpoint:
         for request_id, path in self._entries(self.requests):
             if len(taken) >= limit:
                 break
-            if not self._claim(request_id, path):
-                continue
-            claimed = self.claimed / f"{request_id}.json"
             try:
-                request = request_from_dict(_load_json(claimed, MAX_REQUEST_BYTES))
-                if request.id != request_id:
-                    raise ControlError("request id does not match its file name")
-            except (ControlError, OSError) as exc:
-                self.reply_id(request_id, ControlResult.refused(INVALID_REQUEST, str(exc)))
-                continue
-            if request.session != self.session:
-                self.reply_id(
-                    request_id,
-                    ControlResult.refused(
-                        STALE_SESSION, "the request was addressed to an earlier supervisor"
-                    ),
-                )
-                continue
-            if self.clock() > request.admission_deadline:
-                self.reply_id(
-                    request_id,
-                    ControlResult.refused(EXPIRED, "the request expired before it was handled"),
-                )
+                if not self._claim(request_id, path):
+                    continue
+                claimed = self.claimed / f"{request_id}.json"
+                try:
+                    request = request_from_dict(_load_json(claimed, MAX_REQUEST_BYTES))
+                    if request.id != request_id:
+                        raise ControlError("request id does not match its file name")
+                except (ControlError, OSError) as exc:
+                    self.reply_id(request_id, ControlResult.refused(INVALID_REQUEST, str(exc)))
+                    continue
+                if request.session != self.session:
+                    self.reply_id(
+                        request_id,
+                        ControlResult.refused(
+                            STALE_SESSION, "the request was addressed to an earlier supervisor"
+                        ),
+                    )
+                    continue
+                if self.clock() > request.admission_deadline:
+                    self.reply_id(
+                        request_id,
+                        ControlResult.refused(EXPIRED, "the request expired before it was handled"),
+                    )
+                    continue
+            except OSError as exc:
+                logger.warning("Could not claim or refuse control request %s: %s", request_id, exc)
                 continue
             taken.append(request)
         return taken
@@ -678,6 +683,7 @@ def submit(
     completion_timeout: float = COMPLETION_TIMEOUT_SECONDS,
     poll: float = CLIENT_POLL_SECONDS,
     clock: Callable[[], float] = time.time,
+    monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
     pid_alive: Callable[[int], bool] = _pid_alive,
 ) -> ControlResponse:
@@ -737,10 +743,7 @@ def submit(
         created_at=created,
         admission_deadline=created + admission_timeout,
     )
-    try:
-        atomic_write_json(request_path, request.to_dict())
-    except (OSError, ValueError) as exc:
-        return respond(_not_executed(IO_ERROR, f"could not submit the request: {exc}"))
+    admission_started = monotonic()
 
     def read_reply() -> ControlResult | None:
         try:
@@ -780,13 +783,13 @@ def submit(
             result = read_reply()
             if result is not None:
                 return respond(result, request_id)
-            now = clock()
+            now = monotonic()
             if claimed_at is None:
                 if not request_path.exists():
                     claimed_at = now
                     continue
                 gone = not same_supervisor()
-                if gone or now >= request.admission_deadline:
+                if gone or now - admission_started >= admission_timeout:
                     try:
                         withdrawn = _unlink(request_path)
                     except OSError:
@@ -823,8 +826,10 @@ def submit(
                             outcome="unknown",
                             code=INDETERMINATE,
                             message=(
-                                "the supervisor took the request but no outcome arrived; "
-                                "whether anything ran is unknown"
+                                "no outcome arrived and withdrawal was not confirmed; "
+                                "timeout does not cancel a claimed request: it may have "
+                                "executed or may still execute. Checking current status "
+                                "alone does not make retrying safe"
                             ),
                         ),
                         request_id,
@@ -832,6 +837,10 @@ def submit(
             sleep(poll)
 
     try:
+        try:
+            atomic_write_json(request_path, request.to_dict())
+        except (OSError, ValueError) as exc:
+            return respond(_not_executed(IO_ERROR, f"could not submit the request: {exc}"))
         return wait()
     except BaseException as exc:
         # An interrupted client must not leave behind a request the supervisor would still run.
@@ -858,8 +867,9 @@ def submit(
                 outcome="unknown",
                 code=INDETERMINATE,
                 message=(
-                    "interrupted after the supervisor took the request; "
-                    "whether anything ran is unknown"
+                    "interrupted without confirmed withdrawal; the request may have "
+                    "executed or may still execute. Checking current status alone "
+                    "does not make retrying safe"
                 ),
             ),
             request_id,

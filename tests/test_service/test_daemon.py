@@ -801,6 +801,69 @@ class TestControlRequests:
         assert heartbeat["monitor_reports"]["mon"]["run_id"] == "run0001"
         assert adapter.discover_calls == 1
 
+    @pytest.mark.parametrize("failure", ["rename", "reply"])
+    def test_later_claim_failure_does_not_discard_an_accepted_trigger(
+        self, home: Path, clock: FakeClock, monkeypatch: pytest.MonkeyPatch, failure: str
+    ) -> None:
+        import os
+
+        from conductor.service import control as ctl
+
+        _write(home, SCHEDULED)
+        adapter = FakeAdapter(clock=clock)
+        daemon = self._daemon(home, clock, adapter)
+        daemon.iterate()
+        first = self._enqueue(daemon, "trigger")
+        second = self._enqueue(daemon, "pause")
+        assert daemon.control is not None
+        endpoint = daemon.control
+        for offset, request_id in enumerate((first, second)):
+            os.utime(endpoint.requests / f"{request_id}.json", (1_000 + offset, 1_000 + offset))
+        if failure == "reply":
+            (endpoint.requests / f"{second}.json").write_text("{broken")
+        rename = os.rename
+        write_reply = endpoint._write_reply
+        replies: list[str] = []
+
+        def _rename(src: Path, dst: Path) -> None:
+            if failure == "rename" and Path(src).name == f"{second}.json":
+                raise OSError("claim failed")
+            rename(src, dst)
+
+        def _write_reply(request_id: str, result: ctl.ControlResult) -> None:
+            if failure == "reply" and request_id == second:
+                raise OSError("reply failed")
+            write_reply(request_id, result)
+            replies.append(request_id)
+
+        monkeypatch.setattr(ctl.os, "rename", _rename)
+        monkeypatch.setattr(endpoint, "_write_reply", _write_reply)
+        assert daemon.serve_controls() == 1
+        assert self._reply(daemon, first).outcome == "launched"
+        assert len(adapter.launches) == 1
+        assert not (endpoint.claimed / f"{first}.json").exists()
+        assert daemon.serve_controls() == 0
+        assert replies == [first]
+        assert len(adapter.launches) == 1
+
+    def test_overflowing_request_timestamp_does_not_stop_control_service(
+        self, home: Path, clock: FakeClock
+    ) -> None:
+        import json
+
+        _write(home, SCHEDULED)
+        daemon = self._daemon(home, clock, FakeAdapter(clock=clock))
+        invalid = self._enqueue(daemon, "pause")
+        valid = self._enqueue(daemon, "pause")
+        assert daemon.control is not None
+        path = daemon.control.requests / f"{invalid}.json"
+        payload = json.loads(path.read_text())
+        payload["created_at"] = 10**400
+        path.write_text(json.dumps(payload))
+        assert daemon.serve_controls() == 1
+        assert self._reply(daemon, invalid).code == "invalid_request"
+        assert self._reply(daemon, valid).outcome == "paused"
+
     def test_invalid_reload_refuses_triggers_but_not_pauses(
         self, home: Path, clock: FakeClock
     ) -> None:

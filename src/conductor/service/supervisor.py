@@ -327,6 +327,7 @@ class ReconcileReport:
     unknown_runs: list[str] = field(default_factory=list)
     monitors: dict[str, MonitorReport] = field(default_factory=dict)
     interrupted: bool = False
+    failure_kind: Literal["state", "discovery"] | None = None
 
     @property
     def acted(self) -> bool:
@@ -445,6 +446,7 @@ class Supervisor:
             state = self.store.load()
         except ServiceStateError as exc:
             report.error = f"Service state is unreadable, so nothing was changed: {exc}"
+            report.failure_kind = "state"
             return report
 
         known = {
@@ -457,6 +459,7 @@ class Supervisor:
             inventory = self.adapter.discover(known)
         except DiscoveryError as exc:
             report.error = f"Run discovery is incomplete, so nothing was changed: {exc}"
+            report.failure_kind = "discovery"
             return report
 
         owned, unknown = attribute_runs(inventory, state)
@@ -519,6 +522,7 @@ class Supervisor:
                     )
             except _PersistFailed as exc:
                 report.error = str(exc)
+                report.failure_kind = "state"
                 return report
             except Exception as exc:
                 logger.exception("Reconciling monitor %s failed", name)
@@ -532,6 +536,7 @@ class Supervisor:
             self.store.save(state)
         except ServiceStateError as exc:
             report.error = f"Could not save service state: {exc}"
+            report.failure_kind = "state"
         return report
 
     # -- per-monitor control -------------------------------------------
@@ -659,7 +664,9 @@ class Supervisor:
                 )
             return intent.result
         if report.error:
-            code = ctl.DISCOVERY_INCOMPLETE if "discovery" in report.error else ctl.STATE_ERROR
+            code = (
+                ctl.DISCOVERY_INCOMPLETE if report.failure_kind == "discovery" else ctl.STATE_ERROR
+            )
             return ControlResult.refused(code, report.error)
         if mreport is not None and mreport.problems:
             return ControlResult.refused(ctl.BLOCKED, "; ".join(mreport.problems))
@@ -701,7 +708,13 @@ class Supervisor:
         else:
             if ms is None or not ms.paused:
                 return ControlResult(ok=True, outcome="not_paused", message=f"{name} is not paused")
-            self._unpause(ms, monitor, now)
+            try:
+                self._unpause(ms, monitor, now)
+            except ScheduleError as exc:
+                return ControlResult.refused(
+                    ctl.BLOCKED,
+                    f"could not account for {name}'s schedule, so it remains paused: {exc}",
+                )
             message = f"resumed {name}" + _describe_resume(ms, monitor, now)
             outcome = "resumed"
         try:
@@ -712,22 +725,25 @@ class Supervisor:
             )
         return ControlResult(ok=True, outcome=outcome, message=message)
 
-    @staticmethod
-    def _unpause(ms: MonitorState, monitor: MonitorConfig, now: float) -> None:
-        """Leave a pause: consume the paused window's ticks, keep owed work and backoff.
-
-        The cursor moves through the resume instant (monotonically) and the next occurrence
-        is recomputed from the unchanged anchor, in the same write that clears the pause.
-        """
+    def _unpause(self, ms: MonitorState, monitor: MonitorConfig, now: float) -> None:
+        """Account for pre-pause ticks without discovery, retaining owed work and backoff."""
         st = ms.schedule
         if st is not None:
-            st.cursor = max(st.cursor, now)
             sc = monitor.scheduled
             if sc is not None and monitor.unavailable is None and st.key == sc.key:
-                try:
-                    st.next_due = sc.schedule.next_after(st.cursor, anchor=st.anchor)
-                except ScheduleError:
-                    st.next_due = None
+                held_work = st.work
+                self._advance_schedule(
+                    st,
+                    sc,
+                    now,
+                    resumed=False,
+                    busy=st.active is not None or ms.pending is not None,
+                    paused_at=ms.paused_at,
+                )
+                if held_work is not None:
+                    st.work = held_work
+            else:
+                st.cursor = max(st.cursor, now)
         ms.paused_at = None
 
     # ------------------------------------------------------------------
@@ -918,12 +934,16 @@ class Supervisor:
                     started_at=started,
                     deadline=(started + sc.pass_timeout if sc.pass_timeout is not None else None),
                 )
-            if (
-                st.active.deadline is not None
-                and now >= st.active.deadline
-                and self._enforce_timeout(ms, st, keeper, restart, now, state, mreport)
-            ):
-                keeper = None
+            if st.active.deadline is not None and now >= st.active.deadline:
+                problems_before = len(mreport.problems)
+                if self._enforce_timeout(ms, st, keeper, restart, now, state, mreport):
+                    keeper = None
+                else:
+                    blocked = (
+                        blocked
+                        or bool(st.active.stop_problem)
+                        or (len(mreport.problems) > problems_before)
+                    )
 
         if not pending_unresolved and st.active is None:
             self._transition_spec(ms, desired)
@@ -966,18 +986,23 @@ class Supervisor:
         elif ms.paused:
             # Owed work and its absolute retry deadline are held, not dropped.
             mreport.status = "paused"
-        elif st.work is None:
+        elif st.work is None and not admitted:
             mreport.status = "backoff" if ms.retry_at is not None and now < ms.retry_at else "idle"
         elif unknown_present:
             mreport.status = "blocked"
             mreport.problems.append(
                 "a background run's ownership is not known yet, so nothing was launched"
             )
-        elif ms.retry_at is not None and now < ms.retry_at and not st.work.manual:
+        elif (
+            ms.retry_at is not None
+            and now < ms.retry_at
+            and not admitted
+            and st.work is not None
+            and not st.work.manual
+        ):
             mreport.status = "backoff"
         else:
             self._transition_spec(ms, desired)
-            manual = st.work.manual
             self._launch(
                 monitor,
                 desired,
@@ -985,7 +1010,7 @@ class Supervisor:
                 now,
                 state,
                 mreport,
-                trigger=trigger if admitted and manual else None,
+                trigger=trigger if admitted else None,
             )
         self._summarize(ms, st, sc, now, mreport)
 
@@ -1123,7 +1148,6 @@ class Supervisor:
                 ok=True, outcome="queued", message=message, run_id=active_id
             )
             return False
-        st.work = WorkItem(due_at=now, queued_at=now, manual=True)
         return True
 
     def _enforce_timeout(
@@ -1483,6 +1507,9 @@ class Supervisor:
         trigger: TriggerIntent | None = None,
     ) -> None:
         run_id, port = self.adapter.allocate()
+        if trigger is not None:
+            assert ms.schedule is not None
+            ms.schedule.work = WorkItem(due_at=now, queued_at=now, manual=True)
         ms.pending = PendingLaunch(run_id=run_id, port=port, spec=desired, created_at=now)
         self._transition_spec(ms, desired)
         ms.retry_at = None
@@ -1684,6 +1711,8 @@ def _describe_resume(ms: MonitorState, monitor: MonitorConfig, now: float) -> st
     from conductor.service.metadata import format_due_at
 
     st = ms.schedule
+    if st is not None and st.work is not None and st.work.manual:
+        return "; the triggered pass retains its one-time backoff bypass and may run now"
     held = st is not None and st.work is not None
     if held and ms.retry_at is not None and ms.retry_at > now:
         return f"; the owed pass waits for its backoff until {format_due_at(ms.retry_at)}"

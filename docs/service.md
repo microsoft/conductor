@@ -422,15 +422,17 @@ and `--exit-on-completion`. The pass is stamped with the moment the request
 was accepted as its `conductor_service_due_at` and `conductor_service_missed:
 "false"`.
 
-- **The cadence does not move.** The interval anchor, the cron cursor and the
-  next occurrence are unchanged; a trigger is an extra pass, not a reschedule.
+- **The cadence is not re-anchored.** A trigger does not reschedule regular
+  occurrences. Normal occurrence accounting still advances the cursor and next
+  occurrence, and already owed work coalesces with the triggered pass.
 - **It is decided like any launch.** The supervisor first settles a pending
   launch and counts a pass that has just finished (so a pass that ended a
-  moment ago does not block the trigger). It then refuses, without changing
-  anything, while a launch is unresolved, a background run's ownership is
+  moment ago does not block the trigger). It then refuses the requested manual
+  pass while a launch is unresolved, a background run's ownership is
   unknown, runs it must stop have not stopped (including a timed-out pass
   whose stop is unconfirmed), or run discovery is incomplete. A refused
-  trigger never discards a pass the schedule already owes.
+  trigger does not make the requested manual pass executable or discard a pass
+  the schedule already owes; ordinary reconciliation side effects can still occur.
 - **While a pass is running**, `overlap: skip` refuses the trigger
   (`already_running`, exit `1`) and `overlap: queue` queues one follow-up
   pass that starts when the running one ends. Repeated triggers coalesce into
@@ -502,11 +504,14 @@ stdout:
 | `launched`, `queued` | A pass started (`run_id`), or one will run after `run_id`. | `0` |
 | `paused`, `resumed` | The pause was stored or cleared. | `0` |
 | `already_paused`, `not_paused` | Nothing needed changing. | `0` |
-| `refused` | Nothing was done; `code` says why. | `1` |
+| `refused` | The requested action was rejected; `code` says why. Reconciliation may still have side effects. | `1` |
 | `failed` | The launch failed (`launch_failed`); a retry may be queued. | `1` |
 | `unknown` | Whether a run started is not known (`launch_unconfirmed`, `indeterminate`, `interrupted`). | `1` |
 
-`executed` is `false` when nothing was done, `null` when it is unknown.
+`executed` classifies the requested action's outcome, not whether any state
+mutated: it is `false` for a refusal, `null` for an unknown outcome and `true`
+otherwise (including an idempotent success or failed launch). A refused manual
+pass is not executable, even if ordinary reconciliation changed state.
 Refusal codes are stable: `not_running`, `stale_endpoint`, `unsupported`,
 `admission_timeout`, `cancelled` (the command was interrupted before the
 supervisor took the request), `supervisor_stopped`, `unknown_monitor`, `disabled`,
@@ -517,20 +522,23 @@ supervisor took the request), `supervisor_stopped`, `unknown_monitor`, `disabled
 
 The supervisor notices a request within about half a second while idle, but it
 cannot interrupt a launch or stop already in progress. A command waits up to
-30 seconds for the supervisor to take its request; if it does not, the request
-is withdrawn and the command reports `admission_timeout` (nothing was done).
+30 seconds for the supervisor to take its request; only confirmed withdrawal
+before admission permits `admission_timeout` and a nonexecution result. If
+withdrawal fails, the outcome remains uncertain and may be `indeterminate`.
 Once taken, the command waits up to 180 seconds for the outcome. A missing
 outcome after that, or a supervisor that exits meanwhile, is reported as
-`indeterminate`: a pass may have started, so check `conductor service status`
-before trying again. Commands never retry on their own, and a restarted
+`indeterminate`. A timeout does not cancel a claimed request: it may have
+executed or may still execute. Check `conductor service status` for evidence,
+but current status alone never establishes retry safety. Commands never retry
+on their own, and a restarted
 supervisor never replays a request sent to its predecessor.
 
 A supervisor started by an older Conductor does not accept these requests:
 the command reports `unsupported` while that supervisor's heartbeat is fresh.
 Restart it (`conductor service stop`, then `start`) so it runs the installed
 version. An older Conductor cannot read state containing a pause or a queued
-trigger and refuses it rather than discarding it, so resume paused monitors
-before downgrading.
+trigger and refuses it rather than discarding it. Before downgrading, clear all
+pauses and drain all outstanding queued manual triggers.
 
 ## Commands
 
@@ -747,8 +755,9 @@ restart according to their restart policy, and backoff is not reset.
 - **`trigger`, `pause` or `resume` says the supervisor is not running.** Start
   it (`conductor service start`, or `conductor service run`). `stale_endpoint`
   means a supervisor crashed without removing `service/control.json`; starting
-  one replaces it. `admission_timeout` means the supervisor was busy (a slow
-  launch or stop) and nothing was done; try again.
+  one replaces it. `admission_timeout` confirms that the request was withdrawn
+  before admission, so the requested action was not executed; try again.
+  Failed withdrawal leaves an uncertain outcome, which may be `indeterminate`.
 - **Invalid edit.** The supervisor keeps the last valid configuration and
   `status` shows the error. An invalid configuration at startup makes the
   supervisor exit; the service manager retries until it is fixed. Deleting

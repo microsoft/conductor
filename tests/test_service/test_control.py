@@ -126,6 +126,8 @@ class TestProtocol:
             {"monitor": "bad\nname"},
             {"monitor": ["mon"]},
             {"created_at": "now"},
+            {"created_at": 10**400},
+            {"admission_deadline": 10**400},
             {"admission_deadline": float("inf")},
             {"admission_deadline": True},
             {"extra": 1},
@@ -147,7 +149,14 @@ class TestProtocol:
         assert result_from_dict(data, "c" * 32) == result
         with pytest.raises(ControlError, match="another request"):
             result_from_dict(data, "d" * 32)
-        for bad in ({"outcome": "maybe"}, {"ok": "yes"}, {"run_id": 3}, {"extra": 1}):
+        for bad in (
+            {"outcome": "maybe"},
+            {"outcome": []},
+            {"outcome": {}},
+            {"ok": "yes"},
+            {"run_id": 3},
+            {"extra": 1},
+        ):
             with pytest.raises(ControlError):
                 result_from_dict({**data, **bad}, "c" * 32)
 
@@ -187,6 +196,7 @@ class TestDescriptor:
             json.dumps({"version": 9, "session": "a" * 32, "pid": 1, "started_at": 1}),
             json.dumps({"version": 1, "session": "x", "pid": 1, "started_at": 1}),
             json.dumps({"version": 1, "session": "a" * 32, "pid": True, "started_at": 1}),
+            json.dumps({"version": 1, "session": "a" * 32, "pid": 1, "started_at": 10**400}),
         ],
     )
     def test_malformed_descriptor_is_an_error(self, sdir: Path, payload: str) -> None:
@@ -277,12 +287,51 @@ class TestClient:
         def _sleep(seconds: float) -> None:
             clock.now += seconds
 
-        response = submit(sdir, "trigger", "mon", clock=clock, sleep=_sleep, admission_timeout=1)
+        response = submit(
+            sdir, "trigger", "mon", clock=clock, monotonic=clock, sleep=_sleep, admission_timeout=1
+        )
         assert response.result.code == ctl.ADMISSION_TIMEOUT
         assert response.result.executed is False
         assert list(endpoint.requests.iterdir()) == []
         # A late supervisor finds nothing to execute.
         assert endpoint.claim(8) == []
+
+    @pytest.mark.parametrize("wall_jump", [-3600, 3600])
+    @pytest.mark.parametrize("claimed", [False, True])
+    def test_wait_bounds_ignore_wall_clock_changes(
+        self, sdir: Path, wall_jump: int, claimed: bool
+    ) -> None:
+        wall = FakeClock()
+        elapsed = FakeClock()
+        endpoint = _endpoint(sdir, clock=wall)
+        sleeps: list[float] = []
+        requests: list[dict[str, Any]] = []
+
+        def _sleep(seconds: float) -> None:
+            if not sleeps:
+                [path] = endpoint.requests.iterdir()
+                requests.append(json.loads(path.read_text()))
+                if claimed:
+                    assert len(endpoint.claim(8)) == 1
+            sleeps.append(seconds)
+            elapsed.now += seconds
+            wall.now += wall_jump
+            assert len(sleeps) < 20
+
+        response = submit(
+            sdir,
+            "trigger",
+            "mon",
+            clock=wall,
+            monotonic=elapsed,
+            sleep=_sleep,
+            admission_timeout=1,
+            completion_timeout=1,
+        )
+        assert response.result.code == (ctl.INDETERMINATE if claimed else ctl.ADMISSION_TIMEOUT)
+        assert 1 <= sum(sleeps) <= 1.2
+        assert requests[0]["created_at"] == 1_000
+        assert requests[0]["admission_deadline"] == 1_001
 
     def test_claim_wins_the_race_against_cancellation(
         self, sdir: Path, monkeypatch: pytest.MonkeyPatch
@@ -305,7 +354,9 @@ class TestClient:
             claimed.clear()
 
         monkeypatch.setattr(ctl, "_unlink", _unlink)
-        response = submit(sdir, "trigger", "mon", clock=clock, sleep=_sleep, admission_timeout=0)
+        response = submit(
+            sdir, "trigger", "mon", clock=clock, monotonic=clock, sleep=_sleep, admission_timeout=0
+        )
         assert response.ok and response.result.run_id == "r1"
 
     def test_lost_reply_after_claim_is_indeterminate_and_not_retried(
@@ -325,10 +376,21 @@ class TestClient:
             endpoint.claim(8)  # taken, never answered
 
         monkeypatch.setattr(ctl, "atomic_write_json", _write)
-        response = submit(sdir, "trigger", "mon", clock=clock, sleep=_sleep, completion_timeout=60)
+        response = submit(
+            sdir,
+            "trigger",
+            "mon",
+            clock=clock,
+            monotonic=clock,
+            sleep=_sleep,
+            completion_timeout=60,
+        )
         assert response.result.code == ctl.INDETERMINATE
         assert response.result.outcome == "unknown" and response.result.executed is None
         assert [p.parent.name for p in writes] == ["requests"]
+        assert "timeout does not cancel a claimed request" in response.result.message
+        assert "may have executed or may still execute" in response.result.message
+        assert "status alone does not make retrying safe" in response.result.message
 
     def test_interrupt_before_claim_withdraws_the_request(self, sdir: Path) -> None:
         endpoint = _endpoint(sdir)
@@ -340,6 +402,43 @@ class TestClient:
         assert response.result.code == ctl.CANCELLED and response.result.executed is False
         assert endpoint.claim(8) == []
         assert list(endpoint.requests.iterdir()) == []
+
+    @pytest.mark.parametrize("claimed", [False, True])
+    def test_interrupt_immediately_after_publication(
+        self, sdir: Path, monkeypatch: pytest.MonkeyPatch, claimed: bool
+    ) -> None:
+        endpoint = _endpoint(sdir)
+        write = ctl.atomic_write_json
+        taken: list[ctl.ControlRequest] = []
+
+        def _write(path: Path, payload: dict[str, Any]) -> None:
+            write(path, payload)
+            if path.parent == endpoint.requests:
+                if claimed:
+                    taken.extend(endpoint.claim(8))
+                raise KeyboardInterrupt
+
+        monkeypatch.setattr(ctl, "atomic_write_json", _write)
+        response = submit(sdir, "trigger", "mon")
+        assert response.result.code == (ctl.INDETERMINATE if claimed else ctl.CANCELLED)
+        assert response.result.executed is (None if claimed else False)
+        assert endpoint.claim(8) == []
+        assert len(taken) == int(claimed)
+        assert list(endpoint.requests.iterdir()) == []
+
+    def test_submission_io_error_is_not_an_interruption(
+        self, sdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        endpoint = _endpoint(sdir)
+
+        def _write(path: Path, payload: dict[str, Any]) -> None:
+            raise OSError("read-only filesystem")
+
+        monkeypatch.setattr(ctl, "atomic_write_json", _write)
+        response = submit(sdir, "trigger", "mon")
+        assert response.result.code == ctl.IO_ERROR
+        assert response.result.executed is False
+        assert endpoint.claim(8) == []
 
     def test_interrupt_after_claim_is_indeterminate(self, sdir: Path) -> None:
         endpoint = _endpoint(sdir)
@@ -392,6 +491,19 @@ class TestClient:
 
         response = submit(sdir, "trigger", "mon", sleep=_sleep)
         assert response.result.code == ctl.INDETERMINATE
+
+    def test_non_string_reply_outcome_is_indeterminate(self, sdir: Path) -> None:
+        endpoint = _endpoint(sdir)
+
+        def _sleep(_seconds: float) -> None:
+            for request in endpoint.claim(8):
+                payload = result_to_dict(request.id, _ok(request))
+                payload["outcome"] = []
+                (endpoint.replies / f"{request.id}.json").write_text(json.dumps(payload))
+
+        response = submit(sdir, "trigger", "mon", sleep=_sleep)
+        assert response.result.code == ctl.INDETERMINATE
+        assert response.result.executed is None
 
     def test_client_never_writes_supervisor_state(self, sdir: Path) -> None:
         endpoint = _endpoint(sdir)
@@ -615,7 +727,15 @@ class TestWindowsSharingViolation:
         monkeypatch.setattr(state_mod.time, "sleep", lambda _s: None)
         monkeypatch.setattr(state_mod.os, "chmod", lambda *_a: None)
         monkeypatch.setattr(os, "unlink", _locked)
-        response = submit(sdir, "trigger", "mon", clock=clock, sleep=_sleep, completion_timeout=60)
+        response = submit(
+            sdir,
+            "trigger",
+            "mon",
+            clock=clock,
+            monotonic=clock,
+            sleep=_sleep,
+            completion_timeout=60,
+        )
         # The withdrawal could not be confirmed, so the outcome is not claimed either way.
         assert response.result.code == ctl.INDETERMINATE
         assert calls["n"] == state_mod._SHARING_VIOLATION_RETRIES

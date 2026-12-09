@@ -498,8 +498,12 @@ def _monitor_rows(
             row["health"] = summary["health"]
         if inventory is not None:
             row["status"] = _monitor_status(row, monitor, ms, spec, runs)
-        elif row["paused"] and monitor is not None and monitor.enabled:
-            row["status"] = "paused"
+        elif monitor is not None and monitor.enabled:
+            active = (row.get("scheduled") or {}).get("active") or {}
+            if active.get("stop_problem"):
+                row["status"] = "stop-unconfirmed"
+            elif row["paused"]:
+                row["status"] = "paused"
         rows.append(row)
     unknown_ids = sorted(run.run_id or f"pid {run.record.pid}" for run in unknown)
     return rows, unknown_ids
@@ -743,7 +747,8 @@ def resume(monitor: _MonitorArg, json_output: _JsonOpt = False) -> None:
     """Let a paused monitor launch again.
 
     Does not start a pass by itself: a pass still owed from before the
-    pause runs once its backoff (if any) has elapsed; otherwise the monitor
+    pause runs once its backoff (if any) has elapsed, except a queued manual
+    pass keeps its one-time backoff bypass. With nothing owed, the monitor
     waits for its next occurrence. A continuous monitor resumes its restart
     policy. Resuming a monitor that is not paused succeeds without change.
     Needs a running supervisor.
@@ -770,13 +775,23 @@ _CONTROL_HINTS = {
         "Restart the supervisor so it runs this Conductor version: `conductor service stop` "
         "then `conductor service start`."
     ),
-    "admission_timeout": "Nothing was done; try again once the supervisor is less busy.",
-    "supervisor_stopped": "Nothing was done; check `conductor service status`.",
-    "indeterminate": (
-        "Check `conductor service status` (and `conductor list`) before trying again: "
-        "a run may have started."
+    "admission_timeout": (
+        "The request was withdrawn before admission; the requested action was not executed. "
+        "Try again once the supervisor is less busy."
     ),
-    "interrupted": "Check `conductor service status` before trying again: a run may have started.",
+    "supervisor_stopped": (
+        "The requested action was not executed; check `conductor service status`."
+    ),
+    "indeterminate": (
+        "A timeout does not cancel a claimed request: it may have executed or may still execute; "
+        "a run may have started. Check `conductor service status` (and `conductor list`) "
+        "for evidence, but current status alone never establishes retry safety."
+    ),
+    "interrupted": (
+        "The request may have executed or may still execute; a run may have started. "
+        "Check `conductor service status` for evidence, but current status alone never "
+        "establishes retry safety."
+    ),
     "launch_unconfirmed": (
         "The supervisor keeps waiting for evidence and will not launch another pass until "
         "this one is resolved; see `conductor service status`."
