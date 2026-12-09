@@ -40,6 +40,13 @@ class TestDefaults:
         assert mon.restart.policy == "always"
         assert mon.restart.backoff_initial == DEFAULT_BACKOFF_INITIAL
 
+    def test_description_is_optional_and_stripped(self, tmp_path: Path) -> None:
+        assert _one(tmp_path, "    workflow: ./wf.yaml\n").description is None
+        mon = _one(tmp_path, "    workflow: ./wf.yaml\n    description: '  Merges PRs. '\n")
+        assert mon.description == "Merges PRs."
+        blank = _one(tmp_path, "    workflow: ./wf.yaml\n    description: '  '\n")
+        assert blank.description is None
+
     def test_partial_restart_inherits_from_defaults(self, tmp_path: Path) -> None:
         mon = _one(
             tmp_path,
@@ -86,6 +93,11 @@ class TestRejections:
             ),
             ("monitors:\n  a:\n    workflow: x.yaml\n    restart: {policy: sometimes}\n", "policy"),
             ("monitors:\n  a:\n    workflow: x.yaml\n    enabled: 'yes'\n", "enabled"),
+            ("monitors:\n  a:\n    workflow: x.yaml\n    description: 5\n", "description"),
+            (
+                "monitors:\n  a:\n    workflow: x.yaml\n    description: " + "x" * 2001 + "\n",
+                "at most 2000",
+            ),
             ("monitors:\n  a:\n    workflow: x.yaml\n    metadata: {k: 1}\n", "metadata"),
             ("monitors:\n  a:\n    workflow: x.yaml\n    env: {K: 1}\n", "env"),
             ("monitors:\n  a:\n    workflow: x.yaml\n    inputs: {d: 2024-01-01}\n", "inputs"),
@@ -286,6 +298,7 @@ class TestSpecHash:
         "extra",
         [
             "    enabled: false\n",
+            "    description: Does things.\n",
             "    check_interval: 5m\n",
             "    restart: {policy: on-failure, backoff_initial: 1s}\n",
         ],

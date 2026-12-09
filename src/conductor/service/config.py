@@ -91,6 +91,7 @@ RESERVED_ENV_NAMES = frozenset(
 )
 
 MONITOR_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+MAX_DESCRIPTION_CHARS = 2000
 
 RestartPolicy = Literal["always", "on-failure", "never"]
 OverlapPolicy = Literal["skip", "queue"]
@@ -237,6 +238,7 @@ class _MonitorModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     workflow: StrictStr
+    description: StrictStr | None = None
     enabled: StrictBool = True
     inputs: dict[StrictStr, JsonValue] = Field(default_factory=dict)
     metadata: dict[StrictStr, StrictStr] = Field(default_factory=dict)
@@ -333,6 +335,15 @@ class _MonitorModel(BaseModel):
                 )
             seen[folded] = key
         return value
+
+    @field_validator("description")
+    @classmethod
+    def _description(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if len(value) > MAX_DESCRIPTION_CHARS:
+            raise ValueError(f"description must be at most {MAX_DESCRIPTION_CHARS} characters")
+        return value.strip() or None
 
     @field_validator("provider", "environment", "cwd")
     @classmethod
@@ -498,6 +509,8 @@ class MonitorConfig:
             extra is missing), else ``None``. Its schedule is then only syntax-checked and
             must not be evaluated; ``validate`` and ``install`` refuse it and the supervisor
             reports it as an error without touching it.
+        description: What the monitor does, for people and dashboards. Not part of the
+            launch spec, so editing it never relaunches a run.
     """
 
     name: str
@@ -507,6 +520,7 @@ class MonitorConfig:
     restart: RestartConfig
     scheduled: ScheduleConfig | None = None
     unavailable: str | None = None
+    description: str | None = None
 
 
 @dataclass(frozen=True)
@@ -665,6 +679,7 @@ def _resolve_monitor(
         restart=_resolve_restart(defaults.restart, model.restart),
         scheduled=scheduled,
         unavailable=unavailable,
+        description=model.description,
     )
 
 
