@@ -524,3 +524,34 @@ class TestServiceCommandsRenderRuntimeValues:
         result = runner.invoke(app, ["service", "status"])
         assert result.exit_code == 0, result.output
         assert f"launchfailed{marker}" in "".join(result.output.split())
+
+    @pytest.mark.parametrize("marker", [CRASHING, DELETED])
+    @pytest.mark.parametrize("action", ["trigger", "pause", "resume"])
+    def test_control_commands_show_bracketed_names_and_diagnostics(
+        self, monkeypatch: pytest.MonkeyPatch, marker: str, action: str
+    ) -> None:
+        from conductor.service.control import ControlResponse, ControlResult
+
+        responses = [
+            ControlResult(ok=True, outcome="paused", message=f"done {marker}"),
+            ControlResult.refused("blocked", f"refused {marker}"),
+            ControlResult(ok=False, outcome="unknown", code="indeterminate", message=marker),
+        ]
+        for response in responses:
+            monkeypatch.setattr(
+                "conductor.service.control.submit",
+                lambda sdir, act, monitor, _r=response, **kw: ControlResponse(
+                    act, monitor, None, _r
+                ),
+            )
+            result = runner.invoke(app, ["service", action, f"mon{marker}"])
+            assert result.exit_code == (0 if response.ok else 1), result.output
+            flat = "".join(result.output.split())
+            assert f"mon{marker}" in flat and marker in flat.replace(f"mon{marker}", "", 1)
+
+    @pytest.mark.parametrize("marker", [CRASHING, DELETED])
+    def test_control_command_without_supervisor_keeps_a_bracketed_name(self, marker: str) -> None:
+        result = runner.invoke(app, ["service", "trigger", f"x{marker}"])
+        assert result.exit_code == 1
+        assert f"x{marker}" in "".join(result.output.split())
+        assert "conductorservicestart" in "".join(result.output.split())

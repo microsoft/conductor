@@ -26,6 +26,17 @@ A scheduled monitor's first evaluation after this process starts, or after a
 sleep that overshot its request (the machine was suspended), is *resumed*:
 occurrences that came due meanwhile count as missed. Time spent reconciling
 (launching another monitor, say) is never mistaken for a suspension.
+
+A long-running supervisor also serves ``conductor service trigger``, ``pause`` and
+``resume`` (see :mod:`conductor.service.control`). The sleep between iterations is a
+sequence of short waits that notice a waiting request, and a queued manual pass whose
+blocking run looks finished (a cheap per-run completion hint, at most once a second and
+backing off while inconclusive), without a full inventory scan or heartbeat per poll.
+Requests are served in bounded batches before ordinary scheduling, and a trigger's
+reconciliation goes through the same report and deadline bookkeeping as an iteration.
+A paused monitor wakes the loop only for its active pass's timeout; a resumed or
+triggered monitor is reconsidered at once. ``--once`` honors persisted pauses but serves
+no requests.
 """
 
 from __future__ import annotations
@@ -46,6 +57,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from conductor.service.config import ServiceConfig
+    from conductor.service.control import ControlEndpoint, ControlRequest, ControlResult
     from conductor.service.supervisor import ReconcileReport, ServiceAdapter
 
 logger = logging.getLogger("conductor.service")
@@ -60,6 +72,12 @@ HEARTBEAT_INTERVAL_SECONDS = 15.0
 MIN_SLEEP_SECONDS = 0.5
 SUSPENSION_TOLERANCE_SECONDS = 30.0
 """A sleep overshooting its request by more than this means the machine was suspended."""
+CONTROL_POLL_SECONDS = 0.5
+"""Longest single wait, so a control request is noticed promptly."""
+CONTROL_BATCH = 8
+"""Control requests served before ordinary scheduling gets another turn."""
+HINT_INTERVAL_SECONDS = 1.0
+"""Shortest interval between completion hints for a pass that blocks a queued trigger."""
 
 LOG_DIR_NAME = "logs"
 LOG_FILE_NAME = "supervisor.log"
@@ -147,6 +165,14 @@ class _Daemon:
         self.started_at = clock()
         self.last_action_at: float | None = None
         self.last_report: ReconcileReport | None = None
+        self.control: ControlEndpoint | None = None
+        self.forced_due: set[str] = set()
+        """Monitors to reconcile at the next iteration regardless of their deadlines."""
+        self.manual_waits: dict[str, str] = {}
+        """Monitors whose queued manual pass waits for this active run to end."""
+        self.hint_next: dict[str, float] = {}
+        self.hint_interval: dict[str, float] = {}
+        self.hint_run: dict[str, str] = {}
 
     def load_initial(self) -> bool:
         from conductor.service.config import ServiceConfigError, error_message, load_config
@@ -218,17 +244,20 @@ class _Daemon:
             self.blocked_deadlines.pop(name, None)
             self.monitor_reports.pop(name, None)
         self.resumed -= removed
+        self.forced_due -= removed
         self.config = config
         self._log_unavailable(config)
         self.config_error = None
         logger.info("Reloaded configuration (%d monitors)", len(config.monitors))
 
     def iterate(self) -> ReconcileReport:
-        from conductor.service.supervisor import report_to_dict
-
         assert self.config is not None
         now = self.clock()
-        due = {n for n in self.config.monitors if self.next_due.get(n, 0.0) <= now}
+        due = {
+            n
+            for n in self.config.monitors
+            if self.next_due.get(n, 0.0) <= now or n in self.forced_due
+        }
         prior_deadlines = self._load_deadlines()
         report = self.supervisor.reconcile(
             self.config,
@@ -236,9 +265,24 @@ class _Daemon:
             should_stop=self.stop_event.is_set,
             resumed=self.resumed & due,
         )
+        self._absorb(report, due, now, prior_deadlines)
+        return report
+
+    def _absorb(
+        self,
+        report: ReconcileReport,
+        due: set[str],
+        now: float,
+        prior_deadlines: dict[str, list[float]],
+    ) -> None:
+        """Bookkeeping shared by every reconciliation: reports, checks and deadlines."""
+        from conductor.service.supervisor import report_to_dict
+
+        assert self.config is not None
+        self.forced_due = {n for n in self.forced_due - due if n in self.config.monitors}
         reconciled = set(report.monitors) if not report.error else set()
         self.resumed -= {name for name in reconciled if report.monitors[name].schedule_processed}
-        for name in due:
+        for name in due & set(self.config.monitors):
             self.next_check[name] = now + self.config.monitors[name].check_interval
         for name in reconciled & due:
             self.blocked_deadlines[name] = {
@@ -257,22 +301,28 @@ class _Daemon:
             for problem in mreport.problems:
                 logger.warning("%s: %s", name, problem)
         logger.debug("Reconciled: %s", report_to_dict(report))
-        return report
 
-    def _load_deadlines(self) -> dict[str, list[float]]:
+    def _load_state(self) -> Any:
         from conductor.service.state import ServiceStateError
 
         try:
-            state = self.store.load()
+            return self.store.load()
         except ServiceStateError:
+            return None
+
+    def _load_deadlines(self, state: Any = None) -> dict[str, list[float]]:
+        state = state if state is not None else self._load_state()
+        if state is None:
             return {}
         return {name: state_deadlines(ms) for name, ms in state.monitors.items()}
 
     def _refresh_deadlines(self, now: float) -> None:
         """Keep newly overdue deadlines eligible until they have been evaluated."""
         assert self.config is not None
+        state = self._load_state()
+        self._refresh_manual_waits(state)
         self.deadlines = {}
-        for name, deadlines in self._load_deadlines().items():
+        for name, deadlines in self._load_deadlines(state).items():
             if name not in self.config.monitors:
                 continue
             blocked = self.blocked_deadlines.get(name, set())
@@ -286,12 +336,170 @@ class _Daemon:
                 self.next_check.get(name, float("inf")), self.deadlines.get(name, float("inf"))
             )
 
+    def _refresh_manual_waits(self, state: Any) -> None:
+        """Note which queued manual passes wait behind a known active pass."""
+        assert self.config is not None
+        waits: dict[str, str] = {}
+        for name, ms in state.monitors.items() if state is not None else ():
+            st = ms.schedule
+            if (
+                name in self.config.monitors
+                and not ms.paused
+                and ms.pending is None
+                and st is not None
+                and st.work is not None
+                and st.work.manual
+                and st.active is not None
+            ):
+                waits[name] = st.active.run_id
+        for name in set(self.hint_run) - set(waits):
+            self.hint_run.pop(name, None)
+            self.hint_next.pop(name, None)
+            self.hint_interval.pop(name, None)
+        for name, run_id in waits.items():
+            if self.hint_run.get(name) != run_id:
+                self.hint_run[name] = run_id
+                self.hint_next[name] = 0.0
+                self.hint_interval[name] = HINT_INTERVAL_SECONDS
+        self.manual_waits = waits
+
+    def check_completion_hints(self) -> bool:
+        """Ask the cheap completion hint for passes blocking a queued trigger.
+
+        Returns ``True`` when a monitor should be reconciled now. Each monitor is asked at
+        most once per :data:`HINT_INTERVAL_SECONDS`; inconclusive answers, and "ended"
+        answers that a reconciliation did not confirm, back off up to its check interval.
+        """
+        assert self.config is not None
+        hinted = False
+        now = self.clock()
+        for name, run_id in self.manual_waits.items():
+            if self.hint_next.get(name, 0.0) > now or name in self.forced_due:
+                continue
+            monitor = self.config.monitors.get(name)
+            ceiling = max(HINT_INTERVAL_SECONDS, monitor.check_interval if monitor else 60.0)
+            interval = self.hint_interval.get(name, HINT_INTERVAL_SECONDS)
+            try:
+                hint = self.supervisor.adapter.completion_hint(run_id)
+            except Exception as exc:  # noqa: BLE001 - a broken hint must not stop the loop
+                logger.warning("%s: completion hint for run %s failed: %s", name, run_id, exc)
+                hint = None
+            if hint is True:
+                self.forced_due.add(name)
+                hinted = True
+            # Inconclusive or unconfirmed "ended" hints back off instead of scanning every second.
+            interval = HINT_INTERVAL_SECONDS if hint is False else min(interval * 2, ceiling)
+            self.hint_interval[name] = interval
+            self.hint_next[name] = now + interval
+        return hinted
+
     def sleep_seconds(self) -> float:
         now = self.clock()
+        if self.forced_due:
+            return 0.0
         wake = now + HEARTBEAT_INTERVAL_SECONDS
         if self.next_due:
             wake = min(wake, min(self.next_due.values()))
         return max(MIN_SLEEP_SECONDS, wake - now)
+
+    def wait(self) -> str:
+        """Sleep until the next iteration is due, a request arrives or the loop must stop.
+
+        Returns:
+            ``stop``, ``control`` (a request is waiting), ``hint`` (a queued trigger's
+            blocking pass looks finished) or ``due``.
+        """
+        requested = self.sleep_seconds()
+        waited = 0.0
+        while waited < requested:
+            step = min(CONTROL_POLL_SECONDS, requested - waited)
+            started = self.clock()
+            if self.stop_event.wait(step):
+                return "stop"
+            ended = self.clock()
+            self.note_sleep(step, started, ended)
+            # A frozen or backwards clock still makes progress; a jump ends the wait.
+            waited += max(step, ended - started)
+            if self.control is not None and self.control.has_requests():
+                return "control"
+            if self.manual_waits and self.check_completion_hints():
+                return "hint"
+        if self.stop_event.is_set():
+            return "stop"
+        return "due"
+
+    def serve_controls(self, limit: int = CONTROL_BATCH) -> int:
+        """Answer up to ``limit`` waiting control requests; return how many were taken."""
+        if self.control is None or self.config is None:
+            return 0
+        try:
+            requests = self.control.claim(limit)
+        except OSError as exc:
+            logger.warning("Could not read control requests: %s", exc)
+            return 0
+        from conductor.service import control as ctl
+
+        for request in requests:
+            if self.stop_event.is_set():
+                result = ctl.ControlResult.refused(
+                    ctl.SHUTTING_DOWN, "the supervisor is shutting down"
+                )
+            else:
+                try:
+                    result = self._handle(request)
+                except Exception as exc:  # noqa: BLE001 - always answer, never crash the loop
+                    logger.exception("Control request %s failed", request.id)
+                    result = ctl.ControlResult(
+                        ok=False,
+                        outcome="unknown",
+                        code=ctl.INTERNAL_ERROR,
+                        message=f"{type(exc).__name__}: {exc}",
+                    )
+            log = logger.info if result.ok else logger.warning
+            log(
+                "%s: %s request: %s%s",
+                request.monitor,
+                request.action,
+                result.message or result.outcome,
+                f" [{result.code}]" if result.code else "",
+            )
+            try:
+                self.control.reply(request, result)
+            except OSError as exc:
+                logger.error("Could not reply to control request %s: %s", request.id, exc)
+        self.control.cleanup()
+        return len(requests)
+
+    def _handle(self, request: ControlRequest) -> ControlResult:
+        assert self.config is not None
+        name = request.monitor
+        if request.action == "trigger":
+            now = self.clock()
+            prior = self._load_deadlines()
+            result, report = self.supervisor.control(
+                self.config,
+                "trigger",
+                name,
+                config_error=self.config_error,
+                should_stop=self.stop_event.is_set,
+                resumed=name in self.resumed,
+            )
+            if report is not None:
+                self._absorb(report, {name}, now, prior)
+                self.write_heartbeat()
+            return result
+        result, _ = self.supervisor.control(self.config, request.action, name)
+        if result.outcome in ("paused", "resumed"):
+            # Reconsider at once so an old blocked deadline cannot delay newly eligible work.
+            self.blocked_deadlines.pop(name, None)
+            self.forced_due.add(name)
+            self._refresh_deadlines(self.clock())
+        return result
+
+    def anything_due(self) -> bool:
+        """Whether an iteration has work now (a due monitor or a forced reconsideration)."""
+        now = self.clock()
+        return bool(self.forced_due) or any(t <= now for t in self.next_due.values())
 
     def write_heartbeat(self, *, stopping: bool = False) -> None:
         from conductor.service.state import write_heartbeat
@@ -322,14 +530,17 @@ def state_deadlines(ms: Any) -> list[float]:
     """Instants at which a monitor's state needs another look.
 
     The retry deadline, plus, for a scheduled monitor, its next occurrence and the active
-    pass's timeout (until the timeout stop has been decided).
+    pass's timeout (until the timeout stop has been decided). A paused monitor launches
+    nothing, so only its active pass's timeout wakes the loop; its held retry and work
+    keep their persisted values for when it resumes.
     """
     deadlines: list[float] = []
-    if ms.retry_at is not None:
-        deadlines.append(ms.retry_at)
     st = ms.schedule
+    paused = getattr(ms, "paused_at", None) is not None
+    if ms.retry_at is not None and not paused:
+        deadlines.append(ms.retry_at)
     if st is not None:
-        if st.next_due is not None:
+        if st.next_due is not None and not paused:
             deadlines.append(st.next_due)
         active = st.active
         if active is not None and active.deadline is not None:
@@ -362,6 +573,7 @@ def run_service(
         lock, or :data:`EXIT_ERROR` for a failed ``--once`` pass.
     """
     from conductor.service.config import service_dir
+    from conductor.service.control import ControlEndpoint
     from conductor.service.lock import LOCK_FILE_NAME, ServiceLock
     from conductor.service.state import ensure_private_dir
 
@@ -383,6 +595,7 @@ def run_service(
         return EXIT_ERROR
 
     restore = _install_signals(stop_event) if install_signal_handlers else None
+    endpoint: ControlEndpoint | None = None
     try:
         if adapter is None:
             from conductor.service.adapter import CliServiceAdapter
@@ -392,27 +605,48 @@ def run_service(
         if not daemon.load_initial() or daemon.config is None:
             daemon.write_heartbeat(stopping=True)
             return EXIT_CONFIG
+        if not once:
+            endpoint = ControlEndpoint(service_dir(home), clock=clock)
+            try:
+                endpoint.publish()
+                daemon.control = endpoint
+            except OSError as exc:
+                logger.error(
+                    "Cannot publish the control endpoint, so trigger/pause/resume are "
+                    "unavailable: %s",
+                    exc,
+                )
         logger.info(
             "Supervisor started (pid %d, %d monitors)", os.getpid(), len(daemon.config.monitors)
         )
+        report = daemon.iterate()
+        # A one-shot pass leaves no supervisor behind, so say so.
+        daemon.write_heartbeat(stopping=once)
+        if once:
+            return EXIT_ERROR if report.error or _has_problems(report) else EXIT_OK
         while True:
-            report = daemon.iterate()
-            # A one-shot pass leaves no supervisor behind, so say so.
-            daemon.write_heartbeat(stopping=once)
-            if once:
-                return EXIT_ERROR if report.error or _has_problems(report) else EXIT_OK
-            requested = daemon.sleep_seconds()
-            slept_from = clock()
-            if stop_event.wait(requested):
+            reason = daemon.wait()
+            if reason == "stop":
                 break
-            daemon.note_sleep(requested, slept_from, clock())
             daemon.reload()
+            if reason == "control":
+                daemon.serve_controls()
+                if not daemon.anything_due():
+                    continue
+            daemon.iterate()
+            daemon.write_heartbeat()
         logger.info("Supervisor stopping; monitor runs are left running")
+        if endpoint is not None:
+            endpoint.retire()
+            endpoint = None
         daemon.write_heartbeat(stopping=True)
         return EXIT_OK
     finally:
         if restore is not None:
             restore()
+        if endpoint is not None:
+            with contextlib.suppress(Exception):
+                endpoint.retire()
         lock.release()
 
 

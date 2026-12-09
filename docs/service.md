@@ -26,6 +26,8 @@ conductor service install          # creates service.yaml if missing, registers,
 $EDITOR ~/.conductor/service.yaml  # add a monitor (see below)
 conductor service validate         # offline check of the file
 conductor service status           # supervisor + every monitor
+conductor service trigger NAME     # run one pass of a scheduled monitor now
+conductor service pause NAME       # stop launching NAME (resume NAME undoes it)
 ```
 
 The supervisor reloads edits between reconciliation passes; there is no need
@@ -162,8 +164,10 @@ machine does not reset backoff or relaunch a completed monitor. Changing the
 monitor's launch settings, or disabling and re-enabling it, starts over.
 
 Stopping a monitored run yourself (`conductor stop`, the Fleet TUI) normally
-just causes a restart after the backoff. To keep it stopped, disable the
-monitor or stop the service.
+just causes a restart after the backoff. To keep it stopped, pause the
+monitor first (`conductor service pause NAME`, which leaves its run alone but
+launches nothing new), disable it in `service.yaml`, or stop the service. See
+[Pausing, resuming and triggering](#pausing-resuming-and-triggering).
 
 ### Launches whose outcome is unknown
 
@@ -378,6 +382,10 @@ and the most recent one, and a running pass's timeout deadline. `--json`
 reports the same under each monitor's `scheduled` object and `health`
 (`healthy`, `failing` or `degraded`).
 
+A paused scheduled monitor reports `paused` (or `stop-unconfirmed` while a
+timed-out pass could not be stopped), with any held pass and backoff deadline;
+see [Pausing, resuming and triggering](#pausing-resuming-and-triggering).
+
 ### Moving a looping workflow to a schedule
 
 A workflow that loops (`wait` step, then route back to the top) can usually
@@ -395,6 +403,135 @@ become a single pass:
 4. Run `conductor service validate`; the supervisor picks up the edit and
    stops the old long-lived run before the first pass.
 
+## Pausing, resuming and triggering
+
+`conductor service trigger`, `pause` and `resume` change one monitor through
+the running supervisor. They never edit `service.yaml` or the state file
+themselves and never launch a workflow directly: they hand the supervisor a
+request and report what it did. All three need a running supervisor for the
+same `CONDUCTOR_HOME` (installed, or `conductor service run` in the
+foreground). There is no offline mode: with the supervisor stopped they exit
+`1` and point to `conductor service start`.
+
+### Trigger
+
+`conductor service trigger NAME` runs one pass of an enabled, scheduled,
+unpaused monitor now, launched exactly like a scheduled pass: same launch
+settings, inputs, environment, working directory, gate policy, ownership tags
+and `--exit-on-completion`. The pass is stamped with the moment the request
+was accepted as its `conductor_service_due_at` and `conductor_service_missed:
+"false"`.
+
+- **The cadence does not move.** The interval anchor, the cron cursor and the
+  next occurrence are unchanged; a trigger is an extra pass, not a reschedule.
+- **It is decided like any launch.** The supervisor first settles a pending
+  launch and counts a pass that has just finished (so a pass that ended a
+  moment ago does not block the trigger). It then refuses, without changing
+  anything, while a launch is unresolved, a background run's ownership is
+  unknown, runs it must stop have not stopped (including a timed-out pass
+  whose stop is unconfirmed), or run discovery is incomplete. A refused
+  trigger never discards a pass the schedule already owes.
+- **While a pass is running**, `overlap: skip` refuses the trigger
+  (`already_running`, exit `1`) and `overlap: queue` queues one follow-up
+  pass that starts when the running one ends. Repeated triggers coalesce into
+  that one pass, and so does an occurrence that comes due meanwhile; the
+  supervisor checks a cheap per-run hint about once a second, so the follow-up
+  starts promptly even with a long `check_interval`.
+- **Backoff is bypassed once.** A triggered pass starts even during restart
+  backoff, including backoff caused by the failure of the pass it was queued
+  behind. The failure count is kept, and if the triggered pass fails, its
+  retry waits for backoff as usual.
+- Continuous (long-lived) monitors are refused with `not_scheduled`, disabled
+  monitors with `disabled`, paused ones with `paused`. If the latest edit of
+  `service.yaml` is invalid the trigger is refused (`config_invalid`) rather
+  than launched with the previous settings.
+
+### Pause and resume
+
+`conductor service pause NAME` stops the supervisor launching anything for the
+monitor, until `conductor service resume NAME`. The pause is stored in
+`state.json`, so it survives supervisor restarts, reboots and upgrades. Both
+commands are idempotent: pausing a paused monitor or resuming a running one
+succeeds and changes nothing.
+
+Pausing inhibits launches, not supervision:
+
+- **A running run or pass is not stopped.** It is still tracked, its end is
+  counted, a pending launch is still resolved, and a scheduled pass's saved
+  `pass_timeout` still applies. To stop it, use `conductor stop`.
+- **Owed work is kept.** One queued pass or retry, with its occurrence,
+  missed flag and absolute backoff deadline, stays as it was. If a pass fails
+  while the monitor is paused, its one retry and backoff deadline are recorded
+  as usual (under `always` or `on-failure`; `never` records only the failure),
+  and an already queued pass is kept instead of adding a second one.
+- **Schedule occurrences that come due while paused are discarded.** They
+  create no work, skips or degradation, and are never caught up, even across
+  supervisor restarts or with `missed: run_once`.
+
+Resuming does not start a pass by itself. It advances the schedule through
+the resume instant (the interval anchor is unchanged, so the cadence stays the
+same) and then:
+
+- a pass still owed from before or during the pause runs once its backoff
+  deadline has passed. If that deadline passed while the monitor was paused,
+  the pass may start immediately; if it is still in the future, it waits;
+- a queued triggered pass keeps its one-time backoff bypass;
+- with nothing owed, the monitor waits for its next occurrence;
+- a long-lived monitor follows its restart policy and backoff again.
+
+Pausing is not the same as `enabled: false`: disabling (or removing) a monitor
+in `service.yaml` still stops its runs and drops its queued work, and a
+disabled monitor stays paused if you re-enable it. A paused monitor keeps
+being paused across edits of its launch settings; an edit still stops the
+obsolete run, but no replacement starts until you resume. Removing the monitor
+forgets its pause once its runs are gone.
+
+### Output, exit codes and timeouts
+
+Each command prints a short summary on stderr, or with `--json` one object on
+stdout:
+
+```json
+{"ok": true, "action": "trigger", "monitor": "digest", "request_id": "3f84...",
+ "outcome": "launched", "run_id": "7d17abdf", "code": null,
+ "message": "launched run 7d17abdf", "executed": true}
+```
+
+| `outcome` | Meaning | Exit |
+| --- | --- | --- |
+| `launched`, `queued` | A pass started (`run_id`), or one will run after `run_id`. | `0` |
+| `paused`, `resumed` | The pause was stored or cleared. | `0` |
+| `already_paused`, `not_paused` | Nothing needed changing. | `0` |
+| `refused` | Nothing was done; `code` says why. | `1` |
+| `failed` | The launch failed (`launch_failed`); a retry may be queued. | `1` |
+| `unknown` | Whether a run started is not known (`launch_unconfirmed`, `indeterminate`, `interrupted`). | `1` |
+
+`executed` is `false` when nothing was done, `null` when it is unknown.
+Refusal codes are stable: `not_running`, `stale_endpoint`, `unsupported`,
+`admission_timeout`, `cancelled` (the command was interrupted before the
+supervisor took the request), `supervisor_stopped`, `unknown_monitor`, `disabled`,
+`unavailable`, `not_scheduled`, `paused`, `already_running`,
+`config_invalid`, `blocked`, `discovery_incomplete`, `state_error`,
+`expired`, `stale_session`, `shutting_down`, `invalid_request` and
+`io_error`.
+
+The supervisor notices a request within about half a second while idle, but it
+cannot interrupt a launch or stop already in progress. A command waits up to
+30 seconds for the supervisor to take its request; if it does not, the request
+is withdrawn and the command reports `admission_timeout` (nothing was done).
+Once taken, the command waits up to 180 seconds for the outcome. A missing
+outcome after that, or a supervisor that exits meanwhile, is reported as
+`indeterminate`: a pass may have started, so check `conductor service status`
+before trying again. Commands never retry on their own, and a restarted
+supervisor never replays a request sent to its predecessor.
+
+A supervisor started by an older Conductor does not accept these requests:
+the command reports `unsupported` while that supervisor's heartbeat is fresh.
+Restart it (`conductor service stop`, then `start`) so it runs the installed
+version. An older Conductor cannot read state containing a pause or a queued
+trigger and refuses it rather than discarding it, so resume paused monitors
+before downgrading.
+
 ## Commands
 
 | Command | What it does |
@@ -402,10 +539,13 @@ become a single pass:
 | `conductor service install [--force] [--no-start]` | Creates `service.yaml` from a template if it does not exist (never overwrites), validates it, registers the per-user supervisor and starts it. Refuses to replace a registration that supervises a different Conductor home unless `--force`. `--no-start` writes (or refreshes) the registration persistently disabled and stopped without starting it, even briefly; start it later with `conductor service start`. |
 | `conductor service status [--json]` | Read-only: the service manager's state, the supervisor's heartbeat freshness, configuration errors, and per monitor the run, uptime, dashboard URL, failures, backoff and pending launches; for a scheduled monitor also its next occurrence, queued pass, last success and outcome, skips, timeout and health. Never prunes records. |
 | `conductor service validate [PATH]` | Offline check of the configuration. |
+| `conductor service trigger NAME [--json]` | Runs one pass of a scheduled monitor now through the running supervisor, or queues one behind a running pass under `overlap: queue`. See [Trigger](#trigger). |
+| `conductor service pause NAME [--json]` | Stops launching the monitor (persistently) without stopping its run, keeping its owed pass and backoff. See [Pause and resume](#pause-and-resume). |
+| `conductor service resume NAME [--json]` | Lets a paused monitor launch again; does not start a pass by itself. |
 | `conductor service stop` | Stops the supervisor and disables it persistently (across logins and reboots). Monitor runs keep running. |
 | `conductor service start` | Re-enables and starts the supervisor. |
 | `conductor service uninstall [--stop-runs] [--force]` | Stops and removes the registration. Runs keep going unless `--stop-runs`, which waits for the supervisor to exit (it takes the supervisor's lock) and then strictly stops every tagged run. The configuration, state and logs are kept. |
-| `conductor service run [--once]` | Runs the supervisor in the foreground (what the service manager runs). `--once` does one pass and exits; it respects backoff and pending launches. Refuses to run while another supervisor holds the lock for the same home. |
+| `conductor service run [--once]` | Runs the supervisor in the foreground (what the service manager runs). `--once` does one pass and exits; it respects backoff, pending launches and pauses, but serves no `trigger`/`pause`/`resume` requests. Refuses to run while another supervisor holds the lock for the same home. |
 
 Exit codes for `run`: `0` success, `1` a pass that could not read its
 evidence, `2` invalid configuration, `3` another supervisor is running.
@@ -488,9 +628,11 @@ check the account and directory ACLs yourself.
 | Path | Contents |
 | --- | --- |
 | `$CONDUCTOR_HOME/service.yaml` | Configuration (yours). |
-| `$CONDUCTOR_HOME/service/state.json` | Backoff, completion, last attempt and pending launches, including identifiers and diagnostic errors/reasons. |
+| `$CONDUCTOR_HOME/service/state.json` | Backoff, completion, last attempt, pending launches, pauses and queued triggers, including identifiers and diagnostic errors/reasons. |
 | `$CONDUCTOR_HOME/service/heartbeat.json` | When the supervisor last looked and what it last did. |
 | `$CONDUCTOR_HOME/service/supervisor.lock` | One supervisor per Conductor home. |
+| `$CONDUCTOR_HOME/service/control.json` | The running supervisor's control endpoint (its pid and a per-run session id); removed when it stops cleanly. |
+| `$CONDUCTOR_HOME/service/control/` | `trigger`/`pause`/`resume` requests and replies (`requests/`, `claimed/`, `replies/`); old replies are cleaned up after ten minutes. |
 | `$CONDUCTOR_HOME/service/logs/supervisor.log` | Rotating diagnostic log (about 4 MB at most). |
 | `$CONDUCTOR_HOME/service/logs/launchd.*.log` | The supervisor's own output on macOS. |
 
@@ -602,6 +744,11 @@ restart according to their restart policy, and backoff is not reset.
   in a slow reconciliation pass (for example, launching or stopping a run).
   Check the service manager state, heartbeat age and errors in `status`,
   and `$CONDUCTOR_HOME/service/logs/`; staleness alone does not prove it exited.
+- **`trigger`, `pause` or `resume` says the supervisor is not running.** Start
+  it (`conductor service start`, or `conductor service run`). `stale_endpoint`
+  means a supervisor crashed without removing `service/control.json`; starting
+  one replaces it. `admission_timeout` means the supervisor was busy (a slow
+  launch or stop) and nothing was done; try again.
 - **Invalid edit.** The supervisor keeps the last valid configuration and
   `status` shows the error. An invalid configuration at startup makes the
   supervisor exit; the service manager retries until it is fixed. Deleting
@@ -618,7 +765,9 @@ check on a disposable user account:
    run without a duplicate.
 4. Edit a monitor's inputs: the old run stops, then a new one starts. Make an
    invalid edit: the run keeps going and `status` shows the error.
-5. Disable and re-enable a monitor.
+5. Disable and re-enable a monitor. Pause a monitor with a live run: the run
+   keeps going and nothing new launches, across a supervisor restart; resume
+   it. Trigger a scheduled monitor and check the pass in `conductor status`.
 6. `stop`, log out and back in: the supervisor stays stopped; runs kept
    running (subject to lingering on Linux).
 7. Reboot: the supervisor starts at login and relaunches monitors.

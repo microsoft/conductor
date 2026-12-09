@@ -23,6 +23,11 @@ work item, the active pass, health counters) and pending launches gain their
 occurrence (``due_at``, ``missed``). These fields are written only when set, so
 the state of a configuration without schedules is byte-for-byte what earlier
 releases wrote and read.
+
+Per-monitor control adds ``paused_at`` (a monitor paused with ``conductor service
+pause``) and a ``manual`` marker on the owed work item (a pass accepted by
+``conductor service trigger``). Both are omitted while unset, so state that never
+used them is unchanged; a release without them refuses state that does.
 """
 
 from __future__ import annotations
@@ -101,12 +106,15 @@ class WorkItem:
         missed: Whether the occurrence was missed while the supervisor was away.
         retry: Whether the item retries a failed pass rather than a new occurrence.
         queued_at: Epoch seconds the item was created or last coalesced.
+        manual: Whether a ``conductor service trigger`` request owes this pass. A manual
+            item bypasses restart backoff once and is never replaced by a schedule tick.
     """
 
     due_at: float
     queued_at: float
     missed: bool = False
     retry: bool = False
+    manual: bool = False
 
 
 @dataclass
@@ -198,6 +206,8 @@ class MonitorState:
         last_exit: Terminal status, ``launch-failed`` or ``unknown`` for the last end.
         last_ended_at: Epoch seconds the last attempt was seen to end.
         schedule: Cadence and pass state of a scheduled monitor; ``None`` otherwise.
+        paused_at: Epoch seconds the monitor was paused; ``None`` while it is not. A paused
+            monitor launches nothing but its runs are still tracked and timed out.
     """
 
     spec: str | None = None
@@ -212,16 +222,28 @@ class MonitorState:
     last_exit: str | None = None
     last_ended_at: float | None = None
     schedule: ScheduleState | None = None
+    paused_at: float | None = None
+
+    @property
+    def paused(self) -> bool:
+        """Whether the monitor is paused."""
+        return self.paused_at is not None
 
 
 _OPTIONAL_PENDING_FIELDS = ("due_at", "missed")
 
 
 def _monitor_to_dict(ms: MonitorState) -> dict[str, Any]:
-    """Serialize ``ms``, omitting scheduled-only fields that are unset."""
+    """Serialize ``ms``, omitting scheduled-only and control fields that are unset."""
     data = asdict(ms)
     if data.get("schedule") is None:
         data.pop("schedule", None)
+    else:
+        work = data["schedule"].get("work")
+        if isinstance(work, dict) and not work.get("manual"):
+            work.pop("manual", None)
+    if data.get("paused_at") is None:
+        data.pop("paused_at", None)
     pending = data.get("pending")
     if isinstance(pending, dict):
         for name in _OPTIONAL_PENDING_FIELDS:
@@ -279,6 +301,12 @@ def _bool_or_none(value: Any, where: str) -> bool | None:
     raise ValueError(f"{where} must be a boolean or null")
 
 
+def _flag(value: Any, where: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    raise ValueError(f"{where} must be a boolean")
+
+
 def _required_number(value: Any, where: str) -> float:
     number = _number_or_none(value, where)
     if number is None:
@@ -309,6 +337,7 @@ def _work_from_dict(data: Any, where: str) -> WorkItem | None:
         queued_at=_required_number(data.get("queued_at"), f"{where}.queued_at"),
         missed=bool(_bool_or_none(data.get("missed", False), f"{where}.missed")),
         retry=bool(_bool_or_none(data.get("retry", False), f"{where}.retry")),
+        manual=_flag(data.get("manual", False), f"{where}.manual"),
     )
 
 
@@ -434,6 +463,7 @@ def _monitor_from_dict(data: Any, where: str) -> MonitorState:
         last_exit=_str_or_none(data.get("last_exit"), f"{where}.last_exit"),
         last_ended_at=_number_or_none(data.get("last_ended_at"), f"{where}.last_ended_at"),
         schedule=_schedule_from_dict(data.get("schedule"), f"{where}.schedule"),
+        paused_at=_number_or_none(data.get("paused_at"), f"{where}.paused_at"),
     )
 
 

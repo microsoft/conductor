@@ -1116,12 +1116,15 @@ conductor service COMMAND [OPTIONS]
 | Command | Description |
 |---------|-------------|
 | `install [--force]` | Create `service.yaml` if it is missing (never overwritten), validate it, register the supervisor and start it. `--force` replaces a registration that supervises a different Conductor home. |
-| `status [--json]` | Read-only view of the service manager, the supervisor heartbeat, configuration errors, and each monitor's run, uptime, dashboard, failures, backoff and pending launches. A scheduled monitor's status is `idle`, `running`, `queued`, `backoff`, `pending`, `degraded` or `stop-unconfirmed`, with its next occurrence, last success, last outcome and error, skipped occurrences and pass timeout (`--json`: the monitor's `scheduled` object and `health`). Never prunes records. |
+| `status [--json]` | Read-only view of the service manager, the supervisor heartbeat, configuration errors, and each monitor's run, uptime, dashboard, failures, backoff and pending launches. A scheduled monitor's status is `idle`, `running`, `queued`, `backoff`, `pending`, `degraded` or `stop-unconfirmed`, with its next occurrence, last success, last outcome and error, skipped occurrences and pass timeout (`--json`: the monitor's `scheduled` object and `health`). A paused monitor shows `paused` (its live run, if any, is still listed) and its held pass or backoff; `--json` adds `paused`, `paused_at` and `retry_at` to every monitor, and `paused`, `paused_at` and `queued.manual` to `scheduled`. Never prunes records. |
 | `validate [PATH]` | Check a service configuration offline; nothing is launched or fetched. |
+| `trigger NAME [--json]` | Run one pass of a scheduled monitor now, through the running supervisor, without changing its cadence; bypasses restart backoff once. While a pass runs, `overlap: skip` refuses it and `overlap: queue` queues one follow-up. |
+| `pause NAME [--json]` | Stop launching the monitor until resumed (persists across restarts). Its run keeps going, its `pass_timeout` still applies, and its owed pass and backoff deadline are kept; occurrences while paused are discarded. |
+| `resume NAME [--json]` | Let a paused monitor launch again. Does not start a pass by itself: an owed pass runs once its backoff has elapsed (immediately if it elapsed while paused), otherwise the next occurrence. |
 | `stop` | Stop and persistently disable the supervisor. Monitor runs keep running. |
 | `start` | Re-enable and start the supervisor. |
 | `uninstall [--stop-runs] [--force]` | Remove the registration. `--stop-runs` waits for the supervisor to exit, then stops every run the service launched. Configuration, state and logs are kept. |
-| `run [--once]` | Run the supervisor in the foreground; `--once` reconciles once and exits. |
+| `run [--once]` | Run the supervisor in the foreground; `--once` reconciles once (honoring pauses) and exits. |
 
 Runs launched by the service are ordinary background runs: they appear in
 `conductor status` and the Fleet TUI and carry the metadata
@@ -1129,7 +1132,20 @@ Runs launched by the service are ordinary background runs: they appear in
 `conductor_service_spec`; a scheduled pass also carries
 `conductor_service_due_at` and `conductor_service_missed`. Stopping a
 long-lived monitor's run with `conductor stop` normally causes a restart;
-disable its monitor or stop the service to keep it stopped.
+pause the monitor first (`conductor service pause NAME`), disable it, or stop
+the service to keep it stopped.
+
+`trigger`, `pause` and `resume` need a running supervisor for the same
+`CONDUCTOR_HOME`; they never edit `service.yaml` or the state file
+themselves. They exit `0` for a launched or queued pass and for a stored (or
+already in effect) pause or resume, and `1` when the request was refused, the
+launch failed, or its outcome is unknown. `--json` prints one object with
+`ok`, `action`, `monitor`, `request_id`, `outcome`, `run_id`, `code`,
+`message` and `executed` (`false` when nothing was done, `null` when unknown).
+A request not taken within 30 seconds is withdrawn (`admission_timeout`);
+one taken but unanswered within 180 seconds is `indeterminate`. The full rules
+(queueing, backoff, held work, timeouts and error codes) are in
+[Pausing, resuming and triggering](service.md#pausing-resuming-and-triggering).
 
 `status` is a reporting command, not a health probe: it exits `0` when it
 produces a report, even if the service is unhealthy. Automation should inspect
@@ -1166,6 +1182,9 @@ conductor service install
 conductor service install --no-start
 conductor service status
 conductor service validate ~/.conductor/service.yaml
+conductor service trigger nightly-report
+conductor service pause pr-watcher --json
+conductor service resume pr-watcher
 conductor service stop
 conductor service uninstall --stop-runs
 ```

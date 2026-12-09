@@ -632,3 +632,456 @@ def test_windowless_streams_are_made_usable(monkeypatch: pytest.MonkeyPatch) -> 
     sys.stdout.write("ok")
     sys.stdout.close()
     sys.stderr.close()
+
+
+# ---------------------------------------------------------------------------
+# Per-monitor control requests
+# ---------------------------------------------------------------------------
+
+
+class _TickingEvent(threading.Event):
+    """A stop event whose waits advance the fake clock instead of sleeping."""
+
+    def __init__(self, clock: FakeClock) -> None:
+        super().__init__()
+        self.clock = clock
+        self.waits: list[float] = []
+
+    def wait(self, timeout: float | None = None) -> bool:
+        self.waits.append(timeout or 0.0)
+        self.clock.advance(timeout or 0.0)
+        return self.is_set()
+
+
+QUEUED = (
+    "monitors:\n  mon:\n    workflow: ./wf.yaml\n    check_interval: 1h\n"
+    "    schedule: 1h\n    overlap: queue\n"
+)
+
+
+class TestControlRequests:
+    def _daemon(self, home: Path, clock: FakeClock, adapter: FakeAdapter) -> _Daemon:
+        from conductor.service.control import ControlEndpoint
+
+        daemon = _Daemon(home, adapter=adapter, clock=clock, stop_event=_TickingEvent(clock))
+        assert daemon.load_initial()
+        daemon.control = ControlEndpoint(service_dir(home), clock=clock)
+        daemon.control.publish()
+        return daemon
+
+    def _enqueue(self, daemon: _Daemon, action: str, monitor: str = "mon") -> str:
+        import uuid
+
+        from conductor.service.control import ControlRequest
+        from conductor.service.state import atomic_write_json
+
+        assert daemon.control is not None
+        now = daemon.clock()
+        request = ControlRequest(
+            id=uuid.uuid4().hex,
+            session=daemon.control.session,
+            action=action,
+            monitor=monitor,
+            created_at=now,
+            admission_deadline=now + 30,
+        )
+        atomic_write_json(daemon.control.requests / f"{request.id}.json", request.to_dict())
+        return request.id
+
+    def _reply(self, daemon: _Daemon, request_id: str):  # noqa: ANN202
+        import json as _json
+
+        from conductor.service.control import result_from_dict
+
+        assert daemon.control is not None
+        path = daemon.control.replies / f"{request_id}.json"
+        return result_from_dict(_json.loads(path.read_text()), request_id)
+
+    def test_a_request_ends_the_wait_promptly_without_scanning_runs(
+        self, home: Path, clock: FakeClock
+    ) -> None:
+        _write(home, SCHEDULED)
+        adapter = FakeAdapter(clock=clock)
+        daemon = self._daemon(home, clock, adapter)
+        daemon.iterate()
+        scans = adapter.discover_calls
+        self._enqueue(daemon, "pause")
+        assert daemon.wait() == "control"
+        stop_event = daemon.stop_event
+        assert isinstance(stop_event, _TickingEvent)
+        assert stop_event.waits == [daemon_mod.CONTROL_POLL_SECONDS]
+        assert adapter.discover_calls == scans
+
+    def test_idle_polling_is_lightweight_and_bounded(self, home: Path, clock: FakeClock) -> None:
+        _write(home, SCHEDULED)
+        adapter = FakeAdapter(clock=clock)
+        daemon = self._daemon(home, clock, adapter)
+        daemon.iterate()
+        scans = adapter.discover_calls
+        requested = daemon.sleep_seconds()
+        assert daemon.wait() == "due"
+        stop_event = daemon.stop_event
+        assert isinstance(stop_event, _TickingEvent)
+        assert max(stop_event.waits) <= daemon_mod.CONTROL_POLL_SECONDS
+        assert sum(stop_event.waits) == pytest.approx(requested)
+        assert adapter.discover_calls == scans and adapter.hint_calls == []
+
+    def test_stop_during_the_wait(self, home: Path, clock: FakeClock) -> None:
+        _write(home, SCHEDULED)
+        daemon = self._daemon(home, clock, FakeAdapter(clock=clock))
+        daemon.iterate()
+        daemon.stop_event.set()
+        assert daemon.wait() == "stop"
+
+    def test_polls_still_detect_a_suspension(self, home: Path, clock: FakeClock) -> None:
+        _write(home, SCHEDULED)
+        daemon = self._daemon(home, clock, FakeAdapter(clock=clock))
+        daemon.iterate()
+        stop_event = daemon.stop_event
+        assert isinstance(stop_event, _TickingEvent)
+        original = stop_event.wait
+
+        def _suspended(timeout: float | None = None) -> bool:
+            result = original(timeout)
+            clock.advance(3600)  # the machine slept through this poll
+            return result
+
+        stop_event.wait = _suspended  # type: ignore[method-assign]
+        assert daemon.wait() == "due"
+        assert daemon.resumed == {"mon"}
+
+    def test_busy_serving_is_not_a_suspension(self, home: Path, clock: FakeClock) -> None:
+        _write(home, SCHEDULED)
+        adapter = FakeAdapter(clock=clock)
+        daemon = self._daemon(home, clock, adapter)
+        daemon.iterate()
+        launch = adapter.launch
+
+        def _slow(*args, **kwargs):  # type: ignore[no-untyped-def]
+            clock.advance(600)
+            return launch(*args, **kwargs)
+
+        adapter.launch = _slow  # type: ignore[method-assign]
+        self._enqueue(daemon, "trigger")
+        daemon.serve_controls()
+        assert daemon.wait() in ("due", "control")
+        assert daemon.resumed == set()
+
+    def test_batches_are_bounded_so_scheduling_gets_a_turn(
+        self, home: Path, clock: FakeClock
+    ) -> None:
+        _write(home, SCHEDULED)
+        daemon = self._daemon(home, clock, FakeAdapter(clock=clock))
+        daemon.iterate()
+        ids = [self._enqueue(daemon, "pause") for _ in range(daemon_mod.CONTROL_BATCH + 3)]
+        assert daemon.serve_controls() == daemon_mod.CONTROL_BATCH
+        assert daemon.control is not None and daemon.control.has_requests()
+        assert daemon.anything_due()  # the pause makes the monitor due before more requests
+        daemon.iterate()
+        assert daemon.serve_controls() == 3
+        outcomes = [self._reply(daemon, i).outcome for i in ids]
+        assert outcomes[0] == "paused" and set(outcomes[1:]) == {"already_paused"}
+
+    def test_trigger_shares_the_iteration_bookkeeping(self, home: Path, clock: FakeClock) -> None:
+        _write(home, SCHEDULED)
+        adapter = FakeAdapter(clock=clock)
+        daemon = self._daemon(home, clock, adapter)
+        t0 = clock.now
+        assert daemon.resumed == {"mon"}
+        clock.advance(5)
+        request_id = self._enqueue(daemon, "trigger")
+        assert daemon.serve_controls() == 1
+        result = self._reply(daemon, request_id)
+        assert result.ok and result.outcome == "launched" and result.run_id == "run0001"
+        assert daemon.resumed == set()
+        assert daemon.next_check["mon"] == t0 + 5 + 300
+        assert daemon.monitor_reports["mon"]["status"] == "running"
+        heartbeat = read_heartbeat(daemon.heartbeat_path)
+        assert heartbeat is not None
+        assert heartbeat["monitor_reports"]["mon"]["run_id"] == "run0001"
+        assert adapter.discover_calls == 1
+
+    def test_invalid_reload_refuses_triggers_but_not_pauses(
+        self, home: Path, clock: FakeClock
+    ) -> None:
+        _write(home, SCHEDULED)
+        adapter = FakeAdapter(clock=clock)
+        daemon = self._daemon(home, clock, adapter)
+        daemon.iterate()
+        _write(home, "monitors: [broken\n")
+        daemon.reload()
+        trigger = self._enqueue(daemon, "trigger")
+        daemon.serve_controls()
+        pause = self._enqueue(daemon, "pause")
+        daemon.serve_controls()
+        assert self._reply(daemon, trigger).code == "config_invalid"
+        assert self._reply(daemon, pause).outcome == "paused"
+        assert adapter.launches == []
+
+    def test_requests_waiting_at_shutdown_are_refused(self, home: Path, clock: FakeClock) -> None:
+        _write(home, SCHEDULED)
+        daemon = self._daemon(home, clock, FakeAdapter(clock=clock))
+        request_id = self._enqueue(daemon, "trigger")
+        daemon.stop_event.set()
+        assert daemon.serve_controls() == 1
+        assert self._reply(daemon, request_id).code == "shutting_down"
+
+    def test_completion_hint_wakes_a_queued_trigger_despite_a_long_check_interval(
+        self, home: Path, clock: FakeClock
+    ) -> None:
+        _write(home, QUEUED)
+        adapter = FakeAdapter(clock=clock)
+        daemon = self._daemon(home, clock, adapter)
+        daemon.iterate()
+        first = self._enqueue(daemon, "trigger")
+        daemon.serve_controls()
+        assert self._reply(daemon, first).outcome == "launched"
+        second = self._enqueue(daemon, "trigger")
+        daemon.serve_controls()
+        assert self._reply(daemon, second).outcome == "queued"
+        assert daemon.manual_waits == {"mon": "run0001"}
+        scans = adapter.discover_calls
+        # Still running: the hint is asked about once a second, never a full scan.
+        for _ in range(4):
+            clock.advance(daemon_mod.HINT_INTERVAL_SECONDS)
+            assert not daemon.check_completion_hints()
+        assert adapter.hint_calls == ["run0001"] * 4
+        assert adapter.discover_calls == scans
+        adapter.end("run0001", "success", ended_at=clock.now)
+        assert daemon.wait() == "hint"
+        stop_event = daemon.stop_event
+        assert isinstance(stop_event, _TickingEvent)
+        assert sum(stop_event.waits) <= daemon_mod.HINT_INTERVAL_SECONDS + 0.5
+        daemon.iterate()
+        assert [r for _, r, _ in adapter.launches] == ["run0001", "run0002"]
+        assert daemon.manual_waits == {}
+
+    def test_inconclusive_hints_back_off(self, home: Path, clock: FakeClock) -> None:
+        _write(home, QUEUED)
+        adapter = FakeAdapter(clock=clock)
+        daemon = self._daemon(home, clock, adapter)
+        daemon.iterate()
+        self._enqueue(daemon, "trigger")
+        daemon.serve_controls()
+        self._enqueue(daemon, "trigger")
+        daemon.serve_controls()
+        adapter.completion_hints["run0001"] = None
+        for _ in range(60):
+            clock.advance(1)
+            daemon.check_completion_hints()
+        assert 3 <= len(adapter.hint_calls) <= 7
+
+    def test_an_unconfirmed_ended_hint_backs_off_instead_of_scanning_every_second(
+        self, home: Path, clock: FakeClock
+    ) -> None:
+        _write(home, QUEUED)
+        adapter = FakeAdapter(clock=clock)
+        daemon = self._daemon(home, clock, adapter)
+        daemon.iterate()
+        self._enqueue(daemon, "trigger")
+        daemon.serve_controls()
+        self._enqueue(daemon, "trigger")
+        daemon.serve_controls()
+        adapter.completion_hints["run0001"] = True  # but the run is still live
+        scans = adapter.discover_calls
+        for _ in range(60):
+            clock.advance(1)
+            if daemon.check_completion_hints():
+                daemon.iterate()
+        assert len(adapter.launches) == 1
+        assert adapter.discover_calls - scans <= 7
+
+    def test_pause_suppresses_held_deadlines_and_resume_reconsiders_at_once(
+        self, home: Path, clock: FakeClock
+    ) -> None:
+        _write(home, SCHEDULED.replace("schedule: 10m", "schedule: 10m\n    overlap: queue"))
+        adapter = FakeAdapter(clock=clock)
+        daemon = self._daemon(home, clock, adapter)
+        t0 = clock.now
+        daemon.iterate()
+        clock.now = t0 + 600
+        daemon.iterate()
+        self._enqueue(daemon, "pause")
+        daemon.serve_controls()
+        daemon.iterate()
+        adapter.end("run0001", "failed", ended_at=clock.now)
+        clock.now = t0 + 900
+        daemon.iterate()
+        ms = daemon.store.load().monitors["mon"]
+        assert ms.retry_at is not None and ms.schedule is not None and ms.schedule.work
+        held_retry = ms.retry_at
+        # Paused: neither the held retry nor schedule ticks wake the loop.
+        assert "mon" not in daemon.deadlines
+        clock.now = t0 + 3000
+        daemon.iterate()
+        assert daemon.sleep_seconds() == daemon_mod.HEARTBEAT_INTERVAL_SECONDS
+        assert len(adapter.launches) == 1
+        # Resume: reconsidered at once, the elapsed retry runs, its value untouched.
+        self._enqueue(daemon, "resume")
+        daemon.serve_controls()
+        assert daemon.store.load().monitors["mon"].retry_at == held_retry
+        assert daemon.sleep_seconds() == 0.0 and daemon.anything_due()
+        daemon.iterate()
+        assert len(adapter.launches) == 2
+
+    def test_resume_honors_a_future_backoff(self, home: Path, clock: FakeClock) -> None:
+        _write(home, SCHEDULED + "    restart: {backoff_initial: 10m, backoff_max: 1h}\n")
+        adapter = FakeAdapter(clock=clock)
+        daemon = self._daemon(home, clock, adapter)
+        t0 = clock.now
+        daemon.iterate()
+        clock.now = t0 + 600
+        daemon.iterate()
+        self._enqueue(daemon, "pause")
+        daemon.serve_controls()
+        adapter.end("run0001", "failed", ended_at=t0 + 601)
+        daemon.iterate()
+        retry_at = daemon.store.load().monitors["mon"].retry_at
+        assert retry_at == t0 + 1201
+        clock.now = t0 + 700
+        self._enqueue(daemon, "resume")
+        daemon.serve_controls()
+        daemon.iterate()
+        assert len(adapter.launches) == 1
+        assert retry_at in daemon._load_deadlines()["mon"]
+        clock.now = t0 + 1200  # the next occurrence coalesces but cannot bypass backoff
+        daemon.iterate()
+        assert len(adapter.launches) == 1
+        clock.now = retry_at
+        daemon.iterate()
+        assert len(adapter.launches) == 2
+
+    def test_an_elapsed_blocked_deadline_does_not_delay_a_resumed_monitor(
+        self, home: Path, clock: FakeClock
+    ) -> None:
+        _write(home, SCHEDULED)
+        adapter = FakeAdapter(clock=clock)
+        daemon = self._daemon(home, clock, adapter)
+        t0 = clock.now
+        daemon.iterate()
+        adapter.add_run("stranger", None, None, ownership=None)
+        clock.now = t0 + 600
+        daemon.iterate()  # due work is blocked, so its deadline is suppressed
+        assert daemon.blocked_deadlines["mon"]
+        self._enqueue(daemon, "pause")
+        daemon.serve_controls()
+        adapter.runs.pop("stranger")
+        self._enqueue(daemon, "resume")
+        daemon.serve_controls()
+        assert "mon" not in daemon.blocked_deadlines
+        daemon.iterate()
+        assert len(adapter.launches) == 1
+
+    def test_removed_monitor_is_never_forced_due(self, home: Path, clock: FakeClock) -> None:
+        _write(home, SCHEDULED)
+        daemon = self._daemon(home, clock, FakeAdapter(clock=clock))
+        daemon.iterate()
+        self._enqueue(daemon, "pause")
+        daemon.serve_controls()
+        _write(home, "monitors: {}\n")
+        daemon.reload()
+        daemon.iterate()
+        assert daemon.forced_due == set()
+        assert daemon.sleep_seconds() == daemon_mod.HEARTBEAT_INTERVAL_SECONDS
+
+
+class TestControlEndpointLifecycle:
+    def test_once_honors_pauses_and_publishes_no_endpoint(
+        self, home: Path, clock: FakeClock
+    ) -> None:
+        from conductor.service.control import descriptor_path
+        from conductor.service.state import MonitorState, ServiceState, StateStore
+
+        _write(home, VALID)
+        StateStore(service_dir(home) / "state.json").save(
+            ServiceState(monitors={"mon": MonitorState(paused_at=clock.now - 10)})
+        )
+        adapter = FakeAdapter(clock=clock)
+        code = run_service(
+            home, once=True, adapter=adapter, clock=clock, install_signal_handlers=False
+        )
+        assert code == EXIT_OK
+        assert adapter.launches == []
+        assert not descriptor_path(service_dir(home)).exists()
+        heartbeat = read_heartbeat(service_dir(home) / HEARTBEAT_FILE_NAME)
+        assert heartbeat is not None
+        assert heartbeat["last_report"]["monitors"]["mon"]["status"] == "paused"
+
+    def test_endpoint_is_published_while_running_and_retired_on_shutdown(
+        self, home: Path, clock: FakeClock
+    ) -> None:
+        from conductor.service.control import descriptor_path, read_descriptor
+
+        _write(home, VALID)
+        adapter = FakeAdapter(clock=clock)
+        stop_event = threading.Event()
+        seen = {}
+        original = adapter.launch
+
+        def _launch(monitor, run_id, port):  # type: ignore[no-untyped-def]
+            seen["descriptor"] = read_descriptor(service_dir(home))
+            stop_event.set()
+            return original(monitor, run_id, port)
+
+        adapter.launch = _launch  # type: ignore[method-assign]
+        code = run_service(
+            home, adapter=adapter, clock=clock, stop_event=stop_event, install_signal_handlers=False
+        )
+        assert code == EXIT_OK
+        assert seen["descriptor"] is not None
+        assert not descriptor_path(service_dir(home)).exists()
+
+    def test_invalid_initial_configuration_publishes_nothing(
+        self, home: Path, clock: FakeClock
+    ) -> None:
+        from conductor.service.control import control_dir, descriptor_path
+
+        _write(home, "monitors: [broken\n")
+        code = run_service(
+            home,
+            adapter=FakeAdapter(clock=clock),
+            clock=clock,
+            stop_event=threading.Event(),
+            install_signal_handlers=False,
+        )
+        assert code == EXIT_CONFIG
+        assert not descriptor_path(service_dir(home)).exists()
+        assert not control_dir(service_dir(home)).exists()
+
+    def test_lock_contention_publishes_nothing(self, home: Path, clock: FakeClock) -> None:
+        from conductor.service.control import descriptor_path
+
+        _write(home, VALID)
+        held = ServiceLock(service_dir(home) / LOCK_FILE_NAME)
+        assert held.acquire()
+        try:
+            code = run_service(
+                home,
+                adapter=FakeAdapter(clock=clock),
+                clock=clock,
+                stop_event=threading.Event(),
+                install_signal_handlers=False,
+            )
+        finally:
+            held.release()
+        assert code == EXIT_LOCKED
+        assert not descriptor_path(service_dir(home)).exists()
+
+    def test_state_deadlines_of_a_paused_monitor_keep_only_the_timeout(self) -> None:
+        from conductor.service.state import ActivePass, MonitorState, ScheduleState, WorkItem
+
+        ms = MonitorState(
+            retry_at=50.0,
+            paused_at=1.0,
+            schedule=ScheduleState(
+                key="k",
+                anchor=0.0,
+                cursor=0.0,
+                next_due=60.0,
+                work=WorkItem(due_at=0.0, queued_at=0.0, retry=True),
+                active=ActivePass(run_id="r1", due_at=0.0, started_at=0.0, deadline=90.0),
+            ),
+        )
+        assert daemon_mod.state_deadlines(ms) == [90.0]
+        ms.paused_at = None
+        assert sorted(daemon_mod.state_deadlines(ms)) == [50.0, 60.0, 90.0]

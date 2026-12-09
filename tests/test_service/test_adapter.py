@@ -489,6 +489,75 @@ class TestPendingEvidence:
         assert "inaccessible" in result.detail
 
 
+class TestCompletionHint:
+    """The cheap per-run hint that a queued trigger's blocking pass has ended."""
+
+    def _terminal(self, run_id: str) -> None:
+        from conductor.fleet.records import TerminalRunRecord, write_terminal_record
+
+        write_terminal_record(
+            TerminalRunRecord(
+                run_id=run_id,
+                workflow_path="/w/wf.yaml",
+                workflow_name="wf",
+                started_at=iso(NOW),
+                ended_at=iso(NOW + 1),
+                status="success",
+                output={},
+                error_type=None,
+                error_message=None,
+                total_tokens=None,
+                total_cost_usd=None,
+                unpriced_agent_count=0,
+                event_log_path="/tmp/x.events.jsonl",
+                bg_stderr_log=None,
+                bg_stdout_log=None,
+            )
+        )
+
+    def _no_heavy_probes(self) -> Any:
+        return (
+            patch.object(adapter_mod, "probe_dashboard", side_effect=AssertionError("probe")),
+            patch(
+                "conductor.fleet.records.scan_run_records",
+                side_effect=AssertionError("full scan"),
+            ),
+            patch("conductor.cli.app.stop_records", side_effect=AssertionError("stop")),
+        )
+
+    def test_terminal_record_means_ended(self) -> None:
+        self._terminal("run0001")
+        probe, scan, stop = self._no_heavy_probes()
+        with probe, scan, stop:
+            assert CliServiceAdapter(interpreter="py").completion_hint("run0001") is True
+
+    def test_live_record_with_a_live_process_means_running(self) -> None:
+        write_run_record(make_record("run0002", pid=os.getpid()))
+        probe, scan, stop = self._no_heavy_probes()
+        with probe, scan, stop:
+            assert CliServiceAdapter(interpreter="py").completion_hint("run0002") is False
+
+    def test_live_record_with_a_dead_process_means_ended_without_pruning(self) -> None:
+        from conductor.fleet.records import run_records_dir
+
+        write_run_record(make_record("run0003", pid=4242))
+        with patch("conductor.cli.pid.is_process_alive", return_value=False):
+            assert CliServiceAdapter(interpreter="py").completion_hint("run0003") is True
+        assert (run_records_dir() / "run0003.json").exists()
+
+    def test_absent_or_unreadable_evidence_is_inconclusive(self) -> None:
+        from conductor.fleet.records import run_records_dir
+
+        adapter = CliServiceAdapter(interpreter="py")
+        assert adapter.completion_hint("run0004") is None
+        corrupt = run_records_dir() / "run0005.json"
+        corrupt.write_text("{corrupt", encoding="utf-8")
+        assert adapter.completion_hint("run0005") is None
+        assert corrupt.exists()
+        with patch("conductor.fleet.records.read_terminal_record", side_effect=OSError("denied")):
+            assert adapter.completion_hint("run0004") is None
+
+
 class TestLaunch:
     def _monitor(self, tmp_path: Path, extra: str = ""):
         return load(

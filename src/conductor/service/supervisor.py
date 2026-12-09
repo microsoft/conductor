@@ -23,6 +23,19 @@ blocked occurrences in a row mark the monitor degraded. A pass that outlives
 its ``pass_timeout`` is stopped, with the decision journaled first so the
 timeout counts exactly once.
 
+Per-monitor control (:meth:`Supervisor.control`, driven by the daemon) adds:
+
+- *pause*: a persisted ``paused_at`` that inhibits launches and schedule production
+  only. Pending launches, adoption, end accounting and pass timeouts continue, and the
+  one owed pass and its absolute ``retry_at`` are kept. Schedule ticks that come due
+  while paused are consumed without becoming work, skips or degradation; resuming
+  advances the cursor through the resume instant (never the interval anchor).
+- *trigger*: a manual pass of a scheduled monitor, decided inside
+  :meth:`Supervisor._reconcile_scheduled` after pending launches and ended passes are
+  settled and only when no safety blocker applies. It becomes the one owed work item
+  (``manual``), coalescing with any already owed, and bypasses restart backoff once.
+  While a pass runs it is refused under ``overlap: skip`` and queued under ``queue``.
+
 Ownership comes from the runs' own ``workflow_started`` metadata (tags);
 the state store only adds what the runs cannot say themselves. Untagged runs
 are never stopped. A run waiting at a human gate, or whose identity cannot
@@ -44,6 +57,8 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from conductor.exceptions import ConductorError
+from conductor.service import control as ctl
+from conductor.service.control import ControlResult
 from conductor.service.schedule import ScheduleError
 from conductor.service.state import (
     ActivePass,
@@ -272,6 +287,14 @@ class ServiceAdapter(Protocol):
         """
         ...
 
+    def completion_hint(self, run_id: str) -> bool | None:
+        """Cheaply guess whether ``run_id`` has ended, without a full inventory.
+
+        ``True`` (looks ended), ``False`` (looks alive) or ``None`` (inconclusive). Only a
+        reason to reconcile sooner; never permission to launch or stop.
+        """
+        ...
+
 
 @dataclass
 class MonitorReport:
@@ -292,6 +315,7 @@ class MonitorReport:
     scheduled: dict[str, Any] | None = None
     health: str | None = None
     schedule_processed: bool = False
+    paused: bool = False
 
 
 @dataclass
@@ -347,6 +371,23 @@ class _PersistFailed(Exception):
     """Journaling failed; no further mutation is safe in this pass."""
 
 
+@dataclass
+class TriggerIntent:
+    """A ``conductor service trigger`` request threaded through one reconciliation.
+
+    Attributes:
+        monitor: The scheduled monitor to run a pass of.
+        result: The decision, once one was reached.
+        run_id: The run id journaled for the manual pass, once its intent was written.
+        outcome: What the launcher reported for it.
+    """
+
+    monitor: str
+    result: ControlResult | None = None
+    run_id: str | None = None
+    outcome: LaunchOutcome | None = None
+
+
 def parse_iso_epoch(value: str | None) -> float | None:
     """Parse an ISO 8601 timestamp to epoch seconds (naive means local time)."""
     if not value:
@@ -378,6 +419,7 @@ class Supervisor:
         due: set[str] | None = None,
         should_stop: Callable[[], bool] = lambda: False,
         resumed: set[str] | None = None,
+        trigger: TriggerIntent | None = None,
     ) -> ReconcileReport:
         """Run one reconciliation pass.
 
@@ -391,6 +433,7 @@ class Supervisor:
             resumed: Scheduled monitors evaluated for the first time after a supervisor
                 restart or a system suspension: occurrences that came due meanwhile (beyond
                 :data:`MISSED_GRACE_SECONDS`) are missed. Ordinary lateness never is.
+            trigger: A manual pass request for one scheduled monitor (see :meth:`control`).
 
         Returns:
             A :class:`ReconcileReport`. ``error`` is set, and nothing was
@@ -426,6 +469,7 @@ class Supervisor:
             if should_stop():
                 report.interrupted = True
                 break
+            own_trigger = trigger if trigger is not None and trigger.monitor == name else None
             monitor = config.monitors.get(name)
             desired = monitor.spec.spec_hash if monitor is not None and monitor.enabled else None
             if desired is not None and due is not None and name not in due:
@@ -458,6 +502,7 @@ class Supervisor:
                         state,
                         mreport,
                         resumed=resumed is not None and name in resumed,
+                        trigger=own_trigger,
                     )
                 else:
                     self._reconcile_monitor(
@@ -489,6 +534,202 @@ class Supervisor:
             report.error = f"Could not save service state: {exc}"
         return report
 
+    # -- per-monitor control -------------------------------------------
+
+    def control(
+        self,
+        config: ServiceConfig,
+        action: str,
+        name: str,
+        *,
+        config_error: str | None = None,
+        should_stop: Callable[[], bool] = lambda: False,
+        resumed: bool = False,
+    ) -> tuple[ControlResult, ReconcileReport | None]:
+        """Apply one ``trigger``, ``pause`` or ``resume`` request.
+
+        The caller must hold the service's exclusive supervisor lock. Pause and resume only
+        load and save operational state (no run discovery is needed); a trigger runs an
+        ordinary reconciliation of ``name`` with the request threaded into the launch
+        decision, so it obeys every safety rule a scheduled launch does.
+
+        Args:
+            config: The current valid configuration.
+            action: ``trigger``, ``pause`` or ``resume``.
+            name: The monitor.
+            config_error: Why the latest configuration edit was rejected, if it was; a
+                trigger is then refused rather than launching the older specification.
+            should_stop: Polled between monitors during a trigger's reconciliation.
+            resumed: Whether ``name``'s next evaluation follows a restart or suspension.
+
+        Returns:
+            The result, and the trigger's reconciliation report (``None`` otherwise).
+        """
+        monitor = config.monitors.get(name)
+        if monitor is None:
+            return ControlResult.refused(
+                ctl.UNKNOWN_MONITOR, f"no monitor named {name!r} is configured"
+            ), None
+        if action in ("pause", "resume"):
+            return self._set_paused(monitor, action == "pause"), None
+        if action != "trigger":
+            return ControlResult.refused(ctl.INVALID_REQUEST, f"unknown action {action!r}"), None
+        if config_error:
+            return ControlResult.refused(
+                ctl.CONFIG_INVALID,
+                f"the edited service configuration is invalid, so nothing was launched: "
+                f"{config_error}",
+            ), None
+        if not monitor.enabled:
+            return ControlResult.refused(ctl.DISABLED, f"{name} is disabled"), None
+        if monitor.unavailable is not None:
+            from conductor.service.config import unavailable_message
+
+            return ControlResult.refused(
+                ctl.UNAVAILABLE, unavailable_message(monitor.unavailable)
+            ), None
+        if monitor.scheduled is None:
+            return ControlResult.refused(
+                ctl.NOT_SCHEDULED,
+                f"{name} is a continuous monitor; only scheduled monitors can be triggered",
+            ), None
+        intent = TriggerIntent(monitor=name)
+        report = self.reconcile(
+            config,
+            due={name},
+            should_stop=should_stop,
+            resumed={name} if resumed else set(),
+            trigger=intent,
+        )
+        return self._trigger_result(intent, report), report
+
+    def _trigger_result(self, intent: TriggerIntent, report: ReconcileReport) -> ControlResult:
+        """Describe what a trigger's reconciliation did, never claiming more than is known."""
+        mreport = report.monitors.get(intent.monitor)
+        if intent.run_id is not None:
+            run_id = intent.run_id
+            outcome = intent.outcome
+            note = f" ({report.error})" if report.error else ""
+            if outcome is None:
+                return ControlResult(
+                    ok=False,
+                    outcome="unknown",
+                    code=ctl.LAUNCH_UNCONFIRMED,
+                    message=f"launch {run_id} was journaled but its outcome is unknown{note}",
+                    run_id=run_id,
+                )
+            if outcome.kind == "launched":
+                detail = f"launched run {run_id}"
+                if not outcome.run_record_written and outcome.still_running:
+                    detail += " (its run record is not confirmed yet)"
+                elif not outcome.still_running:
+                    detail += " (it has already ended)"
+                return ControlResult(
+                    ok=True, outcome="launched", message=detail + note, run_id=run_id
+                )
+            if outcome.kind == "failed":
+                terminal = outcome.terminal
+                if terminal is not None and terminal.status == "success":
+                    return ControlResult(
+                        ok=True,
+                        outcome="launched",
+                        message=f"run {run_id} ran and succeeded during launch{note}",
+                        run_id=run_id,
+                    )
+                error = (terminal.error if terminal is not None else None) or outcome.error
+                retry = self._describe_held_retry(intent.monitor)
+                return ControlResult(
+                    ok=False,
+                    outcome="failed",
+                    code=ctl.LAUNCH_FAILED,
+                    message=f"launch {run_id} failed: {error or 'no detail'}{retry}{note}",
+                    run_id=run_id,
+                )
+            return ControlResult(
+                ok=False,
+                outcome="unknown",
+                code=ctl.LAUNCH_UNCONFIRMED,
+                message=f"launch {run_id} is unconfirmed: {outcome.error or 'no detail'}{note}",
+                run_id=run_id,
+            )
+        if intent.result is not None:
+            if intent.result.ok and report.error:
+                return ControlResult.refused(
+                    ctl.STATE_ERROR, f"the request could not be recorded: {report.error}"
+                )
+            return intent.result
+        if report.error:
+            code = ctl.DISCOVERY_INCOMPLETE if "discovery" in report.error else ctl.STATE_ERROR
+            return ControlResult.refused(code, report.error)
+        if mreport is not None and mreport.problems:
+            return ControlResult.refused(ctl.BLOCKED, "; ".join(mreport.problems))
+        if report.interrupted:
+            return ControlResult.refused(ctl.SHUTTING_DOWN, "the supervisor is shutting down")
+        return ControlResult.refused(ctl.INTERNAL_ERROR, "the trigger was not evaluated")
+
+    def _describe_held_retry(self, name: str) -> str:
+        try:
+            ms = self.store.load().monitors.get(name)
+        except ServiceStateError:
+            return ""
+        if ms is None or ms.schedule is None or ms.schedule.work is None:
+            return ""
+        if ms.retry_at is not None:
+            from conductor.service.metadata import format_due_at
+
+            return f"; a retry is queued for {format_due_at(ms.retry_at)}"
+        return "; a retry is queued"
+
+    def _set_paused(self, monitor: MonitorConfig, pause: bool) -> ControlResult:
+        """Persist a pause or resume of ``monitor``; idempotent."""
+        name = monitor.name
+        now = self.clock()
+        try:
+            state = self.store.load()
+        except ServiceStateError as exc:
+            return ControlResult.refused(ctl.STATE_ERROR, f"service state is unreadable: {exc}")
+        ms = state.monitors.get(name)
+        if pause:
+            if ms is not None and ms.paused:
+                return ControlResult(
+                    ok=True, outcome="already_paused", message=f"{name} is already paused"
+                )
+            ms = state.monitors.setdefault(name, MonitorState())
+            ms.paused_at = now
+            message = f"paused {name}; running passes continue and nothing new is launched"
+            outcome = "paused"
+        else:
+            if ms is None or not ms.paused:
+                return ControlResult(ok=True, outcome="not_paused", message=f"{name} is not paused")
+            self._unpause(ms, monitor, now)
+            message = f"resumed {name}" + _describe_resume(ms, monitor, now)
+            outcome = "resumed"
+        try:
+            self.store.save(state)
+        except ServiceStateError as exc:
+            return ControlResult.refused(
+                ctl.STATE_ERROR, f"could not save service state, so nothing changed: {exc}"
+            )
+        return ControlResult(ok=True, outcome=outcome, message=message)
+
+    @staticmethod
+    def _unpause(ms: MonitorState, monitor: MonitorConfig, now: float) -> None:
+        """Leave a pause: consume the paused window's ticks, keep owed work and backoff.
+
+        The cursor moves through the resume instant (monotonically) and the next occurrence
+        is recomputed from the unchanged anchor, in the same write that clears the pause.
+        """
+        st = ms.schedule
+        if st is not None:
+            st.cursor = max(st.cursor, now)
+            sc = monitor.scheduled
+            if sc is not None and monitor.unavailable is None and st.key == sc.key:
+                try:
+                    st.next_due = sc.schedule.next_after(st.cursor, anchor=st.anchor)
+                except ScheduleError:
+                    st.next_due = None
+        ms.paused_at = None
+
     # ------------------------------------------------------------------
 
     def _persist(self, state: ServiceState) -> None:
@@ -513,6 +754,7 @@ class Supervisor:
         mreport: MonitorReport,
     ) -> None:
         restart = monitor.restart if monitor is not None else None
+        mreport.paused = ms.paused
 
         pending_unresolved = ms.pending is not None and not self._resolve_pending(
             ms, live_ids, restart, now, mreport
@@ -568,6 +810,10 @@ class Supervisor:
         if ms.completed_spec == desired:
             mreport.status = "completed"
             return
+        if ms.paused:
+            # Launches only: the run's end was counted above and backoff is kept.
+            mreport.status = "paused"
+            return
         if ms.retry_at is not None and now < ms.retry_at:
             mreport.status = "backoff"
             return
@@ -604,17 +850,20 @@ class Supervisor:
         mreport: MonitorReport,
         *,
         resumed: bool,
+        trigger: TriggerIntent | None = None,
     ) -> None:
         """Reconcile one scheduled single-pass monitor.
 
         Order matters: settle the pending launch and count the last pass's end first (so a
         just-finished pass does not block the occurrence that is due now), then enforce
-        the pass timeout, then turn due occurrences into work, then launch.
+        the pass timeout, then turn due occurrences into work, then decide a manual
+        trigger, then launch. A pause inhibits only the last two.
         """
         sc = monitor.scheduled
         assert sc is not None
         restart = monitor.restart
         ms.completed_spec = None
+        mreport.paused = ms.paused
         st = self._schedule_state(ms, sc, now)
 
         pending_unresolved = ms.pending is not None and not self._resolve_pending(
@@ -684,11 +933,26 @@ class Supervisor:
             now,
             resumed=resumed,
             busy=keeper is not None or pending_unresolved or st.active is not None,
+            paused_at=ms.paused_at,
         )
         mreport.schedule_processed = True
 
         if keeper is None and timeout_blocker is not None and _spec_of(timeout_blocker) == desired:
             keeper = timeout_blocker
+        admitted = False
+        if trigger is not None:
+            admitted = self._admit_trigger(
+                trigger,
+                ms,
+                st,
+                sc,
+                keeper,
+                pending_unresolved=pending_unresolved,
+                blocked=blocked,
+                unknown_present=unknown_present,
+                now=now,
+                mreport=mreport,
+            )
         if keeper is not None:
             mreport.status = "running"
             mreport.run_id = keeper.run_id
@@ -699,6 +963,9 @@ class Supervisor:
         elif blocked:
             mreport.status = "blocked"
             mreport.problems.append("waiting for obsolete or duplicate runs to stop")
+        elif ms.paused:
+            # Owed work and its absolute retry deadline are held, not dropped.
+            mreport.status = "paused"
         elif st.work is None:
             mreport.status = "backoff" if ms.retry_at is not None and now < ms.retry_at else "idle"
         elif unknown_present:
@@ -706,11 +973,20 @@ class Supervisor:
             mreport.problems.append(
                 "a background run's ownership is not known yet, so nothing was launched"
             )
-        elif ms.retry_at is not None and now < ms.retry_at:
+        elif ms.retry_at is not None and now < ms.retry_at and not st.work.manual:
             mreport.status = "backoff"
         else:
             self._transition_spec(ms, desired)
-            self._launch(monitor, desired, ms, now, state, mreport)
+            manual = st.work.manual
+            self._launch(
+                monitor,
+                desired,
+                ms,
+                now,
+                state,
+                mreport,
+                trigger=trigger if admitted and manual else None,
+            )
         self._summarize(ms, st, sc, now, mreport)
 
     def _schedule_state(self, ms: MonitorState, sc: ScheduleConfig, now: float) -> ScheduleState:
@@ -738,18 +1014,22 @@ class Supervisor:
         *,
         resumed: bool,
         busy: bool,
+        paused_at: float | None = None,
     ) -> None:
         """Turn the occurrences due since the cursor into (at most) one work item.
 
         Never replays a backlog: only the latest due occurrence is considered. Occurrences
         at or before the cursor are consumed, so a clock moving backwards replays nothing.
+        A tick never replaces owed manual work. While paused, only occurrences that came due
+        before the pause count; later ones are consumed without work, skips or degradation.
         """
         schedule = sc.schedule
-        latest = schedule.latest_in(st.cursor, now, anchor=st.anchor) if now > st.cursor else None
+        upto = now if paused_at is None else min(now, paused_at)
+        latest = schedule.latest_in(st.cursor, upto, anchor=st.anchor) if upto > st.cursor else None
         if latest is not None:
             missed = resumed and now - latest > MISSED_GRACE_SECONDS
             blocked_count = (
-                schedule.count_in(st.cursor, now, anchor=st.anchor, limit=DEGRADED_AFTER_BLOCKED)
+                schedule.count_in(st.cursor, upto, anchor=st.anchor, limit=DEGRADED_AFTER_BLOCKED)
                 if busy and not missed
                 else 1
             )
@@ -763,13 +1043,88 @@ class Supervisor:
                     st.skipped += max(blocked_count, 1)
                     st.last_skip = SkipRecord(due_at=latest, at=now, reason="overlap")
                 else:
-                    st.work = WorkItem(due_at=latest, queued_at=now, missed=missed)
+                    self._owe(st, WorkItem(due_at=latest, queued_at=now, missed=missed))
             else:
-                st.work = WorkItem(due_at=latest, queued_at=now, missed=missed)
+                self._owe(st, WorkItem(due_at=latest, queued_at=now, missed=missed))
+        if paused_at is not None and now > st.cursor:
+            st.cursor = now
         try:
             st.next_due = schedule.next_after(max(st.cursor, now), anchor=st.anchor)
         except ScheduleError:
             st.next_due = None
+
+    @staticmethod
+    def _owe(st: ScheduleState, work: WorkItem) -> None:
+        """Coalesce a newly due occurrence into the owed work; manual work is kept as is."""
+        if st.work is not None and st.work.manual:
+            return
+        st.work = work
+
+    def _admit_trigger(
+        self,
+        trigger: TriggerIntent,
+        ms: MonitorState,
+        st: ScheduleState,
+        sc: ScheduleConfig,
+        keeper: LiveRun | None,
+        *,
+        pending_unresolved: bool,
+        blocked: bool,
+        unknown_present: bool,
+        now: float,
+        mreport: MonitorReport,
+    ) -> bool:
+        """Decide a manual trigger; return ``True`` when its pass should launch now.
+
+        Safety blockers refuse it without touching owed work. A running pass refuses it
+        under ``overlap: skip`` and queues one coalesced follow-up under ``queue``.
+        """
+        if ms.paused:
+            trigger.result = ControlResult.refused(
+                ctl.PAUSED, f"{trigger.monitor} is paused; resume it first"
+            )
+            return False
+        if pending_unresolved:
+            pending = ms.pending.run_id if ms.pending is not None else "a launch"
+            trigger.result = ControlResult.refused(
+                ctl.BLOCKED,
+                f"launch {pending} is not resolved yet, so nothing was launched",
+                run_id=ms.pending.run_id if ms.pending is not None else None,
+            )
+            return False
+        if blocked:
+            problems = "; ".join(mreport.problems) or "runs could not be stopped"
+            trigger.result = ControlResult.refused(
+                ctl.BLOCKED, f"waiting for runs to stop, so nothing was launched: {problems}"
+            )
+            return False
+        if unknown_present:
+            trigger.result = ControlResult.refused(
+                ctl.BLOCKED,
+                "a background run's ownership is not known yet, so nothing was launched",
+            )
+            return False
+        active_id = keeper.run_id if keeper is not None else st.active.run_id if st.active else None
+        if active_id is not None:
+            if sc.overlap == "skip":
+                trigger.result = ControlResult.refused(
+                    ctl.ALREADY_RUNNING,
+                    f"pass {active_id} is still running (overlap: skip)",
+                    run_id=active_id,
+                )
+                return False
+            if st.work is not None and st.work.manual:
+                message = f"a triggered pass is already queued to run after pass {active_id}"
+            else:
+                st.work = WorkItem(due_at=now, queued_at=now, manual=True)
+                message = f"queued one pass to run after pass {active_id} ends"
+            mreport.actions.append(message)
+            trigger.result = ControlResult(
+                ok=True, outcome="queued", message=message, run_id=active_id
+            )
+            return False
+        st.work = WorkItem(due_at=now, queued_at=now, manual=True)
+        return True
 
     def _enforce_timeout(
         self,
@@ -1124,6 +1479,8 @@ class Supervisor:
         now: float,
         state: ServiceState,
         mreport: MonitorReport,
+        *,
+        trigger: TriggerIntent | None = None,
     ) -> None:
         run_id, port = self.adapter.allocate()
         ms.pending = PendingLaunch(run_id=run_id, port=port, spec=desired, created_at=now)
@@ -1148,12 +1505,16 @@ class Supervisor:
             )
             st.work = None
         self._persist(state)
+        if trigger is not None:
+            trigger.run_id = run_id
 
         outcome = (
             self.adapter.launch(monitor, run_id, port, occurrence)
             if occurrence is not None
             else self.adapter.launch(monitor, run_id, port)
         )
+        if trigger is not None:
+            trigger.outcome = outcome
         mreport.run_id = run_id
         if outcome.kind == "launched":
             ms.last_run_id = run_id
@@ -1270,16 +1631,21 @@ def schedule_summary(ms: MonitorState, describe: str | None, now: float) -> dict
         "last_skip": None,
         "degraded_reason": None,
         "health": "failing" if ms.failures else "healthy",
+        "paused": ms.paused,
+        "paused_at": stamp(ms.paused_at),
     }
     if st is None:
         return summary
-    summary["next_due_at"] = st.next_due
-    summary["next_due"] = stamp(st.next_due)
+    if not ms.paused:
+        # A paused monitor has no next occurrence: its ticks are discarded until resumed.
+        summary["next_due_at"] = st.next_due
+        summary["next_due"] = stamp(st.next_due)
     if st.work is not None:
         summary["queued"] = {
             "due_at": stamp(st.work.due_at),
             "missed": st.work.missed,
             "retry": st.work.retry,
+            "manual": st.work.manual,
         }
     if st.active is not None:
         summary["active"] = {
@@ -1313,6 +1679,25 @@ def schedule_summary(ms: MonitorState, describe: str | None, now: float) -> dict
     return summary
 
 
+def _describe_resume(ms: MonitorState, monitor: MonitorConfig, now: float) -> str:
+    """What happens next after a resume, for the command's reply."""
+    from conductor.service.metadata import format_due_at
+
+    st = ms.schedule
+    held = st is not None and st.work is not None
+    if held and ms.retry_at is not None and ms.retry_at > now:
+        return f"; the owed pass waits for its backoff until {format_due_at(ms.retry_at)}"
+    if held:
+        return "; the owed pass may run now"
+    if monitor.scheduled is None:
+        if ms.retry_at is not None and ms.retry_at > now:
+            return f"; restarts wait for backoff until {format_due_at(ms.retry_at)}"
+        return ""
+    if st is not None and st.next_due is not None:
+        return f"; next occurrence {format_due_at(st.next_due)}"
+    return ""
+
+
 def describe_retry(ms: MonitorState, now: float) -> str | None:
     """Human description of a pending backoff, for status output."""
     if ms.retry_at is None or ms.retry_at <= now:
@@ -1336,6 +1721,7 @@ def report_to_dict(report: ReconcileReport) -> dict[str, Any]:
                 "problems": m.problems,
                 **({"scheduled": m.scheduled} if m.scheduled else {}),
                 **({"health": m.health} if m.health else {}),
+                **({"paused": True} if m.paused else {}),
             }
             for name, m in report.monitors.items()
         },
