@@ -549,6 +549,15 @@ Implementation parity:
   `uv tool install --force` rewrites the whole requirement set (#441). The startup hint is
   suppressed by `CONDUCTOR_NO_UPDATE_CHECK=1`, `--silent`, `--help`/`--version`, and `update`
   itself. Pinned by `tests/test_cli/test_update.py`.
+- `install.ps1` diagnoses a Windows ARM64 dependency-build failure (#716) only from concrete
+  evidence: a Windows ARM64 host (native evidence such as `PROCESSOR_ARCHITEW6432`, never this
+  shell's bitness) AND uv output showing a failed source build of `tiktoken` or `cryptography`.
+  A package name alone is not evidence. Only a missing Rust toolchain cuts the retry schedule
+  short; lock recovery and the network/git diagnoses keep precedence, and the final attempt
+  decides. Its advice names uv's `UV_PYTHON`; the installer MUST NOT set or change it, and
+  `conductor update --apply` forwards it. User instructions live in the README's
+  [Windows ARM64](../../README.md#windows-arm64) section. Pinned by
+  `tests/test_integration/test_install_ps1_arm64.py`.
 
 ### Settings and retention
 

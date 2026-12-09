@@ -589,6 +589,8 @@ function Invoke-ServicePreflight {}
 function Stop-ServiceForUpgrade {}
 function Remove-StaleOldFiles {}
 function Write-IndexOverrideInfo {}
+function Write-PythonSelectionInfo {}
+function Test-WindowsArm64Host { $false }
 function Invoke-UvInstall {
     param($InstallSource, $ConstraintsFile, $LogDir)
     $script:Requirement = $InstallSource

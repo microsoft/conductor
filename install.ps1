@@ -519,6 +519,160 @@ function Write-GitHostGuidance {
     Write-Host ""
 }
 
+function Get-HostArchitectureEvidence {
+    # Raw facts about this machine's architecture. Every probe is optional: one
+    # that is unavailable (Windows PowerShell 5.1 on an older .NET, a locked-down
+    # registry) leaves its field empty instead of failing the install.
+    $evidence = @{
+        IsWindows             = $false
+        ProcessorArchitecture = $env:PROCESSOR_ARCHITECTURE
+        ProcessorArchiteW6432 = $env:PROCESSOR_ARCHITEW6432
+        NativeArchitecture    = $null
+        OSArchitecture        = $null
+    }
+    try { $evidence.IsWindows = ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) } catch { }
+    if ($evidence.IsWindows) {
+        try {
+            # The machine-wide value names the native architecture even when this
+            # shell runs under x64 or x86 emulation.
+            $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+            $evidence.NativeArchitecture = (Get-ItemProperty -LiteralPath $key -Name PROCESSOR_ARCHITECTURE -ErrorAction Stop).PROCESSOR_ARCHITECTURE
+        } catch { }
+    }
+    try { $evidence.OSArchitecture = "$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)" } catch { }
+    return $evidence
+}
+
+function Get-WindowsHostArchitecture {
+    # 'ARM64', 'AMD64' or 'X86' for a Windows host, otherwise $null (not
+    # Windows, or nothing could tell). Any native ARM64 evidence wins over this
+    # process's own bitness: an emulated x64 or x86 PowerShell on ARM64 reports
+    # AMD64/x86 in PROCESSOR_ARCHITECTURE but ARM64 in PROCESSOR_ARCHITEW6432.
+    # This describes the machine, not the Python uv selects.
+    param($Evidence)
+    try {
+        if (-not $Evidence) { $Evidence = Get-HostArchitectureEvidence }
+        if (-not $Evidence -or -not $Evidence.IsWindows) { return $null }
+        $names = @()
+        foreach ($raw in @($Evidence.ProcessorArchiteW6432, $Evidence.NativeArchitecture,
+                $Evidence.OSArchitecture, $Evidence.ProcessorArchitecture)) {
+            if (-not $raw) { continue }
+            switch ("$raw".Trim().ToUpperInvariant()) {
+                'ARM64' { $names += 'ARM64' }
+                'AMD64' { $names += 'AMD64' }
+                'X64'   { $names += 'AMD64' }
+                'X86'   { $names += 'X86' }
+            }
+        }
+        if ($names -contains 'ARM64') { return 'ARM64' }
+        if ($names.Count -gt 0) { return $names[0] }
+    } catch { }
+    return $null
+}
+
+function Test-WindowsArm64Host {
+    param($Evidence)
+    return ((Get-WindowsHostArchitecture -Evidence $Evidence) -eq 'ARM64')
+}
+
+function Get-NativeBuildFailure {
+    # Classify uv output as a failed source build of a dependency that has
+    # shipped without Windows ARM64 wheels: tiktoken (pulled in by older
+    # releases) or cryptography. Returns $null, or @{ Packages; MissingRust }.
+    #
+    # Naming the package is not enough -- uv also names packages in resolver
+    # hints and "was included because" lines -- so the output must show that
+    # its build failed, or that it was being built when Rust was missing.
+    # MissingRust is the only conclusive case: a retry cannot install a
+    # compiler. Anything else may be transient and keeps the retry schedule.
+    param([string]$Output)
+    if (-not $Output) { return $null }
+    $pkg = '[`''"]?(tiktoken|cryptography)(?![\w-])'
+    $failedRe = '(?i)(?:failed to (?:build|download and build|prepare metadata for)|failed building wheel for|error building wheel for)\s+' + $pkg
+    $buildingRe = '(?i)(?:building wheel for|building)\s+' + $pkg
+    $lower = $Output.ToLowerInvariant()
+    $missingRust = $false
+    $needles = @(
+        "can't find rust compiler",
+        'cargo, the rust package manager, is not installed',
+        'requires rust and cargo',
+        "'cargo' is not recognized",
+        "'rustc' is not recognized"
+    )
+    foreach ($needle in $needles) {
+        if ($lower.Contains($needle)) { $missingRust = $true; break }
+    }
+    $packages = @()
+    foreach ($m in [regex]::Matches($Output, $failedRe)) { $packages += $m.Groups[1].Value.ToLowerInvariant() }
+    if ($packages.Count -eq 0 -and $missingRust) {
+        foreach ($m in [regex]::Matches($Output, $buildingRe)) { $packages += $m.Groups[1].Value.ToLowerInvariant() }
+    }
+    if ($packages.Count -eq 0) { return $null }
+    return @{ Packages = [string[]]@($packages | Sort-Object -Unique); MissingRust = $missingRust }
+}
+
+function Test-OutputTargetsArm64 {
+    # True when uv's output itself shows a Windows ARM64 build target. Without
+    # this, the ARM64 host alone does not say which Python uv selected.
+    param([string]$Output)
+    if (-not $Output) { return $false }
+    $lower = $Output.ToLowerInvariant()
+    foreach ($needle in @('win_arm64', 'windows-aarch64', 'aarch64-pc-windows')) {
+        if ($lower.Contains($needle)) { return $true }
+    }
+    return $false
+}
+
+function Write-PythonSelectionInfo {
+    # Report uv's own Python selection, so "did UV_PYTHON apply?" is answerable
+    # from the install log. Never changed by this script.
+    if ($env:UV_PYTHON) {
+        Write-Info "Python selection (UV_PYTHON): $env:UV_PYTHON"
+    }
+}
+
+function Write-Arm64BuildGuidance {
+    # Guidance for a Windows ARM64 host whose install failed compiling a
+    # dependency from source. Points at uv's UV_PYTHON; never sets it.
+    param([string[]]$Packages, [switch]$TargetsArm64)
+    $names = (@($Packages) | ForEach-Object { "'$_'" }) -join ' and '
+    Write-Host ""
+    Write-Host "  A dependency ($names) had to be compiled from source, and the build failed." -ForegroundColor Yellow
+    Write-Host ""
+    Write-Host "  This machine runs Windows on ARM64. Some of Conductor's dependencies"
+    Write-Host "  publish no Windows ARM64 wheels, so with an ARM64 Python uv has to build"
+    Write-Host "  them from source, which needs a Rust toolchain and native build tools."
+    if ($TargetsArm64) {
+        Write-Host "  The output above shows uv building for Windows ARM64."
+    } else {
+        Write-Host "  The output above does not show which Python uv selected; if it was an"
+        Write-Host "  ARM64 Python, that is the likely cause."
+    }
+    Write-Host ""
+    Write-Host "  Windows 11 runs x64 programs under emulation, and these packages publish"
+    Write-Host "  x64 wheels. Ask uv to install Conductor with an x64 Python and re-run:"
+    Write-Host ""
+    Write-Host "      `$env:UV_PYTHON = 'cpython-3.12-windows-x86_64-none'" -ForegroundColor Cyan
+    Write-Host '      irm https://aka.ms/conductor/install.ps1 | iex' -ForegroundColor Cyan
+    Write-Host ""
+    if ($env:UV_PYTHON) {
+        Write-Host "  UV_PYTHON is already set to '$($env:UV_PYTHON)', and uv used that"
+        Write-Host "  selection. Check that it names an x64 Python."
+        Write-Host ""
+    }
+    Write-Host "  Notes:"
+    Write-Host "    * UV_PYTHON selects the Python uv installs Conductor with, not the"
+    Write-Host "      'python' on PATH. uv downloads that x64 build if it is missing."
+    Write-Host "    * To use an x64 Python you already have, set UV_PYTHON to its quoted"
+    Write-Host "      absolute path instead."
+    Write-Host "    * It applies to this shell only. Set it again for later upgrades;"
+    Write-Host "      'conductor update --apply' passes it on to this installer."
+    Write-Host "    * Installing Rust alone is not a complete fix."
+    Write-Host ""
+    Write-Host "  Details: https://github.com/microsoft/conductor#windows-arm64"
+    Write-Host ""
+}
+
 function Move-ConductorToolDirAside {
     # Rename the entire conductor-cli tool dir to conductor-cli.old-<ts>.
     # Returns the path of the renamed directory, or $null if it didn't exist
@@ -1454,9 +1608,12 @@ function Invoke-ConductorInstall {
         $delays = @(2, 5, 10)
         Write-Info "Installing Conductor $displayVersion..."
         Write-IndexOverrideInfo
+        Write-PythonSelectionInfo
         $networkBlocked = $false
         $gitHostFailure = $false
         $lockFallbackTried = $false
+        # Host evidence only; it never changes how uv is invoked.
+        $arm64Host = Test-WindowsArm64Host
         for ($attempt = 1; $attempt -le ($delays.Count + 1); $attempt++) {
             if ($attempt -gt 1) {
                 $sleep = $delays[[Math]::Min($attempt - 2, $delays.Count - 1)]
@@ -1522,6 +1679,15 @@ function Invoke-ConductorInstall {
             # failed on.
             $networkBlocked = Test-NetworkBlockError -Output $attemptOutput
             $gitHostFailure = Test-GitHostFailure -Output $attemptOutput
+
+            # On Windows ARM64, a dependency that could not be compiled because
+            # Rust is missing fails identically on every retry. Any other build
+            # failure keeps the schedule: it may be a transient download or
+            # antivirus problem.
+            if ($arm64Host -and -not $networkBlocked -and -not $gitHostFailure) {
+                $buildFailure = Get-NativeBuildFailure -Output $attemptOutput
+                if ($buildFailure -and $buildFailure.MissingRust) { break }
+            }
         }
 
         if (-not $installed) {
@@ -1550,6 +1716,17 @@ function Invoke-ConductorInstall {
             if ($gitHostFailure) {
                 Write-GitHostGuidance
                 Write-Err "uv tool install failed: could not reach github.com"
+            }
+
+            # Diagnosed from the final attempt only, so an earlier, different
+            # failure cannot produce this advice.
+            if ($arm64Host) {
+                $finalOutput = $lastStderr + $lastStdout
+                $buildFailure = Get-NativeBuildFailure -Output $finalOutput
+                if ($buildFailure) {
+                    Write-Arm64BuildGuidance -Packages $buildFailure.Packages -TargetsArm64:(Test-OutputTargetsArm64 -Output $finalOutput)
+                    Write-Err "uv tool install failed: $($buildFailure.Packages -join ', ') could not be built from source on Windows ARM64"
+                }
             }
 
             Write-Host ""
