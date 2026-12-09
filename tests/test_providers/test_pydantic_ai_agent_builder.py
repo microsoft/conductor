@@ -1242,3 +1242,41 @@ class TestAnthropicAdaptiveThinking:
 
         assert captured[0]["thinking"] == {"type": "enabled", "budget_tokens": 59_904}
         assert "output_config" not in captured[0]
+
+
+class TestOpenAIReasoningProbeRealProfile:
+    """Requirement (#715): the probe reads pydantic-ai's real dict-shaped profile."""
+
+    def test_tri_state_results(self) -> None:
+        from conductor.providers._pydantic_ai.agent_builder import (
+            _openai_model_supports_reasoning as probe,
+        )
+
+        assert probe("o3-mini") is True
+        assert probe("gpt-4o") is False
+        assert probe("gpt-3.5-turbo") is False
+        assert probe("gpt-6") is None
+        assert probe("qwen3:8b") is None
+        assert probe("gpt-4o", "http://localhost:11434/v1") is None
+        assert probe("gpt-4o", "https://api.openai.com/v1") is False
+
+    def test_reasoning_effort_rejected_on_gpt4o_default_endpoint(self) -> None:
+        agent_def = AgentDef(
+            name="reasoner", model="gpt-4o", reasoning=ReasoningConfig(effort="low")
+        )
+        with pytest.raises(ValidationError, match="does not support reasoning.effort"):
+            build_agent(agent_def, system_prompt="", rendered_prompt="", backend="openai")
+
+    def test_reasoning_effort_allowed_with_custom_base_url(self) -> None:
+        agent_def = AgentDef(
+            name="reasoner", model="llama3", reasoning=ReasoningConfig(effort="low")
+        )
+        agent = build_agent(
+            agent_def,
+            system_prompt="",
+            rendered_prompt="",
+            backend="openai",
+            api_key="k",
+            base_url="http://localhost:11434/v1",
+        )
+        assert agent.model_settings.get("openai_reasoning_effort") == "low"

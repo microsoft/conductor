@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from anthropic import NOT_GIVEN as ANTHROPIC_NOT_GIVEN
@@ -385,20 +386,45 @@ def _apply_anthropic_reasoning(
         settings["anthropic_thinking"] = BetaThinkingConfigAdaptiveParam(type="adaptive")
 
 
-def _openai_model_supports_reasoning(model_name: str) -> bool | None:
+_OPENAI_DEFAULT_ENDPOINTS = ("https://api.openai.com", "https://api.openai.com/v1")
+
+# Closed families of legacy OpenAI chat models that never accept reasoning effort.
+_OPENAI_NON_REASONING_PREFIXES = ("gpt-4", "gpt-3.5", "chatgpt-4o")
+
+
+def _openai_model_supports_reasoning(model_name: str, base_url: str | None = None) -> bool | None:
     """Return whether ``model_name`` supports OpenAI ``reasoning_effort``.
 
-    Uses pydantic-ai's model profile when available. Returns ``None`` when the
-    profile attribute is missing (older pydantic-ai), so callers can skip the
-    check rather than guess.
+    The result is tri-state. pydantic-ai's profile is closed-world (any name it
+    does not recognise reads as ``False``), so ``False`` is only reported on the
+    default OpenAI endpoint for the legacy non-reasoning families. Everything
+    else that the profile does not positively identify is ``None`` (unknown),
+    including any custom ``base_url`` (Azure deployments, local servers).
+
+    Returns:
+        ``True`` if the profile says the model supports reasoning, ``False`` for
+        a known non-reasoning model on the default endpoint, otherwise ``None``.
     """
     from pydantic_ai.profiles.openai import openai_model_profile
 
+    if base_url is not None and base_url.rstrip("/") not in _OPENAI_DEFAULT_ENDPOINTS:
+        return None
     try:
         profile = openai_model_profile(model_name)
     except Exception:  # noqa: BLE001 - profile lookup is a best-effort capability probe
         return None
-    return getattr(profile, "openai_supports_reasoning", None)
+    # pydantic-ai >= 2.28 returns the profile as a mapping; older versions used attributes.
+    if isinstance(profile, Mapping):
+        flag = profile.get("openai_supports_reasoning")
+    else:
+        flag = getattr(profile, "openai_supports_reasoning", None)
+    if flag:
+        return True
+    if flag is None:
+        return None
+    if model_name.rsplit("/", 1)[-1].lower().startswith(_OPENAI_NON_REASONING_PREFIXES):
+        return False
+    return None
 
 
 def _build_openai_model_settings(
@@ -408,6 +434,7 @@ def _build_openai_model_settings(
     default_reasoning_effort: ReasoningEffort | None,
     default_model: str | None = None,
     timeout: float | None = None,
+    base_url: str | None = None,
 ) -> OpenAIChatModelSettings:
     """Build ``OpenAIChatModelSettings`` from the agent and runtime defaults.
 
@@ -426,7 +453,7 @@ def _build_openai_model_settings(
 
     if effort is not None:
         model_name = (agent.model or default_model) or DEFAULT_OPENAI_MODEL
-        supports_reasoning = _openai_model_supports_reasoning(model_name)
+        supports_reasoning = _openai_model_supports_reasoning(model_name, base_url)
         if supports_reasoning is False:
             raise ValidationError(
                 f"Model {model_name!r} does not support reasoning.effort, but "
@@ -642,6 +669,7 @@ def build_agent(
             default_reasoning_effort,
             default_model=default_model,
             timeout=timeout,
+            base_url=base_url,
         )
     else:
         model = _resolve_anthropic_model(
