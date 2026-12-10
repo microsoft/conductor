@@ -24,6 +24,7 @@ import stat
 import sys
 import tempfile
 import uuid
+from collections.abc import Awaitable
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -209,6 +210,7 @@ class MCPManager:
         install_safe_record_factory()
         self._safe_transport_diagnostics: dict[str, bool] = {}
         self._stdio: dict[str, StdioHealth] = {}
+        self._timeouts_ms: dict[str, int] = {}
         self.sessions: dict[str, Any] = {}
         self.tools: dict[str, list[dict[str, Any]]] = {}  # server -> tools
         self.tool_to_server: dict[str, str] = {}  # prefixed_name -> server
@@ -281,7 +283,9 @@ class MCPManager:
             command: Command to execute (e.g., "npx", "node").
             args: Command arguments.
             env: Environment variables for the server process.
-            timeout: Connection timeout in seconds (not currently used).
+            timeout: Timeout in milliseconds, applied to server startup
+                (initialize and tool listing) and to each tool call. None or a
+                non-positive value means no limit.
             cwd: Working directory for the spawned server process. When None,
                 the server inherits the conductor process's current working
                 directory (pre-pool legacy behavior).
@@ -346,6 +350,10 @@ class MCPManager:
             safe_transport_diagnostics=safe_transport_diagnostics,
         )
         self._safe_transport_diagnostics[name] = safe_transport_diagnostics
+        if timeout is not None and timeout > 0:
+            self._timeouts_ms[name] = timeout
+        else:
+            self._timeouts_ms.pop(name, None)
         registered = asyncio.Event()
 
         async def own_connection_lifecycle() -> None:
@@ -417,20 +425,27 @@ class MCPManager:
                         owner.resources.append(session_context)
                         session = await stack.enter_async_context(session_context)
                         owner.resources.append(session)
-                        await session.initialize()
 
-                        tools: list[dict[str, Any]] = []
-                        for tool in await _list_all_tools(session):
-                            prefixed_name = f"{name}__{tool.name}"
-                            tools.append(
-                                {
-                                    "name": prefixed_name,
-                                    "description": tool.description or "",
-                                    "input_schema": _mcp_field(tool, "input_schema", "inputSchema"),
-                                    "server": name,
-                                    "original_name": tool.name,
-                                }
-                            )
+                        async def start() -> list[dict[str, Any]]:
+                            await session.initialize()
+
+                            tools: list[dict[str, Any]] = []
+                            for tool in await _list_all_tools(session):
+                                prefixed_name = f"{name}__{tool.name}"
+                                tools.append(
+                                    {
+                                        "name": prefixed_name,
+                                        "description": tool.description or "",
+                                        "input_schema": _mcp_field(
+                                            tool, "input_schema", "inputSchema"
+                                        ),
+                                        "server": name,
+                                        "original_name": tool.name,
+                                    }
+                                )
+                            return tools
+
+                        tools = await self._bounded(name, start())
 
                         if stop.is_set() or (
                             managed is not None
@@ -569,6 +584,20 @@ class MCPManager:
         )
         return tools
 
+    async def _bounded[T](self, server_name: str, awaitable: Awaitable[T]) -> T:
+        """Await under the server's configured timeout, if it has one."""
+        timeout_ms = self._timeouts_ms.get(server_name)
+        if timeout_ms is None:
+            return await awaitable
+        deadline = asyncio.timeout(timeout_ms / 1000)
+        try:
+            async with deadline:
+                return await awaitable
+        except TimeoutError:
+            if not deadline.expired():
+                raise
+            raise RuntimeError(f"timed out after {timeout_ms} ms") from None
+
     async def call_tool(
         self,
         prefixed_name: str,
@@ -610,7 +639,9 @@ class MCPManager:
         )
 
         try:
-            result = await session.call_tool(original_name, arguments=arguments)
+            result = await self._bounded(
+                server_name, session.call_tool(original_name, arguments=arguments)
+            )
 
             # Extract text content from result
             # The result.content is a list of content items
@@ -749,7 +780,9 @@ class MCPManager:
                 if transport.closed:
                     raise anyio.EndOfStream
                 transport.observe(session)
-            result = await session.call_tool(tool_name, arguments=arguments)
+            result = await self._bounded(
+                server_name, session.call_tool(tool_name, arguments=arguments)
+            )
         except (
             anyio.EndOfStream,
             anyio.BrokenResourceError,

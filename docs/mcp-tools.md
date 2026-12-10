@@ -145,7 +145,7 @@ workflow:
         
         # Common fields
         tools: ["*"]           # Tool filter (default: all)
-        timeout: <int>         # Timeout in milliseconds
+        timeout: <int>         # Timeout in milliseconds (startup and each tool call)
 ```
 
 ### Tool Naming
