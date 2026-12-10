@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pytest
 
-from conductor.duration import parse_duration
+from conductor.duration import format_duration, parse_duration
 
 
 class TestParseDurationNumeric:
@@ -118,3 +118,19 @@ class TestParseDurationRejects:
     def test_number_then_garbage(self) -> None:
         with pytest.raises(ValueError):
             parse_duration("5 minutes")
+
+
+class TestFormatDuration:
+    """format_duration picks the largest unit that fits."""
+
+    def test_hours(self) -> None:
+        assert format_duration(7200) == "2h"
+
+    def test_minutes(self) -> None:
+        assert format_duration(120) == "2m"
+
+    def test_seconds(self) -> None:
+        assert format_duration(30) == "30s"
+
+    def test_milliseconds(self) -> None:
+        assert format_duration(0.5) == "500ms"
