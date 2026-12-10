@@ -2,7 +2,7 @@
 
 These tests drive the *real* ``OpenAIChatModel`` and ``AsyncOpenAI`` client
 through the shared ``run_agent_pipeline`` helper with no external network.
-Responses are served via ``httpx.MockTransport`` so we can assert exact
+Responses are served via ``httpx2.MockTransport`` so we can assert exact
 request counts and retry behavior while using the same code paths a live
 workflow would exercise.
 """
@@ -15,7 +15,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 from unittest.mock import patch
 
-import httpx
+import httpx2
 import pytest
 from pydantic_ai.exceptions import ModelHTTPError
 
@@ -27,18 +27,32 @@ from conductor.providers._pydantic_ai.runner import run_agent_pipeline
 from conductor.providers.base import EventCallback
 
 
-def _make_openai_success_sse(content: str) -> str:
-    """Return a realistic Chat Completions SSE stream for ``httpx.MockTransport``.
+def _make_openai_success_sse(content: str, *, tool_name: str | None = None) -> str:
+    """Return a realistic Chat Completions SSE stream for ``httpx2.MockTransport``.
 
     Pydantic AI's ``run_with_interrupt`` streams responses, so a plain JSON body
     is not accepted. The stream emits the assistant role, the content delta, a
     finish chunk, and a final usage-only chunk, followed by ``[DONE]``.
     """
-    content_json = json.dumps(content)
+    if tool_name is None:
+        delta = {"content": content}
+        finish_reason = "stop"
+    else:
+        delta = {
+            "tool_calls": [
+                {
+                    "index": 0,
+                    "id": "call_result",
+                    "type": "function",
+                    "function": {"name": tool_name, "arguments": content},
+                }
+            ]
+        }
+        finish_reason = "tool_calls"
     chunks = [
         '{"id":"chatcmpl-test-1","object":"chat.completion.chunk","model":"gpt-5-mini","created":1,"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}',
-        f'{{"id":"chatcmpl-test-1","object":"chat.completion.chunk","model":"gpt-5-mini","created":1,"choices":[{{"index":0,"delta":{{"content":{content_json}}},"finish_reason":null}}]}}',
-        '{"id":"chatcmpl-test-1","object":"chat.completion.chunk","model":"gpt-5-mini","created":1,"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}',
+        f'{{"id":"chatcmpl-test-1","object":"chat.completion.chunk","model":"gpt-5-mini","created":1,"choices":[{{"index":0,"delta":{json.dumps(delta)},"finish_reason":null}}]}}',
+        f'{{"id":"chatcmpl-test-1","object":"chat.completion.chunk","model":"gpt-5-mini","created":1,"choices":[{{"index":0,"delta":{{}},"finish_reason":"{finish_reason}"}}]}}',
         '{"id":"chatcmpl-test-1","object":"chat.completion.chunk","model":"gpt-5-mini","created":1,"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}',
     ]
     return "".join(f"data: {chunk}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
@@ -69,10 +83,10 @@ def _make_openai_429_response() -> dict[str, Any]:
 
 
 def _build_mock_transport(
-    responses: Sequence[tuple[int, dict[str, Any] | str] | httpx.Response],
+    responses: Sequence[tuple[int, dict[str, Any] | str] | httpx2.Response],
     captured: dict[str, Any],
-) -> httpx.MockTransport:
-    """Build an ``httpx.MockTransport`` that serves a sequence of stub responses.
+) -> httpx2.MockTransport:
+    """Build an ``httpx2.MockTransport`` that serves a sequence of stub responses.
 
     Args:
         responses: Ordered list of HTTP responses or ``(status_code, body)`` tuples. ``body`` may
@@ -81,26 +95,26 @@ def _build_mock_transport(
     """
     call_index: list[int] = [0]
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         call_index[0] += 1
         captured.setdefault("urls", []).append(str(request.url))
         captured.setdefault("bodies", []).append(request.content)
 
         response = responses[call_index[0] - 1]
-        if isinstance(response, httpx.Response):
+        if isinstance(response, httpx2.Response):
             return response
         status, body = response
         if isinstance(body, str):
             content_type = "application/json" if status >= 400 else "text/event-stream"
-            return httpx.Response(status, text=body, headers={"content-type": content_type})
-        return httpx.Response(status, json=body)
+            return httpx2.Response(status, text=body, headers={"content-type": content_type})
+        return httpx2.Response(status, json=body)
 
-    return httpx.MockTransport(handler)
+    return httpx2.MockTransport(handler)
 
 
 def _build_pipeline_runner(
     agent: AgentDef,
-    responses: Sequence[tuple[int, dict[str, Any] | str] | httpx.Response],
+    responses: Sequence[tuple[int, dict[str, Any] | str] | httpx2.Response],
     retry_config: RetryConfig | None = None,
     *,
     interrupt_signal: asyncio.Event | None = None,
@@ -110,11 +124,11 @@ def _build_pipeline_runner(
 
     Returns a ``(coroutine_factory, captured)`` pair. The factory is suitable for
     passing to ``asyncio.run`` in a test and uses a real ``OpenAIChatModel``
-    backed by ``httpx.MockTransport``.
+    backed by ``httpx2.MockTransport``.
     """
     captured: dict[str, Any] = {}
     transport = _build_mock_transport(responses, captured)
-    http_client = httpx.AsyncClient(transport=transport)
+    http_client = httpx2.AsyncClient(transport=transport)
 
     default_retry = retry_config or RetryConfig(
         max_attempts=3,
@@ -211,7 +225,8 @@ async def test_openai_pipeline_400_reasoning_effort_is_fatal_one_request() -> No
 
 # Requirement: the OpenAI request tells the model how structured output ends the run.
 @pytest.mark.asyncio
-async def test_openai_structured_output_sends_final_result_contract() -> None:
+@pytest.mark.parametrize("accepted", [True, False], ids=["success", "rejection"])
+async def test_openai_structured_output_sends_final_result_contract(accepted: bool) -> None:
     agent = AgentDef(
         name="formatter",
         model="gpt-5-mini",
@@ -220,17 +235,35 @@ async def test_openai_structured_output_sends_final_result_contract() -> None:
     )
     run, captured = _build_pipeline_runner(
         agent,
-        responses=[(400, _make_openai_400_response())],
+        responses=[
+            (200, _make_openai_success_sse('{"answer":"ok"}', tool_name="final_result"))
+            if accepted
+            else (400, _make_openai_400_response())
+        ],
     )
 
-    with pytest.raises(ProviderError):
-        await run()
+    if accepted:
+        output = await run()
+        assert output.content == {"answer": "ok"}
+    else:
+        with pytest.raises(ProviderError) as error:
+            await run()
+        assert error.value.is_retryable is False
 
+    assert len(captured["urls"]) == 1
+    assert captured["urls"][0].endswith("/chat/completions")
     request_body = json.loads(captured["bodies"][0])
-    output_tool = request_body["tools"][0]["function"]
+    assert request_body["model"] == "gpt-5-mini"
+    assert request_body["stream"] is True
+    assert "response_format" not in request_body
+    (tool,) = request_body["tools"]
+    assert tool["type"] == "function"
+    output_tool = tool["function"]
     assert output_tool["name"] == "final_result"
     assert "must call" in output_tool["description"].lower()
     assert "plain text" in output_tool["description"].lower()
+    assert output_tool["parameters"]["properties"]["answer"]["type"] == "string"
+    assert output_tool["parameters"]["required"] == ["answer"]
     assert request_body["tool_choice"] == "required"
 
 
@@ -273,7 +306,7 @@ async def test_openai_pipeline_429_recovers_retry_after_after_sdk_translation(
     run, captured = _build_pipeline_runner(
         agent,
         responses=[
-            httpx.Response(
+            httpx2.Response(
                 429,
                 headers=headers,
                 json={**_make_openai_429_response(), "retry_after": body_delay},

@@ -202,7 +202,7 @@ class TestCreateProvider:
         """Test that Claude provider can be created successfully."""
         from unittest.mock import AsyncMock
 
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_client = MagicMock()
         mock_client.models.list = AsyncMock(return_value=MagicMock(data=[]))
         mock_anthropic_class.return_value = mock_client
@@ -222,7 +222,7 @@ class TestCreateProvider:
         """Test that Claude provider accepts runtime config parameters."""
         from unittest.mock import AsyncMock
 
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_client = MagicMock()
         mock_client.models.list = AsyncMock(return_value=MagicMock(data=[]))
         mock_anthropic_class.return_value = mock_client
@@ -261,7 +261,7 @@ class TestCreateProvider:
         from unittest.mock import AsyncMock
 
         monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_client = MagicMock()
         mock_client.models.list = AsyncMock(return_value=MagicMock(data=[]))
         mock_client.close = AsyncMock(return_value=None)
@@ -289,7 +289,7 @@ class TestCreateProvider:
         """The YAML api_key reaches the Anthropic client as api_key, not as a bearer token."""
         from unittest.mock import AsyncMock
 
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_client = MagicMock()
         mock_client.models.list = AsyncMock(return_value=MagicMock(data=[]))
         mock_client.close = AsyncMock(return_value=None)
@@ -321,7 +321,7 @@ class TestCreateProvider:
         from unittest.mock import AsyncMock
 
         monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_client = MagicMock()
         mock_client.models.list = AsyncMock(return_value=MagicMock(data=[]))
         mock_client.close = AsyncMock(return_value=None)
@@ -342,7 +342,7 @@ class TestCreateProvider:
         """Test that Claude provider can be created with connection validation."""
         from unittest.mock import AsyncMock
 
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_client = MagicMock()
         # Mock successful connection validation
         mock_client.models.list = AsyncMock(

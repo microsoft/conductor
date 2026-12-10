@@ -17,7 +17,7 @@ This guide provides a step-by-step path to migrate workflows from GitHub Copilot
 ### Before You Begin
 
 1. **Anthropic API key**: Get one from [console.anthropic.com](https://console.anthropic.com)
-2. **SDK installed**: `uv add 'anthropic>=0.77.0,<1.0.0'`
+2. **SDK installed**: `uv add 'anthropic>=1.12.1,<3'`
 3. **Backup workflows**: Save copies of working Copilot workflows
 4. **Test environment**: Non-production workspace for testing
 
@@ -26,6 +26,10 @@ This guide provides a step-by-step path to migrate workflows from GitHub Copilot
 - Access to your workflow YAML files
 - Understanding of your workflow behavior/output expectations
 - Time to test and validate (plan 30-60 minutes per workflow)
+
+Conductor's Claude provider also requires `pydantic-ai-slim[anthropic]>=2.60.0,<3`
+and `httpx2>=2.12.0,<3`. Installing Conductor with its lockfile provides the compatible
+set; these SDK changes do not alter the workflow YAML migration steps below.
 
 ## Configuration Changes
 

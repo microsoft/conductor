@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
+import httpx2
 import openai
 import pytest
 from openai.pagination import AsyncPage
@@ -554,7 +554,7 @@ class TestDefaultModelOnTheWire:
 
         from conductor.providers._pydantic_ai import agent_builder
 
-        def handler(request: httpx.Request) -> httpx.Response:
+        def handler(request: httpx2.Request) -> httpx2.Response:
             body = json.loads(request.content)
             requests.append(body)
             if body.get("stream"):
@@ -572,15 +572,15 @@ class TestDefaultModelOnTheWire:
                     ],
                 }
                 sse = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n"
-                return httpx.Response(
+                return httpx2.Response(
                     200, content=sse.encode(), headers={"content-type": "text/event-stream"}
                 )
-            return httpx.Response(200, json=_chat_completion_response("hello"))
+            return httpx2.Response(200, json=_chat_completion_response("hello"))
 
         real_client = agent_builder.AsyncOpenAI
 
         def make_client(**kwargs: Any) -> Any:
-            kwargs["http_client"] = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+            kwargs["http_client"] = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
             return real_client(**kwargs)
 
         return patch.object(agent_builder, "AsyncOpenAI", side_effect=make_client)
@@ -694,7 +694,7 @@ class TestConnectionHelpers:
         """Requirement: an unreachable host fails startup."""
         from unittest.mock import AsyncMock
 
-        request = httpx.Request("GET", "http://custom/v1/models")
+        request = httpx2.Request("GET", "http://custom/v1/models")
         exc = openai.APIConnectionError(message="connection refused", request=request)
         mock_client = MagicMock()
         mock_client.models.list = AsyncMock(side_effect=exc)
@@ -709,8 +709,8 @@ class TestConnectionHelpers:
         """Requirement: rejected credentials (401/403) fail startup."""
         from unittest.mock import AsyncMock
 
-        request = httpx.Request("GET", "http://custom/v1/models")
-        response = httpx.Response(401, request=request)
+        request = httpx2.Request("GET", "http://custom/v1/models")
+        response = httpx2.Response(401, request=request)
         exc = openai.APIStatusError("unauthorized", response=response, body=None)
         mock_client = MagicMock()
         mock_client.models.list = AsyncMock(side_effect=exc)
@@ -725,8 +725,8 @@ class TestConnectionHelpers:
         """Requirement: a non-auth HTTP failure is treated as inconclusive."""
         from unittest.mock import AsyncMock
 
-        request = httpx.Request("GET", "http://custom/v1/models")
-        response = httpx.Response(404, request=request)
+        request = httpx2.Request("GET", "http://custom/v1/models")
+        response = httpx2.Response(404, request=request)
         exc = openai.APIStatusError("not found", response=response, body=None)
         mock_client = MagicMock()
         mock_client.models.list = AsyncMock(side_effect=exc)
@@ -915,8 +915,8 @@ class TestOpenAIModelTokenLimits:
     ) -> None:
         """Requirement: a successful validation resets a prior unavailable-listing state."""
         assert provider._client is not None
-        request = httpx.Request("GET", "http://custom/v1/models")
-        response = httpx.Response(404, request=request)
+        request = httpx2.Request("GET", "http://custom/v1/models")
+        response = httpx2.Response(404, request=request)
         unavailable = openai.APIStatusError("not found", response=response, body=None)
         model = SimpleNamespace(id="vendor-model", max_input_tokens=65_536)
 

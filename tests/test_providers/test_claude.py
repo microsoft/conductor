@@ -28,7 +28,7 @@ from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import anthropic
-import httpx
+import httpx2
 import pytest
 from anthropic.pagination import AsyncPage
 from pydantic import BaseModel, PrivateAttr
@@ -67,8 +67,8 @@ def _build_structured_agent(model_cls: type[BaseModel], data: dict[str, Any]) ->
 
 def _make_status_error(error_cls: type[Exception], status_code: int) -> Exception:
     """Build a real ``anthropic.APIStatusError`` (or subclass) for a given HTTP status."""
-    request = httpx.Request("GET", "https://example.com/v1/models")
-    response = httpx.Response(status_code, request=request)
+    request = httpx2.Request("GET", "https://example.com/v1/models")
+    response = httpx2.Response(status_code, request=request)
     return error_cls(f"error {status_code}", response=response, body=None)  # type: ignore[call-arg]
 
 
@@ -124,7 +124,7 @@ class TestClaudeProviderInitialization:
         self, mock_anthropic_module: Mock, mock_anthropic_class: Mock
     ) -> None:
         """Test initialization with default parameters."""
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_client = Mock()
         mock_client.models.list = AsyncMock(return_value=Mock(data=[]))
         mock_anthropic_class.return_value = mock_client
@@ -135,7 +135,7 @@ class TestClaudeProviderInitialization:
         assert provider._default_max_tokens == 16_384
         assert provider._max_tokens_user_configured is False
         assert provider._timeout == 600.0
-        assert provider._sdk_version == "0.77.0"
+        assert provider._sdk_version == "1.15.0"
         mock_anthropic_class.assert_called_once()
 
     @patch("conductor.providers.claude.ANTHROPIC_SDK_AVAILABLE", True)
@@ -145,7 +145,7 @@ class TestClaudeProviderInitialization:
         self, mock_anthropic_module: Mock, mock_anthropic_class: Mock
     ) -> None:
         """Test initialization with custom parameters."""
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_client = Mock()
         mock_client.models.list = AsyncMock(return_value=Mock(data=[]))
         mock_anthropic_class.return_value = mock_client
@@ -178,7 +178,7 @@ class TestClaudeProviderInitialization:
         # Requirement: when both credentials reach the SDK client, Conductor
         # warns instead of silently shipping X-Api-Key + Authorization: Bearer
         # on every request (parity with the Copilot provider warning).
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_client = Mock()
         mock_client.models.list = AsyncMock(return_value=Mock(data=[]))
         mock_anthropic_class.return_value = mock_client
@@ -204,7 +204,7 @@ class TestClaudeProviderInitialization:
         # agent execution warning could fire.
         monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-env")
         monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "env-token")
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_client = Mock()
         mock_client.models.list = AsyncMock(return_value=Mock(data=[]))
         mock_anthropic_class.return_value = mock_client
@@ -224,17 +224,40 @@ class TestClaudeProviderInitialization:
         mock_anthropic_module: Mock,
         mock_anthropic_class: Mock,
     ) -> None:
-        """Test warning when SDK version is older than 0.77.0."""
-        mock_anthropic_module.__version__ = "0.76.0"
+        """Versions below 1.12.1 warn about unsupported SDK behavior."""
+        mock_anthropic_module.__version__ = "1.12.0"
         mock_client = Mock()
         mock_client.models.list = AsyncMock(return_value=Mock(data=[]))
         mock_anthropic_class.return_value = mock_client
 
         ClaudeProvider()
 
-        assert mock_logger.warning.called
         warning_calls = [call[0][0] for call in mock_logger.warning.call_args_list]
-        assert any("0.76.0" in call and "older than 0.77.0" in call for call in warning_calls)
+        assert any("1.12.0" in call and "older than 1.12.1" in call for call in warning_calls)
+
+    @pytest.mark.parametrize("version", ["1.12.1", "1.15.0", "2.0.0"])
+    @patch("conductor.providers.claude.ANTHROPIC_SDK_AVAILABLE", True)
+    @patch("conductor.providers.claude.AsyncAnthropic")
+    @patch("conductor.providers.claude.anthropic")
+    @patch("conductor.providers.claude.logger")
+    def test_sdk_version_supported_range_does_not_warn(
+        self,
+        mock_logger: Mock,
+        mock_anthropic_module: Mock,
+        mock_anthropic_class: Mock,
+        monkeypatch: pytest.MonkeyPatch,
+        version: str,
+    ) -> None:
+        # Requirement: every SDK version in >=1.12.1,<3 initializes without a range warning.
+        monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+        mock_anthropic_module.__version__ = version
+        mock_client = Mock()
+        mock_client.models.list = AsyncMock(return_value=Mock(data=[]))
+        mock_anthropic_class.return_value = mock_client
+
+        ClaudeProvider()
+
+        mock_logger.warning.assert_not_called()
 
     @patch("conductor.providers.claude.ANTHROPIC_SDK_AVAILABLE", True)
     @patch("conductor.providers.claude.AsyncAnthropic")
@@ -246,17 +269,40 @@ class TestClaudeProviderInitialization:
         mock_anthropic_module: Mock,
         mock_anthropic_class: Mock,
     ) -> None:
-        """Test warning when SDK version is >= 1.0.0."""
-        mock_anthropic_module.__version__ = "1.0.0"
+        """SDK 3.0.0 warns that it exceeds the supported range."""
+        mock_anthropic_module.__version__ = "3.0.0"
         mock_client = Mock()
         mock_client.models.list = AsyncMock(return_value=Mock(data=[]))
         mock_anthropic_class.return_value = mock_client
 
         ClaudeProvider()
 
-        assert mock_logger.warning.called
         warning_calls = [call[0][0] for call in mock_logger.warning.call_args_list]
-        assert any("1.0.0" in call and ">= 1.0.0" in call for call in warning_calls)
+        assert any("3.0.0" in call and ">= 3.0.0" in call for call in warning_calls)
+
+    @patch("conductor.providers.claude.ANTHROPIC_SDK_AVAILABLE", True)
+    @patch("conductor.providers.claude.AsyncAnthropic")
+    @patch("conductor.providers.claude.anthropic")
+    @patch("conductor.providers.claude.logger")
+    def test_sdk_version_unparseable_logs_debug_without_warning(
+        self,
+        mock_logger: Mock,
+        mock_anthropic_module: Mock,
+        mock_anthropic_class: Mock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # Requirement: malformed SDK metadata remains non-fatal and is visible at debug level.
+        monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+        mock_anthropic_module.__version__ = "not-a-version"
+        mock_client = Mock()
+        mock_client.models.list = AsyncMock(return_value=Mock(data=[]))
+        mock_anthropic_class.return_value = mock_client
+
+        ClaudeProvider()
+
+        mock_logger.warning.assert_not_called()
+        debug_calls = [call[0][0] for call in mock_logger.debug.call_args_list]
+        assert any("Could not parse SDK version: not-a-version" in call for call in debug_calls)
 
 
 class TestModelVerification:
@@ -274,7 +320,7 @@ class TestModelVerification:
         mock_anthropic_class: Mock,
     ) -> None:
         """Test that available models are listed and logged."""
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_client = Mock()
 
         mock_model1 = Mock()
@@ -304,7 +350,7 @@ class TestModelVerification:
         mock_anthropic_class: Mock,
     ) -> None:
         """Requirement: an explicitly requested model missing from the listing warns."""
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_client = Mock()
 
         mock_model = Mock()
@@ -336,7 +382,7 @@ class TestModelVerification:
         so warning about it (e.g. on a gateway whose listing omits it) is a
         false positive.
         """
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_client = Mock()
 
         mock_model = Mock()
@@ -362,7 +408,7 @@ class TestConnectionValidation:
         self, mock_anthropic_module: Mock, mock_anthropic_class: Mock
     ) -> None:
         """Test successful connection validation."""
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_client = Mock()
         mock_client.models.list = AsyncMock(return_value=Mock(data=[]))
         mock_anthropic_class.return_value = mock_client
@@ -381,7 +427,7 @@ class TestConnectionValidation:
     ) -> None:
         """A bare non-HTTP exception (no status_code, not a connection error) still fails
         startup — there is no positive evidence the endpoint merely lacks /v1/models."""
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_client = Mock()
         mock_client.models.list = AsyncMock(side_effect=Exception("API key invalid"))
         mock_anthropic_class.return_value = mock_client
@@ -399,7 +445,7 @@ class TestConnectionValidation:
             patch("conductor.providers.claude.AsyncAnthropic"),
             patch("conductor.providers.claude.anthropic") as mock_anthropic_module,
         ):
-            mock_anthropic_module.__version__ = "0.77.0"
+            mock_anthropic_module.__version__ = "1.15.0"
             provider = ClaudeProvider()
         provider._client = None
 
@@ -414,7 +460,7 @@ class TestConnectionValidation:
         self, mock_logger: Mock, mock_anthropic_module: Mock, mock_anthropic_class: Mock
     ) -> None:
         """404 from models.list() (Azure AI Foundry, issue #455) doesn't fail startup."""
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_client = Mock()
         mock_client.models.list = AsyncMock(
             side_effect=_make_status_error(anthropic.NotFoundError, 404)
@@ -451,7 +497,7 @@ class TestConnectionValidation:
         status_code: int,
     ) -> None:
         """Any HTTP status other than 401/403 from models.list() is inconclusive, not fatal."""
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_client = Mock()
         mock_client.models.list = AsyncMock(side_effect=_make_status_error(error_cls, status_code))
         mock_anthropic_class.return_value = mock_client
@@ -478,7 +524,7 @@ class TestConnectionValidation:
         status_code: int,
     ) -> None:
         """Rejected credentials (401/403) from models.list() still fail startup."""
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_client = Mock()
         mock_client.models.list = AsyncMock(side_effect=_make_status_error(error_cls, status_code))
         mock_anthropic_class.return_value = mock_client
@@ -494,11 +540,11 @@ class TestConnectionValidation:
         self, mock_anthropic_module: Mock, mock_anthropic_class: Mock
     ) -> None:
         """An unreachable host (APIConnectionError, no status code) still fails startup."""
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_client = Mock()
         mock_client.models.list = AsyncMock(
             side_effect=anthropic.APIConnectionError(
-                request=httpx.Request("GET", "https://example.invalid/v1/models")
+                request=httpx2.Request("GET", "https://example.invalid/v1/models")
             )
         )
         mock_anthropic_class.return_value = mock_client
@@ -514,8 +560,8 @@ class TestConnectionValidation:
         self, mock_anthropic_module: Mock, mock_anthropic_class: Mock
     ) -> None:
         """A gateway wrapper exposing only `.response.status_code` is still classified
-        (e.g. an httpx.HTTPStatusError raised by a proxy layer in front of the SDK)."""
-        mock_anthropic_module.__version__ = "0.77.0"
+        (e.g. an httpx2.HTTPStatusError raised by a proxy layer in front of the SDK)."""
+        mock_anthropic_module.__version__ = "1.15.0"
 
         class _GatewayError(Exception):
             def __init__(self) -> None:
@@ -541,7 +587,7 @@ class TestConnectionValidation:
         `"401" in (401, 403)` is `False`, so without narrowing to `int` this would
         be misclassified as inconclusive and return `True` for a rejected credential.
         """
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
 
         class _StringStatusError(Exception):
             def __init__(self) -> None:
@@ -564,7 +610,7 @@ class TestConnectionValidation:
     ) -> None:
         """A duck-typed integer status_code set directly on the exception (no
         `.response`) must still be checked against the 401/403 rule."""
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
 
         class _DirectStatusError(Exception):
             def __init__(self) -> None:
@@ -590,7 +636,7 @@ class TestCloseMethod:
         self, mock_anthropic_module: Mock, mock_anthropic_class: Mock
     ) -> None:
         """Test that close() clears the client reference."""
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_client = Mock()
         mock_client.models.list = AsyncMock(return_value=Mock(data=[]))
         mock_client.close = AsyncMock()
@@ -767,7 +813,7 @@ class TestTemperatureValidation:
         self, mock_anthropic_module: Mock, mock_anthropic_class: Mock
     ) -> None:
         """Test that provider raises ValidationError for temperature > 1.0."""
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_client = Mock()
         mock_client.models.list = AsyncMock(return_value=Mock(data=[]))
         mock_anthropic_class.return_value = mock_client
@@ -1457,7 +1503,7 @@ class TestClaudeMCPManagerPool:
         mock_anthropic_class: Mock,
         mcp_servers: dict[str, dict[str, str]],
     ) -> ClaudeProvider:
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_client = Mock()
         mock_client.models.list = AsyncMock(return_value=Mock(data=[]))
         mock_client.messages.create = AsyncMock(return_value=Mock(content=[]))

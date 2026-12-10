@@ -43,11 +43,11 @@ dependencies = [
     # because each major release restructures the session/client options that
     # `providers/copilot.py::_sdk_session_options` translates to.
     "microsoft-copilot-sdk>=2.0.1,<3",
-    "anthropic>=0.77.0,<1.0.0",
+    "anthropic>=1.12.1,<3",
     # No `[openai]` extra: the direct `openai` dependency below is all OpenAI
     # chat needs, and the extra also pulls in tiktoken, an unused tokenizer
     # without Windows ARM64 wheels (issue #716).
-    "pydantic-ai-slim[anthropic]>=2.28.0,<3",
+    "pydantic-ai-slim[anthropic]>=2.60.0,<3",
     # Upper-bounded below 0.25: the compaction wrapper relies on harness
     # internals that are private contract, not public API — `TieredCompaction.
     # _escalate` calls each tier's compact directly without catching
@@ -58,7 +58,7 @@ dependencies = [
     # `providers/_pydantic_ai/compaction_window.py` but previously arrived only
     # transitively via pydantic-ai-harness.
     "genai-prices>=0.1.4",
-    "openai>=2.48.0,<3.0.0",
+    "openai>=3.26.0,<4",
     # Upper-bounded below 2.0.0: 2.0.0 renamed the camelCase attributes
     # (e.g. `Tool.inputSchema` -> `input_schema`) that the existing MCP
     # client (`mcp/manager.py:207`) reads, which would raise AttributeError
@@ -68,6 +68,7 @@ dependencies = [
     "uvicorn>=0.30.0",
     "websockets>=12.0",
     "httpx>=0.27.0",
+    "httpx2>=2.12.0,<3",
     "oras==0.2.44",
     "packaging>=21.0",
     # <1.46: 1.46.0 made the private `_logs.get_logger` keyword-only, and

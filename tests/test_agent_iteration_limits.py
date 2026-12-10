@@ -112,7 +112,8 @@ class TestFactoryMaxAgentIterations:
     async def test_flows_to_claude_provider(
         self, mock_anthropic_module: Any, mock_anthropic_class: Any
     ) -> None:
-        mock_anthropic_module.__version__ = "0.77.0"
+        # The factory forwards an explicit iteration limit to Claude.
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_client = MagicMock()
         mock_client.models.list = AsyncMock(return_value=MagicMock(data=[]))
         mock_anthropic_class.return_value = mock_client
@@ -141,7 +142,8 @@ class TestFactoryMaxAgentIterations:
     async def test_claude_default_is_50(
         self, mock_anthropic_module: Any, mock_anthropic_class: Any
     ) -> None:
-        mock_anthropic_module.__version__ = "0.77.0"
+        # The factory preserves Claude's 50-iteration default when no limit is set.
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_client = MagicMock()
         mock_client.models.list = AsyncMock(return_value=MagicMock(data=[]))
         mock_anthropic_class.return_value = mock_client
@@ -160,7 +162,8 @@ class TestFactoryMaxSessionSeconds:
     async def test_flows_to_claude_provider(
         self, mock_anthropic_module: Any, mock_anthropic_class: Any
     ) -> None:
-        mock_anthropic_module.__version__ = "0.77.0"
+        # The factory forwards an explicit session timeout to Claude.
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_client = MagicMock()
         mock_client.models.list = AsyncMock(return_value=MagicMock(data=[]))
         mock_anthropic_class.return_value = mock_client
@@ -175,7 +178,8 @@ class TestFactoryMaxSessionSeconds:
     async def test_claude_default_is_none(
         self, mock_anthropic_module: Any, mock_anthropic_class: Any
     ) -> None:
-        mock_anthropic_module.__version__ = "0.77.0"
+        # The factory leaves Claude's session timeout unset by default.
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_client = MagicMock()
         mock_client.models.list = AsyncMock(return_value=MagicMock(data=[]))
         mock_anthropic_class.return_value = mock_client
@@ -198,9 +202,10 @@ class TestClaudeProviderIterationLimit:
     def test_default_max_agent_iterations_is_50(
         self, mock_anthropic_module: Any, mock_anthropic_class: Any
     ) -> None:
+        # Direct Claude construction defaults to a 50-iteration limit.
         from conductor.providers.claude import ClaudeProvider
 
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_anthropic_class.return_value = MagicMock()
 
         provider = ClaudeProvider()
@@ -212,9 +217,10 @@ class TestClaudeProviderIterationLimit:
     def test_custom_max_agent_iterations(
         self, mock_anthropic_module: Any, mock_anthropic_class: Any
     ) -> None:
+        # An explicit iteration limit overrides Claude's constructor default.
         from conductor.providers.claude import ClaudeProvider
 
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_anthropic_class.return_value = MagicMock()
 
         provider = ClaudeProvider(max_agent_iterations=200)
@@ -226,9 +232,10 @@ class TestClaudeProviderIterationLimit:
     def test_max_session_seconds_stored(
         self, mock_anthropic_module: Any, mock_anthropic_class: Any
     ) -> None:
+        # Claude retains the session timeout supplied at construction.
         from conductor.providers.claude import ClaudeProvider
 
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_anthropic_class.return_value = MagicMock()
 
         provider = ClaudeProvider(max_session_seconds=600.0)
@@ -240,9 +247,10 @@ class TestClaudeProviderIterationLimit:
     def test_max_session_seconds_default_none(
         self, mock_anthropic_module: Any, mock_anthropic_class: Any
     ) -> None:
+        # Direct Claude construction leaves the session timeout unset by default.
         from conductor.providers.claude import ClaudeProvider
 
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_anthropic_class.return_value = MagicMock()
 
         provider = ClaudeProvider()
@@ -272,7 +280,7 @@ class TestClaudeProviderIterationLimit:
 
         monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
 
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_anthropic_class.return_value = MagicMock()
 
         provider = ClaudeProvider(max_session_seconds=1.0)
@@ -332,7 +340,7 @@ class TestClaudeProviderIterationLimit:
         """Test that agent-level max_agent_iterations overrides provider default."""
         from conductor.providers.claude import ClaudeProvider
 
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_client = MagicMock()
         mock_anthropic_class.return_value = mock_client
 
@@ -359,7 +367,7 @@ class TestClaudeProviderIterationLimit:
         """Test that provider default is used when agent doesn't override."""
         from conductor.providers.claude import ClaudeProvider
 
-        mock_anthropic_module.__version__ = "0.77.0"
+        mock_anthropic_module.__version__ = "1.15.0"
         mock_client = MagicMock()
         mock_anthropic_class.return_value = mock_client
 

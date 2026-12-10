@@ -15,13 +15,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections.abc import AsyncIterator
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from pydantic_ai import Agent, AgentRetries, UsageLimits
 from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import ModelResponse, TextPart, UserPromptPart
-from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import ToolOutput
 from pydantic_ai.tools import Tool
@@ -34,6 +36,98 @@ from conductor.providers._pydantic_ai.interrupt import (
     _make_interrupt_message,
     run_with_interrupt,
 )
+from conductor.providers._pydantic_ai.retry import RetryConfig, execute_with_retry
+
+
+@pytest.mark.parametrize(
+    ("recover", "output_budget", "expected_requests", "with_tool"),
+    [(True, 1, 2, False), (False, 1, 2, False), (False, 0, 1, False), (True, 1, 3, True)],
+)
+async def test_text_to_final_result_recovery_budget(
+    recover: bool, output_budget: int, expected_requests: int, with_tool: bool
+) -> None:
+    """Unusable text is never success and each dispatched correction is reported once."""
+    turns: list[str] = []
+    effects: list[str] = []
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    def record_effect() -> str:
+        effects.append("called")
+        return "recorded"
+
+    async def stream(
+        messages: list[Any], info: Any
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        if with_tool and not turns:
+            turns.append("record_effect")
+            yield {0: DeltaToolCall(name="record_effect", json_args="{}")}
+        elif recover and "plain text" in turns:
+            turns.append("final_result")
+            yield {0: DeltaToolCall(name="final_result", json_args='{"answer":"ok"}')}
+        else:
+            turns.append("plain text")
+            yield "not a structured result"
+
+    output = output_schema_to_pydantic_model("TextRecovery", {"answer": OutputField(type="string")})
+    assert output is not None
+    agent = Agent(
+        FunctionModel(stream_function=stream),
+        output_type=ToolOutput(output, name="final_result"),
+        retries=AgentRetries(tools=0, output=output_budget),
+        tools=[record_effect] if with_tool else [],
+    )
+
+    async def run() -> RunOutcome:
+        return await run_with_interrupt(
+            agent,
+            "format this",
+            interrupt_signal=asyncio.Event(),
+            has_output_schema=True,
+            event_callback=lambda name, data: events.append((name, data)),
+            max_parse_recovery_attempts=output_budget,
+        )
+
+    with patch("conductor.providers._pydantic_ai.retry.asyncio.sleep") as fake_sleep:
+        if recover:
+            result = await execute_with_retry(
+                run,
+                retry_config=RetryConfig(max_attempts=1),
+                agent_name="text-recovery",
+                event_callback=None,
+            )
+            assert result.result is not None
+            observed = result.result.output.model_dump()
+            assert observed == {"answer": "ok"}
+        else:
+            with pytest.raises(ProviderError) as exc_info:
+                await execute_with_retry(
+                    run,
+                    retry_config=RetryConfig(max_attempts=1),
+                    agent_name="text-recovery",
+                    event_callback=None,
+                )
+            assert exc_info.value.failure_kind == "parse_error"
+            observed = str(exc_info.value)
+        fake_sleep.assert_not_awaited()
+
+    recovery = [data for name, data in events if name == "agent_parse_recovery"]
+    assert len(turns) == expected_requests
+    assert effects == (["called"] if with_tool else [])
+    assert len(recovery) == output_budget
+    if recovery:
+        assert recovery == [
+            {"attempt": 1, "max_attempts": 1, "reason": "syntax", "error": recovery[0]["error"]}
+        ]
+        assert recovery[0]["error"]
+    print(
+        {
+            "requests": len(turns),
+            "turns": turns,
+            "tool_side_effects": len(effects),
+            "result": observed,
+            "recovery": recovery,
+        }
+    )
 
 
 @pytest.fixture(autouse=True)

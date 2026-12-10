@@ -18,12 +18,14 @@ from pydantic_ai.messages import (
     OutputToolResultEvent,
     PartDeltaEvent,
     PartStartEvent,
+    RetryFeedbackPart,
     RetryPromptPart,
     TextPart,
     TextPartDelta,
     ThinkingPart,
     ThinkingPartDelta,
     ToolCallPart,
+    ToolReturnPart,
 )
 
 from conductor.mcp.manager import FS_HINT, GENERIC_HINT, TRUNCATION_MARKER_PREFIX
@@ -44,21 +46,46 @@ def emit_output_recovery_event(
     *,
     attempt: int,
     max_attempts: int,
+    seen_attempts: set[int] | None = None,
 ) -> bool:
-    """Emit parse recovery metadata for an output-tool retry event."""
-    if not isinstance(event, OutputToolResultEvent) or not isinstance(event.part, RetryPromptPart):
+    """Emit parse recovery for an output retry, not a rejected function tool."""
+    part = event.part if isinstance(event, OutputToolResultEvent) else event
+    if isinstance(part, (RetryPromptPart, RetryFeedbackPart)):
+        error = part.model_response()
+    elif (
+        isinstance(event, OutputToolResultEvent)
+        and isinstance(part, ToolReturnPart)
+        and part.outcome == "retried"
+    ):
+        error = part.model_response_str(wrap_if_error=False)
+    else:
         return False
 
-    content = event.part.content
+    if not isinstance(part, RetryPromptPart) and part.retry is not None:
+        if part.retry.attempt is not None:
+            attempt = part.retry.attempt
+        if part.retry.max_retries is not None:
+            max_attempts = part.retry.max_retries
+    if not 1 <= attempt <= max_attempts:
+        return False
+    if seen_attempts is not None:
+        if attempt in seen_attempts:
+            return False
+        seen_attempts.add(attempt)
+
+    content = part.content
     is_schema_failure = not (
-        isinstance(content, list) and any(error.get("type") == "json_invalid" for error in content)
+        isinstance(content, list)
+        and any(isinstance(item, dict) and item.get("type") == "json_invalid" for item in content)
     )
+    if isinstance(part, RetryFeedbackPart) and part.retry.cause == "no_output":
+        is_schema_failure = False
     emit_parse_recovery_event(
         event_callback,
         attempt=attempt,
         max_attempts=max_attempts,
         is_schema_failure=is_schema_failure,
-        error=event.part.model_response(),
+        error=error,
     )
     return True
 

@@ -29,6 +29,7 @@ from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 
 from conductor.exceptions import ValidationError
+from conductor.providers._pydantic_ai.anthropic_client import build_anthropic_client_kwargs
 from conductor.providers._pydantic_ai.compaction import (
     CompactionConfig,
     build_tiered_compaction,
@@ -48,7 +49,7 @@ from conductor.providers.reasoning import (
 from conductor.telemetry import guards
 
 if TYPE_CHECKING:
-    import httpx
+    import httpx2
     from pydantic_ai import AgentToolset
 
     from conductor.config.schema import AgentDef
@@ -92,7 +93,7 @@ def _resolve_openai_model(
     default_model: str | None = None,
     api_key: str | None = None,
     base_url: str | None = None,
-    http_client: httpx.AsyncClient | None = None,
+    http_client: httpx2.AsyncClient | None = None,
     timeout: float | None = None,
     *,
     resolve_environment: bool = True,
@@ -111,7 +112,7 @@ def _resolve_openai_model(
         api_key: OpenAI API key. When passed explicitly it is used directly.
             Otherwise ``OPENAI_API_KEY`` is read from the environment.
         base_url: Optional custom API endpoint.
-        http_client: Optional ``httpx.AsyncClient`` to share across requests.
+        http_client: Optional ``httpx2.AsyncClient`` to share across requests.
         timeout: Request timeout in seconds. ``None`` lets the OpenAI SDK apply
             its own default.
         resolve_environment: Allow ambient credentials and endpoint fallback.
@@ -221,9 +222,12 @@ def _resolve_anthropic_model(
 
     # Disable transport-level retries; Conductor's execute_with_retry is the
     # only retry layer allowed by the provider plan (Must-NOT-Have double retry).
+    client_kwargs = build_anthropic_client_kwargs(
+        effective_api_key if resolve_environment else effective_api_key or "",
+        effective_auth_token if resolve_environment else effective_auth_token or "",
+    )
     anthropic_client = AsyncAnthropic(
-        api_key=effective_api_key if resolve_environment else effective_api_key or "",
-        auth_token=effective_auth_token if resolve_environment else effective_auth_token or "",
+        **client_kwargs,
         base_url=base_url if resolve_environment else base_url or "https://api.anthropic.com",
         timeout=timeout if timeout is not None else ANTHROPIC_NOT_GIVEN,
         max_retries=0,
@@ -616,7 +620,7 @@ def build_agent(
     toolsets: list[AgentToolset[Any]] | None = None,
     tools: list[Any] | None = None,
     backend: Literal["anthropic", "openai"] = "anthropic",
-    http_client: httpx.AsyncClient | None = None,
+    http_client: httpx2.AsyncClient | None = None,
     compaction: CompactionConfig | None = None,
     *,
     resolve_environment: bool = True,
@@ -643,7 +647,7 @@ def build_agent(
             bridge).
         tools: Optional plain Pydantic AI tools to register.
         backend: Which LLM backend to build the agent for.
-        http_client: Optional ``httpx.AsyncClient`` shared across model requests
+        http_client: Optional ``httpx2.AsyncClient`` shared across model requests
             (openai backend only).
         compaction: Optional resolved compaction config. When provided, a
             tiered compaction capability is attached to the agent.

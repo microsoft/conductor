@@ -5,7 +5,7 @@ provider stack relies on. The OpenAI model/provider classes below are backed
 by Conductor's direct ``openai`` dependency, not by the ``openai`` extra of
 ``pydantic-ai-slim``, which is deliberately not requested: it only adds the
 ``tiktoken`` tokenizer, which Conductor does not use and which has no Windows
-ARM64 wheels (issue #716). ``openai`` must be pinned to a 2.x API compatible
+ARM64 wheels (issue #716). ``openai`` must be pinned to a 3.x API compatible
 with ``AsyncOpenAI(..., max_retries=0)`` construction. A regression here would
 surface as an ImportError or TypeError long before any provider unit test
 runs, so this module acts as an early warning.
@@ -48,7 +48,7 @@ def test_import_claude_provider() -> None:
 
 
 def test_openai_async_client_construction() -> None:
-    """AsyncOpenAI accepts explicit max_retries=0 on the pinned 2.x API."""
+    """AsyncOpenAI accepts explicit max_retries=0 on the pinned 3.x API."""
     client = AsyncOpenAI(api_key="dummy", max_retries=0)
     assert client.max_retries == 0
 
