@@ -595,9 +595,16 @@ class HermesProvider(AgentProvider):
 
         # Populate token counts from the result dict when available.
         # Use explicit None-check (not `or`) so legitimate zero is preserved.
-        input_tokens: int | None = result.get("input_tokens")
+        # Hermes' ``input_tokens`` counts only the uncached part of the prompt,
+        # while ``AgentOutput.input_tokens`` includes the cache buckets.
+        # ``prompt_tokens`` is hermes' inclusive total, so it goes first.
+        cache_read_tokens: int | None = result.get("cache_read_tokens")
+        cache_write_tokens: int | None = result.get("cache_write_tokens")
+        input_tokens: int | None = result.get("prompt_tokens")
         if input_tokens is None:
-            input_tokens = result.get("prompt_tokens")
+            input_tokens = result.get("input_tokens")
+            if input_tokens is not None:
+                input_tokens += (cache_read_tokens or 0) + (cache_write_tokens or 0)
         output_tokens: int | None = result.get("output_tokens")
         if output_tokens is None:
             output_tokens = result.get("completion_tokens")
@@ -643,6 +650,8 @@ class HermesProvider(AgentProvider):
             tokens_used=tokens_used,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
+            cache_read_tokens=cache_read_tokens,
+            cache_write_tokens=cache_write_tokens,
             last_call_input_tokens=last_call_input_tokens,
             model=actual_model,
             partial=is_partial,
