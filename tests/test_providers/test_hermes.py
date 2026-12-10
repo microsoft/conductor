@@ -377,6 +377,22 @@ class TestHermesExecute:
         assert output.output_tokens == 50
         assert output.tokens_used == 150
 
+    def test_cached_prompt_tokens_are_included_in_input_tokens(
+        self, provider: HermesProvider
+    ) -> None:
+        """Hermes' ``input_tokens`` excludes cache; conductor's must include it."""
+        result = _make_result(input_tokens=100, output_tokens=50, total_tokens=1150, api_calls=1)
+        result.update(prompt_tokens=1100, cache_read_tokens=900, cache_write_tokens=100)
+        with patch("conductor.providers.hermes.AIAgent", create=True) as mock_agent:
+            mock_agent.return_value.run_conversation.return_value = result
+            output = self._run(provider.execute(_make_agent(), {}, "p"))
+
+        assert output.input_tokens == 1100
+        assert output.cache_read_tokens == 900
+        assert output.cache_write_tokens == 100
+        assert output.last_call_input_tokens == 1100
+        assert output.tokens_used == 1150
+
     def test_last_call_input_tokens_populated_for_single_call_run(
         self, provider: HermesProvider
     ) -> None:
