@@ -30,9 +30,10 @@ from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
+from rich.console import Console
 from textual.widgets._directory_tree import DirEntry
 
-from conductor.cli.app import Identity
+from conductor.cli.app import Identity, StopOutcome
 from conductor.cli.app import stop_records as cli_stop_records
 from conductor.fleet.records import RunRecord, read_run_record, write_run_record
 from conductor.fleet.tui import actions as tui_actions
@@ -709,24 +710,26 @@ class TestSharedImplementation:
 
         with (
             _fast_grace_period(),
-            patch("conductor.cli.pid.is_process_alive", side_effect=_alive_then_dead()),
+            # Refreshes must keep the target live; wait_for_exit confirms death after stopping.
+            patch("conductor.cli.pid.is_process_alive", return_value=True),
             patch("conductor.cli.app.os.kill"),
         ):
             real_stop_records = tui_actions.stop_records
 
-            def _tracking_stop_records(*args: object, **kwargs: object):
+            def _tracking_stop_records(targets: list[RunRecord], con: Console) -> StopOutcome:
                 seen_main_thread.append(threading.current_thread() is threading.main_thread())
-                return real_stop_records(*args, **kwargs)
+                return real_stop_records(targets, con)
 
             with patch.object(tui_actions, "stop_records", side_effect=_tracking_stop_records):
                 app = FleetApp()
                 async with app.run_test() as pilot:
                     await settle(pilot)
                     await pilot.press("k")
-                    # Not `settle`: the kill worker suspends on the
-                    # confirmation modal below, so waiting for all workers
-                    # here would deadlock.
-                    await pilot.pause()
+                    await wait_for(
+                        pilot,
+                        lambda: isinstance(app.screen, tui_actions.ConfirmKillModal),
+                        message="Kill confirmation modal did not open",
+                    )
                     await pilot.press("y")
                     await settle(pilot)
 
