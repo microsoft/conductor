@@ -208,6 +208,96 @@ def test_packed_child_cwd_validate_and_run(
         assert json.loads(execution.stdout) == {"marker": marker}
 
 
+@pytest.mark.parametrize(
+    "settings,expected_directory,in_child",
+    [
+        ("..", None, False),
+        ("../oci", None, False),
+        ("{{ workflow.dir }}/..", None, False),
+        (".", "main", False),
+        ("../assets", "assets", False),
+        ("../..", None, True),
+    ],
+)
+def test_composed_settings_stay_in_the_authoring_artifact(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settings: str,
+    expected_directory: str | None,
+    in_child: bool,
+) -> None:
+    # Requirement: CLI validation and execution grant only source-owned settings directories.
+    from tests.oci_handoff_fixture import publish_artifact, publish_composition
+    from tests.test_engine.test_local_workspace_agents import RecordingProvider
+
+    monkeypatch.setenv("CONDUCTOR_NO_UPDATE_CHECK", "1")
+    monkeypatch.chdir(tmp_path)
+    provider = RecordingProvider()
+
+    async def create(**kwargs: object) -> RecordingProvider:
+        return provider
+
+    monkeypatch.setattr("conductor.providers.registry.create_provider", create)
+    root_ref = "oci://registry.example/settings-root:v1"
+    child_ref = "oci://registry.example/settings-child:v1"
+    observe = (
+        "- name: observe\n  prompt: record mapped directory\n"
+        f"  settings_dir: {json.dumps(settings)}\n"
+    )
+    child_step = f"- {{name: child, type: workflow, workflow: '{child_ref}', "
+    child_step += "routes: [{to: '$end'}]}\n"
+    entry = "child" if in_child else "observe"
+    workspace = "" if in_child else "  workspace: {mode: shared, persistence: durable}\n"
+    parent = publish_artifact(
+        "root",
+        authored_root=(
+            f"workflow:\n  name: root\n  entry_point: {entry}\n"
+            f"{workspace}"
+            "  runtime: {provider: claude-agent-sdk}\n"
+            "agents: !yamlfile fixture-only/steps.yaml\n"
+        ),
+        authored_steps=child_step
+        if in_child
+        else observe + "  routes: [{to: child}]\n" + child_step,
+        children=(child_ref,),
+    )
+    child = (
+        publish_artifact(
+            "child",
+            authored_root=(
+                "workflow: {name: child, entry_point: observe}\n"
+                "agents: !yamlfile fixture-only/steps.yaml\n"
+            ),
+            authored_steps=observe + "  routes: [{to: '$end'}]\n",
+        )
+        if in_child
+        else publish_artifact("child", questions=False)
+    )
+    source = publish_composition(root_ref, {root_ref: parent, child_ref: child})
+    runner = CliRunner()
+    pin = source.identity.pinned_ref
+    validation = runner.invoke(app, ["validate", pin])
+    execution = runner.invoke(app, ["--silent", "run", pin, "--no-interactive"])
+
+    if expected_directory is None:
+        assert provider.calls == [], execution.output
+        assert execution.exit_code == 1, execution.output
+        assert "oci_source_escape" in execution.output
+        if settings.startswith("{{"):
+            assert validation.exit_code == 0, validation.output  # Checked after rendering.
+        else:
+            assert validation.exit_code == 1, validation.output
+            assert "oci_source_escape" in validation.output
+    else:
+        assert validation.exit_code == execution.exit_code == 0, (
+            validation.output,
+            execution.output,
+        )
+        (call,) = provider.calls
+        agent = call["agent"]
+        assert Path(agent.settings_dir) == Path(agent.working_dir).parent / expected_directory
+
+
 @pytest.mark.usefixtures("retained_capability")
 def test_sync_run_and_resume_share_registry_lifecycle(tmp_path: Path, monkeypatch) -> None:
     # Requirement: sync resume reuses failed-run bytes after runtime release, then deletes the tree.

@@ -1392,9 +1392,8 @@ class WorkflowEngine:
                         raise ConfigurationError("OCI execution directory is outside its tree.")
                 else:
                     logical = base / path
-        logical = oci_logical_directory(logical)
+        logical = oci_logical_directory(logical, prefix=scope)
         address = PurePosixPath(logical.as_posix())
-        check_oci_scope(address, scope)
         if docker:
             # Generated directories exist only in the live container workspace, so the
             # immutable CAS is not an existence oracle here. Agent realms validate the
@@ -1453,7 +1452,10 @@ class WorkflowEngine:
         else:
             candidate = live / logical
             scope = prefix if self._oci_files.source.composition is not None else None
-            checked_live_directory(live, logical.parent, prefix=scope)
+            # A workflow file can live at the tree root without granting that directory.
+            checked_live_directory(
+                live, logical.parent, prefix=scope if logical.parent.parts else None
+            )
             resolved = candidate.resolve()
             root = live.resolve(strict=True)
             if not resolved.is_relative_to(root):
