@@ -598,13 +598,30 @@ def validate_workflow_config(
             and _subworkflow_depth == 0
         ):
             from conductor.engine.bundle_prep import packed_workflows
+            from conductor.engine.run_manifest import compile_run_manifest
 
+            packed = tuple(
+                packed_workflows(config, workflow_path, oci_files, effective_provider=_oci_provider)
+            )
             _environment_context["packed_configs"] = {
                 (files.source.identity.pinned_ref, files.owner(path)): node
-                for node, path, files in packed_workflows(
-                    config, workflow_path, oci_files, effective_provider=_oci_provider
-                )
+                for node, path, files in packed
             }
+            for environment in (_environment_context["environments"] or {}).values():
+                if environment is None:
+                    continue
+                try:
+                    for node, path, files in packed:
+                        compile_run_manifest(
+                            node,
+                            workflow_path=path,
+                            environment=environment,
+                            root_provider_settings=config.workflow.runtime.provider,
+                            oci_files=files,
+                            _oci_root_workspace=config.workflow.workspace,
+                        )
+                except ConfigurationError as exc:
+                    errors.append(str(exc))
             _environment_context["packed_warnings"] = {}
             _environment_context["external_visits"] = 0
             _visited_subworkflows = frozenset(
@@ -2667,6 +2684,8 @@ def _validate_workspace_policy(
                 )
         if has_local and local_checks_passed and workflow_path is not None:
             if oci_files is not None:
+                if oci_files.source.composition is not None:
+                    continue  # The composed graph is compiled regardless of retention.
                 from conductor.engine.bundle_prep import packed_workflows
 
                 try:

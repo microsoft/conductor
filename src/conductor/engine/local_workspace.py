@@ -180,7 +180,8 @@ def check_oci_scope(logical: PurePosixPath, prefix: str | None) -> None:
         root = PurePosixPath(prefix)
         if logical.is_relative_to(root):
             return
-    elif not logical.parts or logical.parts[0].casefold() != "oci":
+    # The composed tree root contains every source, not just the root artifact.
+    elif logical.parts and logical.parts[0].casefold() != "oci":
         return
     raise LocalWorkspacePathError("oci_source_escape")
 
@@ -207,9 +208,10 @@ def checked_live_directory(work: Path, logical: PurePosixPath, *, prefix: str | 
     return str(candidate)
 
 
-def oci_logical_directory(logical: Path) -> Path:
+def oci_logical_directory(logical: Path, *, prefix: str | None = None) -> Path:
     """Normalize a directory relative to the verified OCI tree, without probing the CAS."""
     logical = Path(os.path.normpath(logical))
     if logical.anchor or ".." in logical.parts:
         raise ConfigurationError("OCI execution directory escapes its tree.")
+    check_oci_scope(PurePosixPath(logical.as_posix()), prefix)
     return logical
