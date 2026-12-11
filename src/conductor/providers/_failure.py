@@ -24,22 +24,22 @@ def _sdk_classes() -> dict[str, tuple[type[BaseException], ...]]:
     statuses: list[type[BaseException]] = []
     transports: list[type[BaseException]] = []
     local: list[type[BaseException]] = []
-    with contextlib.suppress(ImportError):
-        import httpx
-
-        timeouts.append(httpx.TimeoutException)
-        statuses.append(httpx.HTTPStatusError)
-        transports.extend((httpx.NetworkError, httpx.RemoteProtocolError))
-        # A malformed URL, scheme or proxy is local configuration, even when an
-        # SDK reports it as a connection error.
-        local.extend(
-            (
-                httpx.UnsupportedProtocol,
-                httpx.ProxyError,
-                httpx.LocalProtocolError,
-                httpx.InvalidURL,
+    for module_name in ("httpx", "httpx2"):
+        with contextlib.suppress(ImportError):
+            transport = __import__(module_name)
+            timeouts.append(transport.TimeoutException)
+            statuses.append(transport.HTTPStatusError)
+            transports.extend((transport.NetworkError, transport.RemoteProtocolError))
+            # A malformed URL, scheme or proxy is local configuration, even when an
+            # SDK reports it as a connection error.
+            local.extend(
+                (
+                    transport.UnsupportedProtocol,
+                    transport.ProxyError,
+                    transport.LocalProtocolError,
+                    transport.InvalidURL,
+                )
             )
-        )
     for module_name in ("openai", "anthropic"):
         with contextlib.suppress(ImportError, AttributeError):
             module: Any = __import__(module_name)

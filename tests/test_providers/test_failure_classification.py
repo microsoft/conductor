@@ -16,12 +16,14 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
+import anthropic
 import httpx
+import httpx2
 import openai
 import pytest
 from pydantic import BaseModel
 from pydantic_ai import Agent, AgentRetries
-from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, ModelRetry
+from pydantic_ai.exceptions import ModelAPIError, ModelConnectionError, ModelHTTPError, ModelRetry
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.output import ToolOutput
@@ -39,12 +41,12 @@ from conductor.providers.copilot import CopilotProvider, SDKResponse
 from conductor.providers.copilot import RetryConfig as CopilotRetryConfig
 
 
-def _request() -> httpx.Request:
-    return httpx.Request("POST", "https://api.example.com/v1/chat")
+def _request() -> httpx2.Request:
+    return httpx2.Request("POST", "https://api.example.com/v1/chat")
 
 
 def _status(status: int) -> openai.APIStatusError:
-    response = httpx.Response(status, text="boom", request=_request())
+    response = httpx2.Response(status, text="boom", request=_request())
     return openai.APIStatusError("boom", response=response, body=None)
 
 
@@ -58,7 +60,6 @@ class TestSdkProvenance:
         "make,expected",
         [
             (lambda: openai.APITimeoutError(request=_request()), "timeout"),
-            (lambda: httpx.ReadTimeout("slow", request=_request()), "timeout"),
             (lambda: _status(408), "timeout"),
             (lambda: _status(503), "provider_error"),
             (lambda: _status(400), "provider_error"),
@@ -84,13 +85,62 @@ class TestSdkProvenance:
         assert not is_request_timeout(RuntimeError("the request timeout expired"))
         assert api_failure_kind(ProviderError("timeout")) is None
 
-    def test_local_configuration_cause_is_excluded(self) -> None:
-        error = openai.APIConnectionError(request=_request())
-        error.__cause__ = httpx.UnsupportedProtocol("Request URL is missing a scheme")
-        assert api_failure_kind(error) is None
+    @pytest.mark.parametrize("transport", [httpx, httpx2])
+    @pytest.mark.parametrize("status,expected", [(408, "timeout"), (503, "provider_error")])
+    def test_transport_status(self, transport: Any, status: int, expected: str) -> None:
+        # Transport status errors carry the same provenance in either client.
+        request = transport.Request("POST", "https://api.example.com/v1/chat")
+        response = transport.Response(status, request=request)
+        with pytest.raises(transport.HTTPStatusError) as exc_info:
+            response.raise_for_status()
+        assert api_failure_kind(exc_info.value) == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("transport", [httpx, httpx2])
+    @pytest.mark.parametrize(
+        "connection_error",
+        [openai.APIConnectionError, anthropic.APIConnectionError],
+        ids=["openai", "anthropic"],
+    )
+    @pytest.mark.parametrize(
+        "cause_name,expected",
+        [
+            ("UnsupportedProtocol", None),
+            ("ProxyError", None),
+            ("LocalProtocolError", None),
+            ("InvalidURL", None),
+            ("ReadTimeout", "timeout"),
+            ("ConnectError", "provider_error"),
+            ("RemoteProtocolError", "provider_error"),
+        ],
+    )
+    async def test_transport_cause_survives_sdk_translation(
+        self,
+        transport: Any,
+        connection_error: type[openai.APIConnectionError] | type[anthropic.APIConnectionError],
+        cause_name: str,
+        expected: str | None,
+    ) -> None:
+        # SDK connection wrappers must not turn local faults into routable failures.
+        cause = getattr(transport, cause_name)("transport failure")
+        error = connection_error(request=_request())
+        error.__cause__ = cause
+
+        async def run() -> None:
+            raise ModelConnectionError(model_name="m", message="Connection error.") from error
+
+        with pytest.raises(ProviderError) as exc_info:
+            await execute_with_retry(
+                run,
+                retry_config=PaiRetryConfig(max_attempts=1),
+                event_callback=None,
+                agent_name="a",
+            )
+        assert exc_info.value.failure_kind == expected
+        assert api_failure_kind(cause) == expected
 
     def test_response_decoding_is_excluded(self) -> None:
-        response = httpx.Response(200, text="{}", request=_request())
+        response = httpx2.Response(200, text="{}", request=_request())
         error = openai.APIResponseValidationError(response=response, body={})
         assert api_failure_kind(error) is None
 
