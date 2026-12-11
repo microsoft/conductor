@@ -17,6 +17,8 @@ from pydantic_ai.messages import (
     OutputToolResultEvent,
     PartDeltaEvent,
     PartStartEvent,
+    RetryFeedbackPart,
+    RetryInfo,
     RetryPromptPart,
     TextPart,
     TextPartDelta,
@@ -256,6 +258,37 @@ class TestEmitOutputRecoveryEvent:
         assert emitted is True
         assert recorded[0][0] == "agent_parse_recovery"
         assert recorded[0][1]["reason"] == "syntax"
+
+    def test_typed_recovery_deduplicates_output_attempt(self) -> None:
+        """One output attempt produces one event even if both SDK representations appear."""
+        recorded: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        tool_result = OutputToolResultEvent(
+            part=ToolReturnPart(
+                tool_name="final_result",
+                tool_call_id="call-1",
+                content="missing answer",
+                outcome="retried",
+                retry=RetryInfo("validation_error", attempt=2, max_retries=3),
+            )
+        )
+        feedback = RetryFeedbackPart(
+            content="missing answer",
+            retry=RetryInfo("validation_error", attempt=2, max_retries=3),
+        )
+
+        for event in (tool_result, feedback):
+            emit_output_recovery_event(
+                event,
+                lambda _, payload: recorded.append(payload),
+                attempt=1,
+                max_attempts=1,
+                seen_attempts=seen,
+            )
+
+        assert recorded == [
+            {"attempt": 2, "max_attempts": 3, "reason": "schema", "error": "missing answer"}
+        ]
 
 
 class TestMaybeEmitToolTruncation:

@@ -24,10 +24,10 @@ The Claude provider enables Conductor workflows to use Anthropic's Claude models
 
 ```bash
 # Using uv (recommended)
-uv add 'anthropic>=0.77.0,<1.0.0'
+uv add 'anthropic>=1.12.1,<3'
 
 # Using pip
-pip install 'anthropic>=0.77.0,<1.0.0'
+pip install 'anthropic>=1.12.1,<3'
 ```
 
 ### 2. Set up your API key
@@ -81,6 +81,13 @@ The Claude provider delegates its agentic loop, tool execution, and structured o
 ## Behavioral & Migration Notes
 
 There are no user-facing breaking changes. Workflow YAML syntax, `runtime.provider: claude` configuration, provider contracts, and CLI commands remain completely unchanged.
+
+The provider requires `pydantic-ai-slim[anthropic]>=2.60.0,<3` and
+`anthropic>=1.12.1,<3`. These SDK versions use HTTPX2 internally; no workflow
+configuration change is needed. Structured output continues to use Conductor's
+explicit `ToolOutput`. Pydantic AI's upstream model profiles select automatic tool
+choice on models that reject forced tool calls, including Claude Opus 5.5 and
+Sonnet 5.5, while models that support forcing retain it.
 
 The transition to Pydantic AI includes the following internal behavioral changes:
 
@@ -592,23 +599,27 @@ agents:
 
 #### 7. SDK Version Warnings
 
-**Warning**: `Anthropic SDK version 0.75.0 is older than 0.77.0`
+**Warning**: `Anthropic SDK version 1.12.0 is older than 1.12.1`
 
-**Solution**: Upgrade the SDK:
+**Solution**: Upgrade to a supported SDK:
 
 ```bash
-uv add 'anthropic>=0.77.0,<1.0.0'
+uv add 'anthropic>=1.12.1,<3'
 # or
-pip install --upgrade 'anthropic>=0.77.0,<1.0.0'
+pip install --upgrade 'anthropic>=1.12.1,<3'
 ```
 
-**Warning**: `Anthropic SDK version 1.0.0 is >= 1.0.0`
+**Warning**: `Anthropic SDK version 3.0.0 is >= 3.0.0`
 
-**Solution**: This provider was tested with 0.77.x. Version 1.0.0 may have breaking changes. Pin to 0.77.x:
+**Solution**: Version 3 is outside the supported compatibility range. Install a
+supported 1.x or 2.x release:
 
 ```bash
-uv add 'anthropic>=0.77.0,<1.0.0'
+uv add 'anthropic>=1.12.1,<3'
 ```
+
+An unparseable SDK version is logged at debug level and does not prevent provider
+initialization. Check the installed package metadata if this message appears.
 
 #### 8. `models.list()` Not Supported (Azure AI Foundry, some gateways)
 
@@ -660,7 +671,7 @@ correct — it never contacts the Claude endpoint.
 
 ```python
 import anthropic
-print(anthropic.__version__)  # Should be >= 0.77.0
+print(anthropic.__version__)  # Should be >= 1.12.1 and < 3
 ```
 
 ## Cost Optimization

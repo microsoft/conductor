@@ -8,18 +8,34 @@ semantics, that Pydantic AI's own retry budget is disabled, and that the
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Callable, Coroutine
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import Mock, patch
 
-import httpx
+import anthropic
+import httpx2
 import openai
 import pytest
-from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UnexpectedModelBehavior
+from pydantic_ai.exceptions import (
+    ModelAPIError,
+    ModelConnectionError,
+    ModelContextWindowExceededError,
+    ModelHTTPError,
+    ModelOverloadedError,
+    ModelQuotaExceededError,
+    ModelRateLimitError,
+    ModelRequestTimeout,
+    ModelServerError,
+    ModelTimeoutError,
+    ModelUnavailableError,
+    UnexpectedModelBehavior,
+)
 
-from conductor.config.schema import AgentDef, RetryPolicy
+from conductor.config.schema import AgentDef, RetryPolicy, ToolOutputConfig
 from conductor.exceptions import ProviderError, ValidationError
+from conductor.providers._pydantic_ai import agent_builder
 from conductor.providers._pydantic_ai.agent_builder import build_agent
 from conductor.providers._pydantic_ai.retry import (
     RetryConfig,
@@ -29,13 +45,199 @@ from conductor.providers._pydantic_ai.retry import (
     _get_retry_after,
     _is_retryable_error,
     _resolve_retry_config,
+    _RetryWaitInterrupted,
     execute_with_retry,
 )
+from conductor.providers._pydantic_ai.runner import run_agent_pipeline
 
 
-def _make_http_request() -> httpx.Request:
+async def test_typed_retry_cooldown_can_be_interrupted_repeatedly() -> None:
+    """Repeated soft interrupts never dispatch a retry or consume the shared signal."""
+    requests = 0
+    signal = asyncio.Event()
+    retry_delays: list[float] = []
+
+    async def request() -> None:
+        nonlocal requests
+        requests += 1
+        raise ModelHTTPError.for_category(
+            ModelRateLimitError,
+            status_code=429,
+            model_name="stub",
+            headers={"Retry-After": "3600"},
+        )
+
+    def interrupt_on_retry(event: str, data: dict[str, Any]) -> None:
+        signal.set()
+        if event == "agent_retry":
+            retry_delays.append(data["delay"])
+
+    for expected in (1, 2):
+        with pytest.raises(_RetryWaitInterrupted):
+            # A regression cannot turn the fixture's one-hour hint into a real wait.
+            async with asyncio.timeout(0):
+                await execute_with_retry(
+                    request,
+                    retry_config=RetryConfig(max_attempts=2),
+                    interrupt_signal=signal,
+                    event_callback=interrupt_on_retry,
+                    agent_name="interrupt-retry",
+                )
+        assert requests == expected
+        assert signal.is_set()
+        signal.clear()
+    assert retry_delays == [3600, 3600]
+
+
+@pytest.mark.parametrize(
+    ("failure", "category", "retryable"),
+    [
+        ("connect", ModelConnectionError, True),
+        ("timeout", ModelTimeoutError, True),
+        ("rate_limit", ModelRateLimitError, True),
+        ("server", ModelServerError, True),
+        ("invalid", ModelAPIError, False),
+        ("auth", ModelAPIError, False),
+        ("quota", ModelQuotaExceededError, False),
+    ],
+)
+async def test_anthropic_pipeline_retries_only_transient_errors(
+    failure: Literal["connect", "timeout", "rate_limit", "server", "invalid", "auth", "quota"],
+    category: type[ModelAPIError],
+    retryable: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real Anthropic request and error mapper must honor Conductor's retry boundary."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    requests: list[str] = []
+    http_errors = {
+        "rate_limit": (429, "rate_limit_error", "try again"),
+        "server": (500, "api_error", "server fault"),
+        "invalid": (400, "invalid_request_error", "invalid input"),
+        "auth": (401, "authentication_error", "invalid key"),
+        "quota": (402, "invalid_request_error", "credit balance exhausted"),
+    }
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(str(request.url))
+        if len(requests) == 1:
+            if failure == "connect":
+                raise httpx2.ConnectError("controlled reset", request=request)
+            if failure == "timeout":
+                raise httpx2.ReadTimeout("controlled timeout", request=request)
+            status, kind, message = http_errors[failure]
+            return httpx2.Response(
+                status,
+                headers={"Retry-After": "9"} if failure == "rate_limit" else None,
+                json={"type": "error", "error": {"type": kind, "message": message}},
+            )
+        chunks = [
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_stub",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-5-5",
+                    "content": [],
+                    "stop_reason": None,
+                    "usage": {"input_tokens": 2, "output_tokens": 0},
+                },
+            },
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text", "text": ""},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "ok"},
+            },
+            {"type": "content_block_stop", "index": 0},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": 1},
+            },
+            {"type": "message_stop"},
+        ]
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text="".join(
+                f"event: {chunk['type']}\ndata: {json.dumps(chunk)}\n\n" for chunk in chunks
+            ),
+        )
+
+    definition = AgentDef(
+        name="anthropic-retry",
+        prompt="test",
+        timeout_seconds=None,
+        max_session_seconds=None,
+        max_agent_iterations=None,
+    )
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as http_client:
+        monkeypatch.setattr(
+            agent_builder,
+            "AsyncAnthropic",
+            lambda **kwargs: anthropic.AsyncAnthropic(http_client=http_client, **kwargs),
+        )
+
+        def build(toolsets: list[Any], *, max_parse_recovery_attempts: int, compaction: Any) -> Any:
+            return build_agent(
+                definition,
+                "",
+                "",
+                api_key="test-key",
+                base_url="https://stub.test",
+                default_model="claude-sonnet-5-5",
+                resolve_environment=False,
+                toolsets=toolsets,
+                max_parse_recovery_attempts=max_parse_recovery_attempts,
+                compaction=compaction,
+            )
+
+        async def run() -> Any:
+            return await run_agent_pipeline(
+                agent=definition,
+                rendered_prompt="test",
+                mcp_manager=None,
+                tools=[],
+                tool_output_config=ToolOutputConfig(),
+                retry_config=RetryConfig(max_attempts=2, base_delay=0, jitter=0),
+                interrupt_signal=None,
+                event_callback=lambda name, data: events.append((name, data)),
+                max_agent_iterations=10,
+                max_session_seconds=None,
+                default_model="claude-sonnet-5-5",
+                retry_history=[],
+                build_agent_fn=build,
+            )
+
+        with patch("conductor.providers._pydantic_ai.retry.asyncio.sleep") as fake_sleep:
+            if retryable:
+                assert (await run()).content == {"result": "ok"}
+                fake_sleep.assert_awaited_once_with(9.0 if failure == "rate_limit" else 0.0)
+            else:
+                with pytest.raises(ProviderError) as exc_info:
+                    await run()
+                assert isinstance(exc_info.value.__cause__, category)
+                assert not exc_info.value.is_retryable
+                fake_sleep.assert_not_awaited()
+
+    retries = [data for name, data in events if name == "agent_retry"]
+    assert len(requests) == (2 if retryable else 1)
+    if retryable:
+        assert len(retries) == 1
+        assert category.__name__ in retries[0]["error_type"]
+    else:
+        assert retries == []
+
+
+def _make_http_request() -> httpx2.Request:
     """Return a minimal httpx request for constructing openai exceptions."""
-    return httpx.Request("GET", "http://example.com")
+    return httpx2.Request("GET", "http://example.com")
 
 
 def _make_openai_rate_limit_error(retry_after: str | None = None) -> openai.RateLimitError:
@@ -44,14 +246,14 @@ def _make_openai_rate_limit_error(retry_after: str | None = None) -> openai.Rate
     headers: dict[str, str] = {}
     if retry_after is not None:
         headers["Retry-After"] = retry_after
-    response = httpx.Response(429, text="rate limited", headers=headers, request=request)
+    response = httpx2.Response(429, text="rate limited", headers=headers, request=request)
     return openai.RateLimitError("rate limited", response=response, body=None)
 
 
 def _make_openai_status_error(status_code: int) -> openai.APIStatusError:
     """Return a real openai APIStatusError subclass for the given status code."""
     request = _make_http_request()
-    response = httpx.Response(status_code, text="boom", request=request)
+    response = httpx2.Response(status_code, text="boom", request=request)
     mapping: dict[int, type[openai.APIStatusError]] = {
         400: openai.BadRequestError,
         401: openai.AuthenticationError,
@@ -183,18 +385,39 @@ class TestRetryClassification:
         assert _is_retryable_error(ModelHTTPError(status_code=400, model_name="claude-x")) is False
         assert _is_retryable_error(ModelHTTPError(status_code=401, model_name="claude-x")) is False
 
-    def test_bare_model_api_error_is_retryable(self) -> None:
-        """A bare ModelAPIError (connection/timeout translation) must be retryable."""
+    def test_bare_model_api_error_is_fatal(self) -> None:
+        """Transport-sounding prose alone must not trigger retry."""
         err = ModelAPIError(model_name="claude-x", message="Connection error.")
-        assert _is_retryable_error(err) is True
+        assert _is_retryable_error(err) is False
 
-    def test_model_api_error_has_no_other_subclasses(self) -> None:
-        """Canary: the blanket ``type(exception) is ModelAPIError`` retryable
-        arm is only safe while ``ModelHTTPError`` (already handled above and
-        returned first) is the *only* subclass of ``ModelAPIError``. If
-        pydantic-ai adds e.g. an auth or quota error as a new subclass, this
-        must fail loudly rather than let it silently become retryable."""
-        assert ModelAPIError.__subclasses__() == [ModelHTTPError]
+    @pytest.mark.parametrize(
+        ("category", "retryable"),
+        [
+            (ModelConnectionError, True),
+            (ModelTimeoutError, True),
+            (ModelRateLimitError, True),
+            (ModelServerError, True),
+            (ModelUnavailableError, True),
+            (ModelOverloadedError, True),
+            (ModelQuotaExceededError, False),
+            (ModelContextWindowExceededError, False),
+        ],
+    )
+    def test_typed_model_error_matrix(self, category: type[ModelAPIError], retryable: bool) -> None:
+        """The explicit category, not a generic HTTP status, controls retry."""
+        assert _is_retryable_error(category(model_name="claude-x", message="boom")) is retryable
+        for fatal_category in (ModelQuotaExceededError, ModelContextWindowExceededError):
+            if category is fatal_category:
+                http_error = ModelHTTPError.for_category(
+                    fatal_category, status_code=429, model_name="claude-x"
+                )
+                assert _is_retryable_error(http_error) is False
+
+    def test_request_deadline_is_retryable_timeout(self) -> None:
+        """A model-request deadline is distinct from an outer workflow deadline."""
+        error = ModelRequestTimeout(model_name="claude-x", timeout=1)
+        assert _is_retryable_error(error)
+        assert _classify_error(error) == "timeout"
 
 
 class TestOpenAIErrorClassification:
@@ -215,9 +438,11 @@ class TestOpenAIErrorClassification:
         assert _is_retryable_error(ModelHTTPError(404, model_name="gpt-4o")) is False
 
     def test_model_api_error_is_retryable(self) -> None:
-        """Wrapped ModelAPIError must be retryable."""
-        err = ModelAPIError(model_name="gpt-4o", message="stream interrupted")
+        """An unclassified broken stream remains retryable without provider markers."""
+        err = ModelAPIError(model_name="gpt-4o", message="stream interrupted", in_stream=True)
         assert _is_retryable_error(err) is True
+        err.provider_error_code = "invalid_request_error"
+        assert _is_retryable_error(err) is False
 
     def test_raw_openai_rate_limit_is_retryable(self) -> None:
         """Raw openai RateLimitError must be retryable."""
@@ -309,7 +534,7 @@ class TestOpenAIErrorClassification:
             _is_retryable_error(
                 openai.BadRequestError(
                     "bad",
-                    response=httpx.Response(400, request=request),
+                    response=httpx2.Response(400, request=request),
                     body={"type": "server_error"},
                 )
             )
@@ -319,7 +544,7 @@ class TestOpenAIErrorClassification:
             _is_retryable_error(
                 openai.InternalServerError(
                     "boom",
-                    response=httpx.Response(500, request=request),
+                    response=httpx2.Response(500, request=request),
                     body={"type": "invalid_request_error"},
                 )
             )
@@ -344,23 +569,111 @@ class TestOpenAIErrorClassification:
             is False
         )
 
-    def test_pydantic_ai_does_not_translate_bare_openai_api_error(self) -> None:
-        # Canary: the bare-APIError classification arm is only reachable while
-        # pydantic-ai's ``_map_api_errors`` lets a bare ``openai.APIError``
-        # through untranslated. If upstream widens its ``except`` clause, this
-        # test fails — and the fatal classification for client-side payload
-        # types must be revisited, because those errors would then arrive as
-        # ``ModelAPIError``, which is unconditionally retryable.
-        from pydantic_ai.models.openai import _map_api_errors
+    @pytest.mark.parametrize(
+        ("markers", "fatal_category"),
+        [
+            pytest.param({"type": "internal_server_error"}, None, id="internal-server"),
+            pytest.param({"type": "api_error"}, None, id="gateway-api-error"),
+            pytest.param({"type": "requests"}, None, id="requests"),
+            pytest.param({"type": "tokens"}, None, id="tokens"),
+            pytest.param({"code": "internal_server_error"}, None, id="recognized-code"),
+            pytest.param({"type": 500}, ModelAPIError, id="numeric-type"),
+            pytest.param({"type": ["server_error"]}, ModelAPIError, id="list-type"),
+            pytest.param({"code": {"value": "server_error"}}, ModelAPIError, id="dict-code"),
+            pytest.param({"code": 500}, ModelAPIError, id="numeric-code"),
+            pytest.param({}, None, id="no-markers"),
+            pytest.param({"type": "unrecognized"}, ModelAPIError, id="unknown-marker"),
+            pytest.param({"type": "invalid_request_error"}, ModelAPIError, id="invalid-request"),
+            pytest.param(
+                {"code": "context_length_exceeded"}, ModelContextWindowExceededError, id="context"
+            ),
+            pytest.param({"code": "insufficient_quota"}, ModelQuotaExceededError, id="quota"),
+        ],
+    )
+    async def test_openai_pipeline_translated_stream_retry_policy(
+        self, markers: dict[str, Any], fatal_category: type[ModelAPIError] | None
+    ) -> None:
+        """Real SSE error translation preserves the provider's retry decision and POST budget."""
+        requests: list[tuple[str, str]] = []
 
-        error = openai.APIError(
-            "boom",
-            _make_http_request(),
-            body={"type": "invalid_request_error"},
+        def respond(request: httpx2.Request) -> httpx2.Response:
+            requests.append((request.method, request.url.path))
+            if len(requests) == 1:
+                body = f"data: {json.dumps({'error': {'message': 'neutral', **markers}})}\n\n"
+            else:
+                assert len(requests) == 2
+                chunk = {
+                    "id": "chatcmpl-stub",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "gpt-4o",
+                    "choices": [
+                        {"index": 0, "delta": {"content": "retried"}, "finish_reason": "stop"}
+                    ],
+                }
+                body = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n"
+            return httpx2.Response(200, headers={"content-type": "text/event-stream"}, text=body)
+
+        definition = AgentDef(
+            name="stream-canary",
+            prompt="test",
+            timeout_seconds=None,
+            max_session_seconds=None,
+            max_agent_iterations=None,
         )
-        with pytest.raises(openai.APIError) as exc_info, _map_api_errors("gpt-4o"):
-            raise error
-        assert exc_info.value is error
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as client:
+
+            def build(
+                toolsets: list[Any], *, max_parse_recovery_attempts: int, compaction: Any
+            ) -> Any:
+                return build_agent(
+                    definition,
+                    "",
+                    "",
+                    backend="openai",
+                    api_key="sk-test",
+                    base_url="https://stub.test/v1",
+                    http_client=client,
+                    default_model="gpt-4o",
+                    toolsets=toolsets,
+                    max_parse_recovery_attempts=max_parse_recovery_attempts,
+                    compaction=compaction,
+                    resolve_environment=False,
+                )
+
+            failure: ProviderError | None = None
+            result = None
+            try:
+                result = await run_agent_pipeline(
+                    agent=definition,
+                    rendered_prompt="test",
+                    mcp_manager=None,
+                    tools=[],
+                    tool_output_config=ToolOutputConfig(),
+                    retry_config=RetryConfig(max_attempts=2, base_delay=0, jitter=0),
+                    interrupt_signal=None,
+                    event_callback=None,
+                    max_agent_iterations=10,
+                    max_session_seconds=None,
+                    default_model="gpt-4o",
+                    retry_history=[],
+                    build_agent_fn=build,
+                )
+            except ProviderError as error:
+                failure = error
+
+        calls = [("POST", "/v1/chat/completions")]
+        content = result.content if result is not None else None
+        if fatal_category is None:
+            assert (requests, content, failure) == (calls * 2, {"result": "retried"}, None)
+        else:
+            assert (requests, content) == (calls, None)
+            assert failure is not None and not failure.is_retryable
+            translated = failure.__cause__
+            assert isinstance(translated, ModelAPIError)
+            assert isinstance(translated, fatal_category)
+            assert translated.in_stream
+            assert isinstance(translated.__cause__, openai.APIError)
 
     def test_sdk_stream_error_payload_shape_is_what_we_classify(self) -> None:
         # Canary: drive a real ``openai.Stream`` over an SSE body carrying an
@@ -370,8 +683,8 @@ class TestOpenAIErrorClassification:
         # level deeper, `.type` becomes None and the marker-based
         # classification silently stops matching — this test fails instead.
         with openai.OpenAI(api_key="test-key") as client:
-            request = httpx.Request("POST", "http://example.com/v1/chat/completions")
-            response = httpx.Response(
+            request = httpx2.Request("POST", "http://example.com/v1/chat/completions")
+            response = httpx2.Response(
                 200,
                 headers={"content-type": "text/event-stream"},
                 content=(
@@ -396,8 +709,8 @@ class TestOpenAIErrorClassification:
         # fallback message — the exact shape the type-less retry branch
         # exists for.
         with openai.OpenAI(api_key="test-key") as client:
-            request = httpx.Request("POST", "http://example.com/v1/chat/completions")
-            response = httpx.Response(
+            request = httpx2.Request("POST", "http://example.com/v1/chat/completions")
+            response = httpx2.Response(
                 200,
                 headers={"content-type": "text/event-stream"},
                 content=b'data: {"error": "upstream overloaded"}\n\ndata: [DONE]\n\n',
@@ -438,7 +751,7 @@ class TestOpenAIErrorClassification:
         assert (
             _is_retryable_error(
                 openai.AuthenticationError(
-                    "unauthorized", response=httpx.Response(401, request=request), body=None
+                    "unauthorized", response=httpx2.Response(401, request=request), body=None
                 )
             )
             is False
@@ -446,7 +759,7 @@ class TestOpenAIErrorClassification:
         assert (
             _is_retryable_error(
                 openai.BadRequestError(
-                    "bad request", response=httpx.Response(400, request=request), body=None
+                    "bad request", response=httpx2.Response(400, request=request), body=None
                 )
             )
             is False
@@ -462,8 +775,25 @@ class TestOpenAIErrorClassification:
         assert _extract_status_code(_make_openai_status_error(500)) == 500
 
     def test_get_retry_after_from_model_http_error_returns_none(self) -> None:
-        """Wrapped ModelHTTPError loses Retry-After headers; fallback to backoff."""
+        """Without a server hint, the caller falls back to local backoff."""
         assert _get_retry_after(ModelHTTPError(429, model_name="gpt-4o")) is None
+
+    @pytest.mark.parametrize("invalid", [float("nan"), float("inf"), -1, 0])
+    def test_invalid_typed_delay_does_not_hide_structured_body(self, invalid: float) -> None:
+        """Malformed timing metadata must not mask a valid server minimum."""
+        error = ModelRateLimitError(
+            model_name="gpt-4o", message="limited", body={"retry_after": 12}, retry_after=invalid
+        )
+        assert _get_retry_after(error) == 12
+
+    def test_sdk_header_beats_typed_delay_and_body(self) -> None:
+        """An original SDK response header is preferred to translated metadata."""
+        error = ModelRateLimitError(
+            model_name="gpt-4o", message="limited", body={"retry_after": 12}, retry_after=8
+        )
+        assert _get_retry_after(error) == 8
+        error.__cause__ = _make_openai_rate_limit_error("3")
+        assert _get_retry_after(error) == 3
 
     def test_get_retry_after_from_raw_openai_rate_limit(self) -> None:
         """Raw openai RateLimitError with Retry-After header must be honored."""
@@ -574,7 +904,7 @@ class TestOpenAIErrorClassification:
             events.append((event_type, payload))
 
         request = _make_http_request()
-        response = httpx.Response(400, text="bad request", request=request)
+        response = httpx2.Response(400, text="bad request", request=request)
         bad_request = openai.BadRequestError("bad request", response=response, body=None)
         config = RetryConfig(max_attempts=3, base_delay=0.0, jitter=0.0)
         factory = _make_factory([bad_request])
@@ -891,12 +1221,12 @@ class TestExecuteWithRetry:
 
     @pytest.mark.asyncio
     async def test_retries_exhausted_on_model_api_error_names_root_cause(self) -> None:
-        """Exhaustion on a translated ModelAPIError must name the real
+        """Exhaustion on a translated ModelConnectionError must name the real
         transport failure rather than only the SDK's hardcoded "Connection
         error." message (issue #454 blocking finding), and must chain the
         original error via __cause__."""
         transport_error = ConnectionError("Name or service not known")
-        api_error = ModelAPIError(model_name="claude-x", message="Connection error.")
+        api_error = ModelConnectionError(model_name="claude-x", message="Connection error.")
         api_error.__cause__ = transport_error
         config = RetryConfig(max_attempts=2, base_delay=0.0, jitter=0.0)
         factory = _make_factory([api_error, api_error])
@@ -913,7 +1243,8 @@ class TestExecuteWithRetry:
             )
 
         assert exc_info.value.__cause__ is api_error
-        assert "Name or service not known" in exc_info.value.suggestion
+        suggestion = exc_info.value.suggestion
+        assert suggestion is not None and "Name or service not known" in suggestion
         assert exc_info.value.failure_kind == "provider_error"
 
     @pytest.mark.asyncio
@@ -1380,13 +1711,16 @@ class TestTerminalFailureClassification:
 
     @pytest.mark.asyncio
     async def test_declined_non_retryable_api_error_is_provider_error(self) -> None:
+        # A non-retryable HTTP 400 retains its status and provider failure kind.
         error = await self._terminal([ModelHTTPError(status_code=400, model_name="m")])
+        assert isinstance(error, ProviderError)
         assert error.failure_kind == "provider_error"
         assert error.status_code == 400
 
     @pytest.mark.asyncio
     async def test_exhausted_request_timeout_is_timeout(self) -> None:
-        api_error = ModelAPIError(model_name="m", message="Request timed out.")
+        # Exhausting retries on SDK request timeouts preserves the timeout failure kind.
+        api_error = ModelTimeoutError(model_name="m", message="Request timed out.")
         api_error.__cause__ = openai.APITimeoutError(request=_make_http_request())
         error = await self._terminal([api_error, api_error])
         assert error.failure_kind == "timeout"

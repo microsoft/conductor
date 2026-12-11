@@ -8,32 +8,9 @@ plain-text answers to a tool-output schema must be recovered in-session before
 ``execute_with_retry`` can see a result. If that internal budget is exhausted,
 Conductor retries the whole call.
 
-pydantic-ai translates the Anthropic SDK's own exceptions before Conductor
-ever sees them — a private helper (``_map_api_errors`` in
-``pydantic_ai.models.anthropic``) wraps the SDK call: an HTTP error response
-(``APIStatusError``, including ``RateLimitError``) becomes ``ModelHTTPError``,
-and a transport failure (``APIConnectionError``, including
-``APITimeoutError``) becomes a bare ``ModelAPIError``. Those are the
-exception types actually observed on the Anthropic path, not the SDK's own
-classes, so ``_is_retryable_error`` and ``_get_retry_after`` classify those
-translated types directly (issue #454). The translation also drops the
-original response headers, so a server's ``retry-after`` value is only
-recoverable through ``__cause__``, which the translator sets to the
-untranslated SDK exception via ``from e``.
-
-The OpenAI path is translated by the same-named ``_map_api_errors`` in
-``pydantic_ai.models.openai``, which catches only ``APIStatusError``
-(-> ``ModelHTTPError``) and ``APIConnectionError`` (-> ``ModelAPIError``).
-It deliberately does not catch the bare ``openai.APIError`` that
-``openai/_streaming.py`` raises for an ``error`` object embedded in an SSE
-body, so that one SDK class does reach Conductor untranslated and is
-classified directly in ``_is_retryable_error``. If pydantic-ai widens that
-``except`` clause, the branch goes dead and mid-stream errors arrive as
-``ModelAPIError`` — which is unconditionally retryable, reversing the fatal
-classification for client-side payload types. A canary test
-(``test_pydantic_ai_does_not_translate_bare_openai_api_error``) pins the
-upstream behavior so that change fails loudly instead of silently
-re-classifying errors.
+Pydantic AI translates SDK exceptions into provider-independent categories.
+The original SDK response can still be recovered through the explicit cause
+when translation does not retain the complete response body.
 """
 
 from __future__ import annotations
@@ -48,6 +25,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, cast
 
 import httpx
+import httpx2
 
 try:
     import anthropic
@@ -59,7 +37,18 @@ try:
 except ImportError:
     openai = None  # type: ignore[assignment]
 
-from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError
+from pydantic_ai.exceptions import (
+    ModelAPIError,
+    ModelConnectionError,
+    ModelContextWindowExceededError,
+    ModelHTTPError,
+    ModelQuotaExceededError,
+    ModelRateLimitError,
+    ModelRequestTimeout,
+    ModelServerError,
+    ModelTimeoutError,
+    ModelUnavailableError,
+)
 
 from conductor.config.schema import RetryPolicy
 from conductor.exceptions import (
@@ -73,6 +62,15 @@ from conductor.providers._failure import api_failure_kind
 logger = logging.getLogger(__name__)
 
 EventCallback = Callable[[str, dict[str, Any]], None]
+
+_request_rejection: type[ModelAPIError]
+try:
+    from pydantic_ai.exceptions import ModelRequestRejectedError
+except ImportError:
+    # At the dependency floor, context-window errors have no rejection superclass.
+    _request_rejection = ModelContextWindowExceededError
+else:
+    _request_rejection = ModelRequestRejectedError
 
 
 class _RetryWaitInterrupted(Exception):
@@ -151,7 +149,11 @@ def _classify_error(error: Exception) -> str:
     """
     from conductor.exceptions import TimeoutError as ConductorTimeoutError
 
-    if isinstance(error, (ConductorTimeoutError, asyncio.TimeoutError)):
+    if isinstance(
+        error, (ConductorTimeoutError, asyncio.TimeoutError, ModelTimeoutError, ModelRequestTimeout)
+    ):
+        return "timeout"
+    if isinstance(error, ModelHTTPError) and error.status_code == 408:
         return "timeout"
     if isinstance(error, ProviderError):
         if error.status_code == 408:
@@ -161,53 +163,69 @@ def _classify_error(error: Exception) -> str:
     return "provider_error"
 
 
-def _is_retryable_error(exception: Exception) -> bool:
-    """Determine if an error should trigger a retry.
+def _has_retryable_stream_marker(*markers: object) -> bool:
+    """Recognize the legacy OpenAI-compatible SSE error vocabulary."""
+    retryable_markers = {
+        "server_error",
+        "internal_server_error",
+        "requests",
+        "tokens",
+        "rate_limit_exceeded",
+        "rate_limit_error",
+        "overloaded_error",
+        "api_error",
+    }
+    return any(isinstance(marker, str) and marker in retryable_markers for marker in markers)
 
-    Extended to classify the ``ModelHTTPError``/``ModelAPIError`` types
-    pydantic-ai actually raises on this path (see the module docstring;
-    issue #454), plus the bare ``openai.APIError`` the OpenAI SDK raises for
-    an error object embedded in an SSE body, which pydantic-ai does **not**
-    translate and which is therefore reachable in production. The
-    SDK-class-name and ``anthropic.APIStatusError`` fallback below remains
-    unreachable in production but is kept intentionally — see the comment
-    at its definition.
-    """
+
+def _is_retryable_error(exception: Exception) -> bool:
+    """Prefer typed model categories, retaining raw SDK fallbacks for direct callers."""
     if isinstance(exception, ProviderError):
         return exception.is_retryable
 
-    # pydantic-ai translates the Anthropic SDK's exceptions before Conductor
-    # sees them (see the module docstring), so on this path neither the SDK
-    # class names nor the anthropic.APIStatusError isinstance check below ever
-    # match in production; that tail is kept as a fallback for non-pydantic-ai
-    # callers, for the tests that exercise it directly via the Mock* classes
-    # below, and as cheap insurance if pydantic-ai ever narrows its
-    # translation. Issue #454.
+    openai_stream = (
+        isinstance(exception, ModelAPIError)
+        and exception.in_stream
+        and openai is not None
+        and type(exception.__cause__) is openai.APIError
+    )
+    if openai_stream and isinstance(exception, ModelAPIError) and isinstance(exception.body, dict):
+        # The SDK mapper can discard a malformed type or turn a numeric code
+        # into a synthetic HTTP status. Neither is an actual response status.
+        body = cast("dict[object, object]", exception.body)
+        markers = (body.get("type"), body.get("code"))
+        if any(marker is not None and not isinstance(marker, str) for marker in markers):
+            return False
+
+    # Typed categories take precedence over HTTP status (quota can also be 429).
+    if isinstance(exception, (ModelQuotaExceededError, _request_rejection)):
+        return False
+    if isinstance(
+        exception,
+        (
+            ModelConnectionError,
+            ModelRequestTimeout,
+            ModelRateLimitError,
+            ModelServerError,
+            ModelUnavailableError,
+        ),
+    ):
+        return True
     if isinstance(exception, ModelHTTPError):
         code = exception.status_code
         return code == 429 or code == 408 or 500 <= code < 600
-    # A bare ModelAPIError is what APIConnectionError/APITimeoutError become —
-    # a transport failure, retryable for the same reason the SDK names below
-    # are. Checked with `type(...) is ...` rather than isinstance: ModelHTTPError
-    # is ModelAPIError's only subclass today (see the canary test asserting
-    # that), and it is already handled above, so this stays scoped to the
-    # bare base class rather than silently absorbing a future subclass that
-    # may not be a transient condition.
-    if type(exception) is ModelAPIError:
-        return True
+    if isinstance(exception, ModelAPIError):
+        if not exception.in_stream:
+            return False
+        markers = (exception.provider_error_type, exception.provider_error_code)
+        return all(marker is None for marker in markers) or (
+            openai_stream and _has_retryable_stream_marker(*markers)
+        )
 
     # The OpenAI SDK raises a bare APIError for an error object embedded in
     # an SSE body after the response has started (openai/_streaming.py).
     # Unlike the HTTP APIStatusError subclasses, that exception carries no
-    # status code — only the payload's free-form `type`/`code` passthroughs
-    # (no SDK enum backs them), so the retryable vocabulary is spelled out
-    # here with its sources:
-    #   - "server_error" / "internal_server_error": OpenAI mid-stream 5xx
-    #   - "requests" / "tokens" + code "rate_limit_exceeded": an OpenAI 429
-    #     (see the code literals in openai/types/beta/threads/run.py)
-    #   - "rate_limit_error" / "overloaded_error" / "api_error":
-    #     Anthropic-shaped gateways (e.g. LiteLLM) proxying that vocabulary
-    #     unchanged onto OpenAI-compatible endpoints
+    # status code, only the payload's free-form `type`/`code` passthroughs.
     # An exact-type check, not isinstance: APIStatusError subclasses (e.g.
     # BadRequestError) must keep their status-based classification below.
     if openai is not None and type(exception) is openai.APIError:
@@ -222,20 +240,7 @@ def _is_retryable_error(exception: Exception) -> bool:
             # passed. Treat it like the transport failures above rather
             # than burning the run.
             return True
-        retryable_markers = {
-            "server_error",
-            "internal_server_error",
-            "requests",
-            "tokens",
-            "rate_limit_exceeded",
-            "rate_limit_error",
-            "overloaded_error",
-            "api_error",
-        }
-        # `in` is type-agnostic: the SDK does not coerce, so a payload like
-        # {"type": 500} arrives as an int, simply misses the set, and stays
-        # fatal (unknown marker) rather than crashing the comparison.
-        return payload_type in retryable_markers or payload_code in retryable_markers
+        return _has_retryable_stream_marker(payload_type, payload_code)
 
     error_type_name = type(exception).__name__
 
@@ -316,6 +321,8 @@ def _terminal_failure_kind(exception: BaseException | None) -> FailureKind | Non
         return None
     if isinstance(exception, (ProviderError, ValidationError)):
         return failure_kind_of(exception)
+    if isinstance(exception, (ModelTimeoutError, ModelRequestTimeout)):
+        return "timeout"
     return _output_exhaustion_kind(exception) or api_failure_kind(exception)
 
 
@@ -337,13 +344,7 @@ def _parse_retry_after(value: Any) -> Decimal | None:
 
 
 def _retry_after_from_headers(exception: BaseException) -> Decimal | None:
-    """Extract a retry-after value from a rate-limit exception's response headers.
-
-    Split out of ``_get_retry_after`` so it can run against both the raised
-    exception and each ``__cause__`` in the chain, since pydantic-ai's
-    translated ``ModelHTTPError``/``ModelAPIError`` carry no response headers
-    of their own (issue #454).
-    """
+    """Extract a retry-after value from a raw SDK rate limit response."""
     error_type_name = type(exception).__name__
     is_rate_limit = False
     if anthropic is not None:
@@ -379,7 +380,7 @@ def _retry_after_from_body(body: Any) -> Decimal | None:
 
 def _get_retry_after(exception: Exception) -> Decimal | None:
     """Prefer SDK response headers over structured timing in a JSON body."""
-    response: httpx.Response | None = None
+    response: httpx.Response | httpx2.Response | None = None
     rate_limited = _extract_status_code(exception) == 429
     seen: set[int] = set()
     cause: BaseException | None = exception
@@ -392,18 +393,32 @@ def _get_retry_after(exception: Exception) -> Decimal | None:
             return retry_after
         if response is None and rate_limited:
             candidate = getattr(cause, "response", None)
-            if isinstance(candidate, httpx.Response) and candidate.status_code == 429:
+            if (
+                isinstance(candidate, (httpx.Response, httpx2.Response))
+                and candidate.status_code == 429
+            ):
                 response = candidate
         cause = cause.__cause__
 
+    if (
+        isinstance(exception, ModelHTTPError)
+        and (header := _parse_retry_after((exception.headers or {}).get("retry-after"))) is not None
+    ):
+        return header
+    if (
+        isinstance(exception, ModelAPIError)
+        and (delay := _parse_retry_after(exception.retry_after)) is not None
+    ):
+        return delay
+
     if response is not None:
         # OpenAI's SDK unwraps the JSON error object before passing it on, losing siblings.
-        with contextlib.suppress(ValueError, httpx.ResponseNotRead):
+        with contextlib.suppress(ValueError, httpx.ResponseNotRead, httpx2.ResponseNotRead):
             retry_after = _retry_after_from_body(response.json(parse_float=str, parse_int=str))
             if retry_after is not None:
                 return retry_after
 
-    if isinstance(exception, ModelHTTPError):
+    if isinstance(exception, ModelAPIError):
         return _retry_after_from_body(exception.body)
 
     return None

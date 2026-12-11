@@ -28,7 +28,7 @@ from uuid import uuid4
 from pydantic import ValidationError as PydanticValidationError
 from pydantic_ai import Agent, UsageLimits
 from pydantic_ai.exceptions import UsageLimitExceeded
-from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, RetryFeedbackPart, UserPromptPart
 from pydantic_ai.run import AgentRunResult
 from pydantic_graph.basenode import End
 
@@ -479,7 +479,7 @@ async def _stream_node_events(
     node: Any,
     run_context: Any,
     event_callback: EventCallback | None,
-    recovery_attempt: list[int],
+    recovery_attempts: set[int],
     max_parse_recovery_attempts: int,
 ) -> None:
     """Stream a node's events through the Conductor callback."""
@@ -488,14 +488,13 @@ async def _stream_node_events(
     async with node.stream(run_context) as stream:
         async for event in stream:
             emit_pydantic_event(agent, event, event_callback)
-            next_attempt = recovery_attempt[0] + 1
-            if emit_output_recovery_event(
+            emit_output_recovery_event(
                 event,
                 event_callback,
-                attempt=next_attempt,
+                attempt=max(recovery_attempts, default=0) + 1,
                 max_attempts=max_parse_recovery_attempts,
-            ):
-                recovery_attempt[0] = next_attempt
+                seen_attempts=recovery_attempts,
+            )
 
 
 async def _execute_node(
@@ -503,7 +502,7 @@ async def _execute_node(
     run: Any,
     node: Any,
     event_callback: EventCallback | None,
-    recovery_attempt: list[int],
+    recovery_attempts: set[int],
     max_parse_recovery_attempts: int,
 ) -> Any:
     """Execute a single graph node and emit its streaming events.
@@ -513,12 +512,22 @@ async def _execute_node(
     stream to forward Conductor events, then advance the graph with
     ``run.next(node)`` to obtain the following node.
     """
+    if event_callback is not None and Agent.is_model_request_node(node):
+        for part in node.request.parts:
+            if isinstance(part, RetryFeedbackPart):
+                emit_output_recovery_event(
+                    part,
+                    event_callback,
+                    attempt=max(recovery_attempts, default=0) + 1,
+                    max_attempts=max_parse_recovery_attempts,
+                    seen_attempts=recovery_attempts,
+                )
     await _stream_node_events(
         agent,
         node,
         run.ctx,
         event_callback,
-        recovery_attempt,
+        recovery_attempts,
         max_parse_recovery_attempts,
     )
     return await run.next(node)
@@ -590,7 +599,7 @@ async def run_with_interrupt(
             **({"managed_run": managed_run} if managed_run is not None else {}),
         )
 
-    recovery_attempt = [0]
+    recovery_attempts: set[int] = set()
     iteration = 0
     session_start = time.monotonic()
 
@@ -638,7 +647,7 @@ async def run_with_interrupt(
                             run,
                             node,
                             event_callback,
-                            recovery_attempt,
+                            recovery_attempts,
                             max_parse_recovery_attempts,
                         )
 
@@ -710,7 +719,7 @@ async def run_with_interrupt(
                             run,
                             next_node,
                             event_callback,
-                            recovery_attempt,
+                            recovery_attempts,
                             max_parse_recovery_attempts,
                         )
                     else:
@@ -721,7 +730,7 @@ async def run_with_interrupt(
                                     run,
                                     node,
                                     event_callback,
-                                    recovery_attempt,
+                                    recovery_attempts,
                                     max_parse_recovery_attempts,
                                 )
                             )

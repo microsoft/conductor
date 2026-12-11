@@ -7,6 +7,10 @@ and integration tests for real provider instances.
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -98,6 +102,64 @@ class TestProviderCoexistence:
 class TestProviderFactory:
     """Factory-level coexistence tests using mocked SDK construction."""
 
+    @pytest.mark.parametrize("provider_type", ["claude", "openai"])
+    def test_factory_without_anthropic_sdk(self, provider_type: str, tmp_path: Path) -> None:
+        """Without Anthropic, Claude gives install guidance and OpenAI still constructs."""
+        from conductor import __file__ as conductor_file
+
+        assert conductor_file is not None
+        probe = """
+import asyncio
+import sys
+
+assert "anthropic" not in sys.modules
+sys.modules["anthropic"] = None
+
+from conductor.exceptions import ProviderError
+from conductor.providers.factory import create_provider
+
+async def check():
+    if sys.argv[1] == "claude":
+        try:
+            await create_provider("claude", validate=False)
+        except ProviderError as error:
+            assert error.suggestion and "anthropic>=1.12.1,<3" in error.suggestion
+            print(error.suggestion)
+        else:
+            raise AssertionError("Claude accepted a missing SDK")
+    else:
+        provider = await create_provider("openai", validate=False)
+        try:
+            assert type(provider).__name__ == "OpenAIProvider"
+            print(type(provider).__name__)
+        finally:
+            await provider.close()
+
+asyncio.run(check())
+"""
+        env = {key: os.environ[key] for key in ("PATH", "SystemRoot") if key in os.environ}
+        env.update(
+            HOME=str(tmp_path),
+            USERPROFILE=str(tmp_path),
+            CONDUCTOR_HOME=str(tmp_path / "conductor"),
+            TMPDIR=str(tmp_path),
+            TEMP=str(tmp_path),
+            TMP=str(tmp_path),
+            PYTHONPATH=str(Path(conductor_file).resolve().parents[1]),
+            PYTHONDONTWRITEBYTECODE="1",
+            OPENAI_API_KEY="test-key",
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", probe, provider_type],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
     @pytest.mark.asyncio
     async def test_factory_can_create_both_providers(self) -> None:
         """Test that factory can create both provider types."""
@@ -108,7 +170,7 @@ class TestProviderFactory:
             patch("conductor.providers.claude.AsyncAnthropic") as mock_anthropic,
             patch("conductor.providers.claude.anthropic") as mock_module,
         ):
-            mock_module.__version__ = "0.77.0"
+            mock_module.__version__ = "1.15.0"
             mock_client = Mock()
             mock_anthropic.return_value = mock_client
             mock_client.close = AsyncMock()

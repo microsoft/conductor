@@ -29,6 +29,7 @@ import traceback
 from collections.abc import Callable, Coroutine
 from typing import TYPE_CHECKING, Any, cast, get_args
 
+from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel
 
 from conductor import redaction
@@ -37,6 +38,7 @@ from conductor.exceptions import ProviderError, ValidationError
 from conductor.execution.types import ManagedWorkspaceContext
 from conductor.mcp.manager import MCPManager
 from conductor.providers._generation_reset import close_mcp_managers_for_generation
+from conductor.providers._pydantic_ai.anthropic_client import build_anthropic_client_kwargs
 from conductor.providers._pydantic_ai.compaction_window import DEFAULT_MAX_TOKENS
 from conductor.providers.base import (
     AgentOutput,
@@ -260,7 +262,7 @@ class ClaudeProvider(AgentProvider):
         if not ANTHROPIC_SDK_AVAILABLE:
             raise ProviderError(
                 "Anthropic SDK not installed",
-                suggestion="Install with: uv add 'anthropic>=0.77.0,<1.0.0'",
+                suggestion="Install with: uv add 'anthropic>=1.12.1,<3'",
             )
 
         self._client: AsyncAnthropic | None = None
@@ -348,26 +350,25 @@ class ClaudeProvider(AgentProvider):
             return
 
         client_kwargs: dict[str, Any] = {"timeout": self._timeout}
-        if self._api_key is not None:
-            client_kwargs["api_key"] = self._api_key
-        if self._auth_token is not None:
-            client_kwargs["auth_token"] = self._auth_token
+        if (
+            not self._resolve_environment
+            or self._api_key is not None
+            or self._auth_token is not None
+        ):
+            effective_api_key = self._api_key
+            effective_auth_token = self._auth_token
+        else:
+            effective_api_key = os.environ.get("ANTHROPIC_API_KEY")
+            effective_auth_token = os.environ.get("ANTHROPIC_AUTH_TOKEN")
+        if not self._resolve_environment:
+            effective_api_key = effective_api_key or ""
+            effective_auth_token = effective_auth_token or ""
+        client_kwargs.update(build_anthropic_client_kwargs(effective_api_key, effective_auth_token))
         if self._base_url is not None:
             client_kwargs["base_url"] = self._base_url
         if not self._resolve_environment:
-            # None would let the SDK read the runner's credentials and URL.
-            client_kwargs["api_key"] = self._api_key or ""
-            client_kwargs["auth_token"] = self._auth_token or ""
             client_kwargs["base_url"] = self._base_url or "https://api.anthropic.com"
-        both_passed = bool(client_kwargs.get("api_key")) and bool(client_kwargs.get("auth_token"))
-        both_from_env = (
-            self._resolve_environment
-            and self._api_key is None
-            and self._auth_token is None
-            and bool(os.environ.get("ANTHROPIC_API_KEY"))
-            and bool(os.environ.get("ANTHROPIC_AUTH_TOKEN"))
-        )
-        if both_passed or both_from_env:
+        if effective_api_key and effective_auth_token:
             logger.warning(
                 "Both api_key and auth_token are set; the Anthropic SDK sends both "
                 "X-Api-Key and Authorization: Bearer headers on every request, so "
@@ -382,22 +383,23 @@ class ClaudeProvider(AgentProvider):
             logger.info(f"Initialized Claude provider with SDK version {self._sdk_version}")
 
             # Warn if version is outside expected range
-            if self._sdk_version != "unknown":
+            if self._sdk_version is not None and self._sdk_version != "unknown":
                 try:
-                    major, minor, patch = self._sdk_version.split(".")
-                    version_parts = (int(major), int(minor))
-                    if version_parts[0] == 0 and version_parts[1] < 77:
+                    sdk_version = Version(self._sdk_version)
+                except InvalidVersion:
+                    logger.debug(f"Could not parse SDK version: {self._sdk_version}")
+                else:
+                    if sdk_version < Version("1.12.1"):
                         logger.warning(
-                            f"Anthropic SDK version {self._sdk_version} is older than 0.77.0. "
+                            f"Anthropic SDK version {self._sdk_version} is older than 1.12.1. "
                             "Some features may not work correctly."
                         )
-                    elif version_parts[0] >= 1:
+                    elif sdk_version >= Version("3.0.0"):
                         logger.warning(
-                            f"Anthropic SDK version {self._sdk_version} is >= 1.0.0. "
-                            "This provider was tested with 0.77.x. Compatibility issues may occur."
+                            f"Anthropic SDK version {self._sdk_version} is >= 3.0.0. "
+                            "This provider supports versions >=1.12.1,<3.0.0. "
+                            "Compatibility issues may occur."
                         )
-                except (ValueError, AttributeError):
-                    logger.debug(f"Could not parse SDK version: {self._sdk_version}")
 
     def _validate_temperature(self, temperature: float) -> None:
         """Validate temperature parameter is in acceptable range.

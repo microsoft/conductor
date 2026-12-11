@@ -887,8 +887,13 @@ class TestPerBucketAllowance:
         assert set(result.deleted) == set(passes[2:])
 
     def test_each_monitor_has_its_own_allowance(self, temp_root: Path, fleet_env: Path) -> None:
-        a = [_service_log(temp_root, f"a{i}", "alpha", age_seconds=i) for i in range(3)]
-        b = [_service_log(temp_root, f"b{i}", "beta", age_seconds=100 + i) for i in range(3)]
+        a = [_service_log(temp_root, f"a{i}", "alpha", age_seconds=0) for i in range(3)]
+        b = [_service_log(temp_root, f"b{i}", "beta", age_seconds=0) for i in range(3)]
+        # Pin the newest log in each bucket independently of file creation timing.
+        now = time.time()
+        for i, log in enumerate(a + b):
+            timestamp = now - i
+            os.utime(log, (timestamp, timestamp))
 
         prune_event_logs(keep_last=1)
 

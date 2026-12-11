@@ -171,7 +171,7 @@ async def create_provider(
             if not OPENAI_SDK_AVAILABLE:
                 raise ProviderError(
                     "OpenAI provider requires the openai package",
-                    suggestion="Install with: uv add 'openai>=2.48.0'",
+                    suggestion="Install with: uv add 'openai>=3.26.0,<4'",
                 )
             openai_api_key: str | None = None
             openai_base_url: str | None = None
@@ -197,7 +197,7 @@ async def create_provider(
             if not ANTHROPIC_SDK_AVAILABLE:
                 raise ProviderError(
                     "Claude provider requires anthropic SDK",
-                    suggestion="Install with: uv add 'anthropic>=0.77.0,<1.0.0'",
+                    suggestion="Install with: uv add 'anthropic>=1.12.1,<3'",
                 )
             claude_auth_token: str | None = None
             claude_base_url: str | None = None

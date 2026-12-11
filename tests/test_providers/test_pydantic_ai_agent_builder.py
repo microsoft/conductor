@@ -8,14 +8,19 @@ extended-thinking budgets, and Anthropic API constraint coercion.
 
 from __future__ import annotations
 
+import json
+from collections.abc import AsyncIterator, Sequence
+from importlib.metadata import version
 from typing import Any
 from unittest.mock import patch
 
-import httpx
+import httpx2
 import pytest
+from anthropic import AsyncAnthropic, BadRequestError
+from packaging.version import Version
 from pydantic import BaseModel
 from pydantic_ai import Agent
-from pydantic_ai.exceptions import UnexpectedModelBehavior
+from pydantic_ai.exceptions import ModelHTTPError, UnexpectedModelBehavior
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.function import FunctionModel
@@ -23,12 +28,15 @@ from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.output import ToolOutput
 
 from conductor.config.schema import AgentDef, OutputField, ReasoningConfig
-from conductor.exceptions import ValidationError
+from conductor.exceptions import ProviderError, ValidationError
+from conductor.providers._pydantic_ai import agent_builder
 from conductor.providers._pydantic_ai.agent_builder import (
     DEFAULT_ANTHROPIC_MODEL,
     DEFAULT_OPENAI_MODEL,
     build_agent,
 )
+from conductor.providers._pydantic_ai.interrupt import run_with_interrupt
+from conductor.providers._pydantic_ai.retry import RetryConfig, execute_with_retry
 from conductor.providers.claude import ClaudeProvider
 
 
@@ -123,47 +131,14 @@ class TestModelMapping:
         default model, so schema-bearing agents without a model keep working.
         """
         import asyncio
-        import json
-
-        from anthropic import AsyncAnthropic
-        from pydantic_ai.providers.anthropic import AnthropicProvider
 
         captured: list[dict[str, Any]] = []
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            captured.append(json.loads(request.content))
-            return httpx.Response(
-                200,
-                json={
-                    "id": "msg_1",
-                    "type": "message",
-                    "role": "assistant",
-                    "model": DEFAULT_ANTHROPIC_MODEL,
-                    "content": [
-                        {
-                            "type": "tool_use",
-                            "id": "toolu_1",
-                            "name": "final_result",
-                            "input": {"answer": "ok"},
-                        }
-                    ],
-                    "stop_reason": "tool_use",
-                    "stop_sequence": None,
-                    "usage": {"input_tokens": 1, "output_tokens": 1},
-                },
-            )
-
-        client = AsyncAnthropic(
-            api_key="test-key",
-            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
-        )
-        model = AnthropicModel(
-            DEFAULT_ANTHROPIC_MODEL, provider=AnthropicProvider(anthropic_client=client)
-        )
         agent_def = AgentDef(name="mapper", output={"answer": OutputField(type="string")})
         pydantic_agent = build_agent(agent_def, system_prompt="", rendered_prompt="hi")
 
-        with pydantic_agent.override(model=model):
+        with pydantic_agent.override(
+            model=_mock_anthropic_model(DEFAULT_ANTHROPIC_MODEL, captured)
+        ):
             asyncio.run(pydantic_agent.run("hi"))
 
         body = captured[0]
@@ -374,9 +349,9 @@ class TestOpenAIBackend:
             build_agent(agent_def, system_prompt="", rendered_prompt="", backend="openai")
 
     def test_openai_http_client_is_forwarded(self) -> None:
-        """A provided httpx.AsyncClient must be forwarded to the OpenAI client."""
+        """A provided httpx2.AsyncClient must be forwarded to the OpenAI client."""
         agent_def = AgentDef(name="shared_client")
-        shared = httpx.AsyncClient()
+        shared = httpx2.AsyncClient()
 
         pydantic_agent = build_agent(
             agent_def,
@@ -890,62 +865,126 @@ class TestClientConstruction:
         assert isinstance(pydantic_agent.model, AnthropicModel)
         assert pydantic_agent.model.client.timeout == 120.0
 
-    def test_auth_token_reaches_client(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """The provided auth_token must reach the Anthropic SDK client as the sole credential."""
-        # Requirement: an explicit auth_token is sent as Authorization: Bearer,
-        # and the ambient ANTHROPIC_API_KEY must not ride along (the Anthropic
-        # SDK sends both headers when both credentials are set).
-        monkeypatch.delenv("ANTHROPIC_API_KEY")
-        agent_def = AgentDef(name="token_agent")
-
-        pydantic_agent = build_agent(
-            agent_def,
-            system_prompt="",
-            rendered_prompt="",
-            auth_token="bearer-token",
-        )
-
-        assert isinstance(pydantic_agent.model, AnthropicModel)
-        assert pydantic_agent.model.client.auth_token == "bearer-token"
-        assert pydantic_agent.model.client.auth_headers == {"Authorization": "Bearer bearer-token"}
-
-    def test_api_key_reaches_client(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """The provided api_key must reach the Anthropic SDK client as the sole credential."""
-        # Requirement: an explicit api_key is sent as X-Api-Key, and an ambient
-        # ANTHROPIC_AUTH_TOKEN must not ride along (SDK unit semantics).
-        monkeypatch.delenv("ANTHROPIC_API_KEY")
-        monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "ambient-token")
-        agent_def = AgentDef(name="key_agent")
-
-        pydantic_agent = build_agent(
-            agent_def,
-            system_prompt="",
-            rendered_prompt="",
-            api_key="sk-explicit",
-        )
-
-        assert isinstance(pydantic_agent.model, AnthropicModel)
-        assert pydantic_agent.model.client.auth_headers == {"X-Api-Key": "sk-explicit"}
-
-    def test_explicit_auth_token_suppresses_ambient_env_api_key(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        ("api_key", "auth_token", "resolve_environment", "expected", "absent"),
+        [
+            (
+                "test-key",
+                None,
+                True,
+                {"x-api-key": "test-key"},
+                ("authorization",),
+            ),
+            (
+                None,
+                "test-token",
+                True,
+                {"authorization": "Bearer test-token"},
+                ("x-api-key",),
+            ),
+            (
+                "test-key",
+                "test-token",
+                True,
+                {"x-api-key": "test-key", "authorization": "Bearer test-token"},
+                (),
+            ),
+            (
+                "test-key",
+                None,
+                False,
+                {"x-api-key": "test-key"},
+                ("authorization",),
+            ),
+            (
+                None,
+                "test-token",
+                False,
+                {"x-api-key": "", "authorization": "Bearer test-token"},
+                (),
+            ),
+        ],
+        ids=[
+            "api-key",
+            "bearer",
+            "dual",
+            "isolated-api-key-empty-bearer-suppression",
+            "isolated-bearer-empty-api-key-suppression",
+        ],
+    )
+    async def test_credentials_reach_real_sdk_request(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        api_key: str | None,
+        auth_token: str | None,
+        resolve_environment: bool,
+        expected: dict[str, str],
+        absent: tuple[str, ...],
     ) -> None:
-        """An explicit auth_token must not mix with an ambient ANTHROPIC_API_KEY."""
-        # Requirement: credentials resolve as a unit (SDK semantics) — an
-        # explicit credential disables env credential resolution, otherwise the
-        # ambient key would leak to whatever base_url points at via X-Api-Key.
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "ambient-key")
-        agent_def = AgentDef(name="unit_agent")
+        # Requirement: real SDK requests preserve credential headers without leaking ambient values.
+        from anthropic import AsyncAnthropic
 
-        pydantic_agent = build_agent(
-            agent_def,
-            system_prompt="",
-            rendered_prompt="",
-            auth_token="bearer-token",
-        )
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "ambient-key")
+        monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "ambient-token")
+        captured: list[dict[str, Any]] = []
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            captured.append({"url": str(request.url), "headers": dict(request.headers)})
+            return httpx2.Response(
+                200,
+                json={
+                    "id": "msg_credentials",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": DEFAULT_ANTHROPIC_MODEL,
+                    "content": [{"type": "text", "text": "ok"}],
+                    "stop_reason": "end_turn",
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                },
+            )
+
+        real_client = AsyncAnthropic
+
+        def make_client(**kwargs: Any) -> AsyncAnthropic:
+            kwargs["http_client"] = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+            return real_client(**kwargs)
+
+        agent_def = AgentDef(name="credential_wire")
+        with patch(
+            "conductor.providers._pydantic_ai.agent_builder.AsyncAnthropic",
+            side_effect=make_client,
+        ):
+            pydantic_agent = build_agent(
+                agent_def,
+                system_prompt="",
+                rendered_prompt="",
+                api_key=api_key,
+                auth_token=auth_token,
+                base_url="https://proxy.test",
+                resolve_environment=resolve_environment,
+            )
 
         assert isinstance(pydantic_agent.model, AnthropicModel)
-        assert pydantic_agent.model.client.auth_headers == {"Authorization": "Bearer bearer-token"}
+        client = pydantic_agent.model.client
+        try:
+            message = await client.messages.create(
+                model=DEFAULT_ANTHROPIC_MODEL,
+                max_tokens=8,
+                messages=[{"role": "user", "content": "Return ok"}],
+            )
+        finally:
+            await client.close()
+
+        assert message.content[0].model_dump()["text"] == "ok"
+        assert captured[0]["url"] == "https://proxy.test/v1/messages"
+        headers = captured[0]["headers"]
+        for name, value in expected.items():
+            assert headers[name] == value
+        for name in absent:
+            assert name not in headers
+        assert "ambient-key" not in headers.values()
+        assert "ambient-token" not in headers.values()
 
     def test_both_credentials_warns(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
@@ -959,7 +998,7 @@ class TestClientConstruction:
         agent_def = AgentDef(name="both_agent")
 
         with caplog.at_level("WARNING"):
-            build_agent(
+            pydantic_agent = build_agent(
                 agent_def,
                 system_prompt="",
                 rendered_prompt="",
@@ -967,6 +1006,7 @@ class TestClientConstruction:
                 auth_token="bearer-token",
             )
 
+        assert isinstance(pydantic_agent.model, AnthropicModel)
         assert any("Both api_key and auth_token" in r.message for r in caplog.records)
 
 
@@ -1041,6 +1081,321 @@ class TestToolSchemaSanitization:
         _assert_no_keys(schema, "ge", "le", "default")
 
 
+class _AnthropicMessagesStub:
+    """A finite, in-memory Messages endpoint with optional forcing support."""
+
+    def __init__(self) -> None:
+        self.allow_forcing = False
+        self.replies: list[TextPart | ToolCallPart] = []
+        self.requests: list[dict[str, Any]] = []
+
+    def respond(self, request: httpx2.Request) -> httpx2.Response:
+        assert request.method == "POST"
+        assert (request.url.scheme, request.url.host, request.url.path) == (
+            "https",
+            "proxy.test",
+            "/v1/messages",
+        )
+        assert request.url.query in {b"", b"beta=true"}
+        assert request.headers["x-api-key"] == "test-key"
+        assert "authorization" not in request.headers
+        body = json.loads(request.content)
+        self.requests.append(body)
+        if not self.allow_forcing and body["tool_choice"]["type"] in {"any", "tool"}:
+            return httpx2.Response(
+                400,
+                json={
+                    "type": "error",
+                    "error": {"type": "invalid_request_error", "message": "Forced tool choice"},
+                },
+            )
+
+        assert self.replies, "Unexpected extra model request"
+        reply = self.replies.pop(0)
+        if isinstance(reply, ToolCallPart):
+            block = {
+                "type": "tool_use",
+                "id": reply.tool_call_id,
+                "name": reply.tool_name,
+                "input": {},
+            }
+            delta = {"type": "input_json_delta", "partial_json": reply.args_as_json_str()}
+            content = {**block, "input": json.loads(reply.args_as_json_str())}
+            stop_reason = "tool_use"
+        else:
+            block = {"type": "text", "text": ""}
+            delta = {"type": "text_delta", "text": reply.content}
+            content = {**block, "text": reply.content}
+            stop_reason = "end_turn"
+
+        message = {
+            "id": f"msg_{len(self.requests)}",
+            "type": "message",
+            "role": "assistant",
+            "model": body["model"],
+            "content": [],
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }
+        if not body.get("stream"):
+            return httpx2.Response(
+                200, json={**message, "content": [content], "stop_reason": stop_reason}
+            )
+        events = [
+            {"type": "message_start", "message": message},
+            {"type": "content_block_start", "index": 0, "content_block": block},
+            {"type": "content_block_delta", "index": 0, "delta": delta},
+            {"type": "content_block_stop", "index": 0},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                "usage": {"output_tokens": 1},
+            },
+            {"type": "message_stop"},
+        ]
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text="".join(
+                f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
+            ),
+        )
+
+    def assert_output_requests(self, model: str, choices: Sequence[str]) -> None:
+        assert [body["tool_choice"] for body in self.requests] == [
+            {"type": choice} for choice in choices
+        ]
+        for body in self.requests:
+            assert body["model"] == model
+            assert "final_result" in {tool["name"] for tool in body["tools"]}
+            assert "format" not in body.get("output_config", {})
+
+
+@pytest.fixture
+async def anthropic_messages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncIterator[_AnthropicMessagesStub]:
+    stub = _AnthropicMessagesStub()
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(stub.respond)) as http_client:
+
+        def sdk_client(**kwargs: Any) -> AsyncAnthropic:
+            return AsyncAnthropic(http_client=http_client, **kwargs)
+
+        monkeypatch.setattr(agent_builder, "AsyncAnthropic", sdk_client)
+        yield stub
+
+
+class TestAnthropicStructuredOutputWire:
+    """Real agent, SDK and output validation behind a strict Messages fake."""
+
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-fable-5-1",
+            "claude-mythos-5-1",
+            *(
+                ["claude-fable-5-2", "claude-mythos-5-2"]
+                if Version(version("pydantic-ai-slim")) >= Version("2.80.0")
+                else []
+            ),
+        ],
+    )
+    async def test_models_that_reject_forcing_still_validate_output(
+        self, model: str, anthropic_messages: _AnthropicMessagesStub
+    ) -> None:
+        """A strict custom endpoint accepts auto with ToolOutput, not NativeOutput."""
+        anthropic_messages.replies = [ToolCallPart("final_result", {"answer": "ok"}, "toolu_final")]
+        agent = build_agent(
+            AgentDef(name="answer", model=model, output={"answer": OutputField(type="string")}),
+            system_prompt="",
+            rendered_prompt="hi",
+            api_key="test-key",
+            base_url="https://proxy.test",
+        )
+
+        outcome = await run_with_interrupt(
+            agent, "hi", interrupt_signal=None, event_callback=None, has_output_schema=True
+        )
+
+        assert outcome.result is not None
+        assert outcome.result.output.model_dump() == {"answer": "ok"}
+        anthropic_messages.assert_output_requests(model, ["auto"])
+
+    @pytest.mark.parametrize("allow_forcing", [True, False], ids=["control", "strict-400"])
+    async def test_forcing_profile_and_strict_400(
+        self, allow_forcing: bool, anthropic_messages: _AnthropicMessagesStub
+    ) -> None:
+        """Sonnet 4.6 still forces output, and a proxy rejection is never retried."""
+        model = "claude-sonnet-4-6"
+        anthropic_messages.allow_forcing = allow_forcing
+        anthropic_messages.replies = [ToolCallPart("final_result", {"answer": "ok"}, "toolu_final")]
+        agent = build_agent(
+            AgentDef(name="answer", model=model, output={"answer": OutputField(type="string")}),
+            system_prompt="",
+            rendered_prompt="hi",
+            api_key="test-key",
+            base_url="https://proxy.test",
+        )
+
+        async def run() -> BaseModel:
+            outcome = await run_with_interrupt(
+                agent, "hi", interrupt_signal=None, event_callback=None, has_output_schema=True
+            )
+            assert outcome.result is not None
+            output = outcome.result.output
+            assert isinstance(output, BaseModel)
+            return output
+
+        if allow_forcing:
+            assert (await run()).model_dump() == {"answer": "ok"}
+        else:
+            with pytest.raises(ProviderError) as error:
+                await execute_with_retry(
+                    run,
+                    retry_config=RetryConfig(max_attempts=2, base_delay=0, jitter=0),
+                    event_callback=None,
+                    agent_name="answer",
+                )
+            assert error.value.is_retryable is False
+            cause = error.value.__cause__
+            assert isinstance(cause, ModelHTTPError)
+            assert cause.status_code == 400
+            assert isinstance(cause.__cause__, BadRequestError)
+
+        anthropic_messages.assert_output_requests(model, ["any"])
+
+    @pytest.mark.parametrize(
+        ("budget", "recovers"),
+        [
+            pytest.param(1, True, id="text-recovers"),
+            pytest.param(0, False, id="text-no-budget"),
+            pytest.param(1, False, id="text-exhausted"),
+        ],
+    )
+    async def test_text_fallback_obeys_output_recovery_budget(
+        self,
+        budget: int,
+        recovers: bool,
+        anthropic_messages: _AnthropicMessagesStub,
+    ) -> None:
+        """Text never counts as structured success; one correction stays on auto."""
+        model = "claude-sonnet-5-5"
+        anthropic_messages.replies = [TextPart("unfinished") for _ in range(budget + 1)]
+        if recovers:
+            anthropic_messages.replies[1] = ToolCallPart(
+                "final_result", {"answer": "ok"}, "toolu_final"
+            )
+        agent = build_agent(
+            AgentDef(name="answer", model=model, output={"answer": OutputField(type="string")}),
+            system_prompt="",
+            rendered_prompt="hi",
+            api_key="test-key",
+            base_url="https://proxy.test",
+            max_parse_recovery_attempts=budget,
+        )
+        recovery_events: list[dict[str, Any]] = []
+
+        def record(event: str, payload: dict[str, Any]) -> None:
+            if event == "agent_parse_recovery":
+                recovery_events.append(payload)
+
+        async def run() -> BaseModel:
+            outcome = await run_with_interrupt(
+                agent,
+                "hi",
+                interrupt_signal=None,
+                event_callback=record,
+                has_output_schema=True,
+                max_parse_recovery_attempts=budget,
+            )
+            assert outcome.result is not None
+            output = outcome.result.output
+            assert isinstance(output, BaseModel)
+            return output
+
+        if recovers:
+            assert (await run()).model_dump() == {"answer": "ok"}
+        else:
+            with pytest.raises(UnexpectedModelBehavior, match="output retries"):
+                await run()
+
+        anthropic_messages.assert_output_requests(model, ["auto"] * (budget + 1))
+        assert len(recovery_events) == budget
+        if budget:
+            assert recovery_events[0]["attempt"] == 1
+            assert recovery_events[0]["max_attempts"] == budget
+            assert recovery_events[0]["reason"] == "syntax"
+            assert recovery_events[0]["error"]
+
+    async def test_lookup_result_survives_invalid_output_without_second_lookup(
+        self, anthropic_messages: _AnthropicMessagesStub
+    ) -> None:
+        """A schema retry does not repeat lookup, and its wire history links the tool ID."""
+        model = "claude-opus-5-5"
+        calls: list[str] = []
+
+        def lookup(key: str) -> str:
+            calls.append(key)
+            return "42"
+
+        anthropic_messages.replies = [
+            ToolCallPart("lookup", {"key": "item"}, "toolu_lookup"),
+            ToolCallPart("final_result", {"ratio": -1}, "toolu_invalid"),
+            ToolCallPart("final_result", {"ratio": 4}, "toolu_valid"),
+        ]
+        agent = build_agent(
+            AgentDef(
+                name="answer",
+                model=model,
+                output={"ratio": OutputField(type="number", minimum=0, maximum=10, nullable=True)},
+            ),
+            system_prompt="",
+            rendered_prompt="hi",
+            api_key="test-key",
+            base_url="https://proxy.test",
+            max_parse_recovery_attempts=1,
+            tools=[lookup],
+        )
+
+        outcome = await run_with_interrupt(
+            agent,
+            "hi",
+            interrupt_signal=None,
+            event_callback=None,
+            has_output_schema=True,
+            max_parse_recovery_attempts=1,
+        )
+
+        assert outcome.result is not None
+        assert outcome.result.output.model_dump() == {"ratio": 4}
+        assert calls == ["item"]
+        anthropic_messages.assert_output_requests(model, ["auto", "auto", "auto"])
+        first, second, third = anthropic_messages.requests
+        assert {tool["name"] for tool in first["tools"]} == {"lookup", "final_result"}
+        schema = next(
+            tool["input_schema"] for tool in first["tools"] if tool["name"] == "final_result"
+        )
+        ratio = schema["properties"]["ratio"]
+        assert ratio["minimum"] == 0
+        assert ratio["maximum"] == 10
+        _assert_no_keys(schema, "ge", "le", "default")
+        assert second["messages"][-2]["content"] == [
+            {"type": "tool_use", "id": "toolu_lookup", "name": "lookup", "input": {"key": "item"}}
+        ]
+        lookup_result = second["messages"][-1]["content"][0]
+        assert lookup_result["type"] == "tool_result"
+        assert lookup_result["tool_use_id"] == "toolu_lookup"
+        assert "42" in json.dumps(lookup_result["content"])
+        correction = third["messages"][-1]["content"][0]
+        assert correction["type"] == "tool_result"
+        assert correction["tool_use_id"] == "toolu_invalid"
+        assert correction["is_error"] is True
+
+
 def _mock_anthropic_model(model_name: str, captured: list[dict[str, Any]]) -> AnthropicModel:
     """Return an ``AnthropicModel`` that records request bodies and answers offline."""
     import json
@@ -1048,7 +1403,7 @@ def _mock_anthropic_model(model_name: str, captured: list[dict[str, Any]]) -> An
     from anthropic import AsyncAnthropic
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         body = json.loads(request.content)
         captured.append(body)
         if body.get("tools"):
@@ -1078,7 +1433,7 @@ def _mock_anthropic_model(model_name: str, captured: list[dict[str, Any]]) -> An
                 if body.get("tools")
                 else {"type": "text", "text": "ok"}
             )
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={
                     **message,
@@ -1098,7 +1453,7 @@ def _mock_anthropic_model(model_name: str, captured: list[dict[str, Any]]) -> An
             },
             {"type": "message_stop"},
         ]
-        return httpx.Response(
+        return httpx2.Response(
             200,
             headers={"content-type": "text/event-stream"},
             text="".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events),
@@ -1106,7 +1461,7 @@ def _mock_anthropic_model(model_name: str, captured: list[dict[str, Any]]) -> An
 
     client = AsyncAnthropic(
         api_key="test-key",
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
     )
     return AnthropicModel(model_name, provider=AnthropicProvider(anthropic_client=client))
 
