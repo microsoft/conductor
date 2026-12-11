@@ -1791,8 +1791,13 @@ redirects, and its built-in request retries. During composition acquisition,
 Conductor only resolves or fetches graph-declared child refs online on the
 explicitly requested root's canonical authority (host and port), using the
 root acquisition's auth mode. A child pin on another authority needs a
-verified local receipt and CAS; a child tag there also needs readiness from a
-separate pull of that tag. Crossing to a cached child does not change the root
+verified local receipt and CAS; a child tag there also needs a local readiness
+record for that exact registry, repository, and tag. An online
+`conductor bundle pull <tag-ref>` creates or refreshes that record. A prior
+cold `conductor run <tag-ref>` that acquired a composition with that exact tag
+as its root can already have created it, so no additional pull is needed if
+the local data is intact. Running a standalone leaf does not create readiness;
+pull its exact tag instead. Crossing to a cached child does not change the root
 authority for its descendants. This restricts graph-selected registry refs,
 not the token or storage endpoints or redirects ORAS uses for allowed requests.
 Conductor does not retry uploads independently. Conductor sanitizes
