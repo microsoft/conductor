@@ -29,6 +29,11 @@ from conductor.engine.checkpoint import CheckpointManager
 runner = CliRunner()
 
 
+def _strip_error_panel_wrap(stderr: str) -> str:
+    """Keep the line break but remove the panel borders and padding around it."""
+    return re.sub(r" *│\n│ +", "\n", stderr)
+
+
 def test_oci_resume_hint_prints_a_copyable_powershell_command() -> None:
     # Requirement: Windows users can paste a literal spaced path into PowerShell intact.
     from conductor.cli import run
@@ -3039,6 +3044,7 @@ class TestResumeRestoresRegistryRequirements:
     def test_unrecoverable_provenance_is_reported(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        # Requirement: resume reports missing or invalid provenance without fetching.
         import shutil
 
         from conductor.registry.cache import _meta_dir
@@ -3054,12 +3060,13 @@ class TestResumeRestoresRegistryRequirements:
             result = runner.invoke(app, ["resume", "--from", str(checkpoint), "--no-interactive"])
 
         assert result.exit_code != 0
-        assert "missing or invalid" in " ".join(result.output.split())
+        assert "missing or invalid" in " ".join(_strip_error_panel_wrap(result.stderr).split())
 
     @pytest.mark.parametrize("damage", ["unreadable", "directory", "invalid-utf8"])
     def test_unreadable_provenance_reports_actionable_registry_error(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
     ) -> None:
+        # Requirement: unusable provenance names the file and gives a pinned recovery reference.
         from conductor.registry.cache import _meta_dir, ensure_cached_workflow
         from conductor.registry.errors import RegistryError
 
@@ -3093,10 +3100,11 @@ class TestResumeRestoresRegistryRequirements:
             result = runner.invoke(app, ["resume", "--from", str(checkpoint), "--no-interactive"])
 
         assert result.exit_code == 1, result.output
-        output = " ".join(result.output.split())
-        assert "source.json" in output
-        assert "registry reference" in output
-        assert "name@registry#<sha>" in output
+        stderr = _strip_error_panel_wrap(result.stderr)
+        assert "registry reference" in " ".join(stderr.split())
+        # Allow wraps inside literal tokens without ignoring spaces within a rendered line.
+        for token in ("source.json", "name@registry#<sha>"):
+            assert re.search(r"\n?".join(map(re.escape, token)), stderr), result.stderr
         providers.assert_not_called()
 
     def test_explicit_cached_path_is_restored(
