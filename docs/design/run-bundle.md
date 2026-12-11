@@ -4,17 +4,37 @@ Status: **Implemented**
 
 ## Summary
 
-A run bundle is an immutable, content-addressed archive holding every file a
-workflow run depends on. This includes the root workflow document, external
-file includes (`!file` and `!yamlfile`), Jinja2 template closures (`{% include %}`),
-sub-workflows (local and registry-backed), skills, plugins, and declared static
-assets.
+A run bundle is an immutable, content-addressed archive of a workflow's
+statically collected file closure. This includes the root workflow document,
+external file includes (`!file` and `!yamlfile`), Jinja2 template closures
+(`{% include %}`), packaged file sub-workflows, skills, plugins, and declared
+static assets.
 
 The bundle packages all dependencies into a unified, relocatable POSIX `tree/`
 namespace stored in a content-addressed store (CAS) at
 `$CONDUCTOR_HOME/cache/bundles/sha256-<hex>/`. Manifest metadata retains the
 canonical `sha256:<hex>` digest spelling; only the filesystem key uses a hyphen
 so it is portable to Windows.
+
+### Boundary with OCI composition
+
+The self-contained file closure does not include separately published OCI
+children. On OCI push, the artifact's OCI config records direct `children`
+edges with the packaged workflow's logical path (`owner`) and literal OCI
+reference (`ref`). These edges are not file bindings and do not change the
+parent bundle's content digest. An OCI composition snapshot separately records
+the root manifest pin and the resolutions of child selectors. The snapshot ID
+is neither the parent OCI manifest digest nor the parent bundle digest.
+
+The managed run projects verified artifacts into one writable workspace, with
+the root at its usual location and child trees under `tree/oci/<manifest hex>`.
+This derived workspace leaves the individual archives and CAS entries unchanged.
+The workspace staging digest is not the parent `bundle_digest` recorded for
+resume. Agents, scripts and direct stdio MCP steps use the shared root run
+base for default and relative working directories; `workflow.dir` and
+`workflow.file`, settings and dependency lookups retain their source artifact.
+See [OCI selector behavior](../cli-reference.md#running-workflows-from-oci-bundles)
+for acquisition and cache readiness.
 
 ## Motivation
 
@@ -249,9 +269,9 @@ Conductor uses different hashing strategies for different purposes:
 * **`conductor.mcp.serve.pinning`:** Computes a SHA-256 hash of the root workflow
   file only. This lightweight check verifies that an MCP tool definition has not
   changed on disk since server startup.
-* **Run Bundle:** Computes a comprehensive content digest across the entire
-  transitive dependency closure, including all partial templates, sub-workflows,
-  skills, and assets.
+* **Run Bundle:** Computes a content digest across the packaged file closure,
+  including partial templates, packaged sub-workflows, skills, and assets.
+  Separate OCI children are tracked by the composition snapshot instead.
 
 ## Relationship to `ResolvedRunManifest`
 
