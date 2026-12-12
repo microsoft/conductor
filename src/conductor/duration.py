@@ -81,3 +81,25 @@ def parse_duration(value: str | int | float) -> float:
     number = float(match.group("value"))
     unit = match.group("unit") or "s"
     return number * _UNIT_TO_SECONDS[unit]
+
+
+def format_duration(seconds: float) -> str:
+    """Format a duration in seconds as a compact string.
+
+    The inverse of :func:`parse_duration` for display: the largest unit
+    that fits is used, so ``format_duration(7200)`` is ``"2h"`` and
+    ``format_duration(0.5)`` is ``"500ms"``.
+
+    Args:
+        seconds: The duration in seconds.
+
+    Returns:
+        A string ``parse_duration`` accepts.
+    """
+    if seconds > 3600:
+        return f"{int(seconds // 3600)}h"
+    if seconds > 60:
+        return f"{int(seconds // 60)}m"
+    if seconds >= 1:
+        return f"{int(seconds)}s"
+    return f"{int(seconds * 1000)}ms"
