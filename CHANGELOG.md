@@ -11,6 +11,27 @@ Pending changes are collected as fragment files in [`changelog.d/`](changelog.d/
 and compiled into this file at release time.
 
 <!-- towncrier release notes start -->
+## [0.1.54] - 2026-12-12
+
+### Fixed
+
+- Claude agents with structured output now work with models that reject forced
+  tool calls, including Claude Opus 5.5 and Sonnet 5.5, without workflow YAML
+  changes. These models use automatic tool choice; models that support forced
+  tool calls keep their existing behavior. (#658)
+- The `hermes` provider now reports `input_tokens` including cached prompt tokens
+  and passes through the cache read/write counts, so token totals and cost are no
+  longer understated when prompt caching is active. (#726)
+- The `claude` and `openai` providers now distinguish exhausted quota and rejected
+  requests (including context-window limits) from transient failures when deciding
+  whether to retry. They honor server-provided retry delays and continue to retry
+  temporary connection, request-timeout, rate-limit and server failures. (#730)
+- With the `claude` and `openai` providers, invalid URLs, unsupported URL schemes,
+  proxy errors and local protocol errors remain fatal instead of triggering
+  `on_failure`, including with the updated provider SDKs. Request timeouts and
+  remote network or protocol failures remain eligible for failure routing. (#730)
+
+
 ## [0.1.53] - 2026-12-09
 
 ### Added
