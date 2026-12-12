@@ -7,11 +7,10 @@ import json
 import os
 import posixpath
 from dataclasses import dataclass, replace
-from pathlib import Path
-from typing import Any
+from pathlib import Path, PurePosixPath
 
 from conductor.exceptions import ConfigurationError
-from conductor.execution.types import AgentSpec, BundleRef
+from conductor.execution.types import AgentSpec, BundleRef, BundleSourcePaths
 
 _REMEDY = (
     "Declare the path under workflow.bundle.additional_roots or include the skill/plugin "
@@ -35,36 +34,40 @@ class DockerAgentPathMapping:
     working_dir_candidates: tuple[str, ...]
 
 
-def _matches_file(source: Path, logical: str, entries: dict[str, str], store_path: str) -> bool:
-    if not source.is_file() or logical not in entries:
+def _matches_file(source: Path, logical: str, layout: BundleSourcePaths) -> bool:
+    if not source.is_file() or logical not in layout.entries:
         return False
     if source.is_symlink():
-        staged = Path(store_path) / logical
+        staged = Path(layout.store_path) / logical
         return staged.is_file() and source.read_bytes() == staged.read_bytes()
     digest = "sha256:" + hashlib.sha256(source.read_bytes()).hexdigest()
-    return digest == entries[logical]
+    return digest == layout.entries[logical]
 
 
-def _map_skill(
-    directory: str, bundle: BundleRef, manifest: dict[str, Any], entries: dict[str, str]
-) -> str:
+def _map_skill(directory: str, layout: BundleSourcePaths, prefix: str | None) -> str:
     source = Path(os.path.abspath(directory))
     paths = {
-        os.path.normcase(os.path.abspath(host)): namespace for host, namespace in bundle.agent_paths
+        os.path.normcase(os.path.abspath(host)): namespace for host, namespace in layout.agent_paths
     }
     namespace = paths.get(os.path.normcase(str(source)))
     if namespace is not None and ".." not in namespace.split("/"):
         topology = "tree/" + namespace + "/SKILL.md"
-        if topology in manifest.get("skills_topology", {}).values() and _matches_file(
-            source / "SKILL.md", topology, entries, bundle.store_path
+        staged = (PurePosixPath("/workspace") / (prefix or "") / namespace).as_posix()
+        # A composed source's indexed entries were checked while creating its owned tree.
+        # Only the legacy bundle needs to compare external host paths with that tree.
+        if (
+            topology in layout.entries
+            and topology in layout.skills_topology.values()
+            and (prefix is not None or _matches_file(source / "SKILL.md", topology, layout))
         ):
             if namespace.startswith("skills/"):
-                return "/workspace/" + namespace
+                return staged
             if namespace.startswith("plugins/"):
                 plugin_name = namespace.split("/")[1]
-                plugin_manifest = manifest.get("plugins_topology", {}).get(plugin_name)
+                plugin_manifest = layout.plugins_topology.get(plugin_name)
                 if (
                     isinstance(plugin_manifest, str)
+                    and plugin_manifest in layout.entries
                     and plugin_manifest.startswith(f"tree/plugins/{plugin_name}/")
                     and ".." not in plugin_manifest.split("/")
                 ):
@@ -72,15 +75,16 @@ def _map_skill(
                     plugin_root = next(
                         (
                             Path(host)
-                            for host, mapped in bundle.agent_paths
+                            for host, mapped in layout.agent_paths
                             if mapped == f"plugins/{plugin_name}"
                         ),
                         None,
                     )
-                    if plugin_root is not None and _matches_file(
-                        plugin_root / relative, plugin_manifest, entries, bundle.store_path
+                    if plugin_root is not None and (
+                        prefix is not None
+                        or _matches_file(plugin_root / relative, plugin_manifest, layout)
                     ):
-                        return "/workspace/" + namespace
+                        return staged
     raise ConfigurationError(
         f"Agent skill directory {directory!r} is not present in the staged bundle topology.",
         suggestion=_REMEDY,
@@ -153,6 +157,30 @@ def map_agent_paths(spec: AgentSpec, bundle: BundleRef | None) -> DockerAgentPat
     """
     if bundle is None:
         raise ConfigurationError("Docker agent realm requires a published run bundle")
+    prefix = spec.workspace_prefix
+    if prefix is not None or bundle.sources:
+        layout = bundle.sources.get(prefix) if prefix is not None else None
+        if layout is None:
+            raise ConfigurationError("Docker agent has no matching OCI workspace source.")
+        assert prefix is not None
+        candidates = _working_dir_candidates(
+            spec.working_dir if spec.working_dir is not None else ".", bundle
+        )
+    else:
+        layout = _legacy_source_paths(bundle)
+        candidates = _working_dir_candidates(spec.working_dir, bundle)
+    return DockerAgentPathMapping(
+        spec=replace(
+            spec,
+            skill_directories=tuple(
+                _map_skill(path, layout, prefix) for path in spec.skill_directories
+            ),
+        ),
+        working_dir_candidates=candidates,
+    )
+
+
+def _legacy_source_paths(bundle: BundleRef) -> BundleSourcePaths:
     try:
         manifest = json.loads((Path(bundle.store_path) / "bundle.json").read_text(encoding="utf-8"))
         if not isinstance(manifest, dict) or not all(
@@ -162,12 +190,12 @@ def map_agent_paths(spec: AgentSpec, bundle: BundleRef | None) -> DockerAgentPat
         entries = {entry["logical_path"]: entry["digest"] for entry in manifest["entries"]}
     except (OSError, KeyError, ValueError, TypeError) as exc:
         raise ConfigurationError("Docker agent bundle has no readable topology") from exc
-    return DockerAgentPathMapping(
-        spec=replace(
-            spec,
-            skill_directories=tuple(
-                _map_skill(path, bundle, manifest, entries) for path in spec.skill_directories
-            ),
-        ),
-        working_dir_candidates=_working_dir_candidates(spec.working_dir, bundle),
+    return BundleSourcePaths(
+        bundle.store_path,
+        bundle.root,
+        bundle.source_roots,
+        bundle.agent_paths,
+        entries,
+        manifest["skills_topology"],
+        manifest["plugins_topology"],
     )

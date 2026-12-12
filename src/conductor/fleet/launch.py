@@ -360,6 +360,10 @@ def launch_workflow(
     from conductor.cli.bg_runner import launch_background
 
     try:
+        if oci_source is not None:
+            from conductor.bundle.oci_source import prepare_oci_source
+
+            oci_source = prepare_oci_source(oci_source, request=oci_source.identity.pinned_ref)
         return launch_background(
             workflow_path=workflow_path,
             inputs=inputs,

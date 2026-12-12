@@ -7,6 +7,7 @@ import posixpath
 import re
 from dataclasses import dataclass, replace
 from ipaddress import IPv4Address, IPv6Address
+from itertools import pairwise
 from typing import Annotated, Literal, Self, TypeGuard
 
 from pydantic import (
@@ -242,6 +243,46 @@ def binding_wire(bindings: OciBindings) -> list[dict[str, JsonValue]]:
     return [binding.model_dump(mode="json", exclude_unset=True) for binding in bindings]
 
 
+class OciChild(BaseModel):
+    """An authored OCI reference owned by a workflow in this artifact."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    owner: Annotated[str, Field(min_length=1, max_length=MAX_PATH_BYTES)]
+    ref: Annotated[str, Field(max_length=MAX_PATH_BYTES)]
+
+    @field_validator("ref")
+    @classmethod
+    def _literal_ref(cls, value: str) -> str:
+        parse_oci_reference(value)
+        return value
+
+    @property
+    def key(self) -> tuple[str, str]:
+        return self.owner, self.ref
+
+
+type OciChildren = tuple[OciChild, ...]
+
+
+def _wire_children(value: OciChildren | list[OciChild]) -> OciChildren:
+    return tuple(value) if isinstance(value, list) else value
+
+
+def _check_child_order(children: OciChildren) -> OciChildren:
+    if any(left.key >= right.key for left, right in pairwise(children)):
+        raise OciFormatError("OCI children must be sorted and unique by owner and ref")
+    return children
+
+
+type _ChildrenField = Annotated[
+    OciChildren,
+    BeforeValidator(_wire_children),
+    Field(min_length=1, max_length=MAX_NODES),
+    AfterValidator(_check_child_order),
+]
+
+
 class OciConfig(BaseModel):
     """Checked RunBundle config, with its original shared content model."""
 
@@ -252,6 +293,7 @@ class OciConfig(BaseModel):
     entrypoint: str
     manifest: BundleManifest
     bindings: Annotated[_BindingsField, AfterValidator(_check_binding_keys)] = ()
+    children: _ChildrenField = Field(default=(), exclude_if=lambda value: not value)
 
     @field_validator("manifest", mode="before")
     @classmethod
@@ -313,6 +355,7 @@ class OciReceipt(_Selector):
     bundle_digest: str
     entrypoint: str
     bindings: Annotated[_BindingsField, AfterValidator(_check_binding_keys)] = ()
+    children: _ChildrenField = Field(default=(), exclude_if=lambda value: not value)
 
 
 def receipt_bytes(receipt: OciReceipt) -> bytes:
@@ -341,6 +384,7 @@ def check_receipt_size(config: OciConfig, reference: OciReference | None = None)
             bundle_digest=config.bundle_digest,
             entrypoint=config.entrypoint,
             bindings=config.bindings,
+            **({"children": config.children} if config.children else {}),
         )
     )
 
@@ -390,7 +434,7 @@ def parse_oci_config(raw: bytes) -> OciConfig:
 
 
 def prepare_oci_config(
-    manifest: BundleManifest, bindings: OciBindings = ()
+    manifest: BundleManifest, bindings: OciBindings = (), *, children: OciChildren = ()
 ) -> tuple[OciConfig, bytes]:
     """Return a detached checked config and its exact canonical wire bytes."""
     payload = manifest.model_dump(mode="json")
@@ -402,6 +446,11 @@ def prepare_oci_config(
             "entrypoint": _root_entrypoint(manifest),
             "manifest": payload,
             **({"bindings": binding_wire(bindings)} if bindings else {}),
+            **(
+                {"children": [child.model_dump(mode="json") for child in children]}
+                if children
+                else {}
+            ),
         }
     ).encode("utf-8")
     return parse_oci_config(raw), raw

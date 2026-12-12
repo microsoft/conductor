@@ -27,6 +27,7 @@ from conductor.bundle.oci import (
     MAX_PATH_BYTES,
     MAX_TAR_BYTES,
     OciBindings,
+    OciChildren,
     OciConfig,
     OciFormatError,
     OciReference,
@@ -49,6 +50,7 @@ _BLOCK: Final = tarfile.BLOCKSIZE
 _DEVICE: Final = re.compile(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]", re.I)
 _INVALID: Final = re.compile(r'[\x00-\x1f<>:"\\|?*]')
 _PLUGIN_MANIFEST_SUFFIXES: Final = ("/.claude-plugin/plugin.json", "/.github/plugin/plugin.json")
+_WORKFLOW_ORIGINS: Final = frozenset({"workflow", "subworkflow", "subworkflow_registry"})
 
 
 class BundleImportError(BundleError):
@@ -240,8 +242,10 @@ class OciDeclaredFiles:
         return root
 
 
-def _check_bindings(tree: _Tree, bindings: OciBindings) -> None:
-    workflow_origins = {"workflow", "subworkflow", "subworkflow_registry"}
+def _check_dependencies(tree: _Tree, bindings: OciBindings, children: OciChildren) -> None:
+    for child in children:
+        if _binding_file(tree, child.owner).origin_kind not in _WORKFLOW_ORIGINS:
+            raise BundleImportError("Wrong owner kind for OCI child")
     for binding in bindings:
         owner = _binding_file(tree, binding.owner)
         match binding.kind:
@@ -250,9 +254,9 @@ def _check_bindings(tree: _Tree, bindings: OciBindings) -> None:
                     _PLUGIN_MANIFEST_SUFFIXES
                 )
             case "file" | "yamlfile":
-                owner_ok = owner.origin_kind in workflow_origins | {"include"}
+                owner_ok = owner.origin_kind in _WORKFLOW_ORIGINS | {"include"}
             case "workflow" | "plugin" | "skill":
-                owner_ok = owner.origin_kind in workflow_origins
+                owner_ok = owner.origin_kind in _WORKFLOW_ORIGINS
             case unreachable:
                 assert_never(unreachable)
         if not owner_ok:
@@ -263,7 +267,7 @@ def _check_bindings(tree: _Tree, bindings: OciBindings) -> None:
                 case "file" | "yamlfile":
                     target_ok = True  # Tags may read any regular file.
                 case "workflow":
-                    target_ok = target.origin_kind in workflow_origins
+                    target_ok = target.origin_kind in _WORKFLOW_ORIGINS
                 case "plugin":
                     target_ok = target.origin_kind == "plugin" and path.endswith(
                         _PLUGIN_MANIFEST_SUFFIXES
@@ -500,7 +504,7 @@ def import_bundle(layer: Path, config: OciConfig) -> Path:
         )
         manifest = snapshot.manifest
         tree = _layout(manifest)
-        _check_bindings(tree, snapshot.bindings)
+        _check_dependencies(tree, snapshot.bindings, snapshot.children)
         check_receipt_size(snapshot)
         return _import_checked(layer, manifest, tree)
 
@@ -538,7 +542,9 @@ def prepare_bundle_push(
     if collected.descriptor.incomplete:
         incomplete = ", ".join(collected.descriptor.incomplete)
         raise OciFormatError(f"Cannot push an incomplete bundle: {incomplete}")
-    config, raw = prepare_oci_config(collected.manifest, collected.oci_bindings)
+    config, raw = prepare_oci_config(
+        collected.manifest, collected.oci_bindings, children=collected.oci_children
+    )
     check_receipt_size(config, reference)
     with tempfile.TemporaryDirectory() as directory:
         artifact = Path(directory) / "artifact"
@@ -546,7 +552,7 @@ def prepare_bundle_push(
         with _diagnose():
             manifest = config.manifest
             tree = _layout(manifest)
-            _check_bindings(tree, config.bindings)
+            _check_dependencies(tree, config.bindings, config.children)
             store._stage_and_publish(
                 artifact,
                 manifest,
@@ -567,7 +573,9 @@ def oci_store_path(digest: str) -> Path:
         return root
 
 
-def verify_bundle(digest: str, *, bindings: OciBindings = ()) -> BundleManifest:
+def verify_bundle(
+    digest: str, *, bindings: OciBindings = (), children: OciChildren = ()
+) -> BundleManifest:
     """Verify the local CAS read-only, without a registry or the original OCI layer."""
     with _diagnose():
         root = oci_store_path(digest)
@@ -579,6 +587,6 @@ def verify_bundle(digest: str, *, bindings: OciBindings = ()) -> BundleManifest:
             raise BundleImportError("Bundle store digest mismatch")
         encode_oci_config(manifest)  # Recompute B and apply the same resource limits as online.
         tree = _layout(manifest)
-        _check_bindings(tree, bindings)
+        _check_dependencies(tree, bindings, children)
         _verify(root, manifest, tree)
         return manifest

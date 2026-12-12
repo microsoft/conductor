@@ -737,6 +737,51 @@ class RunPreflight:
         self._local_checked = True
 
 
+def _oci_retained_directory(candidate: Path) -> Path:
+    """Translate a possible retained path without assuming it belongs to this run."""
+    home = Path(os.environ.get("CONDUCTOR_HOME", Path.home() / ".conductor"))
+    workspaces = Path(os.path.abspath(home / "workspaces"))
+    if not candidate.is_relative_to(workspaces):
+        raise ConfigurationError("OCI execution directory is outside its tree.")
+    parts = candidate.relative_to(workspaces).parts
+    if len(parts) < 3 or Path(*parts[1:3]) != Path("local", "work"):
+        raise ConfigurationError("OCI execution directory is outside its tree.")
+    try:
+        root = expected_root(
+            RunSpec(
+                run_id=parts[0],
+                local_workspace_root=str(workspaces.joinpath(*parts[:2])),
+            )
+        )
+    except ExecutionSpecError as exc:
+        raise ConfigurationError("OCI execution directory is outside its tree.") from exc
+    return candidate.relative_to(root / "work")
+
+
+def _require_composed_settings(settings: str, workflow_path: Path, files: OciWorkflowFiles) -> None:
+    """Apply the same logical source perimeter as live settings resolution."""
+    from conductor.engine.local_workspace import oci_logical_directory
+    from conductor.templating import is_jinja_template
+
+    if is_jinja_template(settings):
+        return
+    if not settings.strip() or "\0" in settings or settings.startswith("~"):
+        raise ConfigurationError("OCI execution requires a portable working directory.")
+    tree = files.source.store_path / "tree"
+    prefix = files.workspace_prefix
+    path = Path(settings)
+    if path.is_absolute():
+        candidate = Path(os.path.normpath(path))
+        logical = (
+            Path(prefix) / candidate.relative_to(tree)
+            if candidate.is_relative_to(tree)
+            else _oci_retained_directory(candidate)
+        )
+    else:
+        logical = Path(prefix) / workflow_path.parent.relative_to(tree) / path
+    oci_logical_directory(logical, prefix=prefix)
+
+
 def _require_managed_local_consumer(
     key: str,
     step: ExecutableStepBase,
@@ -777,31 +822,13 @@ def _require_managed_local_consumer(
                 if candidate.is_relative_to(tree):
                     oci_logical_directory(candidate.relative_to(tree))
                 else:
-                    home = Path(os.environ.get("CONDUCTOR_HOME", Path.home() / ".conductor"))
-                    workspaces = Path(os.path.abspath(home / "workspaces"))
-                    if not candidate.is_relative_to(workspaces):
-                        raise ConfigurationError("OCI execution directory is outside its tree.")
-                    parts = candidate.relative_to(workspaces).parts
-                    # The run ID and binding are not known here; runtime verifies both.
-                    if len(parts) < 3 or Path(*parts[1:3]) != Path("local", "work"):
-                        raise ConfigurationError("OCI execution directory is outside its tree.")
-                    try:
-                        root = expected_root(
-                            RunSpec(
-                                run_id=parts[0],
-                                local_workspace_root=str(workspaces.joinpath(*parts[:2])),
-                            )
-                        )
-                    except ExecutionSpecError as exc:
-                        raise ConfigurationError(
-                            "OCI execution directory is outside its tree."
-                        ) from exc
-                    oci_logical_directory(candidate.relative_to(root / "work"))
+                    oci_logical_directory(_oci_retained_directory(candidate))
             else:
-                base = oci_files.entrypoint.parent.relative_to(tree)
-                oci_logical_directory(base / path)
+                oci_logical_directory(Path(oci_files.run_base) / path)
         cwd = None
     settings = step.settings_dir if isinstance(step, AgentDef) else None
+    if oci_files is not None and oci_files.source.composition is not None:
+        settings = None  # The composed-source rule runs independent of workspace retention.
     # Relative traversal is decidable even for programmatic configurations. A
     # real source closure supplies the absolute translation provenance below.
     for value in (cwd, settings):
@@ -1227,14 +1254,18 @@ def compile_run_manifest(
             "workflow.defaults.restart.mode: reuse is reserved until the restart follow-up."
         )
 
-    if workflow_path is not None:
+    # Composition preflight compiles each packed node with its own source,
+    # including the inherited workspace-policy check.
+    if workflow_path is not None and (oci_files is None or oci_files.source.composition is None):
         for key, step in _iter_executable_steps(config):
             if not isinstance(step, WorkflowStepDef):
                 continue
+            child_files = None
             if oci_files is not None:
-                child_path = oci_files.child(workflow_path, step.workflow)
-                if child_path is None:
+                resolution = oci_files.child(workflow_path, step.workflow)
+                if resolution is None:
                     continue  # External workflows use the existing resolver at reach time.
+                child_path, child_files = resolution.path, resolution.files
             else:
                 child_path = workflow_path.parent / step.workflow
                 if not child_path.is_file():
@@ -1243,8 +1274,8 @@ def compile_run_manifest(
 
             try:
                 child = (
-                    ConfigLoader(oci_files=oci_files).load(child_path)
-                    if oci_files is not None
+                    ConfigLoader(oci_files=child_files).load(child_path)
+                    if child_files is not None
                     else load_config(child_path)
                 )
             except ConfigurationError:
@@ -1309,6 +1340,15 @@ def compile_run_manifest(
             _require_script_backend_capability(key, backend_name)
             execution = resolve_execution_spec(definition)
         elif isinstance(step, AgentDef):
+            if (
+                step.settings_dir is not None
+                and oci_files is not None
+                and oci_files.source.composition is not None
+            ):
+                if backend_name == "docker":
+                    raise ConfigurationError("OCI Docker agents cannot map settings_dir.")
+                if backend_name == "local" and workflow_path is not None:
+                    _require_composed_settings(step.settings_dir, workflow_path, oci_files)
             _require_agent_backend_capability(
                 key,
                 backend_name,

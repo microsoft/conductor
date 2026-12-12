@@ -412,9 +412,13 @@ For an OCI run, use `conductor resume --from <CHECKPOINT_PATH>` to select the
 exact checkpoint. A positional OCI reference alone selects the latest matching
 checkpoint; when combined with `--from`, it must match the selector or pin
 recorded in that checkpoint. Resume (including `--web-bg`) verifies the recorded
-pin in the local store. It does not resolve a moved tag or fetch a missing
-bundle. If the receipt is missing, pull the exact manifest reference from the
-diagnostic, then retry the same checkpoint.
+pin and, for a composition, the exact recorded snapshot and its artifacts in
+the local store. It does not refresh tags, fetch missing bundles, or switch to
+the latest ready snapshot. For a standalone bundle with a missing receipt,
+pull the exact manifest reference from the diagnostic, then retry the same
+checkpoint. For a composition, the recorded snapshot and all its pinned
+artifacts must be available locally; a new pull that selects different child
+versions cannot replace them.
 
 For an OCI resume, Conductor restores the original `--provider` override.
 You can omit `--provider`; if you supply it, the value must match the
@@ -1615,10 +1619,22 @@ the form `oci://HOST/REPO@sha256:<64 lowercase hex digits>`. The `Bundle digest:
 line is a separate digest for the bundle contents. `Entrypoint:` is the
 bundle-relative path to the root workflow.
 
+For OCI composition, use a literal `oci://HOST/REPO:TAG` or
+`oci://HOST/REPO@sha256:…` in `workflow:` on a `type: workflow` step, including
+an inline `for_each` step. This also works inside packaged file children.
+Push records each direct OCI reference exactly as authored; it does not
+resolve its tag, contact its registry, read the child's YAML, or collect the
+child's files. Publish each referenced workflow as a separate OCI artifact.
+Variables in `workflow:` cannot select the child. Pushing an artifact still
+requires the environment needed to load that artifact's own workflow files.
+
 ## `conductor bundle pull`
 
 Verify an OCI run bundle and import it into the local content-addressed store
-(CAS). Pull does not load the entrypoint as a workflow or execute it.
+(CAS). For a composed workflow, online pull follows the declared OCI edges
+recursively, resolves child tags, and verifies or imports each selected
+artifact. Neither online nor offline pull loads workflow YAML, needs workflow
+environment variables, or runs the workflow.
 
 ```bash
 conductor bundle pull oci://registry.example.com/team/workflow:v1
@@ -1633,17 +1649,18 @@ from `OCI manifest:`. Push accepts only a tag; pull accepts a tag or a
 Tags are case-sensitive. Docker shorthand, embedded credentials, query strings
 and fragments are not supported.
 
-Push and offline pull print three lines: the immutable OCI manifest reference,
-bundle digest and entrypoint. Online pull prints those same lines, then adds
-`Store:` with the actual path to the verified bundle in the local
-content-addressed store (CAS). The bundle is stored under
+Push and pull print the immutable root OCI manifest reference, root bundle
+digest and entrypoint. For a composition, pull also prints
+`Composition snapshot:`. Online pull prints `Store:` last, with the path to
+the verified root bundle. The bundle is stored under
 `$CONDUCTOR_HOME/cache/bundles/sha256-<bundle hex>` (default home: `~/.conductor`).
 
-`--offline` checks an existing local receipt and verifies the corresponding CAS
-entry without loading ORAS, looking up credentials, making HTTP requests, or
-checking for updates. For a tag, it uses the last successfully recorded local
-mapping; it does not check the current remote tag. A missing receipt requires
-an online pull. Offline verification trusts the receipt as part of
+`--offline` verifies locally recorded receipts and CAS contents without loading
+ORAS, looking up credentials, making HTTP requests, or checking for updates.
+For a composition, it checks the ready snapshot and its entire reachable
+graph for the same selector (tag or pin) used to prepare it. For a bundle
+without OCI children, the ordinary local receipt or tag mapping suffices.
+Offline verification trusts the local metadata as part of
 `CONDUCTOR_HOME`; it is not a signature check or a replay of wire verification.
 An online failure does not fall back to stale local data, and OCI pull does not
 repair a corrupt existing CAS entry.
@@ -1655,8 +1672,12 @@ cannot be written, the command exits with an error and prints the exact pinned
 reference and recovery command. Fix local receipt storage, then run the
 printed `conductor bundle pull` command online (without `--offline`) to record
 the receipt. You do not need to push again. If only the tag pointer update
-fails, the new immutable reference already works with `--offline`, but the tag
-still uses its previous local mapping, if any.
+fails for a standalone bundle, the new immutable reference already works with
+`--offline`, but the tag still uses its previous local mapping, if any.
+For a composition, a successful pull saves the immutable snapshot and
+publishes readiness for the requested selector only. If that final ready
+write fails, any previous ready record remains in place, even if the ordinary
+root tag pointer was already updated.
 
 ### Running workflows from OCI bundles
 
@@ -1669,24 +1690,40 @@ conductor show oci://registry.example.com/team/workflow:v1
 conductor run oci://registry.example.com/team/workflow:v1 --dry-run
 ```
 
-`show` prints the selected manifest pin in `Source:`. For a reproducible run,
-pass that full reference, or copy it from `OCI manifest:` in `bundle push` or
-`bundle pull` output. The pin identifies the **OCI manifest**; `Bundle digest:`
-identifies bundle contents in the local store and cannot serve as the OCI pin.
+`show` prints the selected root manifest pin in `Source:` and, for a
+composition, its snapshot ID. `OCI manifest:` identifies the immutable root
+artifact; `Bundle digest:` identifies its files in the local store. Neither
+identifies which child tags were selected. The composition snapshot records
+the root pin and the exact resolutions of the child selectors. Its digest
+identifies that snapshot, not an OCI workflow selector.
 
-- A fresh `run`, `run --dry-run`, or `show` with a tag resolves it online,
-  without falling back to an older local mapping if the transfer fails. With
-  a pin, these commands use a verified local receipt if present, or pull the
-  exact manifest if the receipt is missing. A damaged local receipt or bundle
-  is not treated as a cache miss. To use a Basic-only registry, first use
-  `bundle pull --auth basic` and then pass the returned pin.
-- `validate` never refreshes a tag. With a tag it checks the last recorded
-  local mapping; if none exists, pull the tag online first or validate a known
-  pin instead. With a pin it checks that exact local receipt. On a cold miss,
-  follow the diagnostic's `conductor bundle pull` command without `--offline`.
-- `run --web-bg` resolves the source in the launcher. The worker reopens the
-  selected pin locally, without another tag lookup or pull. For a saved run,
-  use [resume from the checkpoint](#conductor-resume).
+- A fresh `run`, `run --dry-run`, or `show` resolves a root tag online, with
+  no fallback to a stale root. With a root pin, these commands use a verified
+  local receipt or fetch the root on a cold miss. Damaged local data is not a
+  cache miss.
+- An actual `run` acquires the child graph if it has no ready composition for
+  the requested selector and selected root manifest. This includes a cold
+  pinned run and a tag run after the root tag moves. Otherwise, `run` reuses
+  the ready snapshot without refreshing its child tags. To refresh children,
+  run `conductor bundle pull` online with the **same root selector**, then run
+  that selector again. Pulling a tag does not make its pin ready, or vice versa.
+- `show` and `run --dry-run` do not acquire OCI children. For a composed root
+  they require its ready graph. A successful dry run is not a substitute for
+  `validate`.
+- `validate` does not fetch OCI artifacts or refresh tags. For compositions,
+  it verifies the ready snapshot for the same selector before loading the
+  workflows. A ready composition takes precedence over an ordinary tag pointer;
+  missing or damaged graph data does not fall back to another selection. If
+  the selector is not ready, pull it online first. Standalone bundles still
+  validate using their local receipt or tag mapping.
+- `run --web-bg` resolves the graph in the launcher. Its worker and
+  [checkpoint resume](#conductor-resume) reopen the recorded root pin and exact
+  snapshot locally; they never substitute a newer selection.
+
+`run` uses the default OCI authentication flow. For a Basic-only registry,
+pull the exact root pin with `bundle pull <pin> --auth basic`, then run with
+that pin. If you only know the tag, pull it with `--auth basic` to obtain the
+pin first. For a composition, pulling only the tag is not sufficient.
 
 Conductor opens the bundle's verified entrypoint. A default local OCI run uses
 a separate writable copy for execution, not the content-addressed store.
@@ -1699,16 +1736,27 @@ targets. Explicit Git/path workflow registry children (for example,
 `lint@owner/repo#main`, `lint@team#main`, or `lint@`) still resolve through the
 existing registry mechanism, not from an archive copy. An unqualified child
 without a verifiable file target is ambiguous: use a relative file path such
-as `./lint.yaml`, or qualify the registry reference with `@`. Nested `oci://`
-workflow references and environment-variable selection of a child via
-`workflow:` are not supported. For Jinja file includes, use static relative
-targets that preserve their lookup paths when packaged.
+as `./lint.yaml`, or qualify the registry reference with `@`. For Jinja
+file includes, use static relative targets that preserve their lookup paths
+when packaged.
 
-A qualified reference selects an external child, but doesn't map its files
-into the OCI workspace. Conductor rejects an external child with Docker file
-consumers or retained-local file consumers. When those placements are
+An explicit Git/path registry reference selects an external child, but doesn't
+map its files into the OCI workspace. Conductor rejects such a child with
+Docker file consumers or retained-local file consumers. When those placements are
 required, package the child as a verified file dependency and reference it by
 a relative path, or run the external workflow separately.
+
+OCI children use their own verified artifact files. In a staged composition,
+the default working directory and relative `working_dir` paths (including `.`)
+for agents, scripts and direct stdio MCP steps use the shared root run base.
+`{{ workflow.dir }}` is the directory of the current workflow YAML, and
+`{{ workflow.file }}` is that YAML file. These refer to the current source,
+not the shared working directory. Packaged files, settings directories, skills
+and plugins remain bound to their source artifact. `validate` also rejects
+literal `settings_dir` paths that cross that boundary. These source rules do
+not isolate the writable workspace from other steps in the same composition.
+Workflow loading and execution use the consumer's environment; pulling a
+composition does not run that loading step.
 
 Native skill directories on Docker, including skills supplied by plugins,
 require the agent to be the first Docker consumer of a fresh volume. The volume
@@ -1739,8 +1787,20 @@ are supported, with helper binaries found on `PATH`. The Basic backend also
 accepts `ORAS_USER` and `ORAS_PASS` together.
 
 ORAS handles credential selection and forwarding, token and storage endpoints,
-redirects, and its built-in request retries; Conductor does not impose a
-separate network policy or retry uploads independently. Conductor sanitizes
+redirects, and its built-in request retries. During composition acquisition,
+Conductor only resolves or fetches graph-declared child refs online on the
+explicitly requested root's canonical authority (host and port), using the
+root acquisition's auth mode. A child pin on another authority needs a
+verified local receipt and CAS; a child tag there also needs a local readiness
+record for that exact registry, repository, and tag. An online
+`conductor bundle pull <tag-ref>` creates or refreshes that record. A prior
+cold `conductor run <tag-ref>` that acquired a composition with that exact tag
+as its root can already have created it, so no additional pull is needed if
+the local data is intact. Running a standalone leaf does not create readiness;
+pull its exact tag instead. Crossing to a cached child does not change the root
+authority for its descendants. This restricts graph-selected registry refs,
+not the token or storage endpoints or redirects ORAS uses for allowed requests.
+Conductor does not retry uploads independently. Conductor sanitizes
 the registry exceptions it translates into CLI errors. ORAS can still emit its
 own diagnostics, including registry-supplied messages or credential-helper
 output; treat those logs as potentially sensitive.

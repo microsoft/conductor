@@ -1324,3 +1324,37 @@ async def test_mixed_backends_warn_and_execute_with_stub(
     ]
     assert warnings == ["Workflow uses mixed script execution backends: docker, local"]
     assert [call.command for call in docker_backend.run_calls] == ["docker"]
+
+
+async def test_composition_refuses_reserved_casefolded_root_before_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: even a case alias of tree/oci in the root refuses projection
+    # before workspace staging, without altering the verified source.
+    from conductor.bundle.errors import BundleError
+    from conductor.bundle.oci_source import OciWorkflowFiles
+    from conductor.config.loader import ConfigLoader
+    from tests.oci_handoff_fixture import publish_artifact, publish_composition
+
+    root = "oci://registry.example/root:v1"
+    child = "oci://registry.example/child:v1"
+    parent = publish_artifact(
+        "root",
+        authored_steps=f"- {{name: step, type: workflow, workflow: '{child}'}}\n",
+        children=(child,),
+        packed_include="tree/OCI/steps.yaml",
+    )
+    files = OciWorkflowFiles(
+        publish_composition(root, {root: parent, child: publish_artifact("leaf", questions=False)})
+    )
+    engine = WorkflowEngine(
+        ConfigLoader(oci_files=files).load(files.entrypoint),
+        workflow_path=files.entrypoint,
+        oci_files=files,
+    )
+    manifest = files.source.store_path / "bundle.json"
+    original = manifest.read_bytes()
+    with pytest.raises(BundleError, match="reserved tree/oci"):
+        await engine.run({})
+    assert not list(tmp_path.rglob("conductor-composition-*"))
+    assert manifest.read_bytes() == original

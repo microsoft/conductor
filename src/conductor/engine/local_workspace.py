@@ -172,12 +172,27 @@ class LocalWorkspacePathMapper:
         return checked_live_directory(Path(self.binding.work_root), logical)
 
 
-def checked_live_directory(work: Path, logical: PurePosixPath) -> str:
+def check_oci_scope(logical: PurePosixPath, prefix: str | None) -> None:
+    """Keep both authored and resolved live paths inside the active source."""
+    if prefix is None:
+        return
+    if prefix:
+        root = PurePosixPath(prefix)
+        if logical.is_relative_to(root):
+            return
+    # The composed tree root contains every source, not just the root artifact.
+    elif logical.parts and logical.parts[0].casefold() != "oci":
+        return
+    raise LocalWorkspacePathError("oci_source_escape")
+
+
+def checked_live_directory(work: Path, logical: PurePosixPath, *, prefix: str | None = None) -> str:
     """Translate a tree-relative directory and verify its physical containment."""
     if os.name == "nt":
         _ = _host_path(logical.as_posix(), windows=True)
     if not work.is_absolute():
         raise LocalWorkspacePathError("invalid_work_root")
+    check_oci_scope(logical, prefix)
     try:
         if work.is_symlink():
             raise LocalWorkspacePathError("work_root_symlink")
@@ -189,12 +204,14 @@ def checked_live_directory(work: Path, logical: PurePosixPath) -> str:
             raise LocalWorkspacePathError("not_directory")
     except (OSError, ValueError, RuntimeError):
         raise LocalWorkspacePathError("unavailable_directory") from None
+    check_oci_scope(PurePosixPath(candidate.relative_to(root).as_posix()), prefix)
     return str(candidate)
 
 
-def oci_logical_directory(logical: Path) -> Path:
+def oci_logical_directory(logical: Path, *, prefix: str | None = None) -> Path:
     """Normalize a directory relative to the verified OCI tree, without probing the CAS."""
     logical = Path(os.path.normpath(logical))
     if logical.anchor or ".." in logical.parts:
         raise ConfigurationError("OCI execution directory escapes its tree.")
+    check_oci_scope(PurePosixPath(logical.as_posix()), prefix)
     return logical

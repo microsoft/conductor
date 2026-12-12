@@ -1382,15 +1382,19 @@ def _stateful_bundle(tmp_path: Path, digest: str = "sha256:one") -> BundleRef:
 
 
 @pytest.mark.parametrize("reuse_for_native_skill", [False, True])
+@pytest.mark.parametrize("composition", [False, True], ids=["file", "composition"])
 async def test_oci_file_child_script_stages_existing_bundle_and_maps_cwd(
     stateful_docker: tuple[DockerRunnerBackend, Path, Path, str],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     reuse_for_native_skill: bool,
+    composition: bool,
 ) -> None:
-    # Requirement: the real Docker backend stages the imported CAS and uses the child's cwd.
+    # Requirement: Docker stages the source tree and uses the child's prefixed cwd, while a
+    # reused volume still cannot be used to prove an OCI agent's native skills.
     from conductor.bundle.collector import _Collector, collect_bundle
     from conductor.bundle.importer import import_bundle, prepare_bundle_push
+    from conductor.bundle.oci_remote import PulledBundle
     from conductor.bundle.oci_source import OciWorkflowFiles, OciWorkflowIdentity, OciWorkflowSource
     from conductor.config.environment import (
         DockerProfileOptions,
@@ -1402,15 +1406,18 @@ async def test_oci_file_child_script_stages_existing_bundle_and_maps_cwd(
     from conductor.engine.execution_resolution import BACKEND_FACTORIES
     from conductor.engine.workflow import RunContext, WorkflowEngine
     from conductor.exceptions import ConfigurationError
+    from tests.oci_handoff_fixture import Artifact, publish_composition
 
     backend, log, daemon, _ = stateful_docker
     producer = tmp_path / "producer"
     (producer / "nested").mkdir(parents=True)
     root = producer / "root.yaml"
+    child_yaml = producer / "nested/child.yaml"
+    child_ref = "oci://registry.example/child:v1" if composition else "./nested/child.yaml"
     root.write_text(
         "workflow: {name: root, entry_point: call, workspace: {persistence: durable}}\n"
         "agents:\n"
-        "  - {name: call, type: workflow, workflow: ./nested/child.yaml, routes: [{to: '$end'}]}\n",
+        f"  - {{name: call, type: workflow, workflow: '{child_ref}', routes: [{{to: '$end'}}]}}\n",
         encoding="utf-8",
     )
     next_step = "native" if reuse_for_native_skill else "$end"
@@ -1428,7 +1435,7 @@ async def test_oci_file_child_script_stages_existing_bundle_and_maps_cwd(
             "    execution: {profile: docker}\n"
             "    routes: [{to: '$end'}]\n"
         )
-    (producer / "nested/child.yaml").write_text(
+    child_yaml.write_text(
         "workflow: {name: docker-child, entry_point: step}\n"
         "agents:\n"
         "  - name: step\n"
@@ -1459,18 +1466,50 @@ async def test_oci_file_child_script_stages_existing_bundle_and_maps_cwd(
     collected = collect_bundle(
         root, environment=environment, allow_network=False, on_warning=lambda _: None, oci=True
     )
-    with prepare_bundle_push(collected) as (config, _, layer):
-        producer.rename(tmp_path / "unavailable")
-        monkeypatch.setenv("CONDUCTOR_HOME", str(tmp_path / "consumer"))
-        store = import_bundle(layer, config)
+    monkeypatch.setenv("CONDUCTOR_HOME", str(tmp_path / "consumer"))
     pin = "oci://registry.example/repo@sha256:" + "f" * 64
-    files = OciWorkflowFiles(
-        OciWorkflowSource(
-            OciWorkflowIdentity(pin, pin, config.bundle_digest, config.entrypoint),
-            store,
-            config.bindings,
+    with prepare_bundle_push(collected) as (config, _, layer):
+        store = import_bundle(layer, config)
+    if composition:
+        child_collected = collect_bundle(
+            child_yaml,
+            environment=environment,
+            allow_network=False,
+            on_warning=lambda _: None,
+            oci=True,
         )
-    )
+        child_m = "a" * 64
+        with prepare_bundle_push(child_collected) as (child_config, _, layer):
+            child_store = import_bundle(layer, child_config)
+        root_ref = "oci://registry.example/repo:v1"
+        files = OciWorkflowFiles(
+            publish_composition(
+                root_ref,
+                {
+                    root_ref: Artifact(
+                        PulledBundle("sha256:" + "f" * 64, config, store / "bundle.tar.gz")
+                    ),
+                    child_ref: Artifact(
+                        PulledBundle(
+                            "sha256:" + child_m, child_config, child_store / "bundle.tar.gz"
+                        )
+                    ),
+                },
+            )
+        )
+        staged_cwd = f"oci/{child_m}/main"
+        original_child = child_store / child_config.entrypoint
+    else:
+        files = OciWorkflowFiles(
+            OciWorkflowSource(
+                OciWorkflowIdentity(pin, pin, config.bundle_digest, config.entrypoint),
+                store,
+                config.bindings,
+            )
+        )
+        staged_cwd = "main/nested"
+        original_child = store / "tree/main/nested/child.yaml"
+    producer.rename(tmp_path / "unavailable")
     monkeypatch.setitem(BACKEND_FACTORIES, "docker", lambda: backend)
     monkeypatch.setattr(_Collector, "collect", lambda _: pytest.fail("OCI recollected a bundle"))
     engine = WorkflowEngine(
@@ -1488,23 +1527,30 @@ async def test_oci_file_child_script_stages_existing_bundle_and_maps_cwd(
     commands = _stateful_commands(log)
     assert not any("runner:test" in argv for argv in commands)
     launch = next(argv for argv in commands if argv[0] == "create" and "true-command" in argv)
-    assert launch[launch.index("-w") + 1] == "/workspace/main/nested"
-    assert launch[-1] == "/workspace/main/nested/child.yaml"
+    assert launch[launch.index("-w") + 1] == f"/workspace/{staged_cwd}"
+    assert launch[-1] == f"/workspace/{staged_cwd}/child.yaml"
     assert engine._run_bundle is not None and engine._run_bundle.store_path == str(store)
     volume = daemon / "volumes/conductor-ws-owned-oci-docker"
-    assert (volume / "main/nested/child.yaml").read_bytes() == (
-        store / "tree/main/nested/child.yaml"
-    ).read_bytes()
+    assert (volume / staged_cwd / "child.yaml").read_bytes() == original_child.read_bytes()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("composition", [False, True])
 async def test_retain_attach_marker_across_backend_instances(
-    stateful_docker: tuple[DockerRunnerBackend, Path, Path, str], tmp_path: Path
+    stateful_docker: tuple[DockerRunnerBackend, Path, Path, str], tmp_path: Path, composition: bool
 ) -> None:
     # Requirement: a new process verifies the stored marker without recopying
-    # or deleting retained data.
-    backend, log, _store, binary = stateful_docker
-    run = RunSpec("retained", bundle=_stateful_bundle(tmp_path), workspace_persistence="durable")
+    # or deleting retained data; a different composition cannot attach with the same parent B.
+    backend, log, daemon, binary = stateful_docker
+    bundle = _stateful_bundle(tmp_path)
+    prefix = f"oci/{'a' * 64}"
+    if composition:
+        projection = tmp_path / "projection"
+        payload = projection / "tree" / prefix / "main/payload"
+        payload.parent.mkdir(parents=True)
+        payload.write_text("child-sentinel", encoding="utf-8")
+        bundle = replace(bundle, projection_path=str(projection), workspace_digest="sha256:one")
+    run = RunSpec("retained", bundle=bundle, workspace_persistence="durable")
     lease = await backend.prepare_run(run)
     spec = CommandSpec("true", execution=_minimal(), attempt_id="dispatch-uuid")
     assert (await backend.run_command(spec, lease)).outcome == "completed"
@@ -1523,6 +1569,15 @@ async def test_retain_attach_marker_across_backend_instances(
     assert "io.conductor.attempt_id=dispatch-uuid" in exec_create
     assert "io.conductor.attempt=1" in exec_create
     assert all(argv[0] != "cp" or argv[1] != "-a" for argv in commands)
+    if composition:
+        volume = daemon / "volumes/conductor-ws-retained"
+        assert (volume / prefix / "main/payload").read_text(encoding="utf-8") == "child-sentinel"
+        assert (volume / ".conductor-staged").read_text(encoding="utf-8") == "sha256:one"
+        changed = replace(run, bundle=replace(bundle, workspace_digest="sha256:two"))
+        third = DockerRunnerBackend(binary)
+        mismatched = await third.attach_run(changed, identity, expect_staged=True)
+        with pytest.raises(WorkspaceAttachError, match="marker"):
+            await third.run_command(spec, mismatched)
 
 
 @pytest.mark.asyncio

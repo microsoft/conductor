@@ -208,6 +208,96 @@ def test_packed_child_cwd_validate_and_run(
         assert json.loads(execution.stdout) == {"marker": marker}
 
 
+@pytest.mark.parametrize(
+    "settings,expected_directory,in_child",
+    [
+        ("..", None, False),
+        ("../oci", None, False),
+        ("{{ workflow.dir }}/..", None, False),
+        (".", "main", False),
+        ("../assets", "assets", False),
+        ("../..", None, True),
+    ],
+)
+def test_composed_settings_stay_in_the_authoring_artifact(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settings: str,
+    expected_directory: str | None,
+    in_child: bool,
+) -> None:
+    # Requirement: CLI validation and execution grant only source-owned settings directories.
+    from tests.oci_handoff_fixture import publish_artifact, publish_composition
+    from tests.test_engine.test_local_workspace_agents import RecordingProvider
+
+    monkeypatch.setenv("CONDUCTOR_NO_UPDATE_CHECK", "1")
+    monkeypatch.chdir(tmp_path)
+    provider = RecordingProvider()
+
+    async def create(**kwargs: object) -> RecordingProvider:
+        return provider
+
+    monkeypatch.setattr("conductor.providers.registry.create_provider", create)
+    root_ref = "oci://registry.example/settings-root:v1"
+    child_ref = "oci://registry.example/settings-child:v1"
+    observe = (
+        "- name: observe\n  prompt: record mapped directory\n"
+        f"  settings_dir: {json.dumps(settings)}\n"
+    )
+    child_step = f"- {{name: child, type: workflow, workflow: '{child_ref}', "
+    child_step += "routes: [{to: '$end'}]}\n"
+    entry = "child" if in_child else "observe"
+    workspace = "" if in_child else "  workspace: {mode: shared, persistence: durable}\n"
+    parent = publish_artifact(
+        "root",
+        authored_root=(
+            f"workflow:\n  name: root\n  entry_point: {entry}\n"
+            f"{workspace}"
+            "  runtime: {provider: claude-agent-sdk}\n"
+            "agents: !yamlfile fixture-only/steps.yaml\n"
+        ),
+        authored_steps=child_step
+        if in_child
+        else observe + "  routes: [{to: child}]\n" + child_step,
+        children=(child_ref,),
+    )
+    child = (
+        publish_artifact(
+            "child",
+            authored_root=(
+                "workflow: {name: child, entry_point: observe}\n"
+                "agents: !yamlfile fixture-only/steps.yaml\n"
+            ),
+            authored_steps=observe + "  routes: [{to: '$end'}]\n",
+        )
+        if in_child
+        else publish_artifact("child", questions=False)
+    )
+    source = publish_composition(root_ref, {root_ref: parent, child_ref: child})
+    runner = CliRunner()
+    pin = source.identity.pinned_ref
+    validation = runner.invoke(app, ["validate", pin])
+    execution = runner.invoke(app, ["--silent", "run", pin, "--no-interactive"])
+
+    if expected_directory is None:
+        assert provider.calls == [], execution.output
+        assert execution.exit_code == 1, execution.output
+        assert "oci_source_escape" in execution.output
+        if settings.startswith("{{"):
+            assert validation.exit_code == 0, validation.output  # Checked after rendering.
+        else:
+            assert validation.exit_code == 1, validation.output
+            assert "oci_source_escape" in validation.output
+    else:
+        assert validation.exit_code == execution.exit_code == 0, (
+            validation.output,
+            execution.output,
+        )
+        (call,) = provider.calls
+        agent = call["agent"]
+        assert Path(agent.settings_dir) == Path(agent.working_dir).parent / expected_directory
+
+
 @pytest.mark.usefixtures("retained_capability")
 def test_sync_run_and_resume_share_registry_lifecycle(tmp_path: Path, monkeypatch) -> None:
     # Requirement: sync resume reuses failed-run bytes after runtime release, then deletes the tree.
@@ -236,6 +326,133 @@ def test_sync_run_and_resume_share_registry_lifecycle(tmp_path: Path, monkeypatc
     assert json.loads(resumed.stdout) == {"result": "ok"}
     assert not root.exists()
     assert second.released == [str(root)] and second.closed
+
+
+@pytest.mark.parametrize("for_each", [False, True], ids=["ordinary", "for-each"])
+def test_composed_retained_cli_resume_keeps_run_base_and_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, for_each: bool
+) -> None:
+    # Requirement: retained resume runs real child scripts and stdio in the shared
+    # root base, while workflow.dir and the checkpoint still select the old child.
+    from tests.oci_handoff_fixture import publish_artifact, publish_composition
+    from tests.test_engine.test_local_workspace_consumers import MCP_READER
+
+    monkeypatch.setenv("CONDUCTOR_NO_UPDATE_CHECK", "1")
+    monkeypatch.chdir(tmp_path)
+    root_ref = "oci://registry.example/root:v1"
+    child_ref = "oci://registry.example/child:v1"
+    python = json.dumps(sys.executable)
+    write = (
+        "from pathlib import Path; "
+        "Path('result.txt').write_text('parent-initial'); "
+        "Path('out').mkdir(exist_ok=True); "
+        "Path('out/result.txt').write_text('parent-out')"
+    )
+    call = f"type: workflow, workflow: '{child_ref}'"
+    root_yaml = (
+        "workflow:\n  name: root\n  entry_point: write\n"
+        "  workspace: {mode: shared, persistence: durable}\n"
+        "  runtime: {working_dir: out}\n"
+        "agents: !yamlfile fixture-only/steps.yaml\n"
+    )
+    root_steps = (
+        "- name: write\n  type: script\n  working_dir: '.'\n"
+        f"  command: {python}\n  args: {json.dumps(['-c', write])}\n"
+        "  routes: [{to: retry}]\n"
+        "- name: retry\n  type: script\n  working_dir: './resume-only'\n"
+        f"  command: {python}\n  args: ['-c', 'print(\"ready\")']\n"
+        "  routes: [{to: call}]\n"
+    )
+    if for_each:
+        root_yaml += (
+            "for_each:\n  - name: call\n    type: for_each\n    source: seed.output.items\n"
+            f"    as: item\n    agent: {{name: child, {call}}}\n    routes: [{{to: '$end'}}]\n"
+        )
+        root_steps = root_steps.replace("to: call", "to: seed") + (
+            "- name: seed\n  type: set\n  value: \"{{ {'items': [1]} }}\"\n  routes: [{to: call}]\n"
+        )
+    else:
+        root_steps += f"- {{name: call, {call}, routes: [{{to: '$end'}}]}}\n"
+    parent = publish_artifact(
+        "parent", authored_root=root_yaml, authored_steps=root_steps, children=(child_ref,)
+    )
+    reader = MCP_READER.replace('Path("file")', 'Path("result.txt")')
+    child_yaml = (
+        "workflow:\n  name: child\n  entry_point: root_read\n"
+        "  runtime:\n    mcp_servers:\n      reader:\n"
+        f"        command: {python}\n        args: {json.dumps(['-c', reader])}\n"
+        "        tools: [read_file]\n"
+        "agents: !yamlfile fixture-only/steps.yaml\n"
+    )
+    read = "from pathlib import Path; print(Path('result.txt').read_text())"
+    steps = ""
+    for name, cwd, target in (
+        ("root_read", None, "child_read"),
+        ("child_read", "{{ workflow.dir }}", "out_read"),
+        ("out_read", "./out", "mcp_read"),
+    ):
+        steps += (
+            f"- name: {name}\n  type: script\n  command: {python}\n"
+            f"  args: {json.dumps(['-c', read])}\n  routes: [{{to: {target}}}]\n"
+        )
+        if cwd is not None:
+            steps += f"  working_dir: {json.dumps(cwd)}\n"
+    observations = [
+        "{{ root_read.output.stdout | trim }}",
+        "{{ child_read.output.stdout | trim }}",
+        "{{ out_read.output.stdout | trim }}",
+        "{{ mcp_read.output.content[0].text }}",
+    ]
+    report = (
+        "from pathlib import Path; import json, sys; "
+        "Path('observed.json').write_text(json.dumps(sys.argv[1:]))"
+    )
+    steps += (
+        "- {name: mcp_read, type: mcp, server: reader, tool: read_file, routes: [{to: report}]}\n"
+        f"- name: report\n  type: script\n  command: {python}\n"
+        f"  args: {json.dumps(['-c', report, *observations])}\n  routes: [{{to: '$end'}}]\n"
+    )
+    initial = publish_artifact(
+        "original",
+        authored_root=child_yaml,
+        authored_steps=steps,
+        packed={"result.txt": "child-original", "out/result.txt": "child-out"},
+    )
+    source = publish_composition(root_ref, {root_ref: parent, child_ref: initial})
+    runner = CliRunner()
+    validated = runner.invoke(app, ["validate", source.identity.pinned_ref])
+    assert validated.exit_code == 0, validated.output
+    failed = runner.invoke(app, ["--silent", "run", source.identity.pinned_ref, "--no-interactive"])
+    assert failed.exit_code == 1, failed.output
+    (checkpoint,) = CheckpointManager.get_checkpoints_dir().glob("oci-*.json")
+    raw = json.loads(checkpoint.read_text(encoding="utf-8"))
+    assert raw["version"] == 2
+    data = CheckpointManager.load_checkpoint(checkpoint)
+    assert data.current_agent == "retry"
+    assert data.workflow_source == source.identity
+    assert data.resume_contract is not None
+    assert data.resume_contract["bundle_digest"] == parent.pulled.config.bundle_digest
+    assert data.workspace is not None
+    workspace = Path(data.workspace["identities"]["local"]["location"])
+    run_base = workspace / "work/main"
+    assert (run_base / "result.txt").read_text(encoding="utf-8") == "parent-initial"
+    (run_base / "resume-only").mkdir()
+    (run_base / "result.txt").write_text("parent-retained", encoding="utf-8")
+    replacement = publish_artifact(
+        "replacement",
+        authored_root=child_yaml,
+        authored_steps=steps,
+        packed={"result.txt": "child-replacement"},
+    )
+    moved = publish_composition(root_ref, {root_ref: parent, child_ref: replacement})
+    assert moved.identity.composition_digest != source.identity.composition_digest
+    resumed = runner.invoke(
+        app, ["--silent", "resume", "--from", str(checkpoint), "--no-interactive"]
+    )
+    assert resumed.exit_code == 0, resumed.output
+    observed = json.loads((run_base / "observed.json").read_text(encoding="utf-8"))
+    assert observed == ["parent-retained", "child-original", "parent-out", "parent-retained"]
+    print({"for_each": for_each, "version": raw["version"], "observations": observed})
 
 
 @pytest.mark.parametrize("persistence", ["on-failure", "durable"])

@@ -39,15 +39,22 @@ from conductor.exceptions import CheckpointError
 from conductor.redaction import REDACTED_MARKER, RunRedactor
 
 
-def test_oci_rotation_isolates_the_pin_and_legacy_checkpoints(tmp_path: Path) -> None:
-    # Requirement: periodic rotation must not mix a pin with another pin or legacy files.
+@pytest.mark.parametrize("snapshot", [None, "sha256:" + "c" * 64])
+def test_oci_rotation_isolates_the_pin_and_legacy_checkpoints(
+    tmp_path: Path, snapshot: str | None
+) -> None:
+    # Requirement: rotation isolates pins and preserves the exact identity through continuation.
     from conductor.bundle.oci_source import OciWorkflowIdentity
 
     entry = tmp_path / "start.yaml"
     entry.write_text("verified entrypoint", encoding="utf-8")
     tag = "oci://registry.example/repo:live"
     a = OciWorkflowIdentity(
-        tag, "oci://registry.example/repo@sha256:" + "a" * 64, "digest-a", "tree/start.yaml"
+        tag,
+        "oci://registry.example/repo@sha256:" + "a" * 64,
+        "digest-a",
+        "tree/start.yaml",
+        snapshot,
     )
     b = OciWorkflowIdentity(
         tag, "oci://registry.example/repo@sha256:" + "b" * 64, "digest-b", "tree/start.yaml"
@@ -99,6 +106,11 @@ def test_oci_rotation_isolates_the_pin_and_legacy_checkpoints(tmp_path: Path) ->
     failure = save(a, "failure")
     restored_continuation = CheckpointManager.load_checkpoint(newest)
     assert restored_continuation.workflow_source == a
+    on_disk = json.loads(newest.read_text(encoding="utf-8"))["workflow_source"]
+    if snapshot is None:
+        assert "composition_digest" not in on_disk
+    else:
+        assert on_disk["composition_digest"] == snapshot
     assert restored_continuation.trigger == "continuation"
     assert restored_continuation.generation == 2
     CheckpointManager.retain_latest_continuation(entry, "same-run", newest, oci_pin=a.pinned_ref)

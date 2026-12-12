@@ -46,6 +46,7 @@ from conductor.config.schema import (
 )
 from conductor.duration import parse_duration
 from conductor.engine.bundle_prep import (
+    compose_oci_bundle,
     oci_local_dependencies,
     packed_workflows,
     prepare_run_bundle,
@@ -64,6 +65,7 @@ from conductor.engine.guidance import GuidanceChannel
 from conductor.engine.limits import LimitEnforcer
 from conductor.engine.local_workspace import (
     LocalWorkspacePathMapper,
+    check_oci_scope,
     checked_live_directory,
     oci_logical_directory,
 )
@@ -1247,7 +1249,9 @@ class WorkflowEngine:
         # for this engine's lifetime; see `_resolve_subworkflow_path` and
         # `_resolve_subworkflow_path_uncached` for the full rationale and
         # resume semantics.
-        self._subworkflow_path_cache: dict[tuple[str, ...], tuple[Path, bool]] = {}
+        self._subworkflow_path_cache: dict[
+            tuple[str, ...], tuple[Path, bool, OciWorkflowFiles | None]
+        ] = {}
 
         # System metadata fields (set by CLI, used in workflow_started event)
         self._dashboard_port = self._run_context.dashboard_port
@@ -1262,6 +1266,7 @@ class WorkflowEngine:
         self._bg_stdout_log = self._run_context.bg_stdout_log or inherited_stdout_log
         self._system_metadata: dict[str, Any] = {}
         self._run_bundle: BundleRef | None = None
+        self._oci_projection: tempfile.TemporaryDirectory[str] | None = None
 
         # When True, ``_execute_loop`` skips its ``workflow_started`` emit.
         # Set by :meth:`suppress_workflow_started_emit` from the CLI resume
@@ -1357,8 +1362,16 @@ class WorkflowEngine:
         assert self._oci_files is not None and self.workflow_path is not None
         tree = self._oci_files.source.store_path / "tree"
         live = self._oci_live_root()
-        source = self._oci_files.entrypoint if working_directory else self.workflow_path
-        base = source.parent.relative_to(tree)
+        prefix = (
+            self._oci_files.workspace_prefix
+            if self._oci_files.source.composition is not None
+            else None
+        )
+        if working_directory:
+            base = Path(self._oci_files.run_base)
+        else:
+            base = Path(prefix or "") / self.workflow_path.parent.relative_to(tree)
+        scope = None if working_directory else prefix
         logical = base
         if rendered is not None:
             if not rendered.strip() or "\0" in rendered or rendered.startswith("~"):
@@ -1372,12 +1385,15 @@ class WorkflowEngine:
                     for root in (live, tree):
                         if root is not None and candidate.is_relative_to(root):
                             logical = candidate.relative_to(root)
+                            if root == tree:
+                                logical = Path(prefix or "") / logical
                             break
                     else:
                         raise ConfigurationError("OCI execution directory is outside its tree.")
                 else:
                     logical = base / path
-        logical = oci_logical_directory(logical)
+        logical = oci_logical_directory(logical, prefix=scope)
+        address = PurePosixPath(logical.as_posix())
         if docker:
             # Generated directories exist only in the live container workspace, so the
             # immutable CAS is not an existence oracle here. Agent realms validate the
@@ -1385,16 +1401,21 @@ class WorkflowEngine:
             # probe); script and direct-MCP steps follow the generic Docker contract,
             # which never probes the host. Lexical containment above is the host-side
             # guarantee for the returned translation provenance.
+            if prefix is not None:
+                return (PurePosixPath("/workspace") / address).as_posix()
             return str(tree / logical)
         if live is None:
             raise ConfigurationError("OCI execution has no writable local projection.")
-        return checked_live_directory(live, PurePosixPath(logical.as_posix()))
+        return checked_live_directory(live, address, prefix=scope)
 
     def _oci_container_directory(self, rendered: str | None) -> str:
         from conductor.execution.docker_paths import VerifiedDockerDirectory
 
         assert self._oci_files is not None
-        path = Path(self._oci_directory(rendered, docker=True, working_directory=True))
+        translated = self._oci_directory(rendered, docker=True, working_directory=True)
+        if self._oci_files.source.composition is not None:
+            return VerifiedDockerDirectory(translated)
+        path = Path(translated)
         logical = path.relative_to(self._oci_files.source.store_path / "tree")
         container = PurePosixPath("/workspace") / logical.as_posix()
         return VerifiedDockerDirectory(container.as_posix())
@@ -1407,7 +1428,7 @@ class WorkflowEngine:
             return context
         if self._oci_files is not None:
             logical = self._oci_files.owner(self.workflow_path).removeprefix("tree/")
-            path = PurePosixPath("/workspace") / logical
+            path = PurePosixPath("/workspace") / self._oci_files.workspace_prefix / logical
         else:
             candidates = docker_source_paths(self.workflow_path, bundle)
             if not candidates:
@@ -1421,16 +1442,25 @@ class WorkflowEngine:
     def _set_oci_workflow_context(self) -> None:
         if self._oci_files is None or self.workflow_path is None:
             return
-        logical = self._oci_files.owner(self.workflow_path).removeprefix("tree/")
+        prefix = self._oci_files.workspace_prefix
+        logical = PurePosixPath(prefix) / self._oci_files.owner(self.workflow_path).removeprefix(
+            "tree/"
+        )
         live = self._oci_live_root()
         if live is None:
             file = PurePosixPath("/workspace") / logical
         else:
             candidate = live / logical
-            checked_live_directory(live, PurePosixPath(logical).parent)
+            scope = prefix if self._oci_files.source.composition is not None else None
+            # A workflow file can live at the tree root without granting that directory.
+            checked_live_directory(
+                live, logical.parent, prefix=scope if logical.parent.parts else None
+            )
             resolved = candidate.resolve()
-            if not resolved.is_relative_to(live.resolve(strict=True)):
+            root = live.resolve(strict=True)
+            if not resolved.is_relative_to(root):
                 raise ConfigurationError("OCI workflow file escapes its working projection.")
+            check_oci_scope(PurePosixPath(resolved.relative_to(root).as_posix()), scope)
             file = candidate
         self.context.workflow_dir = str(file.parent)
         self.context.workflow_file = str(file)
@@ -2311,6 +2341,8 @@ class WorkflowEngine:
                     "digest": self._run_bundle.digest,
                     "store_path": self._run_bundle.store_path,
                 }
+                if self.oci_identity is not None and self.oci_identity.composition_digest:
+                    system["bundle"]["composition_digest"] = self.oci_identity.composition_digest
 
         # Conditional fields — only when dashboard is active
         if self._dashboard_port is not None:
@@ -2338,9 +2370,11 @@ class WorkflowEngine:
         agent_name: str,
         base_dir: Path,
         depth: int,
-        visited: frozenset[Path],
+        visited: frozenset[Path | tuple[str, str]],
         *,
         oci_owner: Path | None = None,
+        oci_files: OciWorkflowFiles | None = None,
+        composed_preview: dict[tuple[str, str], dict[str, Any] | None] | None = None,
     ) -> dict[str, Any] | None:
         """Best-effort eager resolution of a sub-workflow's topology.
 
@@ -2380,23 +2414,29 @@ class WorkflowEngine:
 
         if depth >= MAX_SUBWORKFLOW_DEPTH:
             return None
+        key: tuple[str, str] | None = None
         try:
-            sub_path, _ = await self._resolve_subworkflow_path(
-                agent_workflow, agent_name, base_dir, oci_owner=oci_owner
+            sub_path, _, child_files = await self._resolve_subworkflow_path(
+                agent_workflow, agent_name, base_dir, oci_owner=oci_owner, oci_files=oci_files
             )
             if not sub_path.is_file():
                 return None
             resolved = sub_path.resolve()
-            if resolved in visited:
+            identity: Path | tuple[str, str] = resolved
+            if child_files is not None and child_files.source.composition is not None:
+                key = child_files.source.identity.pinned_ref, child_files.owner(resolved)
+                identity = key
+            if identity in visited:
                 return None
-            child_files = self._packed_child_files(oci_owner, agent_workflow)
+            if composed_preview is not None and key is not None and key in composed_preview:
+                return composed_preview[key]
             sub_config = (
                 ConfigLoader(oci_files=child_files).load(sub_path)
                 if child_files is not None
                 else load_config(sub_path)
             )
 
-            next_visited = visited | {resolved}
+            next_visited = visited | {identity}
             next_base_dir = resolved.parent
 
             agents_out: list[dict[str, Any]] = []
@@ -2410,10 +2450,12 @@ class WorkflowEngine:
                         depth + 1,
                         next_visited,
                         oci_owner=resolved if child_files is not None else None,
+                        oci_files=child_files,
+                        composed_preview=composed_preview,
                     )
                 agents_out.append(entry)
 
-            return {
+            topology = {
                 "name": sub_config.workflow.name,
                 "entry_point": sub_config.workflow.entry_point,
                 "agents": agents_out,
@@ -2446,7 +2488,12 @@ class WorkflowEngine:
                 ]
                 + _failure_route_edges(sub_config),
             }
+            if composed_preview is not None and key is not None:
+                composed_preview[key] = topology
+            return topology
         except Exception:  # noqa: BLE001 — defensive preview, see docstring
+            if composed_preview is not None and key is not None:
+                composed_preview[key] = None
             logger.debug(
                 "Could not eagerly resolve sub-workflow '%s' (agent '%s') for the dashboard "
                 "preview; it will still resolve normally when the engine reaches this step.",
@@ -2573,9 +2620,24 @@ class WorkflowEngine:
         subworkflow_base_dir = (
             Path(self.workflow_path).resolve().parent if self.workflow_path else Path.cwd()
         )
-        subworkflow_visited: frozenset[Path] = (
+        subworkflow_visited: frozenset[Path | tuple[str, str]] = (
             frozenset({Path(self.workflow_path).resolve()}) if self.workflow_path else frozenset()
         )
+        composed_preview: dict[tuple[str, str], dict[str, Any] | None] | None = None
+        if (
+            self._oci_files is not None
+            and self._oci_files.source.composition is not None
+            and self.workflow_path is not None
+        ):
+            composed_preview = {}
+            subworkflow_visited = frozenset(
+                {
+                    (
+                        self._oci_files.source.identity.pinned_ref,
+                        self._oci_files.owner(self.workflow_path),
+                    )
+                }
+            )
 
         agents_list: list[dict[str, Any]] = []
         for a in self.config.agents:
@@ -2611,6 +2673,8 @@ class WorkflowEngine:
                     self._subworkflow_depth,
                     subworkflow_visited,
                     oci_owner=self.workflow_path if self._oci_files is not None else None,
+                    oci_files=self._oci_files,
+                    composed_preview=composed_preview,
                 )
             agents_list.append(entry)
 
@@ -2922,7 +2986,10 @@ class WorkflowEngine:
                     "Managed agents require a run-local frozen dependency view."
                 )
             if self._oci_files is not None:
-                workflow = self._oci_files.owner(self.workflow_path).removeprefix("tree/")
+                workflow = (
+                    PurePosixPath(self._oci_files.workspace_prefix)
+                    / self._oci_files.owner(self.workflow_path).removeprefix("tree/")
+                ).as_posix()
             else:
                 mapper = self._local_workspace_mapper(binding)
                 namespace = Path(mapper(None)).relative_to(binding.work_root).as_posix()
@@ -3970,8 +4037,9 @@ class WorkflowEngine:
         base_dir: Path,
         *,
         oci_owner: Path | None = None,
-    ) -> tuple[Path, bool]:
-        """Resolve a sub-workflow path and whether it was selected via a file reference.
+        oci_files: OciWorkflowFiles | None = None,
+    ) -> tuple[Path, bool, OciWorkflowFiles | None]:
+        """Resolve a sub-workflow path, file-routing status and its verified source.
 
         Thin memoizing wrapper around :meth:`_resolve_subworkflow_path_uncached`
         (keyed by ``(base_dir, agent_workflow)`` for this engine instance's
@@ -3982,7 +4050,7 @@ class WorkflowEngine:
         twice per run. See :meth:`_resolve_subworkflow_path_uncached` for
         the full resolution algorithm and error semantics.
         """
-        files = self._oci_files if oci_owner is not None else None
+        files = oci_files if oci_owner is not None else None
         if files is not None and oci_owner is not None:
             cache_key = (
                 files.source.identity.pinned_ref,
@@ -3994,26 +4062,19 @@ class WorkflowEngine:
         cached = self._subworkflow_path_cache.get(cache_key)
         if cached is not None:
             return cached
-        if files is not None and oci_owner is not None:
-            packed_path = files.child(oci_owner, agent_workflow)
-            if packed_path is None:
-                resolved = await self._resolve_subworkflow_path_uncached(
-                    agent_workflow, agent_name, base_dir, registry_only=True
-                )
-            else:
-                resolved = (packed_path, True)
+        if (
+            files is not None
+            and oci_owner is not None
+            and (child := files.child(oci_owner, agent_workflow)) is not None
+        ):
+            resolved = (child.path, True, child.files)
         else:
-            resolved = await self._resolve_subworkflow_path_uncached(
-                agent_workflow, agent_name, base_dir
+            path, file_ref = await self._resolve_subworkflow_path_uncached(
+                agent_workflow, agent_name, base_dir, registry_only=files is not None
             )
+            resolved = (path, file_ref, None)
         self._subworkflow_path_cache[cache_key] = resolved
         return resolved
-
-    def _packed_child_files(
-        self, oci_owner: Path | None, reference: str
-    ) -> OciWorkflowFiles | None:
-        files = self._oci_files if oci_owner is not None else None
-        return files if files is not None and not files.external_child(reference) else None
 
     async def _resolve_subworkflow_path_uncached(
         self,
@@ -4219,10 +4280,9 @@ class WorkflowEngine:
             base_dir = Path.cwd()
 
         oci_owner = self.workflow_path if self._oci_files is not None else None
-        sub_path, _ = await self._resolve_subworkflow_path(
-            agent.workflow, agent.name, base_dir, oci_owner=oci_owner
+        sub_path, _, child_files = await self._resolve_subworkflow_path(
+            agent.workflow, agent.name, base_dir, oci_owner=oci_owner, oci_files=self._oci_files
         )
-        child_files = self._packed_child_files(oci_owner, agent.workflow)
 
         if not sub_path.is_file():
             raise ExecutionError(
@@ -4381,10 +4441,9 @@ class WorkflowEngine:
             base_dir = Path.cwd()
 
         oci_owner = self.workflow_path if self._oci_files is not None else None
-        sub_path, file_ref = await self._resolve_subworkflow_path(
-            agent.workflow, agent.name, base_dir, oci_owner=oci_owner
+        sub_path, file_ref, child_files = await self._resolve_subworkflow_path(
+            agent.workflow, agent.name, base_dir, oci_owner=oci_owner, oci_files=self._oci_files
         )
-        child_files = self._packed_child_files(oci_owner, agent.workflow)
 
         if not sub_path.is_file():
             raise ExecutionError(
@@ -4972,8 +5031,9 @@ class WorkflowEngine:
             return policy.persistence
         return None
 
-    def _prepare_oci_participants(self, original: ProviderName) -> set[str]:
+    def _prepare_oci_participants(self, *, check_only: bool = False) -> set[str]:
         """Check the verified file closure before any workspace is prepared or attached."""
+        from conductor.config.loader import ConfigLoader
         from conductor.providers.capabilities import plugin_flavor_for
 
         assert self._oci_files is not None and self.workflow_path is not None
@@ -4987,13 +5047,27 @@ class WorkflowEngine:
         names: set[str] = set()
         concurrent = False
         dependencies: list[CollectedAgentDependencies] = []
+        dependency_owners: set[tuple[str, str]] = set()
+        participants = []
         retained = self._workspace_persistence() is not None
-        for config, path in packed_workflows(self.config, self.workflow_path, files):
+        composed = files.source.composition is not None
+        original = (
+            None
+            if composed
+            else ConfigLoader(oci_files=files).load(files.entrypoint).workflow.runtime.provider.name
+        )
+        for config, path, node_files in packed_workflows(
+            self.config, self.workflow_path, files, effective_provider=default
+        ):
             runtime = config.workflow.runtime
             concurrent |= any(len(group.agents) > 1 for group in config.parallel) or any(
                 group.max_concurrent > 1 for group in config.for_each
             )
-            if path != self.workflow_path and config.workflow.workspace is not None:
+            if (
+                not composed
+                and path != self.workflow_path
+                and config.workflow.workspace is not None
+            ):
                 raise ConfigurationError("Sub-workflow cannot override root workspace policy.")
             for step in (*config.agents, *(group.agent for group in config.for_each)):
                 if not isinstance(step, AgentDef):
@@ -5003,10 +5077,13 @@ class WorkflowEngine:
                         "OCI workflows cannot use project or personal skill discovery."
                     )
                 if (
-                    (runtime.plugins if step.plugins is None else step.plugins)
-                    or (runtime.skills if step.skills is None else step.skills)
-                ) and plugin_flavor_for(step.provider or original) != plugin_flavor_for(
-                    step.provider or default
+                    original is not None
+                    and (
+                        (runtime.plugins if step.plugins is None else step.plugins)
+                        or (runtime.skills if step.skills is None else step.skills)
+                    )
+                    and plugin_flavor_for(step.provider or original)
+                    != plugin_flavor_for(step.provider or default)
                 ):
                     raise ConfigurationError(
                         f"OCI provider override changes the dependency flavor for {step.name!r}."
@@ -5015,30 +5092,50 @@ class WorkflowEngine:
                 config,
                 workflow_path=path,
                 environment=session.environment,
-                oci_files=files,
+                oci_files=node_files,
                 root_provider_settings=session.root_provider_settings,
                 _oci_root_workspace=self.config.workflow.workspace,
             )
             names.update(profile.backend for profile in manifest.profiles.values())
-            session.note_participants(config, manifest)
+            if not check_only:
+                participants.append((config, manifest))
+            dependency_owner = node_files.workspace_prefix, node_files.owner(path)
+            if retained and dependency_owner not in dependency_owners:
+                dependency_owners.add(dependency_owner)
+                dependencies.extend(oci_local_dependencies(node_files, config, path, default))
+        if not check_only:
+            for config, manifest in participants:
+                session.note_participants(config, manifest)
             if retained:
-                dependencies.extend(oci_local_dependencies(files, config, path, default))
-        if retained:
-            session.set_agent_dependencies(tuple(dependencies))
-        session.oci_concurrent_work = concurrent
+                session.set_agent_dependencies(tuple(dependencies))
+            session.oci_concurrent_work = concurrent
         return names
 
+    def check_oci_composition(self) -> None:
+        """Check a composed resume before dashboard preview, without installing inventory."""
+        if self._oci_files is not None and self._oci_files.source.composition is not None:
+            self._prepare_oci_participants(check_only=True)
+
     def _refresh_root_inventories(self) -> set[str]:
-        """Check raw OCI selectors before manifest or dependency resolution in a new run."""
+        """Rebuild the run's manifest and OCI inventory for the new generation."""
         if self._oci_files is None:
             self._execution_resolver.refresh_manifest()
             return set()
-        from conductor.config.loader import ConfigLoader
-
-        files = self._oci_files
-        authored = ConfigLoader(oci_files=files).load(files.entrypoint)
         self._execution_resolver.refresh_manifest()
-        return self._prepare_oci_participants(authored.workflow.runtime.provider.name)
+        return self._prepare_oci_participants()
+
+    async def _prepare_root_bundle(self) -> BundleRef | None:
+        files = self._oci_files
+        if files is not None and files.source.composition is not None:
+            self._oci_projection = tempfile.TemporaryDirectory(prefix="conductor-composition-")
+            return compose_oci_bundle(files, Path(self._oci_projection.name))
+        return await prepare_run_bundle(
+            self._execution_resolver.manifest,
+            self.workflow_path,
+            self._execution_session.environment,
+            on_topology=self._execution_session.set_agent_dependencies,
+            oci_files=files,
+        )
 
     def _prepare_oci_work_copy(self, bundle: BundleRef | None) -> None:
         """Give ordinary local consumers their own copy, without fabricating a lease."""
@@ -5051,7 +5148,7 @@ class WorkflowEngine:
             return
         copy = tempfile.TemporaryDirectory(prefix="conductor-oci-")
         session.oci_work_copy = copy
-        tree = Path(bundle.store_path) / "tree"
+        tree = Path(bundle.projection_path or bundle.store_path) / "tree"
         _copy_tree(tree, Path(copy.name) / "work", tree)
 
     def _reject_unmapped_oci_external(self) -> None:
@@ -5191,6 +5288,8 @@ class WorkflowEngine:
             oci_backends: set[str] = set()
             if self._subworkflow_depth == 0:
                 oci_backends = self._refresh_root_inventories()
+            if self._oci_files is not None and self._oci_files.source.composition is None:
+                self._oci_files.require_execution_supported()
             self._enforce_continuation_scope()
             self._enforce_decision_eligibility()
             self._enforce_failure_routes()
@@ -5221,13 +5320,7 @@ class WorkflowEngine:
                 if self._execution_session.owns_secrets:
                     self._execution_session.reset_secrets()
                     self._execution_resolver.refresh_secret_uses()
-                bundle = await prepare_run_bundle(
-                    self._execution_resolver.manifest,
-                    self.workflow_path,
-                    self._execution_session.environment,
-                    on_topology=self._execution_session.set_agent_dependencies,
-                    oci_files=self._oci_files,
-                )
+                bundle = await self._prepare_root_bundle()
                 self._run_bundle = bundle
                 self._prepare_oci_work_copy(bundle)
                 backends = script_step_backends(self._execution_resolver.manifest)
@@ -5385,6 +5478,8 @@ class WorkflowEngine:
             oci_backends: set[str] = set()
             if self._subworkflow_depth == 0:
                 oci_backends = self._refresh_root_inventories()
+            if self._oci_files is not None and self._oci_files.source.composition is None:
+                self._oci_files.require_execution_supported()
             self._enforce_continuation_scope()
             self._enforce_decision_eligibility()
             self._enforce_failure_routes()
@@ -5511,13 +5606,7 @@ class WorkflowEngine:
                 if self._execution_session.owns_secrets:
                     self._execution_session.reset_secrets()
                     self._execution_resolver.refresh_secret_uses()
-                bundle = await prepare_run_bundle(
-                    self._execution_resolver.manifest,
-                    self.workflow_path,
-                    self._execution_session.environment,
-                    on_topology=self._execution_session.set_agent_dependencies,
-                    oci_files=self._oci_files,
-                )
+                bundle = await self._prepare_root_bundle()
                 self._run_bundle = bundle
                 if checkpoint is not None and checkpoint.resume_contract is not None:
                     recorded_bundle = checkpoint.resume_contract.get("bundle_digest")
@@ -5605,6 +5694,15 @@ class WorkflowEngine:
             if primary is None:
                 raise
         finally:
+            if self._oci_projection is not None:
+                projection = self._oci_projection
+                self._oci_projection = None
+                try:
+                    projection.cleanup()
+                except OSError:
+                    logger.warning(
+                        "Failed to remove the OCI composition projection.", exc_info=True
+                    )
             if session.oci_work_copy is not None:
                 copy = session.oci_work_copy
                 session.oci_work_copy = None

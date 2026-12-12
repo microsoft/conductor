@@ -4046,6 +4046,8 @@ async def resume_workflow_async(
             #      resume — without this the dashboard would see two root
             #      starts and treat the live run as a child workflow.
             if dashboard is not None:
+                if oci_files is not None and oci_files.source.composition is not None:
+                    engine.check_oci_composition()
                 workflow_started_data = await engine.build_workflow_started_data()
                 # The three sinks below — dashboard history prepend, the
                 # direct JSONL write, and the direct telemetry write — all

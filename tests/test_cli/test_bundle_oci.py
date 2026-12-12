@@ -5,8 +5,9 @@ import re
 import subprocess
 import sys
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import replace as replace_ref
 from hashlib import sha256
 from pathlib import Path
 from tarfile import open as open_tar
@@ -18,13 +19,23 @@ from typer.testing import CliRunner
 from conductor.bundle import oci_receipts, oci_remote
 from conductor.bundle.collector import collect_bundle
 from conductor.bundle.oci import (
+    CONFIG_MEDIA_TYPE,
+    LAYER_MEDIA_TYPE,
+    OciConfig,
+    OciDescriptor,
     OciReference,
     encode_oci_config,
+    encode_oci_manifest,
     parse_oci_config,
+    parse_oci_manifest,
     parse_oci_reference,
 )
 from conductor.bundle.store import bundle_store_path
 from conductor.cli.app import app
+from conductor.config.loader import ConfigLoader
+from conductor.config.schema import WorkflowConfig
+from conductor.registry import resolver
+from conductor.registry.resolver import ResolvedRef
 
 _TAG = "oci://registry.example/team/bundle:Live"
 _REPO = _TAG.removesuffix(":Live")
@@ -98,6 +109,113 @@ def test_push_uses_fresh_verified_archive(workflow: Path, monkeypatch: pytest.Mo
     assert resolved.exit_code == 0, resolved.output
     assert resolved.stdout == pushed.stdout
     assert f"Entrypoint: {_ENTRYPOINT}" in resolved.stdout
+
+
+def test_push_declares_oci_children_without_child_access(
+    workflow: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: push preserves only authored workflow edges in config and exact receipt.
+    ordinary = "oci://Missing.Invalid:443/team/ordinary:Live"
+    inline = f"oci://[2001:0DB8::1]:443/team/inline@{_M2}"
+    asset = "oci://missing.invalid/not-a-child:Latest"
+    tag = "oci://127.0.0.1:5000/parent:latest"
+    child = workflow.with_name("local.yaml")
+    asset_path = workflow.with_name("asset.txt")
+    asset_path.write_text(asset, encoding="utf-8")
+    source = f"""\
+workflow:
+  name: composition
+  entry_point: ordinary
+  bundle:
+    assets: [asset.txt]
+agents:
+  - name: ordinary
+    type: workflow
+    workflow: "{ordinary}"
+    routes: [{{to: batch}}]
+  - name: prompt
+    prompt: "{asset}"
+    routes: [{{to: '$end'}}]
+for_each:
+  - name: batch
+    type: for_each
+    source: workflow.input.items
+    as: item
+    agent:
+      name: nested
+      type: workflow
+      workflow: "{inline}"
+    routes: [{{to: prompt}}]
+"""
+    child.write_text(source, encoding="utf-8")
+    workflow.write_text(
+        source.replace("entry_point: ordinary", "entry_point: file").replace(
+            "agents:\n",
+            "agents:\n"
+            "  - name: file\n"
+            "    type: workflow\n"
+            "    workflow: ./local.yaml\n"
+            "    routes: [{to: ordinary}]\n",
+        ),
+        encoding="utf-8",
+    )
+    expected = [
+        {"owner": owner, "ref": ref}
+        for owner in sorted((_ENTRYPOINT, "tree/main/local.yaml"))
+        for ref in sorted((ordinary, inline))
+    ]
+    uploads: list[tuple[bytes, Path]] = []
+
+    def setup(self: oci_remote.OciRemote, ref: OciReference, auth: oci_remote.AuthBackend) -> None:
+        assert str(ref) == tag
+
+    def upload(self: oci_remote.OciRemote, config_bytes: bytes, layer: Path) -> str:
+        config = parse_oci_config(config_bytes)
+        assert json.loads(config_bytes)["children"] == expected
+        assert not config.bindings
+        with open_tar(layer, "r:gz") as archive:
+            assert {name for name in archive.getnames() if name.startswith("tree/")} == {
+                _ENTRYPOINT,
+                "tree/main/local.yaml",
+                "tree/main/asset.txt",
+            }
+        uploads.append((config_bytes, layer))
+        return _M1
+
+    def unexpected_receipt(ref: OciReference) -> NoReturn:
+        pytest.fail(f"Unexpected receipt read during push: {ref}")
+
+    load = ConfigLoader.load
+    resolve = resolver.resolve_ref
+
+    def guarded_load(self: ConfigLoader, path: str | Path) -> WorkflowConfig:
+        assert Path(path) in {workflow, child}
+        return load(self, path)
+
+    def guarded_resolve(ref: str) -> ResolvedRef:
+        assert ref == str(workflow)
+        return resolve(ref)
+
+    monkeypatch.delenv("TARGET_REGION", raising=False)
+    monkeypatch.setattr(oci_remote.OciRemote, "__init__", setup)
+    monkeypatch.setattr(oci_remote.OciRemote, "push", upload)
+    with monkeypatch.context() as push_scope:
+        push_scope.setattr(oci_receipts, "resolve_receipt", unexpected_receipt)
+        push_scope.setattr(ConfigLoader, "load", guarded_load)
+        push_scope.setattr(resolver, "resolve_ref", guarded_resolve)
+        pushed = runner.invoke(app, ["bundle", "push", str(workflow), "--to", tag])
+    assert pushed.exit_code == 0, pushed.output
+    ((raw, layer),) = uploads
+    assert not layer.parent.exists()
+    immutable = f"{tag.removesuffix(':latest')}@{_M1}"
+    receipt = oci_receipts.resolve_receipt(parse_oci_reference(immutable))
+    assert receipt.children == parse_oci_config(raw).children
+    receipt_path = (
+        bundle_store_path(receipt.bundle_digest).parent
+        / "oci-receipts"
+        / f"{sha256(immutable.encode()).hexdigest()}.json"
+    )
+    assert json.loads(receipt_path.read_bytes())["children"] == expected
 
 
 def test_push_receipt_failure_preserves_basic_auth(
@@ -290,8 +408,7 @@ def test_terminal_bundle_build_still_checks_for_updates(
 def test_failed_online_pull_never_falls_back_and_pointer_failure_keeps_both_digests(
     workflow: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Requirement: a failed transfer does not use stale data; failed pointer replace
-    # leaves the old tag and the new immutable receipt available independently.
+    # Requirement: registry errors never fall back, and cached leaf pins still update the tag.
     monkeypatch.setenv("CONDUCTOR_HOME", str(workflow.parent / "[cas]"))
     built = runner.invoke(app, ["bundle", "build", str(workflow)])
     assert built.exit_code == 0, built.output
@@ -301,13 +418,30 @@ def test_failed_online_pull_never_falls_back_and_pointer_failure_keeps_both_dige
     config = parse_oci_config(encode_oci_config(collected.manifest))
     layer = bundle_store_path(config.bundle_digest) / "bundle.tar.gz"
 
-    @contextmanager
-    def download(self: oci_remote.OciRemote) -> Iterator[oci_remote.PulledBundle]:
+    def resolve(self: oci_remote.OciRemote) -> oci_remote.VerifiedManifest:
         if digest is None:
             raise oci_remote.OciRemoteError("Registry unavailable")
-        yield oci_remote.PulledBundle(digest, config, layer)
+        wire = encode_oci_manifest(
+            OciDescriptor(mediaType=CONFIG_MEDIA_TYPE, digest=_M1, size=1),
+            OciDescriptor(mediaType=LAYER_MEDIA_TYPE, digest=_M2, size=1),
+        )
+        return oci_remote.VerifiedManifest(
+            replace_ref(parse_oci_reference(_TAG), selector=digest), parse_oci_manifest(wire)
+        )
+
+    @contextmanager
+    def download(
+        self: oci_remote.OciRemote,
+        verified: oci_remote.VerifiedManifest,
+        *,
+        check_config: Callable[[OciConfig], None],
+    ) -> Iterator[oci_remote.PulledBundle]:
+        assert verified.pin.selector == _M1, "The cached second leaf must not download blobs"
+        check_config(config)
+        yield oci_remote.PulledBundle(_M1, config, layer)
 
     monkeypatch.setattr(oci_remote.OciRemote, "__init__", lambda self, ref, auth: None)
+    monkeypatch.setattr(oci_remote.OciRemote, "resolve", resolve)
     monkeypatch.setattr(oci_remote.OciRemote, "pull", download)
     digest: str | None = _M1
     args = ["bundle", "pull", _TAG]
@@ -325,6 +459,7 @@ def test_failed_online_pull_never_falls_back_and_pointer_failure_keeps_both_dige
     assert _M1 not in unavailable.stderr
 
     digest = _M2
+    oci_receipts.record_receipt(parse_oci_reference(f"{_REPO}@{_M2}"), _M2, config)
     pointer_name = f"{sha256(_TAG.encode()).hexdigest()}.json"
     replace = oci_receipts.os.replace
 
@@ -353,3 +488,7 @@ def test_failed_online_pull_never_falls_back_and_pointer_failure_keeps_both_dige
     assert {path.name for path in receipt_dir.iterdir()} == {
         f"{sha256(ref.encode()).hexdigest()}.json" for ref in expected_refs
     }
+    assert runner.invoke(app, args).exit_code == 0
+    moved = runner.invoke(app, [*args, "--offline"])
+    assert moved.exit_code == 0
+    assert f"{_REPO}@{_M2}" in moved.stdout

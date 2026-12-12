@@ -89,6 +89,9 @@ class _EnvironmentValidationContext(TypedDict):
     warned_no_secret_environments: bool
     preflights: NotRequired[dict[str, RunPreflight]]
     continuation_root: NotRequired[bool]
+    packed_configs: NotRequired[dict[tuple[str, str], WorkflowConfig]]
+    packed_warnings: NotRequired[dict[tuple[str, str, int, frozenset[str]], list[str]]]
+    external_visits: NotRequired[int]
 
 
 # Shared Jinja2 environment used purely for AST parsing of template strings.
@@ -346,7 +349,7 @@ def validate_workflow_config(
     config: WorkflowConfig,
     workflow_path: Path | None = None,
     *,
-    _visited_subworkflows: frozenset[tuple[int, int]] | None = None,
+    _visited_subworkflows: frozenset[tuple[int, int] | tuple[str, str]] | None = None,
     _subworkflow_depth: int = 0,
     _environment_context: _EnvironmentValidationContext | None = None,
     _root_runtime: RuntimeConfig | None = None,
@@ -589,6 +592,41 @@ def validate_workflow_config(
     # Skipped when workflow_path is not provided — relative paths cannot be
     # resolved without knowing the file's location.
     if workflow_path is not None:
+        if (
+            oci_files is not None
+            and oci_files.source.composition is not None
+            and _subworkflow_depth == 0
+        ):
+            from conductor.engine.bundle_prep import packed_workflows
+            from conductor.engine.run_manifest import compile_run_manifest
+
+            packed = tuple(
+                packed_workflows(config, workflow_path, oci_files, effective_provider=_oci_provider)
+            )
+            _environment_context["packed_configs"] = {
+                (files.source.identity.pinned_ref, files.owner(path)): node
+                for node, path, files in packed
+            }
+            for environment in (_environment_context["environments"] or {}).values():
+                if environment is None:
+                    continue
+                try:
+                    for node, path, files in packed:
+                        compile_run_manifest(
+                            node,
+                            workflow_path=path,
+                            environment=environment,
+                            root_provider_settings=config.workflow.runtime.provider,
+                            oci_files=files,
+                            _oci_root_workspace=config.workflow.workspace,
+                        )
+                except ConfigurationError as exc:
+                    errors.append(str(exc))
+            _environment_context["packed_warnings"] = {}
+            _environment_context["external_visits"] = 0
+            _visited_subworkflows = frozenset(
+                {(oci_files.source.identity.pinned_ref, oci_files.owner(workflow_path))}
+            )
         sub_errors, sub_warnings = _validate_subworkflow_refs(
             config,
             workflow_path,
@@ -2646,16 +2684,18 @@ def _validate_workspace_policy(
                 )
         if has_local and local_checks_passed and workflow_path is not None:
             if oci_files is not None:
+                if oci_files.source.composition is not None:
+                    continue  # The composed graph is compiled regardless of retention.
                 from conductor.engine.bundle_prep import packed_workflows
 
                 try:
-                    for packed, path in packed_workflows(config, workflow_path, oci_files):
+                    for packed, path, files in packed_workflows(config, workflow_path, oci_files):
                         compile_run_manifest(
                             packed,
                             workflow_path=path,
                             environment=environment,
                             root_provider_settings=config.workflow.runtime.provider,
-                            oci_files=oci_files,
+                            oci_files=files,
                             _oci_root_workspace=workspace,
                         )
                 except ConfigurationError as exc:
@@ -2819,7 +2859,7 @@ _MAX_SUBWORKFLOW_VALIDATION_DEPTH = 10
 def _validate_subworkflow_refs(
     config: WorkflowConfig,
     workflow_path: Path | None,
-    _visited: frozenset[tuple[int, int]] | None = None,
+    _visited: frozenset[tuple[int, int] | tuple[str, str]] | None = None,
     _depth: int = 0,
     _environment_context: _EnvironmentValidationContext | None = None,
     _root_runtime: RuntimeConfig | None = None,
@@ -2864,7 +2904,8 @@ def _validate_subworkflow_refs(
     errors: list[str] = []
     warnings: list[str] = []
 
-    if _depth >= _MAX_SUBWORKFLOW_VALIDATION_DEPTH:
+    composed = oci_files is not None and oci_files.source.composition is not None
+    if not composed and _depth >= _MAX_SUBWORKFLOW_VALIDATION_DEPTH:
         warnings.append(
             f"Sub-workflow validation depth limit "
             f"({_MAX_SUBWORKFLOW_VALIDATION_DEPTH}) reached; "
@@ -2888,20 +2929,25 @@ def _validate_subworkflow_refs(
             )
 
     for workflow_ref, label, inline in candidates:
-        child_files = oci_files
+        child_files = None
         file_ref = False
         if oci_files is not None and workflow_path is not None:
             try:
-                sub_path = oci_files.child(workflow_path, workflow_ref)
+                child = oci_files.child(workflow_path, workflow_ref)
             except ConfigurationError as exc:
                 errors.append(f"{label}: {exc}")
                 continue
             ref_errors = []
-            if sub_path is None:
-                child_files = None
+            if child is None:
+                if composed and _environment_context is not None:
+                    _environment_context["external_visits"] = (
+                        _environment_context.get("external_visits", 0) + 1
+                    )
                 sub_path, file_ref, ref_errors = _resolve_subworkflow_ref_for_validation(
                     workflow_ref, label, base_dir, oci_external=True
                 )
+            else:
+                sub_path, child_files = child.path, child.files
         else:
             sub_path, file_ref, ref_errors = _resolve_subworkflow_ref_for_validation(
                 workflow_ref, label, base_dir
@@ -2913,15 +2959,18 @@ def _validate_subworkflow_refs(
         # Use inode identity (st_dev, st_ino) for cycle detection so that the
         # same file referenced via different cases (case-insensitive
         # filesystems) or different relative paths resolves to one key.
-        try:
-            stat = sub_path.stat()
-            canonical: tuple[int, int] = (stat.st_dev, stat.st_ino)
-        except OSError as exc:
-            # Should be rare since _resolve_subworkflow_ref_for_validation
-            # already returned a path it considered valid, but stat() can
-            # still fail on some platforms (e.g. permission errors).
-            errors.append(f"{label}: cannot stat sub-workflow file '{sub_path}': {exc}")
-            continue
+        packed_key = None
+        canonical: tuple[int, int] | tuple[str, str]
+        if composed and child_files is not None:
+            packed_key = child_files.source.identity.pinned_ref, child_files.owner(sub_path)
+            canonical = packed_key
+        else:
+            try:
+                stat = sub_path.stat()
+                canonical = (stat.st_dev, stat.st_ino)
+            except OSError as exc:
+                errors.append(f"{label}: cannot stat sub-workflow file '{sub_path}': {exc}")
+                continue
 
         if canonical in _visited:
             errors.append(
@@ -2930,20 +2979,45 @@ def _validate_subworkflow_refs(
             )
             continue
 
+        warning_cache = (
+            _environment_context.get("packed_warnings")
+            if _environment_context is not None and packed_key is not None
+            else None
+        )
+        cache_key = (*packed_key, _depth + 1, _oci_marketplaces) if packed_key is not None else None
+        if warning_cache is not None and cache_key is not None and cache_key in warning_cache:
+            warnings.extend(
+                f"{label} → sub-workflow '{sub_path.name}': {w}" for w in warning_cache[cache_key]
+            )
+            continue
+        external_before = (
+            _environment_context.get("external_visits")
+            if _environment_context is not None
+            else None
+        )
+
         # Recursively validate the sub-workflow.
         try:
             from conductor.config.loader import ConfigLoader, load_config
 
-            sub_config = next(
-                (
-                    node.config
-                    for preflight in ((_environment_context or {}).get("preflights", {}).values())
-                    if preflight.collected is not None
-                    for node in preflight.nodes
-                    if node.path == sub_path or node.path.resolve() == sub_path
-                ),
-                None,
+            sub_config = (
+                _environment_context.get("packed_configs", {}).get(packed_key)
+                if packed_key is not None and _environment_context is not None
+                else None
             )
+            if sub_config is None:
+                sub_config = next(
+                    (
+                        node.config
+                        for preflight in (
+                            (_environment_context or {}).get("preflights", {}).values()
+                        )
+                        if preflight.collected is not None
+                        for node in preflight.nodes
+                        if node.path == sub_path or node.path.resolve() == sub_path
+                    ),
+                    None,
+                )
             if sub_config is None:
                 sub_config = (
                     ConfigLoader(oci_files=child_files).load(sub_path)
@@ -2971,6 +3045,13 @@ def _validate_subworkflow_refs(
                 else frozenset(),
             )
             warnings.extend(f"{label} → sub-workflow '{sub_path.name}': {w}" for w in sub_warnings)
+            if (
+                warning_cache is not None
+                and cache_key is not None
+                and _environment_context is not None
+                and _environment_context.get("external_visits") == external_before
+            ):
+                warning_cache[cache_key] = sub_warnings
         except ConfigurationError as exc:
             errors.append(f"{label}: sub-workflow '{sub_path.name}' failed validation: {exc}")
 
