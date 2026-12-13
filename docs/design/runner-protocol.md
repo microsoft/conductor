@@ -86,6 +86,11 @@ relays each `(type, data)` pair verbatim to its `event_callback` with no
 translation. The model is a documenting shape: the host parses frames with
 `json.loads`, the runner serializes them with `json.dumps`.
 
+For Docker runner tool events, `native_otel_spans_active` reports the
+instrumentation actually active for that invocation. The host suppresses its
+tool-event fallback only when this value is `true`; `false` or an absent value
+keeps the fallback for a remote agent. Runner Copilot reports `false`.
+
 ### Terminal frames
 
 - `result` — payload documented by `RunnerAgentResult` (`extra="ignore"`):
@@ -156,6 +161,8 @@ results without continuation omit these fields, preserving existing consumers.
 - `protocol_version: int | None` — the runner's `RUNNER_PROTOCOL_VERSION`
 - `auth_required`, `auth_token_present: bool | None` — posture diagnostics so
   the host can warn when a gateway silently strips the transport-token header
+- `features: list[str] | None` lists optional capabilities, including
+  `trace_context_v1` on a runner that accepts the trace carrier.
 
 **Compatibility warning:** when the host observes a `protocol_version` that
 differs from its own `RUNNER_PROTOCOL_VERSION`, it keeps working and logs a

@@ -3962,13 +3962,23 @@ The `inherit_control_environment` setting behaves differently depending on the b
 
 * **Local backend**: Defaults to effective `true` (subprocesses inherit the host `os.environ`).
 * **Docker backend**: Defaults to effective `false` for the container payload. Script steps receive their declared `env` and secret deliveries; direct MCP servers receive their declared server `env` and server-scoped secret deliveries.
-* **Validation warning**: Setting `inherit_control_environment: true` on a Docker profile triggers a validation warning because it copies the full host environment into container metadata visible to Docker daemon administrators via `docker inspect`.
+* **Validation warning**: Setting `inherit_control_environment: true` on a Docker profile triggers a validation warning because it copies the full host environment into script and direct MCP container metadata visible to Docker daemon administrators via `docker inspect`. It doesn't make an agent runner inherit that environment.
 
 The Docker CLI itself keeps the operator's ambient environment independently
 of this setting, including Docker, SSH, proxy, credential-helper context, and
 any secret sources already present there. Conductor passes the container
 payload through an environment file instead of adding it to the Docker CLI
 environment or command-line arguments.
+
+Docker profiles can also declare non-secret literal `docker.env` values and
+`docker.extra_hosts` mappings for script, direct MCP, and agent runner
+containers. These are execution settings, not secret bindings: their values
+are recorded in manifests and checkpoints and affect their digests. Use
+[scoped secret delivery](#secret-bindings) for supported consumers instead of
+placing credentials in `docker.env`. Runner telemetry is disabled unless an
+endpoint is explicitly configured, and host `OTEL_*` variables aren't
+automatically forwarded. See [Docker agent tracing](telemetry.md#docker-agent-tracing)
+for supported settings, provider fallback, and an example.
 
 ### Engine-Local Steps
 

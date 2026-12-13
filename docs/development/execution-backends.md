@@ -126,6 +126,16 @@ secret resolution and redaction; the [workflow engine](workflow-engine.md) guide
 - Docker agent realms execute in lease-lived runner containers when `runner_image` is configured
   in `DockerProfileOptions` (`docker.runner_image`). Each active call owns a runner; idle runners
   can be reused, and cancellation retires only its runner. Script steps keep using `image`.
+- Docker profile `env` and `extra_hosts` reach script, direct MCP, and agent containers. Script
+  and direct MCP payloads apply optional host inheritance before profile and consumer values.
+  Agent runners don't inherit the host environment; `_start_runner` clears the supported
+  image-baked telemetry inputs and applies explicit runner settings, then runner-owned values.
+  `docker.env` contains non-secret literals and is persisted in the manifest and checkpoint;
+  enforce the existing scoped-secret collision and runner-name checks at validation and runtime.
+- On successful finalization only, an idle completed runner uses `docker stop -t 5` with a
+  10-second CLI timeout before the existing `rm -f`. Failed, busy, cancelled, and forced paths
+  keep their existing retirement behavior. The runner closes cached providers before a
+  three-second best-effort telemetry drain; neither bound changes cleanup confirmation.
 - Direct Docker MCP uses `docker.image`, the shared container options, `docker create --interactive` followed by
   `docker start --attach --interactive <full-id>`,
   and the lease volume. Its rendered `runtime.working_dir` goes through `_map_working_dir`;
@@ -271,6 +281,10 @@ secret resolution and redaction; the [workflow engine](workflow-engine.md) guide
   a non-Copilot inner provider, BYOK `inner_provider_settings.base_url`, or an incompatible model
   with HTTP 400 before streaming.
   The `/interrupt` endpoint targets specific invocations by `execution_id` without restarting the runner.
+- Docker sends optional `trace_context` only with the `trace_context_v1` feature and an available
+  host parent. It carries `traceparent`, optional `tracestate`, and `run_id`; ACA request bodies
+  remain unchanged. Supported pre-trace v2 runners retain tool-event fallback, while images that
+  already reject `agent.tools` are outside that compatibility boundary.
 - The Docker interrupt bridge exits 0 for an accepted signal and 3 for HTTP 409;
   other failures remain errors. The host uses these machine outcomes, not stderr
   text, and observes delivery plus one absolute drain deadline through stdout EOF,
@@ -298,10 +312,11 @@ secret resolution and redaction; the [workflow engine](workflow-engine.md) guide
   I/O.
 - Profile definition: `ProfileDefinition` defines `backend`, optional `inherit_control_environment`,
   `docker` (`DockerProfileOptions`), and `aca` (`AcaProfileOptions`). `DockerProfileOptions` accepts
-  `image` and optional `runner_image`.
+  `image`, optional `runner_image`, `env`, `extra_hosts`, and the documented container options.
 - The environment digest pops `None` optional fields (`secrets`, per-profile
-  `inherit_control_environment`, `docker`, `runner_image` under docker, `aca`) so adding an optional field
-  never changes existing digests. Do the same for any new optional field.
+  `inherit_control_environment`, `docker`, `runner_image` under docker, `aca`, and unset Docker
+  `env`/`extra_hosts`) so adding an optional field never changes existing digests. Do the same for
+  any new optional field.
 - `src/conductor/engine/secrets.py::SecretValueCache` is the only run-scoped secret state. It
   enforces each binding's `allow` consumer-class policy on EVERY resolve, including cache hits,
   and registers every value into the run's `RunRedactor`. Errors name the reference, source
