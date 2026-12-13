@@ -142,7 +142,48 @@ async def test_image_otel_runner_reuses_container_and_cleans_all_resources(
     )
     await backend.finalize_run(lease, "succeeded")
     await backend.finalize_run(lease, "succeeded")
+    # Requirement: normal runner retirement allows a graceful stop before removal.
+    runner_name = argv[argv.index("--name") + 1]
+    assert [
+        row["argv"]
+        for row in _rows(log)
+        if row["argv"][-1] == runner_name and row["argv"][0] in {"kill", "stop", "rm"}
+    ] == [
+        ["stop", "-t", "5", runner_name],
+        ["rm", "-f", runner_name],
+    ]
     assert backend.capabilities().interrupt is False
+    assert json.loads(state.read_text(encoding="utf-8"))["containers"] == {}
+
+
+@pytest.mark.asyncio
+async def test_runner_stop_timeout_warns_but_removal_still_confirms(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Requirement: a bounded stop timeout is visible even if subsequent removal succeeds.
+    from conductor.execution.docker import _CLI_TIMEOUT_RC
+
+    backend, log, state = fake_realm
+    assert backend._resolved_binary() == str(next((tmp_path / "bin").iterdir()))
+    lease = await backend.prepare_run(RunSpec(run_id="stop-timeout", bundle=_bundle(tmp_path)))
+    assert (await backend.run_agent(_spec(), lease)).content == {"answer": "agent"}
+    run_docker = backend._run_docker
+
+    async def timeout_stop(args: tuple[str, ...], **kwargs: Any) -> tuple[int, str, str]:
+        if args[0] == "stop":
+            assert args[:3] == ("stop", "-t", "5")
+            assert kwargs["timeout"] == 10
+            return _CLI_TIMEOUT_RC, "", "Docker CLI command timed out"
+        return await run_docker(args, **kwargs)
+
+    monkeypatch.setattr(backend, "_run_docker", timeout_stop)
+    await backend.finalize_run(lease, "succeeded")
+    assert "Docker runner stop timed out" in caplog.text
+    assert "cleanup unconfirmed" not in caplog.text
+    assert not any(row["argv"][0] == "kill" for row in _rows(log))
     assert json.loads(state.read_text(encoding="utf-8"))["containers"] == {}
 
 

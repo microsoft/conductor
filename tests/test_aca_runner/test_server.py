@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -168,13 +170,63 @@ class TestHealth:
         assert "trace_context_v1" in body["features"]
 
 
+def test_hung_exporter_warns_after_provider_close_and_does_not_block_lifespan(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Requirement: providers close first and a stalled exporter cannot hold runner shutdown.
+    from conductor.aca_runner import server
+
+    entered, release, shutdown = Event(), Event(), Event()
+    tracer = MagicMock()
+    monkeypatch.setattr(server, "OpenAIProvider", _FakeCopilotProvider)
+    monkeypatch.setattr(server, "init_runner_tracer_provider", lambda: tracer)
+
+    def flush(*, timeout_millis: int) -> bool:
+        entered.set()
+        assert release.wait(15)
+        assert timeout_millis == 3000
+        return True
+
+    tracer.force_flush.side_effect = flush
+    tracer.shutdown.side_effect = shutdown.set
+
+    def run_lifespan() -> None:
+        with TestClient(server.create_app()) as client:
+            response = client.post(
+                "/execute",
+                json=_execute_body(
+                    inner_provider="openai",
+                    trace_context={
+                        "traceparent": f"00-{1:032x}-{2:016x}-01",
+                        "run_id": "hung-exporter",
+                    },
+                ),
+            )
+            assert response.status_code == 200
+            assert _parse_ndjson(response.text)[-1]["type"] == "result"
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        finished = pool.submit(run_lifespan)
+        try:
+            # A request failure is not evidence that the lifespan drained telemetry.
+            if not entered.wait(5):
+                finished.result(timeout=1)
+                pytest.fail("runner shutdown never attempted to flush")
+            _FakeCopilotProvider.instances[0].close.assert_awaited_once()
+            finished.result(timeout=5)
+            assert not shutdown.is_set()
+            assert "Runner OpenTelemetry export did not finish within 3.0s" in caplog.text
+        finally:
+            release.set()
+    assert shutdown.wait(5)
+    tracer.force_flush.assert_called_once_with(timeout_millis=3000)
+
+
 def test_native_concurrent_requests_use_independent_parents(
     monkeypatch: pytest.MonkeyPatch,
     record_property: Callable[[str, str], None],
 ) -> None:
     # Requirement: concurrent invocations of one cached provider export under their own parents.
-    from concurrent.futures import ThreadPoolExecutor
-
     pytest.importorskip("opentelemetry.sdk")
     from opentelemetry.sdk.trace import export
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter

@@ -480,7 +480,7 @@ jobs:
         run: uv python install ${{ env.PYTHON_VERSION }}
 
       - name: Install dependencies
-        run: uv sync --group dev
+        run: uv sync --group dev --extra telemetry
 
       - name: Pre-pull pinned busybox reference
         # The integration lane pins busybox by digest; pre-pulling here keeps
@@ -495,7 +495,7 @@ jobs:
             -t "$CONDUCTOR_TEST_RUNNER_IMAGE" docker/aca-runner
 
       - name: Run Docker integration tests
-        run: uv run pytest tests/test_execution/test_docker_integration.py -m docker_integration -v
+        run: uv run --extra telemetry pytest -p no:cacheprovider tests/test_execution/test_docker_integration.py -m docker_integration -v
 
       - name: Run OCI registry integration test
         run: uv run pytest -p no:cacheprovider tests/test_registry/test_oci_docker_integration.py -m docker_integration -v

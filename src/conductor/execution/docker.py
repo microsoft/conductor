@@ -827,6 +827,8 @@ class DockerRunnerBackend:
         lease: WorkspaceLease,
         key: _RunnerKey,
         task: asyncio.Task[_RunnerState],
+        *,
+        graceful: bool = False,
     ) -> asyncio.Task[None]:
         existing = self._runner_retirements.get(task)
         if existing is not None:
@@ -836,7 +838,7 @@ class DockerRunnerBackend:
             tasks.remove(task)
             if not tasks:
                 self._runners.pop(key)
-        cleanup = asyncio.create_task(self._cleanup_runner(lease, task))
+        cleanup = asyncio.create_task(self._cleanup_runner(lease, task, graceful=graceful))
         self._runner_retirements[task] = cleanup
         cleanups = self._runner_cleanup.setdefault(key[0], set())
         cleanups.add(cleanup)
@@ -844,13 +846,18 @@ class DockerRunnerBackend:
         return cleanup
 
     async def _cleanup_runner(
-        self, lease: WorkspaceLease, task: asyncio.Task[_RunnerState]
+        self, lease: WorkspaceLease, task: asyncio.Task[_RunnerState], *, graceful: bool
     ) -> None:
         try:
             runner = await asyncio.shield(task)
         except Exception:
             return  # Startup already cleaned a partially created container.
-        if not await self._cleanup_container(lease, runner.name, kill=True):
+        removed = (
+            await self._cleanup_container(lease, runner.name, kill=True, graceful=True)
+            if graceful
+            else await self._cleanup_container(lease, runner.name, kill=True)
+        )
+        if not removed:
             raise _DockerFailure("Previous Docker runner could not be removed")
 
     async def _bridge_health(self, name: str, image: str) -> dict[str, object]:
@@ -1684,20 +1691,35 @@ class DockerRunnerBackend:
             duration_seconds=time.monotonic() - started_at,
         )
 
-    async def _cleanup_container(self, lease: WorkspaceLease, name: str, *, kill: bool) -> bool:
+    async def _cleanup_container(
+        self, lease: WorkspaceLease, name: str, *, kill: bool, graceful: bool = False
+    ) -> bool:
         state = self._lease_states.get(self._lease_key(lease))
         confirmed_id = state is not None and name in state.confirmed_ids.values()
         failures: list[str] = []
         absent = False
         if kill:
+            action = "stop" if graceful else "kill"
             try:
-                rc, _stdout, stderr = await self._run_docker(("kill", name))
+                if graceful:
+                    rc, _stdout, stderr = await self._run_docker(
+                        ("stop", "-t", "5", name), timeout=10
+                    )
+                    if rc == _CLI_TIMEOUT_RC:
+                        logger.warning(
+                            "Docker runner stop timed out for run_id=%s container=%s; "
+                            "continuing with removal",
+                            lease.lease_id,
+                            name,
+                        )
+                else:
+                    rc, _stdout, stderr = await self._run_docker(("kill", name))
                 if rc != 0:
                     absent = rc != _CLI_TIMEOUT_RC and "no such container" in stderr.lower()
                     if not absent:
-                        failures.append(f"kill: {_bounded(stderr)} (exit {rc})")
+                        failures.append(f"{action}: {_bounded(stderr)} (exit {rc})")
             except Exception as exc:
-                failures.append(f"kill: {_bounded(str(exc))}")
+                failures.append(f"{action}: {_bounded(str(exc))}")
         try:
             rc, _stdout, stderr = await self._run_docker(("rm", "-f", name))
             missing = "no such container" in stderr.lower()
@@ -1813,7 +1835,6 @@ class DockerRunnerBackend:
         self, lease: WorkspaceLease, outcome: RunOutcome, *, retain: bool = False
     ) -> None:
         """Clean up containers and remove the workspace only when not retained."""
-        del outcome
         key = self._lease_key(lease)
         self._closed_leases.add(key)
         # Claim all retirements before awaiting: cancelled callers join the
@@ -1821,9 +1842,15 @@ class DockerRunnerBackend:
         cleanups = set(self._runner_cleanup.get(key, ()))
         for runner_key, tasks in tuple(self._runners.items()):
             if runner_key[0] == key:
-                cleanups.update(
-                    self._retire_runner(lease, runner_key, runner) for runner in tuple(tasks)
-                )
+                for runner in tuple(tasks):
+                    if (
+                        outcome == "succeeded"
+                        and runner.done()
+                        and runner not in self._busy_runners
+                    ):
+                        cleanups.add(self._retire_runner(lease, runner_key, runner, graceful=True))
+                    else:
+                        cleanups.add(self._retire_runner(lease, runner_key, runner))
         cancelled = False
         for cleanup in cleanups:
             if await _await_task_cleanup(cast(asyncio.Task[object], cleanup)):

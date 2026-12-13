@@ -718,7 +718,23 @@ def create_app() -> FastAPI:
             yield
         finally:
             continuations.clear()
-            await provider_cache.close()
+            try:
+                await provider_cache.close()
+            finally:
+                # Do not initialize telemetry on shutdown for legacy or disabled runners.
+                if (
+                    initialize_telemetry.cache_info().currsize
+                    and (tracer_provider := initialize_telemetry()) is not None
+                ):
+                    from conductor.telemetry.subscriber import drain_tracer_provider
+
+                    try:
+                        # Leave headroom before Docker's five-second grace expires.
+                        await asyncio.to_thread(drain_tracer_provider, tracer_provider, 3.0)
+                    except Exception:  # noqa: BLE001 -- tracing must not mask provider close.
+                        logger.warning(
+                            "Runner OpenTelemetry exporter cleanup failed", exc_info=True
+                        )
 
     app = FastAPI(
         title="conductor-agent-runner",
