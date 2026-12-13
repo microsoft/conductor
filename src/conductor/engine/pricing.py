@@ -241,6 +241,15 @@ DEFAULT_PRICING: dict[str, ModelPricing] = {
         output_per_mtok=4.50,
         cache_read_per_mtok=0.075,
     ),
+    # The nano and pro tiers have their own rates; without exact keys the
+    # versioned-suffix fallback prices them at the base model's rate.
+    "gpt-5.4-nano": ModelPricing(
+        input_per_mtok=0.20,
+        output_per_mtok=1.25,
+        cache_read_per_mtok=0.02,
+    ),
+    "gpt-5.4-pro": ModelPricing(input_per_mtok=30.00, output_per_mtok=180.00),
+    "gpt-5.5-pro": ModelPricing(input_per_mtok=30.00, output_per_mtok=180.00),
     "gpt-5-mini": ModelPricing(
         input_per_mtok=0.25,
         output_per_mtok=2.00,

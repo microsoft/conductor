@@ -353,6 +353,28 @@ class TestFuzzyMatchWarnings:
             get_pricing("claude-3-5-sonnet-latest")
         assert len(caplog.records) == 2
 
+    @pytest.mark.parametrize(
+        ("model", "rates"),
+        [
+            ("gpt-5.4-nano", (0.20, 1.25, 0.02)),
+            ("gpt-5.4-nano-2026-03-17", (0.20, 1.25, 0.02)),
+            ("gpt-5.4-pro", (30.00, 180.00, 0.0)),
+            ("gpt-5.4-pro-2026-03-05", (30.00, 180.00, 0.0)),
+            ("gpt-5.5-pro", (30.00, 180.00, 0.0)),
+            ("gpt-5.5-pro-2026-04-23", (30.00, 180.00, 0.0)),
+        ],
+    )
+    def test_nano_and_pro_tiers_not_priced_as_base_model(
+        self, model: str, rates: tuple[float, float, float]
+    ) -> None:
+        pricing = get_pricing(model)
+        assert pricing is not None
+        assert (
+            pricing.input_per_mtok,
+            pricing.output_per_mtok,
+            pricing.cache_read_per_mtok,
+        ) == rates
+
 
 class TestCalculateCost:
     """Tests for the calculate_cost function."""
