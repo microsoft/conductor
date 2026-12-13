@@ -3921,6 +3921,18 @@ class WorkflowConfig(BaseModel):
         parallel_names = {p.name for p in self.parallel}
         for_each_names = {f.name for f in self.for_each}
 
+        # Steps are looked up by name, so a repeated name would shadow a definition.
+        for kind, steps in (
+            ("agent", self.agents),
+            ("parallel group", self.parallel),
+            ("for-each group", self.for_each),
+        ):
+            seen: set[str] = set()
+            for step in steps:
+                if step.name in seen:
+                    raise ValueError(f"Duplicate {kind} name '{step.name}'")
+                seen.add(step.name)
+
         for name in (*agent_names, *parallel_names, *for_each_names):
             if name in RESERVED_ROUTE_TARGETS:
                 raise ValueError(f"'{name}' is a reserved route target and cannot name a step")
