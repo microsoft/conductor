@@ -203,6 +203,7 @@ def map_pydantic_event(
                 "agent_name": agent_name,
                 "tool_name": call.tool_name,
                 "arguments": format_tool_arguments(_extract_tool_call_args(call)),
+                "native_otel_spans_active": bool(agent.instrument),
             },
         )
 
@@ -215,6 +216,7 @@ def map_pydantic_event(
                 "agent_name": agent_name,
                 "tool_name": call.tool_name,
                 "result": result_text,
+                "native_otel_spans_active": bool(agent.instrument),
             },
         )
 

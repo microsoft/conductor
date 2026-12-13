@@ -4670,7 +4670,9 @@ class WorkflowEngine:
             return agent.provider or root_provider.name
         return agent.provider or self.config.workflow.runtime.provider.name
 
-    def _native_otel_spans_active_for(self, provider_name: ProviderName) -> bool:
+    def _native_otel_spans_active_for(
+        self, provider_name: ProviderName, realm: AgentRealm | None
+    ) -> bool:
         """Report native-span availability from the provider actually executing.
 
         Settings come from the registry that constructs provider instances —
@@ -4679,6 +4681,8 @@ class WorkflowEngine:
         Copilot runtime as natively traced even though Conductor never
         configured that runtime's telemetry.
         """
+        if realm is not None and realm.name != "local":
+            return False
         if self._registry is not None:
             provider_settings = self._registry.provider_settings_for(provider_name)
         else:
@@ -9485,7 +9489,7 @@ class WorkflowEngine:
                             # cannot be audited after the fact.
                             started_payload["settings_dir"] = resolved_agent.settings_dir
                             started_payload["native_otel_spans_active"] = (
-                                self._native_otel_spans_active_for(event_provider)
+                                self._native_otel_spans_active_for(event_provider, agent_realm)
                             )
                         self._emit("agent_started", started_payload)
 
@@ -11715,7 +11719,7 @@ class WorkflowEngine:
                         "settings_dir": resolved_agent.settings_dir,
                         "provider": event_provider,
                         "native_otel_spans_active": self._native_otel_spans_active_for(
-                            event_provider
+                            event_provider, realm
                         ),
                         **(
                             {"execution_backend": realm.name, "realm_image": realm.image}
@@ -12397,7 +12401,7 @@ class WorkflowEngine:
                         "settings_dir": qualified_agent.settings_dir,
                         "provider": event_provider,
                         "native_otel_spans_active": self._native_otel_spans_active_for(
-                            event_provider
+                            event_provider, realm
                         ),
                         **(
                             {"execution_backend": realm.name, "realm_image": realm.image}

@@ -8,7 +8,7 @@ import errno
 import hashlib
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -1555,6 +1555,63 @@ async def test_trace_context_is_sent_only_after_negotiation(
     if "trace_context_v1" in features.split(","):
         assert traced.pop("trace_context") == carrier
     assert traced == control
+
+
+@pytest.mark.parametrize("host_active", [True, False], ids=["native-host", "disabled-host"])
+async def test_pre_trace_runner_warns_once_only_with_active_host(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path],
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    record_property: Callable[[str, str], None],
+    host_active: bool,
+) -> None:
+    # Requirement: only a real host carrier for Pydantic on a supported pre-trace peer warns.
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from conductor.executor.agent import _capture_trace_context
+    from conductor.telemetry import guards, setup
+
+    backend, _, fake_state = fake_realm
+    binary = backend._resolved_binary()
+    assert binary is not None
+    assert Path(binary).parent == tmp_path / "bin"
+    assert os.access(binary, os.X_OK)
+    backend._cli_env["FAKE_DOCKER_FEATURES"] = "interrupt"
+    run_id = "run_ABC-1"
+    lease = await backend.prepare_run(RunSpec(run_id=run_id, bundle=_bundle(tmp_path)))
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")
+    monkeypatch.setenv("OTEL_SDK_DISABLED", str(not host_active).lower())
+    monkeypatch.setattr(setup, "_create_otlp_exporter", lambda *_: InMemorySpanExporter())
+    provider = setup.init_tracer_provider(run_id=run_id)
+    try:
+        assert (provider is not None) is host_active
+        with (
+            provider.get_tracer(__name__).start_as_current_span("host-agent")
+            if provider is not None
+            else contextlib.nullcontext()
+        ):
+            carrier = _capture_trace_context()
+        assert (carrier is not None) is host_active
+        spec = replace(_spec(), model_provider="openai", trace_context=carrier)
+        await backend.run_agent(spec, lease)
+        await backend.run_agent(spec, lease)
+    finally:
+        guards.reset_telemetry_context()
+        if provider is not None:
+            provider.shutdown()
+        await backend.finalize_run(lease, "succeeded")
+
+    warning_count = sum(
+        "trace_context_v1" in record.message and "fallback" in record.message
+        for record in caplog.records
+    )
+    assert warning_count == int(host_active)
+    resources = json.loads(fake_state.read_text(encoding="utf-8"))
+    assert resources["containers"] == resources["volumes"] == {}
+    record_property("legacy_warning_count", str(warning_count))
+    record_property("legacy_fake_docker_cleanup", "containers=0 volumes=0; private executable")
 
 
 @pytest.mark.asyncio

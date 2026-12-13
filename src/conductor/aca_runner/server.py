@@ -34,6 +34,7 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from functools import cache
 from typing import TYPE_CHECKING, Any, TypedDict
 
 from fastapi import FastAPI, Query, Request
@@ -81,9 +82,12 @@ from conductor.runner.protocol import (
     RunnerAgentResult,
     RunnerContinuationRelease,
 )
+from conductor.telemetry.setup import init_runner_tracer_provider, runner_trace_context
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
+
+    from opentelemetry.sdk.trace import TracerProvider
 
     from conductor.providers.base import AgentOutput
 
@@ -435,6 +439,7 @@ class _InnerProviderCache:
                 github_token=github_token,
                 temperature=temperature,
                 resolve_environment=resolve_environment,
+                runner_spawn=True,
             ),
             "openai": lambda: OpenAIProvider(
                 api_key=api_key_text,
@@ -559,6 +564,7 @@ async def _stream_execute(
     mark_terminal: Callable[[], None] | None = None,
     execution_id: str | None = None,
     *,
+    initialize_telemetry: Callable[[], TracerProvider | None],
     retain_continuation: Callable[[object], str | None] | None = None,
     continuation_state: object | None = None,
 ) -> AsyncIterator[bytes]:
@@ -603,6 +609,11 @@ async def _stream_execute(
             )
 
     def emit(event_type: str, data: dict[str, Any]) -> None:
+        if payload.inner_provider == "copilot" and event_type in {
+            "agent_tool_start",
+            "agent_tool_complete",
+        }:
+            data = {**data, "native_otel_spans_active": False}
         queue.put_nowait(_frame(event_type, redactor.scrub(data)))
 
     async def run() -> None:
@@ -611,19 +622,24 @@ async def _stream_execute(
         if continuation_state is not None:
             continuation["continuation_state"] = continuation_state
         try:
-            output = await provider.execute(
-                agent,
-                payload.context,
-                payload.rendered_prompt,
-                tools=payload.tools,
-                event_callback=emit,
-                interrupt_signal=interrupt_signal,
-                skill_directories=payload.skill_directories,
-                custom_agents=payload.custom_agents,
-                extra_mcp_servers=None,
-                suppress_mcp_servers=payload.mcp_servers is None,
-                **continuation,
-            )
+            with runner_trace_context(
+                payload.trace_context,
+                initialize_telemetry,
+                pydantic_provider=payload.inner_provider in {"openai", "claude"},
+            ):
+                output = await provider.execute(
+                    agent,
+                    payload.context,
+                    payload.rendered_prompt,
+                    tools=payload.tools,
+                    event_callback=emit,
+                    interrupt_signal=interrupt_signal,
+                    skill_directories=payload.skill_directories,
+                    custom_agents=payload.custom_agents,
+                    extra_mcp_servers=None,
+                    suppress_mcp_servers=payload.mcp_servers is None,
+                    **continuation,
+                )
         except Exception as exc:  # broad: forwarded as an error frame, never swallowed
             logger.error(
                 "runner: execute failed for agent %s execution_id=%s: %s",
@@ -694,6 +710,7 @@ def create_app() -> FastAPI:
     terminal_executions: set[str] = set()
     runner_token = resolve_runner_token()
     allowed_base_urls = resolve_allowed_base_urls()
+    initialize_telemetry = cache(init_runner_tracer_provider)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
@@ -876,6 +893,7 @@ def create_app() -> FastAPI:
                     interrupt_signal,
                     mark_terminal,
                     execution_id,
+                    initialize_telemetry=initialize_telemetry,
                     **continuation,
                 ):
                     yield frame

@@ -9,6 +9,10 @@ next run in this process.
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -28,6 +32,29 @@ _current_otlp_endpoint: str | None = None
 _copilot_grpc_warning_emitted_by_run_id: dict[str, bool] = {}
 
 
+@dataclass(frozen=True, slots=True)
+class _RunnerTrace:
+    provider: TracerProvider | None
+    run_id: str | None
+
+
+_runner_trace: ContextVar[_RunnerTrace | None] = ContextVar("runner_trace", default=None)
+
+
+@contextmanager
+def runner_trace_scope(provider: TracerProvider | None, run_id: str | None) -> Iterator[None]:
+    """Keep runner trace identity on the execution task, not the cached provider."""
+    token = _runner_trace.set(_RunnerTrace(provider, run_id))
+    try:
+        yield
+    finally:
+        _runner_trace.reset(token)
+
+
+def in_runner_trace_scope() -> bool:
+    return _runner_trace.get() is not None
+
+
 def sdk_disabled() -> bool:
     """Return whether the OpenTelemetry SDK is disabled by environment."""
     return os.environ.get("OTEL_SDK_DISABLED", "").strip().lower() == "true"
@@ -35,16 +62,20 @@ def sdk_disabled() -> bool:
 
 def is_telemetry_active() -> bool:
     """Return whether tracing has been initialized for the current run."""
-    return _current_tracer_provider is not None
+    return current_tracer_provider() is not None
 
 
 def current_tracer_provider() -> TracerProvider | None:
     """Return the provider latched for the active run, if any."""
-    return _current_tracer_provider
+    runner = _runner_trace.get()
+    return runner.provider if runner is not None else _current_tracer_provider
 
 
 def current_run_id() -> str | None:
     """Return the active telemetry run ID without exposing stale state."""
+    runner = _runner_trace.get()
+    if runner is not None:
+        return runner.run_id
     if not is_telemetry_active():
         return None
     return _current_run_id
@@ -66,6 +97,8 @@ def current_otlp_endpoint() -> str | None:
 
 def capture_span_content() -> bool:
     """Return whether the standard capture policy permits native span content."""
+    if in_runner_trace_scope():
+        return False
     value = os.environ.get("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "")
     return value.strip().upper() in {"TRUE", "SPAN_ONLY", "SPAN_AND_EVENT"}
 

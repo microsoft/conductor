@@ -163,6 +163,7 @@ class _LeaseState:
     staged: bool = False
     expect_staged: bool = False
     confirmed_ids: dict[str, str] = field(default_factory=dict)
+    warned_missing_trace_context: bool = False
 
 
 @dataclass(frozen=True)
@@ -1018,9 +1019,10 @@ class DockerRunnerBackend:
         ):
             logger.warning("Docker runner does not advertise interrupt; stopping the stream only")
             self._warned_missing_interrupt.add(runner.name)
+        supports_trace_context = RUNNER_TRACE_CONTEXT_FEATURE in runner.features
         if on_dispatch is not None:
             on_dispatch()
-        return await stream_agent(
+        result = await stream_agent(
             binary,
             self._cli_env,
             runner.name,
@@ -1031,8 +1033,23 @@ class DockerRunnerBackend:
             send_interrupt,
             retain_continuation=retain_continuation,
             continuation_handle=continuation_handle,
-            send_trace_context=RUNNER_TRACE_CONTEXT_FEATURE in runner.features,
+            send_trace_context=supports_trace_context,
         )
+        # A successful legacy request confirms a supported pre-trace peer, not
+        # one of the older strict v2 images that reject the current body.
+        if (
+            not result.partial
+            and not supports_trace_context
+            and spec.trace_context is not None
+            and spec.model_provider in {"openai", "claude"}
+            and not state.warned_missing_trace_context
+        ):
+            state.warned_missing_trace_context = True
+            logger.warning(
+                "Docker runner does not advertise trace_context_v1; using tool span fallback. "
+                "Rebuild the runner image to enable native provider tracing."
+            )
+        return result
 
     async def prepare_run(self, run: RunSpec) -> WorkspaceLease:
         """Acquire a lease, materializing retained volumes without staging their bundle."""

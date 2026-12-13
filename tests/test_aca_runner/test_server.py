@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from pydantic import SecretStr
@@ -165,6 +166,126 @@ class TestHealth:
         assert body["protocol_version"] == 2
         # Requirement: the host may send a trace carrier only after this advertisement.
         assert "trace_context_v1" in body["features"]
+
+
+def test_native_concurrent_requests_use_independent_parents(
+    monkeypatch: pytest.MonkeyPatch,
+    record_property: Callable[[str, str], None],
+) -> None:
+    # Requirement: concurrent invocations of one cached provider export under their own parents.
+    from concurrent.futures import ThreadPoolExecutor
+
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry.sdk.trace import export
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from pydantic_ai.models.test import TestModel
+
+    from conductor.aca_runner import server
+    from conductor.telemetry import setup
+
+    sink = InMemorySpanExporter()
+    exporter = MagicMock(return_value=sink)
+    monkeypatch.setattr(setup, "_create_otlp_exporter", exporter)
+    monkeypatch.setattr(export, "BatchSpanProcessor", export.SimpleSpanProcessor)
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
+    monkeypatch.setenv("OTEL_SDK_DISABLED", "false")
+
+    tool_name = "fixture__echo"
+    monkeypatch.setattr(
+        "conductor.providers._pydantic_ai.agent_builder._resolve_openai_model",
+        lambda *args, **kwargs: TestModel(call_tools=[tool_name]),
+    )
+    manager = MagicMock()
+    manager.get_all_tools.return_value = [
+        {
+            "name": tool_name,
+            "description": "Echo a value",
+            "input_schema": {"type": "object", "properties": {"value": {"type": "string"}}},
+            "server": "fixture",
+            "original_name": "echo",
+        }
+    ]
+    arrived = 0
+    both_arrived = asyncio.Event()
+
+    async def echo(*args: Any, **kwargs: Any) -> str:
+        nonlocal arrived
+        arrived += 1
+        if arrived == 3:
+            both_arrived.set()
+        await asyncio.wait_for(both_arrived.wait(), timeout=5)
+        return "echoed"
+
+    manager.call_tool = AsyncMock(side_effect=echo)
+    monkeypatch.setattr(
+        server.OpenAIProvider, "_get_mcp_manager_for_cwd", AsyncMock(return_value=manager)
+    )
+    provider_factory = MagicMock(wraps=server.OpenAIProvider)
+    monkeypatch.setattr(server, "OpenAIProvider", provider_factory)
+
+    def execute(client: TestClient, number: int) -> list[dict[str, Any]]:
+        body = _execute_body(
+            agent={"name": "worker", "model": "fixture"},
+            tools=None,
+            mcp_servers={},
+            inner_provider="openai",
+            inner_provider_settings={"api_key": "test-key"},
+            execution_id=f"request-{number}",
+            trace_context=(
+                {
+                    "traceparent": f"00-{number:032x}-{100 + number:016x}-01",
+                    "tracestate": f"fixture=request-{number}",
+                    "run_id": f"run-{number}",
+                }
+                if number in (1, 2)
+                else None
+            ),
+        )
+        response = client.post("/execute", json=body)
+        assert response.status_code == 200
+        frames = _parse_ndjson(response.text)
+        assert frames[-1]["type"] == "result", frames[-1]
+        return frames
+
+    with TestClient(server.create_app()) as client, ThreadPoolExecutor(max_workers=3) as workers:
+        health = client.get("/health")
+        assert health.status_code == 200
+        assert "trace_context_v1" in health.json()["features"]
+        exporter.assert_not_called()
+        futures = [workers.submit(execute, client, number) for number in (1, 2, 3)]
+        receipts = [future.result(timeout=10) for future in futures]
+
+    assert manager.call_tool.await_count == 3
+    assert provider_factory.call_count == 1
+    tools = [span for span in sink.get_finished_spans() if span.name == f"execute_tool {tool_name}"]
+    assert len(tools) == 2
+    wrappers = {span.context.span_id: span for span in sink.get_finished_spans() if span.context}
+    parent_receipt = []
+    for tool in tools:
+        assert tool.parent is not None
+        wrapper = wrappers[tool.parent.span_id]
+        assert wrapper.parent is not None
+        assert wrapper.parent.trace_id in (1, 2)
+        assert wrapper.parent.span_id == 100 + wrapper.parent.trace_id
+        assert wrapper.parent.trace_state.get("fixture") == f"request-{wrapper.parent.trace_id}"
+        assert wrapper.attributes["gen_ai.conversation.id"] == f"run-{wrapper.parent.trace_id}"
+        assert "conductor.run_id" not in wrapper.resource.attributes
+        parent_receipt.append((wrapper.parent.trace_id, wrapper.parent.span_id))
+    assert {tool.context.trace_id for tool in tools if tool.context} == {1, 2}
+    exporter.assert_called_once_with("http/protobuf", "http://127.0.0.1:4318/v1/traces")
+    marker_receipt = []
+    for number, frames in enumerate(receipts, start=1):
+        markers = [
+            frame["data"].get("native_otel_spans_active")
+            for frame in frames
+            if frame["type"] in {"agent_tool_start", "agent_tool_complete"}
+        ]
+        assert markers == [number in (1, 2)] * 2
+        marker_receipt.append(markers)
+    record_property("runner_http", f"GET /health {health.status_code}; POST /execute 200 x3")
+    record_property("runner_ndjson_tool_markers", json.dumps(marker_receipt))
+    record_property("sdk_execute_tool_parents", json.dumps(sorted(parent_receipt)))
 
 
 class TestExecuteStreaming:
