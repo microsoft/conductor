@@ -21,7 +21,15 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path, PurePath
@@ -82,6 +90,18 @@ _CONTAINER_NAME = re.compile(r"\A/?conductor-[A-Za-z0-9_-]+\Z")
 # validating shell-identifier shape here would reject the inherited host
 # snapshot on every Windows run.
 _ENV_NAME_FORBIDDEN = re.compile(r"[=\n\r\0]")
+_RUNNER_ENDPOINTS = frozenset({"OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"})
+_RUNNER_PROTOCOLS = frozenset({"OTEL_EXPORTER_OTLP_PROTOCOL", "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"})
+_RUNNER_OTEL_TRANSPORT = _RUNNER_ENDPOINTS | _RUNNER_PROTOCOLS
+_RUNNER_OTEL_ALLOWED = _RUNNER_OTEL_TRANSPORT | {"OTEL_SERVICE_NAME", "OTEL_SDK_DISABLED"}
+_RUNNER_OTEL_CLEAR = _RUNNER_OTEL_TRANSPORT | {
+    "OTEL_EXPORTER_OTLP_HEADERS",
+    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+    "OTEL_RESOURCE_ATTRIBUTES",
+    "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT",
+    "OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT",
+}
+_RUNNER_BIND_ENV = {"ACA_RUNNER_HOST": "127.0.0.1", "ACA_RUNNER_PORT": "8080"}
 _WINDOWS_PATH = re.compile(r"\A([A-Za-z]:|\\\\)")
 
 # Keep shell-sensitive source out of argv for Windows .cmd wrappers. Only this
@@ -381,6 +401,18 @@ def _map_working_dir(value: str | None, root: str = "main") -> MappedDockerWorki
     return MappedDockerWorkingDir(mapped)
 
 
+def validate_runner_environment(names: Iterable[str]) -> None:
+    """Reject explicit environment settings that the runner does not support."""
+    for name in names:
+        if name.startswith("OTEL_") and name not in _RUNNER_OTEL_ALLOWED:
+            raise ConfigurationError("docker.env contains an unsupported runner OTEL variable")
+        if name in _RUNNER_BIND_ENV or name in {
+            "ACA_RUNNER_AUTH_TOKEN",
+            "ACA_RUNNER_ALLOWED_BASE_URLS",
+        }:
+            raise ConfigurationError("docker.env collides with reserved runner settings")
+
+
 def _container_options(execution: ResolvedExecutionSpec) -> list[str]:
     """Build the shared creation flags for script and agent containers."""
     argv: list[str] = []
@@ -406,6 +438,8 @@ def _container_options(execution: ResolvedExecutionSpec) -> list[str]:
     ):
         if value is not None:
             argv.extend((flag, value))
+    for host, address in sorted(execution.extra_hosts):
+        argv.extend(("--add-host", f"{host}:{address}"))
     return argv
 
 
@@ -475,7 +509,7 @@ class DockerRunnerBackend:
         )
         name = self._exec_container_name(command, lease, attempt)
         with self._container_env_file(
-            self._create_environment(spec, self._cli_env), strict=True
+            self._create_environment(spec, self._cli_env, execution), strict=True
         ) as path:
             argv = self._create_argv(command, lease, execution, name, attempt, path)
             rc, output, _stderr = await self._run_docker(argv)
@@ -689,7 +723,12 @@ class DockerRunnerBackend:
 
     @staticmethod
     def _runner_key(lease: WorkspaceLease, execution: ResolvedExecutionSpec) -> _RunnerKey:
-        options = json.dumps(asdict(execution), sort_keys=True, separators=(",", ":"))
+        spec = asdict(execution)
+        if not execution.env:
+            spec.pop("env")
+        if not execution.extra_hosts:
+            spec.pop("extra_hosts")
+        options = json.dumps(spec, sort_keys=True, separators=(",", ":"))
         return (
             DockerRunnerBackend._lease_key(lease),
             execution.image,
@@ -713,6 +752,15 @@ class DockerRunnerBackend:
     async def _start_runner(
         self, lease: WorkspaceLease, execution: ResolvedExecutionSpec
     ) -> _RunnerState:
+        explicit = dict(execution.env)
+        validate_runner_environment(explicit)
+        env = dict.fromkeys(sorted(_RUNNER_OTEL_CLEAR), "") | explicit
+        if not any(explicit.get(name, "").strip() for name in _RUNNER_ENDPOINTS):
+            env["OTEL_SDK_DISABLED"] = "true"
+        else:
+            env.setdefault("OTEL_SDK_DISABLED", "false")
+        env.update(_RUNNER_BIND_ENV)
+        env["COPILOT_OTEL_ENABLED"] = "false"
         await self._ensure_staged(lease, execution, None)
         await self._ensure_image(execution, None)
         name = f"conductor-{lease.lease_id[:8]}-runner-{uuid4().hex[:8]}"
@@ -729,10 +777,6 @@ class DockerRunnerBackend:
                 f"{self._volume_name(lease)}:/workspace",
                 "-w",
                 "/workspace",
-                "-e",
-                "ACA_RUNNER_HOST=127.0.0.1",
-                "-e",
-                "ACA_RUNNER_PORT=8080",
                 "--entrypoint",
                 "python",
                 execution.image,
@@ -742,7 +786,9 @@ class DockerRunnerBackend:
         )
         created = False
         try:
-            rc, _stdout, stderr = await self._run_docker(argv)
+            with self._container_env_file(env) as env_file:
+                argv[1:1] = ("--env-file", env_file)
+                rc, _stdout, stderr = await self._run_docker(argv)
             if rc != 0:
                 raise ConfigurationError(f"Docker runner create failed: {_bounded(stderr)}")
             created = True
@@ -1386,17 +1432,26 @@ class DockerRunnerBackend:
 
     @staticmethod
     def _create_environment(
-        spec: CommandSpec | McpServerSpec, snapshot: Mapping[str, str]
+        spec: CommandSpec | McpServerSpec,
+        snapshot: Mapping[str, str],
+        execution: ResolvedExecutionSpec,
     ) -> dict[str, str]:
         # On Windows the host env is case-insensitive while the container's
         # Linux env is case-sensitive; a spec.env key differing from a host
         # variable only by case replaces it here (see the Windows environment
         # case-semantics section of docs/design/docker-backend.md).
         env = dict(snapshot) if spec.inherit_control_environment else {}
+        payload = dict(execution.env)
         if sys.platform == "win32":
-            overridden = {key.casefold() for key in spec.env}
+            consumer_names = {key.casefold() for key in spec.env}
+            payload = {
+                key: value for key, value in payload.items() if key.casefold() not in consumer_names
+            }
+        payload.update(spec.env)
+        if sys.platform == "win32":
+            overridden = {key.casefold() for key in payload}
             env = {key: value for key, value in env.items() if key.casefold() not in overridden}
-        env.update(spec.env)
+        env.update(payload)
         return env
 
     @staticmethod
@@ -1499,7 +1554,7 @@ class DockerRunnerBackend:
                 await self._verify_attached_volume(lease)
                 await self._ensure_staged(lease, execution, diagnostics)
                 await self._ensure_image(execution, diagnostics)
-                create_env = self._create_environment(spec, self._cli_env)
+                create_env = self._create_environment(spec, self._cli_env, execution)
                 with self._container_env_file(create_env) as env_file:
                     create_argv = self._create_argv(spec, lease, execution, name, attempt, env_file)
                     if on_dispatch is not None:

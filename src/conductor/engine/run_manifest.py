@@ -88,7 +88,7 @@ from conductor.config.schema import (
 from conductor.digest import canonical_json_digest
 from conductor.exceptions import ConfigurationError
 from conductor.execution import LocalRunnerBackend
-from conductor.execution.docker import DockerRunnerBackend
+from conductor.execution.docker import DockerRunnerBackend, validate_runner_environment
 from conductor.execution.errors import ExecutionSpecError
 from conductor.execution.local_workspace import expected_root
 from conductor.execution.types import RunnerCapabilities, RunSpec
@@ -205,8 +205,7 @@ class ManifestExecutionSpec(BaseModel):
 
     An image tag records the requested reference but does not identify the
     bytes selected by the daemon. An image digest identifies those bytes. All
-    fields remain present in serialized output, including explicit nulls, so
-    an audit consumer sees a stable key set for every recorded execution.
+    legacy fields remain present in serialized output, including explicit nulls.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -223,6 +222,16 @@ class ManifestExecutionSpec(BaseModel):
     cpu: float | None = None
     memory: str | None = None
     pids: int | None = None
+    env: dict[str, str] | None = None
+    extra_hosts: dict[str, str] | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_payload_options(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        dump = handler(self)
+        for key in ("env", "extra_hosts"):
+            if dump.get(key) is None:
+                dump.pop(key, None)
+        return dump
 
 
 class ResolvedStepProfile(BaseModel):
@@ -517,6 +526,8 @@ def resolve_execution_spec(definition: ProfileDefinition) -> ManifestExecutionSp
         cpu=resources.cpu,
         memory=resources.memory,
         pids=resources.pids,
+        env=docker.env,
+        extra_hosts=docker.extra_hosts,
     )
 
 
@@ -1037,6 +1048,44 @@ def _compile_step_secret_uses(
     return uses
 
 
+def _check_docker_env_delivery(env: Mapping[str, str], secrets: Iterable[StepSecretRef]) -> None:
+    """Keep persisted literal configuration disjoint from scoped credential delivery."""
+    names = {name.casefold() if sys.platform == "win32" else name for name in env}
+    for secret in secrets:
+        name = secret.delivery.env
+        if name is not None and (name.casefold() if sys.platform == "win32" else name) in names:
+            raise ConfigurationError(
+                "docker.env collides with secrets[].delivery.env; "
+                "use scoped secret delivery instead of a Docker literal"
+            )
+
+
+def _validate_docker_step_environment(
+    env: Mapping[str, str] | None, step: ExecutableStepBase, config: WorkflowConfig
+) -> None:
+    """Enforce Docker literal environment policy for the selected step and its consumers."""
+    if not env:
+        return
+    if step.execution is not None:
+        _check_docker_env_delivery(env, step.execution.secrets)
+    if isinstance(step, AgentDef):
+        validate_runner_environment(env)
+        reserved_names = {name.casefold() for name in RESERVED_AGENT_ENV_NAMES}
+        if any(name.casefold() in reserved_names for name in env):
+            raise ConfigurationError(
+                "docker.env collides with reserved runner credentials; "
+                "use scoped secret delivery instead of a Docker literal"
+            )
+        if step.tools != []:
+            for server in config.workflow.runtime.mcp_servers.values():
+                if server.type == "stdio":
+                    _check_docker_env_delivery(env, server.secrets)
+    if isinstance(step, MCPStepDef):
+        server = config.workflow.runtime.mcp_servers.get(step.server)
+        if server is not None:
+            _check_docker_env_delivery(env, server.secrets)
+
+
 def _compile_mcp_secret_uses(
     config: WorkflowConfig,
     environment: ResolvedEnvironment,
@@ -1332,6 +1381,8 @@ def compile_run_manifest(
                     suggestion="Move the step to a local profile or remove execution.profile.",
                 )
             execution = None
+        if execution is not None:
+            _validate_docker_step_environment(execution.env, step, config)
         inherit_control_environment = (
             definition.inherit_control_environment
             if definition.inherit_control_environment is not None

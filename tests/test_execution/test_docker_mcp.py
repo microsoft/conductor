@@ -198,6 +198,48 @@ async def test_open_mcp_builds_shared_workspace_target(
     assert json.loads(store.read_text())["volumes"] == {}
 
 
+@pytest.mark.parametrize("inherit", [False, True])
+async def test_docker_env_and_extra_hosts_reach_direct_mcp(
+    fake_realm: FakeRealm, mcp_run: RunSpec, mcp_spec: McpServerSpec, inherit: bool
+) -> None:
+    # Requirement: consumer values win while host inheritance stays opt-in and CLI env is intact.
+    backend, log, _store = fake_realm
+    backend._cli_env = {
+        name: value
+        for name, value in backend._cli_env.items()
+        if name.startswith("FAKE_DOCKER_")
+        or name.upper() in {"PATH", "SYSTEMROOT", "COMSPEC", "PATHEXT", "PROMPT"}
+    }
+    backend._cli_env["HOST_ONLY"] = "inherited"
+    backend._cli_env["PROFILE_VALUE"] = "host"
+    assert mcp_spec.execution is not None
+    execution = replace(
+        mcp_spec.execution,
+        env=(("PROFILE_VALUE", "profile"), ("ONLY_PAYLOAD", "overridden"), ("CLEAR", "")),
+        extra_hosts=(("zeta", "192.0.2.1"), ("alpha", "host-gateway")),
+    )
+    lease = await backend.prepare_run(mcp_run)
+    target = await backend.open_mcp_stdio(
+        replace(mcp_spec, execution=execution, inherit_control_environment=inherit), lease
+    )
+    try:
+        rows = [json.loads(line) for line in log.read_text().splitlines()]
+        row = next(row for row in rows if "env_file_content" in row)
+        env = dict(line.split("=", 1) for line in row["env_file_content"].splitlines())
+        assert env["PROFILE_VALUE"] == "profile"
+        assert env["ONLY_PAYLOAD"] == "TOP_SECRET" and env["CLEAR"] == ""
+        assert env.get("HOST_ONLY") == ("inherited" if inherit else None)
+        assert row["env"]["PROFILE_VALUE"] == "host"
+        argv = row["argv"]
+        assert [argv[i + 1] for i, val in enumerate(argv) if val == "--add-host"] == [
+            "alpha:host-gateway",
+            "zeta:192.0.2.1",
+        ]
+    finally:
+        await target.aclose()
+        await backend.finalize_run(lease, "succeeded")
+
+
 async def test_aclose_is_idempotent(
     fake_realm: FakeRealm, mcp_run: RunSpec, mcp_spec: McpServerSpec
 ) -> None:

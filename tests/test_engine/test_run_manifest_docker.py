@@ -284,6 +284,29 @@ def test_docker_script_records_normalized_execution_with_explicit_nulls(
     }
 
 
+def test_docker_env_literals_are_audited_and_change_manifest_digest(docker_backend: None) -> None:
+    # Requirement: declared non-secret configuration persists without creating secret uses.
+    config = _config(_script("run", "container"))
+
+    def compile_with_value(value: str) -> ResolvedRunManifest:
+        return compile_run_manifest(
+            config,
+            workflow_path=None,
+            environment=_environment(
+                docker=DockerProfileOptions(
+                    image="fixture", env={"MODE": value}, extra_hosts={"collector": "host-gateway"}
+                )
+            ),
+        )
+
+    first = compile_with_value("canary-non-secret")
+    execution = first.model_dump(mode="json")["profiles"]["run"]["execution"]
+    assert execution["env"] == {"MODE": "canary-non-secret"}
+    assert execution["extra_hosts"] == {"collector": "host-gateway"}
+    assert not first.secrets
+    assert manifest_semantic_digest(first) != manifest_semantic_digest(compile_with_value("other"))
+
+
 def test_docker_compile_is_byte_identical(docker_backend: None) -> None:
     # Requirement: container execution data is run-invariant.
     config = _config(_script("run", "container"))

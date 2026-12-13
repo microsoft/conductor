@@ -87,6 +87,59 @@ class TestDockerResources:
 class TestDockerProfileOptions:
     """Requirements for DockerProfileOptions model."""
 
+    def test_docker_env_accepts_non_secret_literals(self) -> None:
+        # Requirement: explicit literals, including empty strings, survive nested serialization.
+        env = {
+            "EMPTY": "",
+            "MODE": "a=b",
+            "OTEL_EXPORTER_OTLP_ENDPOINT": "collector:4317",
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "https://collector:4318/team@site/v1/traces",
+        }
+        document = EnvironmentDocument.model_validate(
+            {
+                "profiles": {
+                    "docker": {
+                        "backend": "docker",
+                        "docker": {
+                            "image": "fixture",
+                            "env": env,
+                            "extra_hosts": {"collector": "host-gateway"},
+                        },
+                    }
+                }
+            }
+        )
+        options = document.model_dump(mode="json")["profiles"]["docker"]["docker"]
+        assert options["env"] == env
+        assert options["extra_hosts"] == {"collector": "host-gateway"}
+
+    @pytest.mark.parametrize(
+        "endpoint",
+        [
+            "http://canary-token@collector:4318",
+            "http://collector:4318?token=canary-token",
+            "http://collector:4318#canary-token",
+        ],
+    )
+    def test_docker_env_endpoint_rejection_hides_canary(
+        self, tmp_path: Path, endpoint: str
+    ) -> None:
+        # Requirement: unsafe endpoint diagnostics identify only the field, not its value.
+        path = _write_yaml(
+            tmp_path / "docker.yaml",
+            "profiles:\n"
+            "  docker:\n"
+            "    backend: docker\n"
+            "    docker:\n"
+            "      image: fixture\n"
+            f"      env: {{OTEL_EXPORTER_OTLP_ENDPOINT: '{endpoint}'}}\n",
+        )
+        with pytest.raises(
+            ConfigurationError, match=r"docker\.env\.OTEL_EXPORTER_OTLP_ENDPOINT"
+        ) as failure:
+            load_environment_document(path)
+        assert "canary-token" not in str(failure.value)
+
     def test_image_shape_validation(self) -> None:
         # Requirement: image is non-empty, without whitespace (tags and digests allowed).
         assert DockerProfileOptions(image="ubuntu:latest").image == "ubuntu:latest"

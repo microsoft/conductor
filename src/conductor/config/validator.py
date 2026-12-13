@@ -2682,6 +2682,7 @@ def _validate_docker_profiles(
     from conductor.engine.run_manifest import (
         _require_agent_backend_capability,
         _require_mcp_backend_capability,
+        _validate_docker_step_environment,
     )
 
     if not context["explicit"] and not _profile_references(config):
@@ -2739,6 +2740,13 @@ def _validate_docker_profiles(
                     f"Step '{key}' resolves to backend '{definition.backend}' in environment "
                     f"'{environment_name}', but this step requires the local backend."
                 )
+            if definition.docker is not None and isinstance(
+                step, (AgentDef, MCPStepDef, ScriptStepDef)
+            ):
+                try:
+                    _validate_docker_step_environment(definition.docker.env, step, config)
+                except ConfigurationError as exc:
+                    errors.append(f"Step '{key}' in environment '{environment_name}': {exc}")
 
         retained = config.workflow.workspace is not None and (
             config.workflow.workspace.persistence != "ephemeral"

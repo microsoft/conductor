@@ -70,16 +70,46 @@ async def test_missing_bundle_fails_before_docker_io(
 
 
 @pytest.mark.asyncio
-async def test_runner_reuses_container_and_cleans_all_resources(
-    fake_realm: tuple[DockerRunnerBackend, Path, Path], tmp_path: Path
+@pytest.mark.parametrize(
+    ("endpoint", "disabled", "expected_disabled"),
+    [
+        (None, None, "true"),
+        (None, "false", "true"),
+        ("http://collector:4318", None, "false"),
+        ("http://collector:4318", "true", "true"),
+    ],
+)
+async def test_image_otel_runner_reuses_container_and_cleans_all_resources(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path],
+    tmp_path: Path,
+    endpoint: str | None,
+    disabled: str | None,
+    expected_disabled: str,
 ) -> None:
     # Requirement: calls share a lease-owned runner; finalize leaves no labeled resources.
     backend, log, state = fake_realm
+    backend._cli_env["OTEL_EXPORTER_OTLP_ENDPOINT"] = "http://host-only:4318"
+    backend._cli_env["HOST_ONLY"] = "not-for-runner"
+    backend._cli_env["FAKE_DOCKER_FEATURES"] = "interrupt"
+    spec = _spec()
+    assert spec.execution is not None
+    explicit = {
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": endpoint,
+        "OTEL_SDK_DISABLED": disabled,
+        "COPILOT_OTEL_ENABLED": "true",
+    }
+    spec = replace(
+        spec,
+        execution=replace(
+            spec.execution,
+            env=tuple((name, value) for name, value in explicit.items() if value is not None),
+        ),
+    )
     lease = await backend.prepare_run(RunSpec(run_id="run_ABC-1", bundle=_bundle(tmp_path)))
     assert backend.capabilities().interrupt is False
-    assert (await backend.run_agent(_spec(), lease)).content == {"answer": "agent"}
+    assert (await backend.run_agent(spec, lease)).content == {"answer": "agent"}
     assert backend.capabilities().interrupt is True
-    assert (await backend.run_agent(_spec(), lease)).content == {"answer": "agent"}
+    assert (await backend.run_agent(spec, lease)).content == {"answer": "agent"}
     creates = [
         row
         for row in _rows(log)
@@ -88,8 +118,24 @@ async def test_runner_reuses_container_and_cleans_all_resources(
     assert len(creates) == 1
     argv = creates[0]["argv"]
     assert argv[-5:] == ["--entrypoint", "python", "runner:2", "-m", "conductor.aca_runner"]
-    assert "ACA_RUNNER_HOST=127.0.0.1" in argv
-    assert "--publish" not in argv and "-p" not in argv and "--env-file" not in argv
+    # Requirement: old runner images cannot activate telemetry through their baked environment.
+    assert "--publish" not in argv and "-p" not in argv and "--env-file" in argv
+    env = dict(line.split("=", 1) for line in creates[0]["env_file_content"].splitlines())
+    assert env == {
+        "ACA_RUNNER_HOST": "127.0.0.1",
+        "ACA_RUNNER_PORT": "8080",
+        "OTEL_EXPORTER_OTLP_ENDPOINT": "",
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": endpoint or "",
+        "OTEL_EXPORTER_OTLP_PROTOCOL": "",
+        "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "",
+        "OTEL_EXPORTER_OTLP_HEADERS": "",
+        "OTEL_EXPORTER_OTLP_TRACES_HEADERS": "",
+        "OTEL_RESOURCE_ATTRIBUTES": "",
+        "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "",
+        "OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT": "",
+        "OTEL_SDK_DISABLED": expected_disabled,
+        "COPILOT_OTEL_ENABLED": "false",
+    }
     assert "secret-overlay" not in json.dumps(argv) and "never-in-argv" not in json.dumps(argv)
     assert any(
         row["argv"][:2] == ["exec", "-i"] and "--health" in row["argv"] for row in _rows(log)

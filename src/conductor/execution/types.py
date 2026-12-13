@@ -246,6 +246,8 @@ class ResolvedExecutionSpec:
             ``None`` omits memory limits.
         pids: Optional maximum number of processes/threads.
             ``None`` omits PID limits.
+        env: Non-secret environment overrides, as immutable name/value pairs.
+        extra_hosts: Immutable hostname/address pairs for the container.
     """
 
     image: str
@@ -260,6 +262,8 @@ class ResolvedExecutionSpec:
     cpu: float | None = None
     memory: str | None = None
     pids: int | None = None
+    env: tuple[tuple[str, str], ...] = ()
+    extra_hosts: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
