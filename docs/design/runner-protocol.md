@@ -57,6 +57,12 @@ smuggle undeclared fields past receiver validation.
   per call (BYOK settings or a `github_token`).
 - `tool_output: dict | None` — `runtime.tool_output` limits for the inner
   provider.
+- `trace_context` — optional invocation metadata: W3C `traceparent`, optional
+  `tracestate`, and the host `run_id`. Docker sends the object only when a
+  current parent is available and `/health.features` contains
+  `trace_context_v1`. Otherwise the entire key is omitted. ACA requests
+  stay unchanged. These values do not participate in provider caching,
+  validator continuation binding, or checkpoint identity.
 
 #### Redaction discipline
 

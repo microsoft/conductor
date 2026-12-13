@@ -163,10 +163,21 @@ class TestHealth:
         # host can warn on host/runner protocol skew; the key is additive, so
         # old hosts ignore it and old runners simply omit it.
         assert body["protocol_version"] == 2
+        # Requirement: the host may send a trace carrier only after this advertisement.
+        assert "trace_context_v1" in body["features"]
 
 
 class TestExecuteStreaming:
     """`POST /execute` (E4-T2) — NDJSON event frames + terminal `result`."""
+
+    def test_trace_context_rejects_non_string_fields(self, client: TestClient) -> None:
+        # Requirement: malformed carriers are rejected before provider construction.
+        response = client.post(
+            "/execute", json=_execute_body(trace_context={"traceparent": [], "run_id": "run"})
+        )
+        assert response.status_code == 422
+        assert response.json()["detail"][0]["loc"] == ["body", "trace_context", "traceparent"]
+        assert not _FakeCopilotProvider.instances
 
     @pytest.mark.parametrize("verbose", [False, True])
     async def test_routing_warning_reaches_host_console(

@@ -1528,6 +1528,35 @@ async def test_working_dir_probe_surfaces_launch_failure(
     assert _execute_bodies(log) == []
 
 
+@pytest.mark.parametrize(
+    "features",
+    [
+        pytest.param("interrupt,trace_context_v1", id="negotiated"),
+        pytest.param("interrupt,trace_context_v2", id="pre_trace"),
+    ],
+)
+async def test_trace_context_is_sent_only_after_negotiation(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path], tmp_path: Path, features: str
+) -> None:
+    # Requirement: only exact v1 advertisement permits a carrier on the bridge wire.
+    backend, log, _state = fake_realm
+    backend._cli_env["FAKE_DOCKER_FEATURES"] = features
+    lease = await backend.prepare_run(RunSpec(run_id="run_ABC-1", bundle=_bundle(tmp_path)))
+    carrier = {
+        "traceparent": "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01",
+        "run_id": "run_ABC-1",
+    }
+
+    await backend.run_agent(replace(_spec(), trace_context=carrier), lease)
+    await backend.run_agent(_spec(), lease)
+    await backend.finalize_run(lease, "succeeded")
+
+    traced, control = _execute_bodies(log)
+    if "trace_context_v1" in features.split(","):
+        assert traced.pop("trace_context") == carrier
+    assert traced == control
+
+
 @pytest.mark.asyncio
 async def test_routing_preference_reaches_advertising_runner(
     fake_realm: tuple[DockerRunnerBackend, Path, Path], tmp_path: Path

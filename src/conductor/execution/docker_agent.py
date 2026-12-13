@@ -84,6 +84,7 @@ async def stream_agent(
     *,
     retain_continuation: bool = False,
     continuation_handle: str | None = None,
+    send_trace_context: bool = False,
 ) -> AgentResult:
     """Stream one Docker agent invocation through the runner bridge.
 
@@ -170,7 +171,10 @@ async def stream_agent(
 
     try:
         request = agent_spec_to_wire_body(
-            spec, retain_continuation=retain_continuation, continuation_handle=continuation_handle
+            spec,
+            retain_continuation=retain_continuation,
+            continuation_handle=continuation_handle,
+            send_trace_context=send_trace_context,
         )
         body = json.dumps(request, ensure_ascii=True).encode("utf-8")
         process.stdin.write(body)

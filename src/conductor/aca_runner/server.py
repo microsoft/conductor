@@ -63,6 +63,7 @@ from conductor.execution.agent_wire import (
     CONTINUATION_UNAVAILABLE,
     RUNNER_CONTINUATION_FEATURE,
     RUNNER_ROUTING_FEATURE,
+    RUNNER_TRACE_CONTEXT_FEATURE,
 )
 from conductor.providers.base import AgentProvider
 from conductor.providers.claude import ClaudeProvider
@@ -331,6 +332,7 @@ def _continuation_binding(payload: RunnerAgentRequest) -> str:
             "inner_provider_settings",
             "mcp_servers",
             "env_overlay",
+            "trace_context",
         },
     )
     return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
@@ -739,7 +741,12 @@ def create_app() -> FastAPI:
             "conductor_version": _conductor_version,
             "runner_version": RUNNER_VERSION,
             "protocol_version": RUNNER_PROTOCOL_VERSION,
-            "features": ["interrupt", RUNNER_ROUTING_FEATURE, RUNNER_CONTINUATION_FEATURE],
+            "features": [
+                "interrupt",
+                RUNNER_ROUTING_FEATURE,
+                RUNNER_CONTINUATION_FEATURE,
+                RUNNER_TRACE_CONTEXT_FEATURE,
+            ],
             "auth_required": runner_token is not None,
             "auth_token_present": http_request.headers.get(RUNNER_TOKEN_HEADER) is not None,
         }

@@ -545,6 +545,8 @@ class AgentSpec:
     """Resolved Copilot Auto routing preference; None sends no preference."""
     continue_conversation: bool = False
     """Resume the primary turn through its active validation reservation."""
+    trace_context: Mapping[str, str] | None = field(default=None, compare=False)
+    """Request-scoped W3C carrier and run ID, not invocation identity."""
 
 
 @dataclass(frozen=True)

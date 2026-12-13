@@ -38,7 +38,11 @@ from uuid import uuid4
 from weakref import WeakKeyDictionary
 
 from conductor.exceptions import ConfigurationError, suppress_failure_routing
-from conductor.execution.agent_wire import RUNNER_CONTINUATION_FEATURE, RUNNER_ROUTING_FEATURE
+from conductor.execution.agent_wire import (
+    RUNNER_CONTINUATION_FEATURE,
+    RUNNER_ROUTING_FEATURE,
+    RUNNER_TRACE_CONTEXT_FEATURE,
+)
 from conductor.execution.backend import AgentValidationCycle
 from conductor.execution.docker_agent import InterruptOutcome, stream_agent
 from conductor.execution.docker_mcp import verify_container
@@ -1027,6 +1031,7 @@ class DockerRunnerBackend:
             send_interrupt,
             retain_continuation=retain_continuation,
             continuation_handle=continuation_handle,
+            send_trace_context=RUNNER_TRACE_CONTEXT_FEATURE in runner.features,
         )
 
     async def prepare_run(self, run: RunSpec) -> WorkspaceLease:
