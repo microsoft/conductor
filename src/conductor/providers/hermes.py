@@ -578,10 +578,10 @@ class HermesProvider(AgentProvider):
         # If no output schema, wrap as plain text and we're done
         if not agent.output:
             content: dict[str, Any] = {"text": final_response}
-            recovered = False
+            recovery_results: list[dict[str, Any]] = []
         else:
             # Try to parse as JSON with recovery loop (mirrors Copilot pattern)
-            content, recovered = await self._parse_with_recovery(
+            content, recovery_results = await self._parse_with_recovery(
                 final_response,
                 result.get("messages", []),
                 schema_for_prompt,  # type: ignore[arg-type]
@@ -593,29 +593,26 @@ class HermesProvider(AgentProvider):
                 on_recovery_messages,
             )
 
-        # Populate token counts from the result dict when available.
-        # Use explicit None-check (not `or`) so legitimate zero is preserved.
-        # Hermes' ``input_tokens`` counts only the uncached part of the prompt,
-        # while ``AgentOutput.input_tokens`` includes the cache buckets.
-        # ``prompt_tokens`` is hermes' inclusive total, so it goes first.
-        cache_read_tokens: int | None = result.get("cache_read_tokens")
-        cache_write_tokens: int | None = result.get("cache_write_tokens")
-        input_tokens: int | None = result.get("prompt_tokens")
-        if input_tokens is None:
-            input_tokens = result.get("input_tokens")
-            if input_tokens is not None:
-                input_tokens += (cache_read_tokens or 0) + (cache_write_tokens or 0)
-        output_tokens: int | None = result.get("output_tokens")
-        if output_tokens is None:
-            output_tokens = result.get("completion_tokens")
-        tokens_used: int | None = result.get("total_tokens")
-        if tokens_used is None and input_tokens is not None and output_tokens is not None:
-            tokens_used = input_tokens + output_tokens
+        recovered = bool(recovery_results)
+
+        # Populate token counts from the initial run and any parse-recovery runs.
+        input_tokens: int | None = None
+        output_tokens: int | None = None
+        cache_read_tokens: int | None = None
+        cache_write_tokens: int | None = None
+        tokens_used: int | None = None
+        for run_result in (result, *recovery_results):
+            run_in, run_out, run_cr, run_cw, run_total = _extract_result_usage(run_result)
+            input_tokens = _sum_optional_int(input_tokens, run_in)
+            output_tokens = _sum_optional_int(output_tokens, run_out)
+            cache_read_tokens = _sum_optional_int(cache_read_tokens, run_cr)
+            cache_write_tokens = _sum_optional_int(cache_write_tokens, run_cw)
+            tokens_used = _sum_optional_int(tokens_used, run_total)
 
         # The hermes SDK returns only run-level aggregates, so a single-call
         # run is the only case where the aggregate *is* one call's prompt.
-        # A recovery run spins up a fresh AIAgent whose usage never reaches
-        # `result`, so its prompt size is unknown — hide the bar (issue #412).
+        # A recovery run executes additional API calls in a fresh AIAgent,
+        # so the aggregate no longer describes a single call's prompt (issue #412).
         last_call_input_tokens: int | None = None
         if not recovered and result.get("api_calls") == 1:
             last_call_input_tokens = input_tokens
@@ -704,25 +701,25 @@ class HermesProvider(AgentProvider):
         loop: asyncio.AbstractEventLoop,
         event_callback: EventCallback | None = None,
         on_recovery_messages: Callable[[list[dict[str, Any]]], None] | None = None,
-    ) -> tuple[dict[str, Any], bool]:
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """Parse response as JSON, retrying via conversation if parsing fails.
 
         Returns:
-            A tuple of the parsed content and whether any recovery call ran.
-            A recovery call spins up a fresh ``AIAgent`` whose usage never
-            reaches the outer ``result`` dict, so the caller uses this flag
-            to know when the reported token counts no longer describe a
-            single API call (issue #412).
+            A tuple of the parsed content and the list of raw result dicts
+            returned by each recovery ``run_conversation`` call (empty when
+            the initial response parsed cleanly). The caller accumulates token
+            usage across these results and uses the non-empty list to know
+            that the reported totals span multiple API calls (issue #412).
         """
         last_error: str | None = None
         last_schema_failure: ValidationError | None = None
         max_recovery = self._resolve_parse_recovery_attempts(agent)
-        recovered = False
+        recovery_results: list[dict[str, Any]] = []
 
         for attempt in range(max_recovery + 1):
             content, failure, schema_failure = self._parse_and_validate(response, agent)
             if content is not None:
-                return content, recovered
+                return content, recovery_results
 
             last_error = str(failure)
             last_schema_failure = schema_failure
@@ -818,7 +815,7 @@ class HermesProvider(AgentProvider):
                 )
 
             response = final_response
-            recovered = True
+            recovery_results.append(recovery_result)
 
         # A schema-shape failure keeps its own error: it names the offending
         # field and type, which the generic parse error would discard.
@@ -1040,3 +1037,38 @@ def _build_prompt_schema(schema: dict[str, OutputField], depth: int = 0) -> dict
             f"Schema nesting depth exceeds maximum of {_MAX_SCHEMA_DEPTH} levels",
             suggestion="Simplify your output schema to reduce nesting depth",
         ) from exc
+
+
+def _extract_result_usage(
+    result: dict[str, Any],
+) -> tuple[int | None, int | None, int | None, int | None, int | None]:
+    """Extract token counts from a single hermes ``run_conversation`` result dict.
+
+    Use explicit None-check (not ``or``) so legitimate zero is preserved.
+    Hermes' ``input_tokens`` counts only the uncached part of the prompt,
+    while ``AgentOutput.input_tokens`` includes the cache buckets.
+    ``prompt_tokens`` is hermes' inclusive total, so it goes first.
+    """
+    cache_read_tokens: int | None = result.get("cache_read_tokens")
+    cache_write_tokens: int | None = result.get("cache_write_tokens")
+    input_tokens: int | None = result.get("prompt_tokens")
+    if input_tokens is None:
+        input_tokens = result.get("input_tokens")
+        if input_tokens is not None:
+            input_tokens += (cache_read_tokens or 0) + (cache_write_tokens or 0)
+    output_tokens: int | None = result.get("output_tokens")
+    if output_tokens is None:
+        output_tokens = result.get("completion_tokens")
+    tokens_used: int | None = result.get("total_tokens")
+    if tokens_used is None and input_tokens is not None and output_tokens is not None:
+        tokens_used = input_tokens + output_tokens
+    return input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, tokens_used
+
+
+def _sum_optional_int(a: int | None, b: int | None) -> int | None:
+    """Sum two optional integer counts, treating ``None`` as absent."""
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return a + b

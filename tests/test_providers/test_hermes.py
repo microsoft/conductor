@@ -451,6 +451,119 @@ class TestHermesExecute:
         assert output.content == {"answer": "pong"}
         assert output.last_call_input_tokens is None
 
+    def test_parse_recovery_accumulates_token_usage(self, provider: HermesProvider) -> None:
+        """Token usage from parse-recovery calls is added to the initial run's usage."""
+        schema = {"answer": OutputField(type="string")}
+        agent = _make_agent(output=schema)
+
+        call_count = {"n": 0}
+
+        def fake_run_conv(prompt: str, **kwargs: Any) -> dict[str, Any]:
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                res = _make_result(
+                    final_response='{"wrong": "field"}',
+                    input_tokens=100,
+                    output_tokens=20,
+                    total_tokens=170,
+                    api_calls=1,
+                )
+                res.update(cache_read_tokens=40, cache_write_tokens=10)
+                return res
+            res = _make_result(
+                final_response='{"answer": "pong"}',
+                input_tokens=150,
+                output_tokens=30,
+                total_tokens=265,
+                api_calls=1,
+            )
+            res.update(cache_read_tokens=80, cache_write_tokens=5)
+            return res
+
+        with patch("conductor.providers.hermes.AIAgent") as mock_cls:
+            mock_instance = Mock()
+            mock_instance.run_conversation.side_effect = fake_run_conv
+            mock_cls.return_value = mock_instance
+
+            output = self._run(provider.execute(agent, {}, "answer this"))
+
+        assert output.content == {"answer": "pong"}
+        assert output.input_tokens == 385
+        assert output.output_tokens == 50
+        assert output.cache_read_tokens == 120
+        assert output.cache_write_tokens == 15
+        assert output.tokens_used == 435
+        assert output.last_call_input_tokens is None
+
+    def test_parse_recovery_accumulates_usage_across_multiple_attempts(
+        self, provider: HermesProvider
+    ) -> None:
+        """Multiple recovery attempts all contribute to the reported token totals."""
+        schema = {"answer": OutputField(type="string")}
+        agent = _make_agent(output=schema)
+
+        responses = [
+            _make_result(
+                final_response="not json",
+                input_tokens=100,
+                output_tokens=10,
+                total_tokens=110,
+            ),
+            _make_result(
+                final_response='{"wrong": "field"}',
+                input_tokens=120,
+                output_tokens=15,
+                total_tokens=135,
+            ),
+            _make_result(
+                final_response='{"answer": "ok"}',
+                input_tokens=140,
+                output_tokens=20,
+                total_tokens=160,
+            ),
+        ]
+
+        with patch("conductor.providers.hermes.AIAgent") as mock_cls:
+            mock_instance = Mock()
+            mock_instance.run_conversation.side_effect = responses
+            mock_cls.return_value = mock_instance
+
+            output = self._run(provider.execute(agent, {}, "answer this"))
+
+        assert output.content == {"answer": "ok"}
+        assert output.input_tokens == 360
+        assert output.output_tokens == 45
+        assert output.tokens_used == 405
+
+    def test_parse_recovery_preserves_usage_when_recovery_omits_tokens(
+        self, provider: HermesProvider
+    ) -> None:
+        """Missing token fields on a recovery result do not clobber initial usage."""
+        schema = {"answer": OutputField(type="string")}
+        agent = _make_agent(output=schema)
+
+        responses = [
+            _make_result(
+                final_response="not json",
+                input_tokens=100,
+                output_tokens=20,
+                total_tokens=120,
+            ),
+            {"final_response": '{"answer": "ok"}', "messages": []},
+        ]
+
+        with patch("conductor.providers.hermes.AIAgent") as mock_cls:
+            mock_instance = Mock()
+            mock_instance.run_conversation.side_effect = responses
+            mock_cls.return_value = mock_instance
+
+            output = self._run(provider.execute(agent, {}, "answer this"))
+
+        assert output.content == {"answer": "ok"}
+        assert output.input_tokens == 100
+        assert output.output_tokens == 20
+        assert output.tokens_used == 120
+
     def test_session_metadata_in_raw_response(self, provider: HermesProvider) -> None:
         agent = _make_agent()
         result_dict = _make_result(final_response="hi", model="openai/gpt-4o")
