@@ -174,6 +174,7 @@ def test_hung_exporter_warns_after_provider_close_and_does_not_block_lifespan(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     # Requirement: providers close first and a stalled exporter cannot hold runner shutdown.
+    pytest.importorskip("opentelemetry.sdk")
     from conductor.aca_runner import server
 
     entered, release, shutdown = Event(), Event(), Event()

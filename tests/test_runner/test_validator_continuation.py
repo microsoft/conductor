@@ -91,6 +91,8 @@ async def test_runner_uses_only_the_primary_conversation(
         )
 
     monkeypatch.setattr(agent_builder, "AsyncOpenAI", make_client)
+    # A sampled parent must not connect this mocked test to an ambient collector.
+    monkeypatch.setattr("conductor.aca_runner.server.init_runner_tracer_provider", lambda: None)
     async with runner_client_factory() as client:
         primary = await client.post(
             "/execute",
