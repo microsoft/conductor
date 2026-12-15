@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from typing import Any
 
@@ -71,14 +72,25 @@ def _spec() -> AgentSpec:
 
 
 # Requirement: every v2 serializer field is accepted by the current strict request model.
-def test_v2_body_covers_request_and_payload_fields() -> None:
+def test_v2_body_and_negotiated_trace_context_cover_request_fields() -> None:
     assert _DEFAULT_PROTOCOL_VERSION == RUNNER_PROTOCOL_VERSION
     # Routing fields are sent only when set, so set both to cover every payload key.
-    spec = replace(_spec(), fusion_tier="high", auto_tier="efficiency")
+    carrier = {
+        "traceparent": "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01",
+        "tracestate": "vendor=value",
+        "run_id": "test-run",
+    }
+    spec = replace(_spec(), fusion_tier="high", auto_tier="efficiency", trace_context=carrier)
     body = agent_spec_to_wire_body(spec)
     retained = agent_spec_to_wire_body(spec, retain_continuation=True)
     continued = agent_spec_to_wire_body(spec, continuation_handle="a" * 32)
-    assert set(body) | set(retained) | set(continued) == set(RunnerAgentRequest.model_fields)
+    traced = agent_spec_to_wire_body(spec, send_trace_context=True)
+    assert set(traced) | set(retained) | set(continued) == set(RunnerAgentRequest.model_fields)
+    assert RunnerAgentRequest.model_validate(traced).model_dump()["trace_context"] == carrier
+    assert traced.pop("trace_context") == carrier
+    assert json.dumps(traced) == json.dumps(body)
+    untraced = agent_spec_to_wire_body(replace(spec, trace_context=None))
+    assert json.dumps(body) == json.dumps(untraced)
     assert set(retained) - set(body) == {"retain_continuation"}
     assert set(continued) - set(body) == {"continuation_handle"}
     assert RunnerAgentRequest.model_validate(retained).retain_continuation

@@ -34,6 +34,7 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from functools import cache
 from typing import TYPE_CHECKING, Any, TypedDict
 
 from fastapi import FastAPI, Query, Request
@@ -42,6 +43,7 @@ from pydantic import BaseModel, Field, SecretStr
 from pydantic import ValidationError as PydanticValidationError
 
 from conductor import __version__ as _conductor_version
+from conductor import redaction
 from conductor.aca_runner.auth import (
     RUNNER_TOKEN_HEADER,
     check_inner_provider_settings,
@@ -63,6 +65,7 @@ from conductor.execution.agent_wire import (
     CONTINUATION_UNAVAILABLE,
     RUNNER_CONTINUATION_FEATURE,
     RUNNER_ROUTING_FEATURE,
+    RUNNER_TRACE_CONTEXT_FEATURE,
 )
 from conductor.providers.base import AgentProvider
 from conductor.providers.claude import ClaudeProvider
@@ -80,9 +83,16 @@ from conductor.runner.protocol import (
     RunnerAgentResult,
     RunnerContinuationRelease,
 )
+from conductor.telemetry.setup import (
+    RunnerTraceFailure,
+    init_runner_tracer_provider,
+    runner_trace_context,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
+
+    from opentelemetry.sdk.trace import TracerProvider
 
     from conductor.providers.base import AgentOutput
 
@@ -331,6 +341,7 @@ def _continuation_binding(payload: RunnerAgentRequest) -> str:
             "inner_provider_settings",
             "mcp_servers",
             "env_overlay",
+            "trace_context",
         },
     )
     return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
@@ -433,6 +444,7 @@ class _InnerProviderCache:
                 github_token=github_token,
                 temperature=temperature,
                 resolve_environment=resolve_environment,
+                runner_spawn=True,
             ),
             "openai": lambda: OpenAIProvider(
                 api_key=api_key_text,
@@ -557,6 +569,7 @@ async def _stream_execute(
     mark_terminal: Callable[[], None] | None = None,
     execution_id: str | None = None,
     *,
+    initialize_telemetry: Callable[[], TracerProvider | RunnerTraceFailure | None],
     retain_continuation: Callable[[object], str | None] | None = None,
     continuation_state: object | None = None,
 ) -> AsyncIterator[bytes]:
@@ -601,6 +614,11 @@ async def _stream_execute(
             )
 
     def emit(event_type: str, data: dict[str, Any]) -> None:
+        if payload.inner_provider == "copilot" and event_type in {
+            "agent_tool_start",
+            "agent_tool_complete",
+        }:
+            data = {**data, "native_otel_spans_active": False}
         queue.put_nowait(_frame(event_type, redactor.scrub(data)))
 
     async def run() -> None:
@@ -608,20 +626,28 @@ async def _stream_execute(
         continuation: _ProviderContinuation = {}
         if continuation_state is not None:
             continuation["continuation_state"] = continuation_state
+        token = redaction.set_current(redactor)
         try:
-            output = await provider.execute(
-                agent,
-                payload.context,
-                payload.rendered_prompt,
-                tools=payload.tools,
-                event_callback=emit,
-                interrupt_signal=interrupt_signal,
-                skill_directories=payload.skill_directories,
-                custom_agents=payload.custom_agents,
-                extra_mcp_servers=None,
-                suppress_mcp_servers=payload.mcp_servers is None,
-                **continuation,
-            )
+            with runner_trace_context(
+                payload.trace_context,
+                initialize_telemetry,
+                pydantic_provider=payload.inner_provider in {"openai", "claude"},
+            ) as failure:
+                if failure is not None:
+                    emit("runner_telemetry_warning", {"reason": failure.value})
+                output = await provider.execute(
+                    agent,
+                    payload.context,
+                    payload.rendered_prompt,
+                    tools=payload.tools,
+                    event_callback=emit,
+                    interrupt_signal=interrupt_signal,
+                    skill_directories=payload.skill_directories,
+                    custom_agents=payload.custom_agents,
+                    extra_mcp_servers=None,
+                    suppress_mcp_servers=payload.mcp_servers is None,
+                    **continuation,
+                )
         except Exception as exc:  # broad: forwarded as an error frame, never swallowed
             logger.error(
                 "runner: execute failed for agent %s execution_id=%s: %s",
@@ -656,6 +682,7 @@ async def _stream_execute(
                 mark_terminal()
             await queue.put(frame)
         finally:
+            redaction.reset_current(token)
             await queue.put(sentinel)
 
     task = asyncio.create_task(run())
@@ -692,6 +719,7 @@ def create_app() -> FastAPI:
     terminal_executions: set[str] = set()
     runner_token = resolve_runner_token()
     allowed_base_urls = resolve_allowed_base_urls()
+    initialize_telemetry = cache(init_runner_tracer_provider)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
@@ -699,7 +727,24 @@ def create_app() -> FastAPI:
             yield
         finally:
             continuations.clear()
-            await provider_cache.close()
+            try:
+                await provider_cache.close()
+            finally:
+                # Do not initialize telemetry on shutdown for legacy or disabled runners.
+                if (
+                    initialize_telemetry.cache_info().currsize
+                    and (tracer_provider := initialize_telemetry()) is not None
+                    and not isinstance(tracer_provider, RunnerTraceFailure)
+                ):
+                    from conductor.telemetry.subscriber import drain_tracer_provider
+
+                    try:
+                        # Leave headroom before Docker's five-second grace expires.
+                        await asyncio.to_thread(drain_tracer_provider, tracer_provider, 3.0)
+                    except Exception:  # noqa: BLE001 -- tracing must not mask provider close.
+                        logger.warning(
+                            "Runner OpenTelemetry exporter cleanup failed", exc_info=True
+                        )
 
     app = FastAPI(
         title="conductor-agent-runner",
@@ -739,7 +784,12 @@ def create_app() -> FastAPI:
             "conductor_version": _conductor_version,
             "runner_version": RUNNER_VERSION,
             "protocol_version": RUNNER_PROTOCOL_VERSION,
-            "features": ["interrupt", RUNNER_ROUTING_FEATURE, RUNNER_CONTINUATION_FEATURE],
+            "features": [
+                "interrupt",
+                RUNNER_ROUTING_FEATURE,
+                RUNNER_CONTINUATION_FEATURE,
+                RUNNER_TRACE_CONTEXT_FEATURE,
+            ],
             "auth_required": runner_token is not None,
             "auth_token_present": http_request.headers.get(RUNNER_TOKEN_HEADER) is not None,
         }
@@ -869,6 +919,7 @@ def create_app() -> FastAPI:
                     interrupt_signal,
                     mark_terminal,
                     execution_id,
+                    initialize_telemetry=initialize_telemetry,
                     **continuation,
                 ):
                     yield frame

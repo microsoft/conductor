@@ -66,13 +66,14 @@ export OTEL_SERVICE_NAME=research-workflow
 ```
 
 Each enabled run emits provider-independent spans for workflow, group, agent,
-step, and tool lifecycles. Conductor unifies high-level orchestration spans and
-native provider spans, for `copilot`, `claude`, and `openai` providers, into a single
-unified trace tree.
+step, and tool lifecycles. When native instrumentation is active, Conductor
+can join provider spans to that tree. Docker agents require explicit runner
+configuration; Docker Copilot uses tool-event fallback rather than native
+Copilot export. See [Docker agent tracing](telemetry.md#docker-agent-tracing).
 
 The exporter uses gRPC by default. Set `OTEL_EXPORTER_OTLP_PROTOCOL` to
-`http/protobuf` or `http/json` when your collector expects OTLP/HTTP. Copilot CLI tracing
-requires an HTTP-based protocol. The service name is
+`http/protobuf` or `http/json` when your collector expects OTLP/HTTP. Local
+Copilot CLI tracing requires an HTTP-based protocol. The service name is
 `OTEL_SERVICE_NAME` when set, otherwise `conductor`. `OTEL_SDK_DISABLED=true`
 disables tracing for the process.
 
@@ -82,7 +83,9 @@ Prompt and response capture is disabled by default, but exception messages can c
 response values — treat traces as potentially sensitive even with content capture disabled.
 Set `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` to `true`,
 `SPAN_ONLY`, or `SPAN_AND_EVENT` only after confirming that the collector and
-its retention policy are approved for prompt and response data. For details on how content capture behaves under different providers, see the [Copilot Provider telemetry documentation](telemetry.md#copilot-provider).
+its retention policy are approved for prompt and response data. Docker runner
+`docker.env` doesn't support this setting. For details on provider behavior,
+see the [Copilot Provider telemetry documentation](telemetry.md#copilot-provider).
 
 Tracing is best effort: a missing telemetry extra, exporter initialization
 failure, or exporter shutdown failure logs a warning and never prevents the
@@ -1157,7 +1160,7 @@ export CONDUCTOR_LOG_LEVEL=DEBUG  # INFO, DEBUG, WARNING, ERROR
 
 ### OpenTelemetry
 
-Set `OTEL_EXPORTER_OTLP_ENDPOINT` to enable tracing; the OpenTelemetry SDK
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` to enable host tracing; the OpenTelemetry SDK
 configures itself using standard environment variables. For detailed setup
 instructions, export protocols, and privacy policies, see the
 [OpenTelemetry Tracing guide](telemetry.md).
@@ -1305,7 +1308,7 @@ secrets:
 Each profile under `profiles` supports:
 
 - `backend` (required): The runner backend implementing this profile (`local`, `docker`, or `aca`).
-- `inherit_control_environment` (optional, boolean): Controls environment inheritance for script subprocesses and for direct MCP servers on Docker profiles. When omitted (`None`), the local subprocess runner defaults to effective `true`, while the Docker container payload defaults to effective `false`. Setting `inherit_control_environment: true` on a Docker profile triggers a validation warning because it copies the full host environment into container metadata visible to daemon administrators. For local profiles, this flag applies only to script steps; local agent runtimes and direct MCP consumers use provider/SDK-specific environment inheritance and explicit overrides instead.
+- `inherit_control_environment` (optional, boolean): Controls environment inheritance for script subprocesses and for direct MCP servers on Docker profiles. When omitted (`None`), the local subprocess runner defaults to effective `true`, while the Docker container payload defaults to effective `false`. Setting `inherit_control_environment: true` on a Docker profile triggers a validation warning because it copies the full host environment into container metadata visible to daemon administrators. Docker agent runners never inherit the host control environment through this flag. For local profiles, this flag applies only to script steps; local agent runtimes and direct MCP consumers use provider/SDK-specific environment inheritance and explicit overrides instead.
 - `docker` (optional, object): Configuration options required when `backend: docker` is selected. Rejected when `backend` is not `docker`.
 - `aca` (optional, object): Configuration options required when `backend: aca` is selected. Rejected when `backend` is not `aca`.
 
@@ -1346,7 +1349,7 @@ profiles:
     backend: docker
     docker:
       image: alpine:3.20
-      runner_image: conductor-agent-runner@sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+      runner_image: conductor-agent-runner:otel
 
   # Fully hardened configuration
   secure_runner:
@@ -1380,6 +1383,28 @@ profiles:
 | `no_new_privileges` | boolean (optional) | `false` | When `true`, disables privilege escalation (`--security-opt=no-new-privileges`). |
 | `tmpfs` | boolean or string (optional) | `false` | Tmpfs mount at `/tmp`. `false` disables tmpfs, `true` mounts standard tmpfs, or a size string like `"512m"` or `"1g"`. |
 | `resources` | object (optional) | `{}` | Resource ceilings for the container (see below). |
+| `env` | mapping of strings to strings (optional) | `None` | Explicit non-secret environment literals for script, direct MCP, and agent runner containers. Values must be single-line strings without NUL; an empty string clears an image value. |
+| `extra_hosts` | mapping of strings to strings (optional) | `None` | Container hostname mappings to IP addresses or `host-gateway`. |
+
+Build the example `conductor-agent-runner:otel` image from an available
+published ref containing the tracing implementation; see the
+[runner image instructions](providers/aca.md#building--extending-the-runner-image).
+The Dockerfile's default pinned ref doesn't contain it.
+
+`docker.env` values are intentionally stored in the run manifest and
+checkpoints and affect their digests. They aren't secret bindings and must not
+contain credentials. Use [scoped secret delivery](workflow-syntax.md#secret-bindings)
+for supported consumers. Conductor rejects collisions with applicable secret
+delivery names and reserved runner settings. Endpoint literals must not
+contain URL userinfo, a query, or a fragment.
+
+For script and direct MCP containers, environment precedence is image,
+optional host inheritance, `docker.env`, then the step or server values and
+scoped secret deliveries. Agent runners never inherit the host environment
+through this profile. They start with telemetry-neutral settings and use only
+explicit runner settings; host `OTEL_*` variables aren't forwarded
+automatically. Runner-specific OTEL restrictions, an endpoint example, and
+fallback behavior are in [Docker agent tracing](telemetry.md#docker-agent-tracing).
 
 ##### Docker Resources (`resources`)
 
@@ -1407,9 +1432,9 @@ server-scoped `scope: mcp` secret deliveries. Direct MCP steps don't accept
 step-level `execution.secrets`; declare `delivery.env` under the server's
 `runtime.mcp_servers.<name>.secrets` instead. With
 `inherit_control_environment: true`, the host environment is included before
-the server entries are applied. With the default `false`, it isn't included
-in the payload. On Windows, a server entry replaces an inherited entry with
-the same name ignoring case.
+`docker.env` and the server entries are applied. With the default `false`,
+it isn't included in the payload. On Windows, explicit entries replace
+inherited entries with the same name ignoring case.
 
 Conductor writes the payload to a temporary env-file, mode `0600` on POSIX,
 and passes its path to `docker create`. The file is removed before the server starts. This delivery doesn't add the payload to the

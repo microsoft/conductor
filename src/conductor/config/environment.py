@@ -36,11 +36,20 @@ import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 from pydantic import ValidationError as PydanticValidationError
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
@@ -221,6 +230,71 @@ class DockerProfileOptions(BaseModel):
     resources: DockerResources = Field(default_factory=DockerResources)
     """Resource constraints for container execution."""
 
+    env: dict[str, str] | None = None
+    """Non-secret literals; use scoped secret delivery for credentials."""
+
+    extra_hosts: dict[str, str] | None = None
+    """Explicit container hostname-to-address mappings."""
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_payload_options(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        dump = handler(self)
+        for key in ("env", "extra_hosts"):
+            if dump.get(key) is None:
+                dump.pop(key, None)
+        return dump
+
+    @field_validator("env", mode="before")
+    @classmethod
+    def _validate_env(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, dict):
+            raise ValueError("docker.env must be a mapping of strings to strings")
+        for name, literal in value.items():
+            if not isinstance(name, str) or _ENV_VAR_NAME_PATTERN.fullmatch(name) is None:
+                raise ValueError("docker.env must use valid environment variable names")
+            if not isinstance(literal, str) or any(char in literal for char in "\r\n\0"):
+                raise ValueError("docker.env values must be single-line strings without NUL")
+            if name in {"OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"}:
+                # The gRPC runner interprets a bare collector address as an authority.
+                address = literal.strip()
+                if "://" not in address and not address.startswith("//"):
+                    address = f"//{address}"
+                try:
+                    endpoint = urlparse(address)
+                except ValueError:
+                    endpoint = None
+                if endpoint is None or "@" in endpoint.netloc or "?" in literal or "#" in literal:
+                    raise ValueError(
+                        f"docker.env.{name} must not contain URL userinfo, query, or fragment"
+                    )
+        return value
+
+    @field_validator("extra_hosts", mode="before")
+    @classmethod
+    def _validate_extra_hosts(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, dict):
+            raise ValueError("docker.extra_hosts must be a hostname-to-address mapping")
+        for host, address in value.items():
+            if not isinstance(host, str) or re.fullmatch(r"[a-zA-Z0-9_.-]+", host) is None:
+                raise ValueError("docker.extra_hosts must use valid hostnames")
+            if not isinstance(address, str):
+                raise ValueError("docker.extra_hosts values must be IP addresses or host-gateway")
+            if address != "host-gateway":
+                unbracketed = (
+                    address[1:-1] if address.startswith("[") and address.endswith("]") else address
+                )
+                try:
+                    ip_address(unbracketed)
+                except ValueError:
+                    raise ValueError(
+                        "docker.extra_hosts values must be IP addresses or host-gateway"
+                    ) from None
+        return value
+
     @field_validator("image")
     @classmethod
     def _validate_image(cls, value: str) -> str:
@@ -374,7 +448,7 @@ class EnvironmentDocument(BaseModel):
     merged or inherited between documents — see the module docstring.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     default: str | None = None
     """Profile applied to executable steps that name no profile.
@@ -521,12 +595,13 @@ def load_environment_document(path: Path) -> EnvironmentDocument:
 
     try:
         data = _yaml.load(content)
-    except YAMLError as exc:
+    except YAMLError:
+        # Parser diagnostics can quote an entire source line, including an env literal.
         raise ConfigurationError(
-            f"Invalid YAML syntax in environment document '{path}': {exc}",
+            f"Invalid YAML syntax in environment document '{path}'.",
             suggestion="Check the YAML syntax: indentation, colons, and quoting.",
             file_path=str(path),
-        ) from exc
+        ) from None
 
     try:
         return EnvironmentDocument.model_validate(data)
@@ -536,7 +611,7 @@ def load_environment_document(path: Path) -> EnvironmentDocument:
             suggestion="Environment documents declare 'default' and 'profiles' "
             "mapping profile names to a 'backend'.",
             file_path=str(path),
-        ) from exc
+        ) from None
 
 
 def is_path_reference(value: str) -> bool:

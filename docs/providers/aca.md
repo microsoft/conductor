@@ -587,18 +587,32 @@ official base image: a pinned Conductor install (which ships the
 `conductor.aca_runner` server in-package) plus `git`, Node.js/npm, and the
 `git-mcp-server` stdio MCP binary the example workflow relies on.
 
+For Docker agent trace export, choose a ref that is published and reachable
+in the repository used by the build and contains the Docker tracing
+implementation. The Dockerfile's default pinned SHA predates that
+implementation; it doesn't enable this feature. Replace both placeholders
+below with your repository URL and available ref before building:
+
 ```bash
 # Build (context is the docker/aca-runner directory)
-docker build -t conductor-agent-runner:<tag> docker/aca-runner
+docker build \
+  --build-arg "CONDUCTOR_REPOSITORY=https://github.com/<owner>/<repository>.git" \
+  --build-arg "CONDUCTOR_VERSION=<published-ref>" \
+  -t conductor-agent-runner:otel docker/aca-runner
 ```
 
 Extend it with extra MCP servers, language toolchains, or system
 dependencies:
 
 ```dockerfile
-FROM conductor-agent-runner:<tag>
+FROM conductor-agent-runner:otel
 RUN pip install --no-cache-dir my-extra-mcp-server
 ```
+
+The source ref must contain the runner implementation and define the
+`telemetry` extra installed by this Dockerfile. See
+[Docker agent tracing](../telemetry.md#docker-agent-tracing) for the explicit
+container settings and provider limitations.
 
 A fully custom, non-extending image only needs to implement the
 [Runner Contract](#runner-contract) (`/execute` + `/health`) and the

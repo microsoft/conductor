@@ -8,7 +8,7 @@ import errno
 import hashlib
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -70,16 +70,46 @@ async def test_missing_bundle_fails_before_docker_io(
 
 
 @pytest.mark.asyncio
-async def test_runner_reuses_container_and_cleans_all_resources(
-    fake_realm: tuple[DockerRunnerBackend, Path, Path], tmp_path: Path
+@pytest.mark.parametrize(
+    ("endpoint", "disabled", "expected_disabled"),
+    [
+        (None, None, "true"),
+        (None, "false", "true"),
+        ("http://collector:4318", None, "false"),
+        ("http://collector:4318", "true", "true"),
+    ],
+)
+async def test_image_otel_runner_reuses_container_and_cleans_all_resources(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path],
+    tmp_path: Path,
+    endpoint: str | None,
+    disabled: str | None,
+    expected_disabled: str,
 ) -> None:
     # Requirement: calls share a lease-owned runner; finalize leaves no labeled resources.
     backend, log, state = fake_realm
+    backend._cli_env["OTEL_EXPORTER_OTLP_ENDPOINT"] = "http://host-only:4318"
+    backend._cli_env["HOST_ONLY"] = "not-for-runner"
+    backend._cli_env["FAKE_DOCKER_FEATURES"] = "interrupt"
+    spec = _spec()
+    assert spec.execution is not None
+    explicit = {
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": endpoint,
+        "OTEL_SDK_DISABLED": disabled,
+        "COPILOT_OTEL_ENABLED": "true",
+    }
+    spec = replace(
+        spec,
+        execution=replace(
+            spec.execution,
+            env=tuple((name, value) for name, value in explicit.items() if value is not None),
+        ),
+    )
     lease = await backend.prepare_run(RunSpec(run_id="run_ABC-1", bundle=_bundle(tmp_path)))
     assert backend.capabilities().interrupt is False
-    assert (await backend.run_agent(_spec(), lease)).content == {"answer": "agent"}
+    assert (await backend.run_agent(spec, lease)).content == {"answer": "agent"}
     assert backend.capabilities().interrupt is True
-    assert (await backend.run_agent(_spec(), lease)).content == {"answer": "agent"}
+    assert (await backend.run_agent(spec, lease)).content == {"answer": "agent"}
     creates = [
         row
         for row in _rows(log)
@@ -88,15 +118,85 @@ async def test_runner_reuses_container_and_cleans_all_resources(
     assert len(creates) == 1
     argv = creates[0]["argv"]
     assert argv[-5:] == ["--entrypoint", "python", "runner:2", "-m", "conductor.aca_runner"]
-    assert "ACA_RUNNER_HOST=127.0.0.1" in argv
-    assert "--publish" not in argv and "-p" not in argv and "--env-file" not in argv
+    # Requirement: old runner images cannot activate telemetry through their baked environment.
+    assert "--publish" not in argv and "-p" not in argv and "--env-file" in argv
+    env = dict(line.split("=", 1) for line in creates[0]["env_file_content"].splitlines())
+    assert env == {
+        "ACA_RUNNER_HOST": "127.0.0.1",
+        "ACA_RUNNER_PORT": "8080",
+        "OTEL_EXPORTER_OTLP_ENDPOINT": "",
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": endpoint or "",
+        "OTEL_EXPORTER_OTLP_PROTOCOL": "",
+        "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "",
+        "OTEL_EXPORTER_OTLP_HEADERS": "",
+        "OTEL_EXPORTER_OTLP_TRACES_HEADERS": "",
+        "OTEL_RESOURCE_ATTRIBUTES": "",
+        "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "",
+        "OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT": "",
+        "OTEL_SDK_DISABLED": expected_disabled,
+        "COPILOT_OTEL_ENABLED": "false",
+    }
     assert "secret-overlay" not in json.dumps(argv) and "never-in-argv" not in json.dumps(argv)
     assert any(
         row["argv"][:2] == ["exec", "-i"] and "--health" in row["argv"] for row in _rows(log)
     )
     await backend.finalize_run(lease, "succeeded")
     await backend.finalize_run(lease, "succeeded")
+    # Requirement: normal runner retirement allows a graceful stop before removal.
+    runner_name = argv[argv.index("--name") + 1]
+    assert [
+        row["argv"]
+        for row in _rows(log)
+        if row["argv"][-1] == runner_name and row["argv"][0] in {"kill", "stop", "rm"}
+    ] == [
+        ["stop", "-t", "5", runner_name],
+        ["rm", "-f", runner_name],
+    ]
     assert backend.capabilities().interrupt is False
+    assert json.loads(state.read_text(encoding="utf-8"))["containers"] == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["timeout", "nonzero", "exception", "absent"])
+async def test_runner_stop_failure_warns_but_removal_still_confirms(
+    failure: str,
+    fake_realm: tuple[DockerRunnerBackend, Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Requirement: removal confirms cleanup, not a graceful telemetry drain.
+    from conductor.execution.docker import _CLI_TIMEOUT_RC
+
+    backend, log, state = fake_realm
+    assert backend._resolved_binary() == str(next((tmp_path / "bin").iterdir()))
+    lease = await backend.prepare_run(RunSpec(run_id="stop-timeout", bundle=_bundle(tmp_path)))
+    assert (await backend.run_agent(_spec(), lease)).content == {"answer": "agent"}
+    run_docker = backend._run_docker
+
+    async def fail_stop(args: tuple[str, ...], **kwargs: Any) -> tuple[int, str, str]:
+        if args[0] == "stop":
+            assert args[:3] == ("stop", "-t", "5")
+            assert kwargs["timeout"] == 10
+            if failure == "exception":
+                raise OSError("private diagnostic")
+            if failure == "nonzero":
+                return 1, "", "private diagnostic"
+            if failure == "absent":
+                return 1, "", f"No such container: {args[-1]}"
+            return _CLI_TIMEOUT_RC, "", "Docker CLI command timed out"
+        return await run_docker(args, **kwargs)
+
+    monkeypatch.setattr(backend, "_run_docker", fail_stop)
+    await backend.finalize_run(lease, "succeeded")
+    if failure == "absent":
+        assert "Docker runner stop" not in caplog.text
+    else:
+        reason = "timed out" if failure == "timeout" else "failed"
+        assert f"Docker runner stop {reason}" in caplog.text
+    assert "private diagnostic" not in caplog.text
+    assert "cleanup unconfirmed" not in caplog.text
+    assert not any(row["argv"][0] == "kill" for row in _rows(log))
     assert json.loads(state.read_text(encoding="utf-8"))["containers"] == {}
 
 
@@ -1482,6 +1582,92 @@ async def test_working_dir_probe_surfaces_launch_failure(
     assert _execute_bodies(log) == []
 
 
+@pytest.mark.parametrize(
+    "features",
+    [
+        pytest.param("interrupt,trace_context_v1", id="negotiated"),
+        pytest.param("interrupt,trace_context_v2", id="pre_trace"),
+    ],
+)
+async def test_trace_context_is_sent_only_after_negotiation(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path], tmp_path: Path, features: str
+) -> None:
+    # Requirement: only exact v1 advertisement permits a carrier on the bridge wire.
+    backend, log, _state = fake_realm
+    backend._cli_env["FAKE_DOCKER_FEATURES"] = features
+    lease = await backend.prepare_run(RunSpec(run_id="run_ABC-1", bundle=_bundle(tmp_path)))
+    carrier = {
+        "traceparent": "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01",
+        "run_id": "run_ABC-1",
+    }
+
+    await backend.run_agent(replace(_spec(), trace_context=carrier), lease)
+    await backend.run_agent(_spec(), lease)
+    await backend.finalize_run(lease, "succeeded")
+
+    traced, control = _execute_bodies(log)
+    if "trace_context_v1" in features.split(","):
+        assert traced.pop("trace_context") == carrier
+    assert traced == control
+
+
+@pytest.mark.parametrize("host_active", [True, False], ids=["native-host", "disabled-host"])
+async def test_pre_trace_runner_warns_once_only_with_active_host(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path],
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    record_property: Callable[[str, str], None],
+    host_active: bool,
+) -> None:
+    # Requirement: only a real host carrier for Pydantic on a supported pre-trace peer warns.
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from conductor.executor.agent import _capture_trace_context
+    from conductor.telemetry import guards, setup
+
+    backend, _, fake_state = fake_realm
+    binary = backend._resolved_binary()
+    assert binary is not None
+    assert Path(binary).parent == tmp_path / "bin"
+    assert os.access(binary, os.X_OK)
+    backend._cli_env["FAKE_DOCKER_FEATURES"] = "interrupt"
+    run_id = "run_ABC-1"
+    lease = await backend.prepare_run(RunSpec(run_id=run_id, bundle=_bundle(tmp_path)))
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")
+    monkeypatch.setenv("OTEL_SDK_DISABLED", str(not host_active).lower())
+    monkeypatch.setattr(setup, "_create_otlp_exporter", lambda *_: InMemorySpanExporter())
+    provider = setup.init_tracer_provider(run_id=run_id)
+    try:
+        assert (provider is not None) is host_active
+        with (
+            provider.get_tracer(__name__).start_as_current_span("host-agent")
+            if provider is not None
+            else contextlib.nullcontext()
+        ):
+            carrier = _capture_trace_context()
+        assert (carrier is not None) is host_active
+        spec = replace(_spec(), model_provider="openai", trace_context=carrier)
+        await backend.run_agent(spec, lease)
+        await backend.run_agent(spec, lease)
+    finally:
+        guards.reset_telemetry_context()
+        if provider is not None:
+            provider.shutdown()
+        await backend.finalize_run(lease, "succeeded")
+
+    warning_count = sum(
+        "trace_context_v1" in record.message and "fallback" in record.message
+        for record in caplog.records
+    )
+    assert warning_count == int(host_active)
+    resources = json.loads(fake_state.read_text(encoding="utf-8"))
+    assert resources["containers"] == resources["volumes"] == {}
+    record_property("legacy_warning_count", str(warning_count))
+    record_property("legacy_fake_docker_cleanup", "containers=0 volumes=0; private executable")
+
+
 @pytest.mark.asyncio
 async def test_routing_preference_reaches_advertising_runner(
     fake_realm: tuple[DockerRunnerBackend, Path, Path], tmp_path: Path
@@ -1570,6 +1756,45 @@ async def test_unconfirmed_classified_error_stays_fatal(
         await backend.finalize_run(lease, "failed")
 
 
+def _bridge_process(monkeypatch: pytest.MonkeyPatch, frames: list[dict[str, Any]]) -> MagicMock:
+    stdout = asyncio.StreamReader()
+    stdout.feed_data(b"".join(json.dumps(frame).encode() + b"\n" for frame in frames))
+    stdout.feed_eof()
+    stderr = asyncio.StreamReader()
+    stderr.feed_eof()
+    process = MagicMock(
+        stdout=stdout,
+        stderr=stderr,
+        returncode=0,
+        wait=AsyncMock(return_value=0),
+    )
+    process.stdin.drain = AsyncMock()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    return process
+
+
+@pytest.mark.parametrize(
+    ("reason", "diagnostic"), [("configuration", "endpoint or protocol"), ("exporter", "exporter")]
+)
+async def test_runner_telemetry_warning_is_safe_on_host(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, reason: str, diagnostic: str
+) -> None:
+    # Requirement: even without an event sink the host warns without trusting runner messages.
+    _bridge_process(
+        monkeypatch,
+        [
+            {"type": "runner_telemetry_warning", "data": {"reason": reason, "message": "private"}},
+            {"type": "result", "data": {"content": {"answer": "done"}}},
+        ],
+    )
+    result = await docker_agent.stream_agent(
+        "docker", {}, "c", _spec(), None, None, False, AsyncMock()
+    )
+    assert result.content == {"answer": "done"}
+    assert diagnostic in caplog.text and "docker.env" in caplog.text
+    assert "private" not in caplog.text
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "trailing_frame",
@@ -1592,19 +1817,7 @@ async def test_frame_after_classified_error_is_not_routable(
         {"type": "error", "data": {"message": "slow", "failure_kind": "timeout"}},
         trailing_frame,
     ]
-    stdout = asyncio.StreamReader()
-    stdout.feed_data(b"".join(json.dumps(frame).encode() + b"\n" for frame in frames))
-    stdout.feed_eof()
-    stderr = asyncio.StreamReader()
-    stderr.feed_eof()
-    process = MagicMock(
-        stdout=stdout,
-        stderr=stderr,
-        returncode=0,
-        wait=AsyncMock(return_value=0),
-    )
-    process.stdin.drain = AsyncMock()
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    process = _bridge_process(monkeypatch, frames)
     on_event = MagicMock()
     send_interrupt = AsyncMock()
 

@@ -21,7 +21,15 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path, PurePath
@@ -30,7 +38,11 @@ from uuid import uuid4
 from weakref import WeakKeyDictionary
 
 from conductor.exceptions import ConfigurationError, suppress_failure_routing
-from conductor.execution.agent_wire import RUNNER_CONTINUATION_FEATURE, RUNNER_ROUTING_FEATURE
+from conductor.execution.agent_wire import (
+    RUNNER_CONTINUATION_FEATURE,
+    RUNNER_ROUTING_FEATURE,
+    RUNNER_TRACE_CONTEXT_FEATURE,
+)
 from conductor.execution.backend import AgentValidationCycle
 from conductor.execution.docker_agent import InterruptOutcome, stream_agent
 from conductor.execution.docker_mcp import verify_container
@@ -82,6 +94,18 @@ _CONTAINER_NAME = re.compile(r"\A/?conductor-[A-Za-z0-9_-]+\Z")
 # validating shell-identifier shape here would reject the inherited host
 # snapshot on every Windows run.
 _ENV_NAME_FORBIDDEN = re.compile(r"[=\n\r\0]")
+_RUNNER_ENDPOINTS = frozenset({"OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"})
+_RUNNER_PROTOCOLS = frozenset({"OTEL_EXPORTER_OTLP_PROTOCOL", "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"})
+_RUNNER_OTEL_TRANSPORT = _RUNNER_ENDPOINTS | _RUNNER_PROTOCOLS
+_RUNNER_OTEL_ALLOWED = _RUNNER_OTEL_TRANSPORT | {"OTEL_SERVICE_NAME", "OTEL_SDK_DISABLED"}
+_RUNNER_OTEL_CLEAR = _RUNNER_OTEL_TRANSPORT | {
+    "OTEL_EXPORTER_OTLP_HEADERS",
+    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+    "OTEL_RESOURCE_ATTRIBUTES",
+    "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT",
+    "OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT",
+}
+_RUNNER_BIND_ENV = {"ACA_RUNNER_HOST": "127.0.0.1", "ACA_RUNNER_PORT": "8080"}
 _WINDOWS_PATH = re.compile(r"\A([A-Za-z]:|\\\\)")
 
 # Keep shell-sensitive source out of argv for Windows .cmd wrappers. Only this
@@ -139,6 +163,7 @@ class _LeaseState:
     staged: bool = False
     expect_staged: bool = False
     confirmed_ids: dict[str, str] = field(default_factory=dict)
+    warned_missing_trace_context: bool = False
 
 
 @dataclass(frozen=True)
@@ -381,6 +406,18 @@ def _map_working_dir(value: str | None, root: str = "main") -> MappedDockerWorki
     return MappedDockerWorkingDir(mapped)
 
 
+def validate_runner_environment(names: Iterable[str]) -> None:
+    """Reject explicit environment settings that the runner does not support."""
+    for name in names:
+        if name.startswith("OTEL_") and name not in _RUNNER_OTEL_ALLOWED:
+            raise ConfigurationError("docker.env contains an unsupported runner OTEL variable")
+        if name in _RUNNER_BIND_ENV or name in {
+            "ACA_RUNNER_AUTH_TOKEN",
+            "ACA_RUNNER_ALLOWED_BASE_URLS",
+        }:
+            raise ConfigurationError("docker.env collides with reserved runner settings")
+
+
 def _container_options(execution: ResolvedExecutionSpec) -> list[str]:
     """Build the shared creation flags for script and agent containers."""
     argv: list[str] = []
@@ -406,6 +443,8 @@ def _container_options(execution: ResolvedExecutionSpec) -> list[str]:
     ):
         if value is not None:
             argv.extend((flag, value))
+    for host, address in sorted(execution.extra_hosts):
+        argv.extend(("--add-host", f"{host}:{address}"))
     return argv
 
 
@@ -475,7 +514,7 @@ class DockerRunnerBackend:
         )
         name = self._exec_container_name(command, lease, attempt)
         with self._container_env_file(
-            self._create_environment(spec, self._cli_env), strict=True
+            self._create_environment(spec, self._cli_env, execution), strict=True
         ) as path:
             argv = self._create_argv(command, lease, execution, name, attempt, path)
             rc, output, _stderr = await self._run_docker(argv)
@@ -689,7 +728,12 @@ class DockerRunnerBackend:
 
     @staticmethod
     def _runner_key(lease: WorkspaceLease, execution: ResolvedExecutionSpec) -> _RunnerKey:
-        options = json.dumps(asdict(execution), sort_keys=True, separators=(",", ":"))
+        spec = asdict(execution)
+        if not execution.env:
+            spec.pop("env")
+        if not execution.extra_hosts:
+            spec.pop("extra_hosts")
+        options = json.dumps(spec, sort_keys=True, separators=(",", ":"))
         return (
             DockerRunnerBackend._lease_key(lease),
             execution.image,
@@ -713,6 +757,15 @@ class DockerRunnerBackend:
     async def _start_runner(
         self, lease: WorkspaceLease, execution: ResolvedExecutionSpec
     ) -> _RunnerState:
+        explicit = dict(execution.env)
+        validate_runner_environment(explicit)
+        env = dict.fromkeys(sorted(_RUNNER_OTEL_CLEAR), "") | explicit
+        if not any(explicit.get(name, "").strip() for name in _RUNNER_ENDPOINTS):
+            env["OTEL_SDK_DISABLED"] = "true"
+        else:
+            env.setdefault("OTEL_SDK_DISABLED", "false")
+        env.update(_RUNNER_BIND_ENV)
+        env["COPILOT_OTEL_ENABLED"] = "false"
         await self._ensure_staged(lease, execution, None)
         await self._ensure_image(execution, None)
         name = f"conductor-{lease.lease_id[:8]}-runner-{uuid4().hex[:8]}"
@@ -729,10 +782,6 @@ class DockerRunnerBackend:
                 f"{self._volume_name(lease)}:/workspace",
                 "-w",
                 "/workspace",
-                "-e",
-                "ACA_RUNNER_HOST=127.0.0.1",
-                "-e",
-                "ACA_RUNNER_PORT=8080",
                 "--entrypoint",
                 "python",
                 execution.image,
@@ -742,7 +791,9 @@ class DockerRunnerBackend:
         )
         created = False
         try:
-            rc, _stdout, stderr = await self._run_docker(argv)
+            with self._container_env_file(env) as env_file:
+                argv[1:1] = ("--env-file", env_file)
+                rc, _stdout, stderr = await self._run_docker(argv)
             if rc != 0:
                 raise ConfigurationError(f"Docker runner create failed: {_bounded(stderr)}")
             created = True
@@ -776,6 +827,8 @@ class DockerRunnerBackend:
         lease: WorkspaceLease,
         key: _RunnerKey,
         task: asyncio.Task[_RunnerState],
+        *,
+        graceful: bool = False,
     ) -> asyncio.Task[None]:
         existing = self._runner_retirements.get(task)
         if existing is not None:
@@ -785,7 +838,7 @@ class DockerRunnerBackend:
             tasks.remove(task)
             if not tasks:
                 self._runners.pop(key)
-        cleanup = asyncio.create_task(self._cleanup_runner(lease, task))
+        cleanup = asyncio.create_task(self._cleanup_runner(lease, task, graceful=graceful))
         self._runner_retirements[task] = cleanup
         cleanups = self._runner_cleanup.setdefault(key[0], set())
         cleanups.add(cleanup)
@@ -793,13 +846,18 @@ class DockerRunnerBackend:
         return cleanup
 
     async def _cleanup_runner(
-        self, lease: WorkspaceLease, task: asyncio.Task[_RunnerState]
+        self, lease: WorkspaceLease, task: asyncio.Task[_RunnerState], *, graceful: bool
     ) -> None:
         try:
             runner = await asyncio.shield(task)
         except Exception:
             return  # Startup already cleaned a partially created container.
-        if not await self._cleanup_container(lease, runner.name, kill=True):
+        removed = (
+            await self._cleanup_container(lease, runner.name, kill=True, graceful=True)
+            if graceful
+            else await self._cleanup_container(lease, runner.name, kill=True)
+        )
+        if not removed:
             raise _DockerFailure("Previous Docker runner could not be removed")
 
     async def _bridge_health(self, name: str, image: str) -> dict[str, object]:
@@ -968,9 +1026,10 @@ class DockerRunnerBackend:
         ):
             logger.warning("Docker runner does not advertise interrupt; stopping the stream only")
             self._warned_missing_interrupt.add(runner.name)
+        supports_trace_context = RUNNER_TRACE_CONTEXT_FEATURE in runner.features
         if on_dispatch is not None:
             on_dispatch()
-        return await stream_agent(
+        result = await stream_agent(
             binary,
             self._cli_env,
             runner.name,
@@ -981,7 +1040,23 @@ class DockerRunnerBackend:
             send_interrupt,
             retain_continuation=retain_continuation,
             continuation_handle=continuation_handle,
+            send_trace_context=supports_trace_context,
         )
+        # A successful legacy request confirms a supported pre-trace peer, not
+        # one of the older strict v2 images that reject the current body.
+        if (
+            not result.partial
+            and not supports_trace_context
+            and spec.trace_context is not None
+            and spec.model_provider in {"openai", "claude"}
+            and not state.warned_missing_trace_context
+        ):
+            state.warned_missing_trace_context = True
+            logger.warning(
+                "Docker runner does not advertise trace_context_v1; using tool span fallback. "
+                "Rebuild the runner image to enable native provider tracing."
+            )
+        return result
 
     async def prepare_run(self, run: RunSpec) -> WorkspaceLease:
         """Acquire a lease, materializing retained volumes without staging their bundle."""
@@ -1386,17 +1461,26 @@ class DockerRunnerBackend:
 
     @staticmethod
     def _create_environment(
-        spec: CommandSpec | McpServerSpec, snapshot: Mapping[str, str]
+        spec: CommandSpec | McpServerSpec,
+        snapshot: Mapping[str, str],
+        execution: ResolvedExecutionSpec,
     ) -> dict[str, str]:
         # On Windows the host env is case-insensitive while the container's
         # Linux env is case-sensitive; a spec.env key differing from a host
         # variable only by case replaces it here (see the Windows environment
         # case-semantics section of docs/design/docker-backend.md).
         env = dict(snapshot) if spec.inherit_control_environment else {}
+        payload = dict(execution.env)
         if sys.platform == "win32":
-            overridden = {key.casefold() for key in spec.env}
+            consumer_names = {key.casefold() for key in spec.env}
+            payload = {
+                key: value for key, value in payload.items() if key.casefold() not in consumer_names
+            }
+        payload.update(spec.env)
+        if sys.platform == "win32":
+            overridden = {key.casefold() for key in payload}
             env = {key: value for key, value in env.items() if key.casefold() not in overridden}
-        env.update(spec.env)
+        env.update(payload)
         return env
 
     @staticmethod
@@ -1499,7 +1583,7 @@ class DockerRunnerBackend:
                 await self._verify_attached_volume(lease)
                 await self._ensure_staged(lease, execution, diagnostics)
                 await self._ensure_image(execution, diagnostics)
-                create_env = self._create_environment(spec, self._cli_env)
+                create_env = self._create_environment(spec, self._cli_env, execution)
                 with self._container_env_file(create_env) as env_file:
                     create_argv = self._create_argv(spec, lease, execution, name, attempt, env_file)
                     if on_dispatch is not None:
@@ -1607,20 +1691,38 @@ class DockerRunnerBackend:
             duration_seconds=time.monotonic() - started_at,
         )
 
-    async def _cleanup_container(self, lease: WorkspaceLease, name: str, *, kill: bool) -> bool:
+    async def _cleanup_container(
+        self, lease: WorkspaceLease, name: str, *, kill: bool, graceful: bool = False
+    ) -> bool:
         state = self._lease_states.get(self._lease_key(lease))
         confirmed_id = state is not None and name in state.confirmed_ids.values()
         failures: list[str] = []
         absent = False
         if kill:
+            action = "stop" if graceful else "kill"
+            timed_out = False
             try:
-                rc, _stdout, stderr = await self._run_docker(("kill", name))
+                if graceful:
+                    rc, _stdout, stderr = await self._run_docker(
+                        ("stop", "-t", "5", name), timeout=10
+                    )
+                    timed_out = rc == _CLI_TIMEOUT_RC
+                else:
+                    rc, _stdout, stderr = await self._run_docker(("kill", name))
                 if rc != 0:
                     absent = rc != _CLI_TIMEOUT_RC and "no such container" in stderr.lower()
                     if not absent:
-                        failures.append(f"kill: {_bounded(stderr)} (exit {rc})")
+                        failures.append(f"{action}: {_bounded(stderr)} (exit {rc})")
             except Exception as exc:
-                failures.append(f"kill: {_bounded(str(exc))}")
+                failures.append(f"{action}: {_bounded(str(exc))}")
+            if graceful and failures:
+                logger.warning(
+                    "Docker runner stop %s for run_id=%s container=%s; "
+                    "buffered spans may be lost; continuing with removal",
+                    "timed out" if timed_out else "failed",
+                    lease.lease_id,
+                    name,
+                )
         try:
             rc, _stdout, stderr = await self._run_docker(("rm", "-f", name))
             missing = "no such container" in stderr.lower()
@@ -1736,7 +1838,6 @@ class DockerRunnerBackend:
         self, lease: WorkspaceLease, outcome: RunOutcome, *, retain: bool = False
     ) -> None:
         """Clean up containers and remove the workspace only when not retained."""
-        del outcome
         key = self._lease_key(lease)
         self._closed_leases.add(key)
         # Claim all retirements before awaiting: cancelled callers join the
@@ -1744,9 +1845,15 @@ class DockerRunnerBackend:
         cleanups = set(self._runner_cleanup.get(key, ()))
         for runner_key, tasks in tuple(self._runners.items()):
             if runner_key[0] == key:
-                cleanups.update(
-                    self._retire_runner(lease, runner_key, runner) for runner in tuple(tasks)
-                )
+                for runner in tuple(tasks):
+                    if (
+                        outcome == "succeeded"
+                        and runner.done()
+                        and runner not in self._busy_runners
+                    ):
+                        cleanups.add(self._retire_runner(lease, runner_key, runner, graceful=True))
+                    else:
+                        cleanups.add(self._retire_runner(lease, runner_key, runner))
         cancelled = False
         for cleanup in cleanups:
             if await _await_task_cleanup(cast(asyncio.Task[object], cleanup)):

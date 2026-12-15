@@ -149,6 +149,16 @@ class RunnerAgentPayload(BaseModel):
     ``fusion_tier`` and omitted from the wire when unset."""
 
 
+class RunnerTraceContext(BaseModel):
+    """Request-scoped W3C carrier and host run ID."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    traceparent: str
+    tracestate: str | None = None
+    run_id: str
+
+
 class RunnerAgentRequest(BaseModel):
     """Body of ``POST {endpoint}/execute?identifier=<id>``.
 
@@ -286,14 +296,19 @@ class RunnerAgentRequest(BaseModel):
 
     retain_continuation: bool = False
     continuation_handle: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$", repr=False)
+    trace_context: RunnerTraceContext | None = None
 
     @model_serializer(mode="wrap")
-    def _omit_unused_continuation(self, encode: SerializerFunctionWrapHandler) -> dict[str, Any]:
+    def _omit_unused_extensions(self, encode: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data = encode(self)
         if not self.retain_continuation:
             data.pop("retain_continuation", None)
         if self.continuation_handle is None:
             data.pop("continuation_handle", None)
+        if self.trace_context is None:
+            data.pop("trace_context", None)
+        elif self.trace_context.tracestate is None and "trace_context" in data:
+            data["trace_context"].pop("tracestate", None)
         return data
 
 

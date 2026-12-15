@@ -456,12 +456,17 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
 
 ### Telemetry
 
-- Native provider spans are nested under Conductor's orchestration spans; a provider whose SDK emits
-  tool spans declares `native_otel_spans=True` (`copilot`, `claude`, `openai`) so Conductor does not
-  duplicate them. Per-run activation is computed by
+- A provider whose SDK emits tool spans declares `native_otel_spans=True` (`copilot`, `claude`,
+  `openai`). For local execution, per-run activation is computed by
   `src/conductor/providers/capabilities.py::native_otel_spans_active` and carried as
   `native_otel_spans_active` on agent start events.
-- Copilot native spans need an active telemetry run, an `http/protobuf` or `http/json` OTLP
+- Remote agent starts report native instrumentation as inactive. A Docker runner can report
+  actual Pydantic AI instrumentation on each tool event after negotiated W3C context extraction
+  and explicit runner telemetry setup. `true` suppresses the host fallback for that tool;
+  `false` or a missing marker preserves it. A later exporter failure cannot retroactively
+  enable fallback. Docker runner Copilot remains on fallback and its spawned child has telemetry
+  disabled. See [Docker agent tracing](../telemetry.md#docker-agent-tracing).
+- Local Copilot native spans need an active telemetry run, an `http/protobuf` or `http/json` OTLP
   protocol, and a spawned runtime (not `runtime_url`). Under gRPC (the default) the client is built
   without telemetry and `src/conductor/telemetry/guards.py::warn_copilot_grpc_once` warns once per
   run.

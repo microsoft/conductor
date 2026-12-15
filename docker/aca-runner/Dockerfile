@@ -14,8 +14,13 @@
 # schema — is documented separately (aca-provider.design.md "API Contracts")
 # as an escape hatch for a fully custom, non-extending image.
 #
-# Build (context is this directory):
-#   docker build -t conductor-agent-runner:<tag> docker/aca-runner
+# For Docker agent tracing, the default pin below is too old. Select a
+# published, reachable ref that contains the tracing implementation and
+# replace both placeholders before building:
+#   docker build \
+#     --build-arg "CONDUCTOR_REPOSITORY=https://github.com/<owner>/<repository>.git" \
+#     --build-arg "CONDUCTOR_VERSION=<published-ref>" \
+#     -t conductor-agent-runner:otel docker/aca-runner
 #
 # Extend with extra MCP servers / language toolchains/ system deps:
 #   FROM conductor-agent-runner:<tag>
@@ -118,7 +123,7 @@ ARG CONDUCTOR_REPOSITORY=https://github.com/microsoft/conductor.git
 # The runner ships in-package with conductor-cli (epic E4 decision — no
 # separate runner package to install).
 RUN pip install --no-cache-dir \
-    "conductor-cli @ git+${CONDUCTOR_REPOSITORY}@${CONDUCTOR_VERSION}"
+    "conductor-cli[telemetry] @ git+${CONDUCTOR_REPOSITORY}@${CONDUCTOR_VERSION}"
 
 ARG TARGET_PORT
 # Issue #396: the runner binds loopback (127.0.0.1) by default now — this

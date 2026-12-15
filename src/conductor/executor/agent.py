@@ -47,6 +47,7 @@ from conductor.providers.copilot_routing import (
 from conductor.providers.reasoning import ReasoningEffort, resolve_reasoning_effort
 from conductor.session_resume import InvocationIdentity, invocation_scope
 from conductor.skills import BYTES_PER_TOKEN_ESTIMATE
+from conductor.telemetry.guards import current_run_id
 from conductor.templating import is_jinja_template
 
 logger = logging.getLogger(__name__)
@@ -54,6 +55,22 @@ logger = logging.getLogger(__name__)
 
 class _ManagedKwargs(TypedDict, total=False):
     managed_workspace: ManagedWorkspaceContext
+
+
+def _capture_trace_context() -> dict[str, str] | None:
+    """Capture only the current run's W3C trace context, never baggage."""
+    run_id = current_run_id()
+    if run_id is None:
+        return None
+
+    from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+
+    carrier: dict[str, str] = {}
+    TraceContextTextMapPropagator().inject(carrier)
+    if "traceparent" not in carrier:
+        return None
+    carrier["run_id"] = run_id
+    return carrier
 
 
 def _verbose_log(message: str, style: str = "dim") -> None:
@@ -1027,6 +1044,7 @@ class AgentExecutor:
             execution=execution,
             fusion_tier=routing.fusion_tier,
             auto_tier=routing.auto_tier,
+            trace_context=_capture_trace_context() if backend_name == "docker" else None,
         )
 
     def render_prompt(self, agent: AgentDef, context: dict[str, Any]) -> str:

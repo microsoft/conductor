@@ -6,9 +6,29 @@ import subprocess
 import sys
 from contextlib import suppress
 from pathlib import Path
+from uuid import uuid4
+
+from pydantic import model_validator
 
 from conductor.aca_runner import server
+from conductor.exceptions import ProviderError
+from conductor.providers._pydantic_ai.retry import RetryConfig, execute_with_retry
 from conductor.providers.base import AgentOutput
+from conductor.telemetry.guards import current_tracer_provider
+
+
+class PreTraceRequest(server.RunnerAgentRequest):
+    @model_validator(mode="before")
+    @classmethod
+    def reject_carrier(cls, payload):
+        if "trace_context" in payload:
+            raise ValueError("unexpected trace_context in pre-trace v2 request")
+        return payload
+
+
+if os.environ.get("CONDUCTOR_FIXTURE_PRE_TRACE_V2") == "true":
+    server.RunnerAgentRequest = PreTraceRequest
+    server.RUNNER_TRACE_CONTEXT_FEATURE = "fixture_pre_trace_v2"
 
 
 class FixtureProvider:
@@ -18,6 +38,71 @@ class FixtureProvider:
         pass
 
     async def execute(self, agent, context, prompt, **kwargs):
+        if os.environ.get("CONDUCTOR_FIXTURE_TRACE") != "true":
+            return await self._execute(agent, context, prompt, **kwargs)
+
+        callback = kwargs["event_callback"]
+        if prompt == "trace:legacy":
+            assert current_tracer_provider() is None
+            event = {"tool_name": "legacy", "tool_call_id": "legacy-call"}
+            callback("agent_tool_start", event)
+            callback("agent_tool_complete", event)
+            return AgentOutput(content={"answer": "legacy"}, raw_response=None)
+
+        if agent.name.startswith("validator_probe"):
+            phase = (
+                "grade"
+                if "passed" in agent.output
+                else "correction"
+                if kwargs.get("continuation_state")
+                else "draft"
+            )
+        else:
+            phase = prompt.split(": ", 1)[-1] if prompt.startswith("overlap: ") else prompt[6:]
+
+        provider = current_tracer_provider()
+        assert provider is not None, f"no negotiated SDK provider for {phase}"
+        tracer = provider.get_tracer("conductor.docker.fixture")
+        with tracer.start_as_current_span(
+            f"fixture invocation {phase}",
+            attributes={
+                "fixture.runner": os.environ["HOSTNAME"],
+                "fixture.invocation": uuid4().hex,
+            },
+        ):
+            attempt = 0
+
+            async def run_attempt():
+                nonlocal attempt
+                attempt += 1
+                with tracer.start_as_current_span(f"chat {phase} attempt {attempt}"):
+                    if phase == "retry" and attempt == 1:
+                        raise ProviderError("fixture transient failure", is_retryable=True)
+                if phase != "grade":
+                    native = phase != "failed-tool"
+                    event = {
+                        "tool_name": phase,
+                        "tool_call_id": f"{phase}-call",
+                        "native_otel_spans_active": native,
+                    }
+                    callback("agent_tool_start", event)
+                    if native:
+                        with tracer.start_as_current_span(f"execute_tool {phase}"):
+                            callback("agent_tool_complete", event)
+                    else:
+                        callback("agent_tool_complete", {**event, "success": False})
+                return await self._execute(agent, context, prompt, **kwargs)
+
+            if phase == "retry":
+                return await execute_with_retry(
+                    run_attempt,
+                    retry_config=RetryConfig(max_attempts=2, base_delay=0, jitter=0),
+                    event_callback=callback,
+                    agent_name=agent.name,
+                )
+            return await run_attempt()
+
+    async def _execute(self, agent, context, prompt, **kwargs):
         callback = kwargs["event_callback"]
         callback("agent_message", {"content": "fixture-event"})
         if agent.name.startswith("validator_probe"):

@@ -119,6 +119,7 @@ async def test_agent_secret_grader_and_retry_reach_actual_runner(
             github_token: str | None,
             temperature: float | None,
             resolve_environment: bool = True,
+            runner_spawn: bool = False,
         ) -> None:
             assert github_token == "model-token"
             assert resolve_environment is False

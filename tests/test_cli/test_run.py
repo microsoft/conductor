@@ -74,6 +74,127 @@ def _unwrapped(panel_text: str) -> str:
     return re.sub(r"[\s│]+", "", panel_text)
 
 
+@pytest.mark.parametrize("command", ["run", "validate"])
+@pytest.mark.parametrize(
+    ("name", "value", "diagnostic"),
+    [
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector?token", "URL userinfo"),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "fixture:token@collector:4317", "URL userinfo"),
+        ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "fixture:token@collector:4317", "URL userinfo"),
+        ("OTEL_EXPORTER_OTLP_HEADERS", "authorization=token", "unsupported runner OTEL"),
+        ("ACA_RUNNER_HOST", "token", "reserved runner settings"),
+    ],
+)
+def test_docker_env_cli_refuses_unsafe_runner_settings(
+    tmp_path: Path, command: str, name: str, value: str, diagnostic: str
+) -> None:
+    # Requirement: both public commands refuse unsafe runner literals without printing them.
+    workflow = tmp_path / "workflow.yaml"
+    workflow.write_text(
+        "workflow: {name: test, entry_point: answer}\n"
+        "agents: [{name: answer, prompt: answer, routes: [{to: '$end'}]}]\n",
+        encoding="utf-8",
+    )
+    environment = tmp_path / "environment.yaml"
+    canary = "rejected-value-canary"
+    environment.write_text(
+        "default: fixture\n"
+        "profiles:\n"
+        "  fixture:\n"
+        "    backend: docker\n"
+        "    docker:\n"
+        "      image: fixture:script\n"
+        "      runner_image: fixture:runner\n"
+        f"      env: {{{name}: '{value.replace('token', canary)}'}}\n",
+        encoding="utf-8",
+    )
+    args = [command, str(workflow), "--environment", str(environment)]
+    if command == "run":
+        args += ["--no-interactive", "--log-file", str(tmp_path / "run.log")]
+    with patch(
+        "conductor.execution.docker.DockerRunnerBackend._run_docker",
+        side_effect=AssertionError("unexpected Docker dispatch"),
+    ) as docker:
+        result = runner.invoke(app, args)
+    output = _unwrapped(result.output)
+    assert result.exit_code == 1
+    assert _unwrapped(diagnostic) in output
+    if diagnostic == "URL userinfo":
+        assert f"docker.env.{name}" in output
+    assert canary not in output
+    docker.assert_not_called()
+    for artifact in tmp_path.rglob("*"):
+        if artifact.is_file() and artifact != environment:
+            assert canary.encode() not in artifact.read_bytes(), artifact
+
+
+@pytest.mark.parametrize(
+    ("command", "name", "diagnostic"),
+    [
+        ("validate", "OTEL_EXPORTER_OTLP_HEADERS", "unsupported runner OTEL"),
+        ("run", "OTEL_EXPORTER_OTLP_HEADERS", "unsupported runner OTEL"),
+        ("validate", "CHILD_TOKEN", "collides with secrets[].delivery.env"),
+        ("run", "CHILD_TOKEN", "collides with secrets[].delivery.env"),
+        ("validate", "UNRELATED_LITERAL", None),
+    ],
+)
+def test_docker_env_cli_enforces_child_policy(
+    tmp_path: Path, command: str, name: str, diagnostic: str | None
+) -> None:
+    # Requirement: a child uses its own profile and secret scopes in the selected environment.
+    root = tmp_path / "root.yaml"
+    root.write_text(
+        "workflow: {name: root, entry_point: child}\n"
+        "agents: [{name: child, type: workflow, workflow: child.yaml, routes: [{to: '$end'}]}]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "child.yaml").write_text(
+        "workflow:\n"
+        "  name: child\n"
+        "  entry_point: answer\n"
+        "  defaults: {execution: {profile: fixture}}\n"
+        "  runtime: {mcp_servers: {receiver: {type: stdio, command: fixture}}}\n"
+        "agents:\n"
+        "  - name: answer\n"
+        "    prompt: answer\n"
+        "    execution:\n"
+        "      secrets: [{ref: token, scope: agent, delivery: {env: CHILD_TOKEN}}]\n"
+        "    routes: [{to: '$end'}]\n",
+        encoding="utf-8",
+    )
+    environment = tmp_path / "environment.yaml"
+    canary = "rejected-child-value-canary"
+    environment.write_text(
+        "default: local\n"
+        "secrets: {token: {source: {env: FIXTURE_TOKEN}}}\n"
+        "profiles:\n"
+        "  local: {backend: local}\n"
+        "  fixture:\n"
+        "    backend: docker\n"
+        "    docker:\n"
+        "      image: fixture:script\n"
+        "      runner_image: fixture:runner\n"
+        f"      env: {{{name}: '{canary}'}}\n",
+        encoding="utf-8",
+    )
+    args = [command, str(root), "--environment", str(environment)]
+    if command == "run":
+        args += ["--no-interactive", "--log-file", str(tmp_path / "run.log")]
+    with patch(
+        "conductor.execution.docker.DockerRunnerBackend._run_docker",
+        side_effect=AssertionError("unexpected Docker dispatch"),
+    ) as docker:
+        result = runner.invoke(app, args)
+    docker.assert_not_called()
+    if diagnostic is None:
+        assert result.exit_code == 0, result.output
+    else:
+        output = _unwrapped(result.output)
+        assert result.exit_code == 1, result.output
+        assert _unwrapped(diagnostic) in output
+        assert canary not in output
+
+
 class TestScriptRouteFailureCli:
     @pytest.mark.parametrize("silent", [False, True])
     def test_missing_script_file_reports_context(self, tmp_path: Path, silent: bool) -> None:

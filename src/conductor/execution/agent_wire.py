@@ -16,6 +16,7 @@ RUNNER_ROUTING_FEATURE = "copilot_model_routing"
 """Runner ``/health`` feature: the runner accepts ``agent.fusion_tier``/``auto_tier``."""
 
 RUNNER_CONTINUATION_FEATURE = "validator_continuation"
+RUNNER_TRACE_CONTEXT_FEATURE = "trace_context_v1"
 CONTINUATION_UNAVAILABLE = "continuation_unavailable"
 CONTINUATION_UNAVAILABLE_EXIT_CODE = 4
 
@@ -32,6 +33,7 @@ def agent_spec_to_wire_body(
     protocol_version: int = _DEFAULT_PROTOCOL_VERSION,
     retain_continuation: bool = False,
     continuation_handle: str | None = None,
+    send_trace_context: bool = False,
 ) -> dict[str, Any]:
     """Build the request body, omitting all v2 keys for a v1 runner.
 
@@ -93,6 +95,8 @@ def agent_spec_to_wire_body(
             body["retain_continuation"] = True
         if continuation_handle is not None:
             body["continuation_handle"] = continuation_handle
+        if send_trace_context and spec.trace_context is not None:
+            body["trace_context"] = dict(spec.trace_context)
     else:
         body["agent"].pop("temperature")
         body["agent"].pop("max_tokens")

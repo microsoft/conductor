@@ -302,27 +302,33 @@ def tool_started(state: SpanState, event: WorkflowEvent) -> None:
     """Start a tool span under the event's active agent-like parent."""
     parent = state.tool_parent(event)
     tool = event_text(event, "tool_name")
-    if (
-        parent not in state.open_spans
-        or tool is None
-        or _parent_has_native_otel_spans(state, parent)
-    ):
+    if parent not in state.open_spans or tool is None:
         return
-    key = state.start(
-        event,
-        f"{EXECUTE_TOOL} {tool}",
-        parent,
-        {
-            GEN_AI_OPERATION_NAME: EXECUTE_TOOL,
-            GEN_AI_TOOL_NAME: tool,
-            GEN_AI_TOOL_TYPE: "function",
-        },
-        attach=False,
+    # Only ordinary local providers may use the historical agent-level decision.
+    # Remote agent starts explicitly report false until the runner marks a tool.
+    native = event.data.get(
+        "native_otel_spans_active", _parent_has_native_otel_spans(state, parent)
+    )
+    key = (
+        None
+        if native is True
+        else state.start(
+            event,
+            f"{EXECUTE_TOOL} {tool}",
+            parent,
+            {
+                GEN_AI_OPERATION_NAME: EXECUTE_TOOL,
+                GEN_AI_TOOL_NAME: tool,
+                GEN_AI_TOOL_TYPE: "function",
+            },
+            attach=False,
+        )
     )
     call_id = event_text(event, "tool_call_id")
     if call_id:
         state.tool_keys_by_id[(event_path(event, "subworkflow_path"), parent, call_id)] = key
-        state.open_spans[key].set_attribute(GEN_AI_TOOL_CALL_ID, call_id)
+        if key is not None:
+            state.open_spans[key].set_attribute(GEN_AI_TOOL_CALL_ID, call_id)
         return
     state.tool_queues.setdefault((parent, tool), deque()).append(key)
 
@@ -331,18 +337,16 @@ def tool_completed(state: SpanState, event: WorkflowEvent) -> None:
     """Finish a tool span by call ID or FIFO fallback for anonymous calls."""
     call_id = event_text(event, "tool_call_id")
     parent = state.tool_parent(event)
-    if _parent_has_native_otel_spans(state, parent):
-        return
-    key = (
-        state.tool_keys_by_id.pop((event_path(event, "subworkflow_path"), parent, call_id), None)
-        if parent is not None and call_id
-        else None
-    )
+    if parent is not None and call_id:
+        identity = (event_path(event, "subworkflow_path"), parent, call_id)
+        if identity in state.tool_keys_by_id:
+            state.end(state.tool_keys_by_id.pop(identity), event)
+            return
     tool = event_text(event, "tool_name")
-    if key is None and tool:
+    if tool:
         queue = state.tool_queues.get((parent, tool)) if parent else None
-        key = queue.popleft() if queue else None
-    state.end(key, event)
+        if queue:
+            state.end(queue.popleft(), event)
 
 
 def gate_event(state: SpanState, event: WorkflowEvent) -> None:
@@ -410,6 +414,9 @@ def _record_span_realm(state: SpanState, key: SpanKey | None, event: WorkflowEve
 
 def _record_span_provider(state: SpanState, key: SpanKey, event: WorkflowEvent) -> None:
     """Associate a provider-aware span with resolved native-span availability."""
+    realm = event_text(event, "execution_backend")
+    if realm is not None and realm != "local":
+        return
     native_otel_spans_active = event.data.get("native_otel_spans_active")
     if isinstance(native_otel_spans_active, bool):
         state.span_provider[key] = native_otel_spans_active

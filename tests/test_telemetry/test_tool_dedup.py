@@ -291,3 +291,45 @@ def test_legacy_tool_events_without_provider_keep_conductor_spans(tracing: Traci
 
     # Then: Conductor safely retains the tool span rather than dropping telemetry.
     assert [span.name for span in _tool_spans(tracing)] == ["execute_tool echo"]
+
+
+@pytest.mark.parametrize("marker", [True, False, None], ids=["native", "fallback", "missing"])
+def test_remote_tool_source_is_selected_by_start_marker(
+    tracing: Tracing, marker: bool | None
+) -> None:
+    # Requirement: only actual native instrumentation replaces the remote tool fallback.
+    subscriber = tracing.subscriber
+    subscriber.on_event(_event("workflow_started", 1.0, name="remote", run_id="run-remote"))
+    subscriber.on_event(
+        _event(
+            "agent_started",
+            2.0,
+            agent_name="worker",
+            provider="openai",
+            execution_backend="docker",
+            native_otel_spans_active=False,
+        )
+    )
+    subscriber.on_event(
+        _event(
+            "agent_tool_start",
+            3.0,
+            agent_name="worker",
+            tool_name="echo",
+            tool_call_id="remote-call",
+            **({"native_otel_spans_active": marker} if marker is not None else {}),
+        )
+    )
+    subscriber.on_event(
+        _event(
+            "agent_tool_complete",
+            4.0,
+            agent_name="worker",
+            tool_name="echo",
+            tool_call_id="remote-call",
+        )
+    )
+    spans = _tool_spans(tracing)
+    assert [span.name for span in spans] == ([] if marker is True else ["execute_tool echo"])
+    if spans:
+        assert spans[0].end_time == 4_000_000_000

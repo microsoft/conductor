@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import logging
-from collections.abc import Generator
+from collections.abc import Callable, Generator
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, call, patch
 
@@ -131,6 +133,105 @@ def test_build_client_omits_telemetry_when_otel_sdk_is_disabled(
     client_factory.assert_called_once_with(
         mode="coding-agent", runtime=RuntimeConnection.for_spawned_stdio()
     )
+
+
+def test_runner_spawned_copilot_uses_fallback_without_ambient_otel(
+    monkeypatch: pytest.MonkeyPatch,
+    record_property: Callable[[str, str], None],
+) -> None:
+    # Requirement: a spawned runner Copilot has one host tool span and no native export.
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from starlette.testclient import TestClient
+
+    from conductor.aca_runner.server import create_app
+    from conductor.events import WorkflowEvent
+    from conductor.providers import copilot as copilot_mod
+    from conductor.providers.base import AgentOutput, EventCallback
+    from conductor.telemetry.subscriber import TelemetrySubscriber
+
+    monkeypatch.delenv("ACA_RUNNER_AUTH_TOKEN", raising=False)
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")
+    monkeypatch.setenv("OTEL_CUSTOM_CANARY", "must-not-reach-child")
+    monkeypatch.setenv("COPILOT_OTEL_CUSTOM_CANARY", "must-not-reach-child")
+    monkeypatch.setenv("COPILOT_OTEL_ENABLED", "true")
+    monkeypatch.setenv("RUNNER_ENV_CANARY", "must-reach-child")
+    client_factory = MagicMock()
+    monkeypatch.setattr(copilot_mod, "CopilotClient", client_factory)
+
+    async def execute(
+        provider: CopilotProvider, *_: object, event_callback: EventCallback, **__: object
+    ) -> AgentOutput:
+        provider._build_client()
+        event = SimpleNamespace(data=SimpleNamespace(tool_name="echo", result="echoed"))
+        provider._forward_event("tool.execution_start", event, event_callback)
+        provider._forward_event("tool.execution_complete", event, event_callback)
+        return AgentOutput(content={"result": "ok"}, raw_response=None)
+
+    monkeypatch.setattr(CopilotProvider, "execute", execute)
+    with TestClient(create_app()) as client:
+        response = client.post(
+            "/execute",
+            json={
+                "agent": {"name": "worker"},
+                "rendered_prompt": "echo",
+                "inner_provider": "copilot",
+                "inner_provider_settings": {},
+                "trace_context": {
+                    "traceparent": "00-00000000000000000000000000000001-0000000000000065-01",
+                    "run_id": "copilot-fallback",
+                },
+            },
+        )
+    assert response.status_code == 200
+    frames = [json.loads(line) for line in response.text.splitlines()]
+    assert [frame["type"] for frame in frames] == [
+        "agent_tool_start",
+        "agent_tool_complete",
+        "result",
+    ]
+    markers = [frame["data"].get("native_otel_spans_active") for frame in frames[:2]]
+    assert markers == [False, False]
+
+    options = client_factory.call_args.kwargs
+    assert "observability" not in options
+    connection = options["runtime"]
+    assert connection.env is not None
+    assert {
+        key: value
+        for key, value in connection.env.items()
+        if key.startswith(("OTEL_", "COPILOT_OTEL_"))
+    } == {"COPILOT_OTEL_ENABLED": "false"}
+    assert connection.env["RUNNER_ENV_CANARY"] == "must-reach-child"
+
+    sink = InMemorySpanExporter()
+    host_provider = TracerProvider(shutdown_on_exit=False)
+    host_provider.add_span_processor(SimpleSpanProcessor(sink))
+    subscriber = TelemetrySubscriber(host_provider)
+
+    def emit(event: str, tick: float, **fields: object) -> None:
+        subscriber.on_event(WorkflowEvent(type=event, timestamp=tick, data=fields))
+
+    try:
+        emit("workflow_started", 1, name="fallback", run_id="copilot-fallback")
+        emit(
+            "agent_started", 2, agent_name="worker", provider="copilot", execution_backend="docker"
+        )
+        for tick, frame in enumerate(frames[:2], start=3):
+            emit(frame["type"], tick, agent_name="worker", **frame["data"])
+        emit("agent_completed", 5, agent_name="worker")
+        emit("workflow_completed", 6)
+        tools = [
+            span.name for span in sink.get_finished_spans() if span.name.startswith("execute_tool")
+        ]
+        assert tools == ["execute_tool echo"]
+    finally:
+        subscriber.close()
+    record_property("copilot_http_tool_markers", json.dumps(markers))
+    record_property("host_fallback_tool_spans", json.dumps(tools))
+    record_property("copilot_spawn_otel_keys", '["COPILOT_OTEL_ENABLED=false"]')
 
 
 def test_build_client_warns_again_after_telemetry_reset(

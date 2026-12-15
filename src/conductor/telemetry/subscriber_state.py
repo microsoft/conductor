@@ -65,8 +65,8 @@ class SpanState:
         self.item_keys_by_name: dict[tuple[PathKey, str, str], deque[SpanKey]] = {}
         self.validator_item_keys: dict[tuple[PathKey, str, int], SpanKey] = {}
         self.subworkflow_parents: dict[PathKey, SubworkflowParent] = {}
-        self.tool_keys_by_id: dict[ToolKey, SpanKey] = {}
-        self.tool_queues: dict[tuple[SpanKey, str], deque[SpanKey]] = {}
+        self.tool_keys_by_id: dict[ToolKey, SpanKey | None] = {}
+        self.tool_queues: dict[tuple[SpanKey, str], deque[SpanKey | None]] = {}
         self.mcp_queues: dict[tuple[PathKey, SpanKey, str, str, str], deque[SpanKey]] = {}
         self.mcp_agent_queues: dict[tuple[PathKey, str], deque[SpanKey]] = {}
         self._attach_tokens: dict[SpanKey, tuple[Token[Context], asyncio.Task[None] | None]] = {}
@@ -333,8 +333,11 @@ class SpanState:
             if parent.span_key == key:
                 self.subworkflow_parents.pop(child_path)
         for tool_identity, tool_key in tuple(self.tool_keys_by_id.items()):
-            if tool_key == key:
+            if tool_key == key or tool_identity[1] == key:
                 self.tool_keys_by_id.pop(tool_identity)
+        for tool_parent, tool in tuple(self.tool_queues):
+            if tool_parent == key:
+                self.tool_queues.pop((tool_parent, tool))
 
     @staticmethod
     def _discard_key_index[K](index: dict[K, SpanKey], key: SpanKey) -> None:
@@ -344,7 +347,7 @@ class SpanState:
                 index.pop(index_key)
 
     @staticmethod
-    def _discard_queue_index[K](index: dict[K, deque[SpanKey]], key: SpanKey) -> None:
+    def _discard_queue_index[K, V](index: dict[K, deque[V]], key: SpanKey) -> None:
         """Remove a completed span from every queue-based identity index."""
         for index_key, keys in tuple(index.items()):
             remaining = deque(candidate for candidate in keys if candidate != key)

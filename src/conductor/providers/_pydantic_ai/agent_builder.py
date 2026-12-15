@@ -745,6 +745,8 @@ def build_agent(
             tracer_provider=guards.current_tracer_provider(),
             include_content=guards.capture_span_content(),
         )
+    elif guards.in_runner_trace_scope():
+        pydantic_agent.instrument = False
 
     if isinstance(pydantic_agent.output_type, ToolOutput):
         toolset = pydantic_agent._output_schema.toolset

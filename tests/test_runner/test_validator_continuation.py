@@ -18,7 +18,7 @@ from tests.test_runner.conftest import RunnerClientFactory
 async def test_runner_uses_only_the_primary_conversation(
     runner_client_factory: RunnerClientFactory, monkeypatch: pytest.MonkeyPatch, discard: bool
 ) -> None:
-    # Requirement: only a live, unused reference can append feedback to the primary tool history.
+    # Requirement: a live reference can append feedback even when the tracing parent changes.
     monkeypatch.delenv("ACA_RUNNER_AUTH_TOKEN", raising=False)
     monkeypatch.delenv("ACA_RUNNER_ALLOWED_BASE_URLS", raising=False)
     requests: list[dict[str, Any]] = []
@@ -91,12 +91,18 @@ async def test_runner_uses_only_the_primary_conversation(
         )
 
     monkeypatch.setattr(agent_builder, "AsyncOpenAI", make_client)
+    # A sampled parent must not connect this mocked test to an ambient collector.
+    monkeypatch.setattr("conductor.aca_runner.server.init_runner_tracer_provider", lambda: None)
     async with runner_client_factory() as client:
         primary = await client.post(
             "/execute",
             json={
                 **body("primary", "initial task"),
                 "retain_continuation": True,
+                "trace_context": {
+                    "traceparent": "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01",
+                    "run_id": "test-run",
+                },
             },
         )
         assert primary.status_code == 200
@@ -116,7 +122,14 @@ async def test_runner_uses_only_the_primary_conversation(
                 },
             )
             assert released.status_code == 204
-        correction = {**body("correction", "fix the draft"), "continuation_handle": handle}
+        correction = {
+            **body("correction", "fix the draft"),
+            "continuation_handle": handle,
+            "trace_context": {
+                "traceparent": "00-0123456789abcdef0123456789abcdef-fedcba9876543210-01",
+                "run_id": "test-run",
+            },
+        }
         response = await client.post("/execute", json=correction)
         if discard:
             assert response.status_code == 409

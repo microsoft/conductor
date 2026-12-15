@@ -725,6 +725,7 @@ class CopilotProvider(AgentProvider):
         github_token: str | None = None,
         *,
         resolve_environment: bool = True,
+        runner_spawn: bool = False,
         default_fusion_tier: str | None = None,
         default_auto_tier: str | None = None,
     ) -> None:
@@ -787,6 +788,7 @@ class CopilotProvider(AgentProvider):
                 ``copilot`` CLI session).
             resolve_environment: Fill missing routing and runtime settings from
                 environment variables. False preserves host-effective settings.
+            runner_spawn: Disable native telemetry for a runner-owned stdio child.
             default_fusion_tier: Workflow-wide Copilot Fusion tier sent as
                 ``capi.fusion_tier`` for ``model: fusion`` sessions whose agent
                 sets no routing preference of its own. ``None`` sends nothing.
@@ -848,6 +850,7 @@ class CopilotProvider(AgentProvider):
                 provider_settings.model_dump()
             ).model_limits
         self._resolve_environment = resolve_environment
+        self._runner_spawn = runner_spawn
         self._tool_output_config = tool_output or ToolOutputConfig()
         self._github_token = github_token
         # Warn-once latch for extended idle-recovery suppression while a
@@ -3689,6 +3692,18 @@ class CopilotProvider(AgentProvider):
         assert CopilotClient is not None and RuntimeConnection is not None
         connection = self._resolve_runtime_connection()
         if connection is None:
+            if self._runner_spawn:
+                # The SDK replaces rather than merges the child's environment.
+                child_env = {
+                    key: value
+                    for key, value in os.environ.items()
+                    if not key.upper().startswith(("OTEL_", "COPILOT_OTEL_"))
+                }
+                child_env["COPILOT_OTEL_ENABLED"] = "false"
+                return CopilotClient(
+                    mode=_COPILOT_CLIENT_MODE,
+                    runtime=RuntimeConnection.for_spawned_stdio(env=child_env),
+                )
             options: dict[str, Any] = {
                 "mode": _COPILOT_CLIENT_MODE,
                 "runtime": RuntimeConnection.for_spawned_stdio(),

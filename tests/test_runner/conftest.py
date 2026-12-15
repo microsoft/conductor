@@ -67,6 +67,7 @@ class CopilotDeliveryProvider(DeliveryProvider):
         github_token: str | None,
         temperature: float | None,
         resolve_environment: bool = True,
+        runner_spawn: bool = False,
     ) -> None:
         super().__init__(
             {
@@ -76,6 +77,7 @@ class CopilotDeliveryProvider(DeliveryProvider):
                 "github_token": github_token,
                 "temperature": temperature,
                 "resolve_environment": resolve_environment,
+                "runner_spawn": runner_spawn,
             }
         )
 

@@ -434,6 +434,8 @@ def _dispatch(
             print("kill denied", file=sys.stderr)
             return 1
         return 0
+    if argv[:3] == ["stop", "-t", "5"] and len(argv) == 4:
+        return 0
     if argv[:2] == ["rm", "-f"]:
         if scenario in {"termination-fails", "realm-classified-retire-fails"}:
             print("remove denied", file=sys.stderr)

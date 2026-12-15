@@ -101,7 +101,9 @@ class TelemetrySubscriber:
             logger.warning("OpenTelemetry span cleanup failed for run %s", run_id, exc_info=True)
         try:
             if self._tracer_provider is not None:
-                self._drain_provider(self._tracer_provider, run_id)
+                drain_tracer_provider(
+                    self._tracer_provider, _CLOSE_EXPORT_DEADLINE_SECONDS, run_id=str(run_id)
+                )
         except Exception:  # noqa: BLE001 -- cleanup must honor its never-raises contract.
             logger.warning(
                 "OpenTelemetry exporter cleanup failed for run %s; some spans may be lost",
@@ -111,56 +113,47 @@ class TelemetrySubscriber:
         finally:
             guards.reset_telemetry_context()
 
-    def _drain_provider(self, provider: TracerProvider, run_id: str | None) -> None:
-        """Flush and shut down the exporter off the calling thread.
 
-        The batch processor's ``force_flush`` ignores its timeout and drains
-        synchronously — with a slow or unreachable collector each queued batch
-        costs up to the exporter timeout, so doing this on the asyncio thread
-        would stall workflow teardown and cancellation. The drain runs on a
-        daemon thread bounded by a single overall deadline; an incomplete
-        export is reported rather than waited on. The daemon flag plus the
-        provider's ``shutdown_on_exit=False`` construction guarantee that
-        interpreter shutdown can never block on leftover export work.
-        """
+def drain_tracer_provider(
+    provider: TracerProvider, deadline_seconds: float, *, run_id: str | None = None
+) -> None:
+    """Bound SDK flush and shutdown together, even if the exporter ignores its timeout.
 
-        def _drain() -> None:
-            try:
-                flushed = provider.force_flush(
-                    timeout_millis=int(_CLOSE_EXPORT_DEADLINE_SECONDS * 1000)
-                )
-                if not flushed:
-                    logger.warning(
-                        "OpenTelemetry force_flush reported incomplete export for run %s; "
-                        "some spans may be lost",
-                        run_id,
-                    )
-            except Exception:  # noqa: BLE001
+    The daemon thread and the provider's ``shutdown_on_exit=False`` mean that
+    interpreter shutdown never waits for leftover export work. A runner provider
+    belongs to the whole app, not an individual run; it has no run ID here.
+    """
+    owner = "Runner OpenTelemetry" if run_id is None else "OpenTelemetry"
+    suffix = "" if run_id is None else f" for run {run_id}"
+
+    def _drain() -> None:
+        try:
+            if not provider.force_flush(timeout_millis=int(deadline_seconds * 1000)):
                 logger.warning(
-                    "OpenTelemetry flush failed for run %s; some spans may be lost",
-                    run_id,
-                    exc_info=True,
+                    "%s force_flush reported incomplete export%s; some spans may be lost",
+                    owner,
+                    suffix,
                 )
-            # Shutdown is attempted independently of the flush outcome.
-            try:
-                provider.shutdown()
-            except Exception:  # noqa: BLE001
-                logger.warning(
-                    "OpenTelemetry exporter shutdown failed for run %s",
-                    run_id,
-                    exc_info=True,
-                )
-
-        worker = threading.Thread(target=_drain, name="conductor-telemetry-close", daemon=True)
-        worker.start()
-        worker.join(_CLOSE_EXPORT_DEADLINE_SECONDS)
-        if worker.is_alive():
+        except Exception:  # noqa: BLE001
             logger.warning(
-                "OpenTelemetry export for run %s did not finish within %.1fs; "
-                "continuing teardown, some spans may be lost",
-                run_id,
-                _CLOSE_EXPORT_DEADLINE_SECONDS,
+                "%s flush failed%s; some spans may be lost", owner, suffix, exc_info=True
             )
+        # Shutdown is attempted independently of the flush outcome.
+        try:
+            provider.shutdown()
+        except Exception:  # noqa: BLE001
+            logger.warning("%s exporter shutdown failed%s", owner, suffix, exc_info=True)
+
+    worker = threading.Thread(target=_drain, name="conductor-telemetry-close", daemon=True)
+    worker.start()
+    worker.join(deadline_seconds)
+    if worker.is_alive():
+        logger.warning(
+            "%s export%s did not finish within %.1fs; continuing teardown, some spans may be lost",
+            owner,
+            suffix,
+            deadline_seconds,
+        )
 
 
 def _dispatch(state: SpanState, event: WorkflowEvent) -> None:

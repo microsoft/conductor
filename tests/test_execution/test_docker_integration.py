@@ -41,7 +41,7 @@ import subprocess
 import sys
 import textwrap
 from collections.abc import Callable, Generator, Sequence
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -1171,6 +1171,274 @@ async def test_validator_corrects_in_the_original_docker_runner(
     )
 
     assert await asyncio.wait_for(engine.run({}), 60) == {"answer": "corrected in realm"}
+
+
+@pytest.mark.asyncio
+async def test_real_docker_otel_trace_matches_parentage_and_fallback(
+    docker_daemon: str,
+    runner_image: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    record_property: Callable[[str, str], None],
+) -> None:
+    # Requirement: real runner exports join the actual host agent trace with one tool source.
+    from conductor.telemetry.setup import init_tracer_provider
+    from conductor.telemetry.subscriber import TelemetrySubscriber
+    from tests.test_execution.fixtures.otlp_http_receiver import ReceivedSpan, receive_traces
+
+    run_id = _unique("otel-trace")
+    environment_dir = tmp_path / ".conductor/environments"
+    environment_dir.mkdir(parents=True)
+    workflow = tmp_path / "trace.yaml"
+    workflow.write_text(
+        textwrap.dedent("""\
+            workflow:
+              name: docker-trace
+              entry_point: retry
+              runtime:
+                provider: openai
+            agents:
+              - name: retry
+                prompt: 'trace:retry'
+                routes: [{to: validator_probe}]
+              - name: validator_probe
+                prompt: write the draft
+                output:
+                  answer: {type: string}
+                validator:
+                  criteria: Check the draft
+                routes: [{to: loop}]
+              - name: failed_tool
+                prompt: 'trace:failed-tool'
+                routes: [{to: legacy}]
+              - name: legacy
+                prompt: 'trace:legacy'
+                execution: {profile: legacy}
+                output:
+                  answer: {type: string}
+                routes: [{to: $end}]
+            for_each:
+              - name: loop
+                type: for_each
+                source: workflow.input.items
+                as: item
+                max_concurrent: 2
+                agent:
+                  name: worker
+                  prompt: 'overlap: {{ item }}'
+                  output:
+                    answer: {type: string}
+                routes: [{to: failed_tool}]
+            output:
+              correction: '{{ validator_probe.output.answer }}'
+              count: '{{ loop.outputs | length }}'
+              legacy: '{{ legacy.output.answer }}'
+            """),
+        encoding="utf-8",
+    )
+    finalize = DockerRunnerBackend.finalize_run
+    inventory: dict[str, list[Any]] = {}
+
+    async def inventory_then_finalize(
+        backend: DockerRunnerBackend, lease, outcome, *, retain: bool = False
+    ) -> None:
+        assert lease.lease_id == run_id
+        try:
+            for resource, list_command in (
+                ("containers", ("ps", "-aq", "--no-trunc")),
+                ("volumes", ("volume", "ls", "-q")),
+            ):
+                rc, names, stderr = await _docker(
+                    *list_command, "--filter", f"label=io.conductor.run_id={run_id}"
+                )
+                assert rc == 0, stderr
+                inspect = ("inspect",) if resource == "containers" else ("volume", "inspect")
+                rc, metadata, stderr = await _docker(*inspect, *names.split())
+                assert rc == 0, stderr
+                inventory[resource] = json.loads(metadata)
+        finally:
+            await finalize(backend, lease, outcome, retain=retain)
+
+    monkeypatch.setattr(DockerRunnerBackend, "finalize_run", inventory_then_finalize)
+    with receive_traces() as receiver:
+        host_endpoint = receiver.endpoint("127.0.0.1")
+        runner_endpoint = receiver.endpoint("host.docker.internal")
+        for key in (
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "OTEL_EXPORTER_OTLP_PROTOCOL",
+            "OTEL_EXPORTER_OTLP_HEADERS",
+            "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+            "OTEL_EXPORTER_OTLP_TRACES_COMPRESSION",
+            "OTEL_EXPORTER_OTLP_COMPRESSION",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ):
+            monkeypatch.delenv(key, raising=False)
+        monkeypatch.setenv("OPENAI_API_KEY", "fixture-credential")
+        monkeypatch.setenv("OTEL_SDK_DISABLED", "false")
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", host_endpoint)
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/protobuf")
+        monkeypatch.setenv("OTEL_SERVICE_NAME", "trace-host")
+        monkeypatch.setenv("OTEL_BSP_SCHEDULE_DELAY", "300000")
+        docker_options = (
+            f"      image: {PINNED_BUSYBOX}\n      runner_image: {runner_image}\n"
+            "      extra_hosts: {host.docker.internal: host-gateway}\n"
+            "      env:\n"
+            "        CONDUCTOR_FIXTURE_TRACE: 'true'\n"
+            f"        OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: {runner_endpoint}\n"
+            "        OTEL_EXPORTER_OTLP_TRACES_PROTOCOL: http/protobuf\n"
+            "        OTEL_SERVICE_NAME: trace-runner\n"
+        )
+        (environment_dir / "trace.yaml").write_text(
+            "default: native\nprofiles:\n  native:\n    backend: docker\n    docker:\n"
+            + docker_options
+            + "  legacy:\n    backend: docker\n    docker:\n"
+            + docker_options
+            + "        CONDUCTOR_FIXTURE_PRE_TRACE_V2: 'true'\n",
+            encoding="utf-8",
+        )
+        provider = init_tracer_provider(run_id=run_id)
+        assert provider is not None, "Docker OTLP integration requires the telemetry extra"
+        subscriber = TelemetrySubscriber(provider)
+        emitter = WorkflowEventEmitter()
+        events: list[WorkflowEvent] = []
+        emitter.subscribe(events.append)
+        emitter.subscribe(subscriber.on_event)
+        try:
+            engine = WorkflowEngine(
+                load_config(workflow),
+                workflow_path=workflow,
+                execution_environment=resolve_environment("trace", workflow_dir=tmp_path),
+                event_emitter=emitter,
+                run_context=RunContext(run_id=run_id),
+            )
+            result = await asyncio.wait_for(engine.run({"items": ["a", "b"]}), 100)
+            at_retirement = receiver.snapshot()
+        finally:
+            subscriber.close()
+        spans = receiver.snapshot()
+        await _assert_realm_resources_gone(run_id)
+
+    with socket.socket() as probe:
+        probe.settimeout(2)
+        assert probe.connect_ex(("127.0.0.1", receiver.port)) != 0
+
+    assert result == {"correction": "corrected in realm", "count": 2, "legacy": "legacy"}
+    assert caplog.text.count("does not advertise trace_context_v1") == 1
+    assert sum(event.type == "agent_retry" for event in events) == 1
+    assert {span.service for span in at_retirement} == {"trace-runner"}
+    assert at_retirement == [span for span in spans if span.service == "trace-runner"]
+
+    def span_named(service: str, name: str) -> ReceivedSpan:
+        matching = [item for item in spans if item.service == service and item.name == name]
+        assert len(matching) == 1, (service, name, [item.name for item in spans])
+        return matching[0]
+
+    workflow_span = span_named("trace-host", "invoke_workflow docker-trace")
+    by_id = {span.span_id: span for span in spans}
+    assert len(by_id) == len(spans)
+    assert {span.trace_id for span in spans} == {workflow_span.trace_id}
+    assert {span.span_id for span in spans if not span.parent_id} == {workflow_span.span_id}
+    for span in spans:
+        seen: set[str] = set()
+        while span != workflow_span:
+            assert span.span_id not in seen
+            seen.add(span.span_id)
+            span = by_id[span.parent_id]
+
+    group = span_named("trace-host", "invoke_agent loop")
+    assert group.parent_id == workflow_span.span_id
+    for agent in ("retry", "validator_probe", "failed_tool", "legacy"):
+        assert span_named("trace-host", f"invoke_agent {agent}").parent_id == workflow_span.span_id
+    draft = span_named("trace-host", "invoke_agent validator_probe")
+    grade = span_named("trace-host", "invoke_agent validator_probe (validator)")
+    assert grade.parent_id == draft.span_id
+    for index in (0, 1):
+        assert span_named("trace-host", f"invoke_agent loop[{index}]").parent_id == group.span_id
+
+    invocations = {}
+    for phase, parent in {
+        "retry": "retry",
+        "draft": "validator_probe",
+        "grade": "validator_probe (validator)",
+        "correction": "validator_probe",
+        "a": "loop[0]",
+        "b": "loop[1]",
+        "failed-tool": "failed_tool",
+    }.items():
+        invocation = span_named("trace-runner", f"fixture invocation {phase}")
+        invocations[phase] = invocation
+        assert invocation.parent_id == span_named("trace-host", f"invoke_agent {parent}").span_id
+        attempts = 2 if phase == "retry" else 1
+        for attempt in range(1, attempts + 1):
+            assert (
+                span_named("trace-runner", f"chat {phase} attempt {attempt}").parent_id
+                == invocation.span_id
+            )
+    runners = {phase: span.attributes["fixture.runner"] for phase, span in invocations.items()}
+    assert len({span.attributes["fixture.invocation"] for span in invocations.values()}) == 7
+    assert runners["retry"] == runners["draft"] == runners["grade"] == runners["correction"]
+    assert runners["a"] != runners["b"]
+
+    tool_parents = {
+        phase: ("trace-runner", invocations[phase])
+        for phase in ("retry", "draft", "correction", "a", "b")
+    }
+    tool_parents["failed-tool"] = (
+        "trace-host",
+        span_named("trace-host", "invoke_agent failed_tool"),
+    )
+    tool_parents["legacy"] = ("trace-host", span_named("trace-host", "invoke_agent legacy"))
+    tools = [span for span in spans if span.name.startswith("execute_tool ")]
+    assert sorted(span.name for span in tools) == sorted(
+        f"execute_tool {phase}" for phase in tool_parents
+    )
+    for phase, (service, parent) in tool_parents.items():
+        tool = span_named(service, f"execute_tool {phase}")
+        assert tool.parent_id == parent.span_id
+        if service == "trace-host":
+            assert tool.attributes["gen_ai.tool.call.id"] == f"{phase}-call"
+
+    containers = {item["Id"]: item["Config"]["Labels"] for item in inventory["containers"]}
+    volumes = {item["Name"]: item["Labels"] for item in inventory["volumes"]}
+    assert all(
+        any(identity.startswith(short) for identity in containers) for short in runners.values()
+    )
+    assert len(containers) == 3 and len(volumes) == 1
+    assert all(
+        labels["io.conductor.run_id"] == run_id
+        for labels in (*containers.values(), *volumes.values())
+    )
+    record_property(
+        "docker_trace_receipt",
+        json.dumps(
+            {
+                "run_id": run_id,
+                "docker_server_version": docker_daemon,
+                "runner_image": runner_image,
+                "receiver": {
+                    "pid": os.getpid(),
+                    "bind": "0.0.0.0",
+                    "port": receiver.port,
+                    "closed": True,
+                },
+                "host_endpoint": host_endpoint,
+                "runner_endpoint": runner_endpoint,
+                "extra_hosts": {"host.docker.internal": "host-gateway"},
+                "at_retirement": [span.span_id for span in at_retirement],
+                "after_subscriber_close": [asdict(span) for span in spans],
+                "containers_before_retirement": containers,
+                "volumes_before_retirement": volumes,
+                "owned_resources_absent_after_retirement": True,
+            },
+            sort_keys=True,
+        ),
+    )
 
 
 @pytest.mark.asyncio

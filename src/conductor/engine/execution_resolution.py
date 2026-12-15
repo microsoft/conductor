@@ -139,6 +139,8 @@ def _spec_to_contract(spec: ManifestExecutionSpec) -> ResolvedExecutionSpec:
         cpu=spec.cpu,
         memory=spec.memory,
         pids=spec.pids,
+        env=tuple(sorted((spec.env or {}).items())),
+        extra_hosts=tuple(sorted((spec.extra_hosts or {}).items())),
     )
 
 
