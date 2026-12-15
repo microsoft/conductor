@@ -43,6 +43,7 @@ from pydantic import BaseModel, Field, SecretStr
 from pydantic import ValidationError as PydanticValidationError
 
 from conductor import __version__ as _conductor_version
+from conductor import redaction
 from conductor.aca_runner.auth import (
     RUNNER_TOKEN_HEADER,
     check_inner_provider_settings,
@@ -82,7 +83,11 @@ from conductor.runner.protocol import (
     RunnerAgentResult,
     RunnerContinuationRelease,
 )
-from conductor.telemetry.setup import init_runner_tracer_provider, runner_trace_context
+from conductor.telemetry.setup import (
+    RunnerTraceFailure,
+    init_runner_tracer_provider,
+    runner_trace_context,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -564,7 +569,7 @@ async def _stream_execute(
     mark_terminal: Callable[[], None] | None = None,
     execution_id: str | None = None,
     *,
-    initialize_telemetry: Callable[[], TracerProvider | None],
+    initialize_telemetry: Callable[[], TracerProvider | RunnerTraceFailure | None],
     retain_continuation: Callable[[object], str | None] | None = None,
     continuation_state: object | None = None,
 ) -> AsyncIterator[bytes]:
@@ -621,12 +626,15 @@ async def _stream_execute(
         continuation: _ProviderContinuation = {}
         if continuation_state is not None:
             continuation["continuation_state"] = continuation_state
+        token = redaction.set_current(redactor)
         try:
             with runner_trace_context(
                 payload.trace_context,
                 initialize_telemetry,
                 pydantic_provider=payload.inner_provider in {"openai", "claude"},
-            ):
+            ) as failure:
+                if failure is not None:
+                    emit("runner_telemetry_warning", {"reason": failure.value})
                 output = await provider.execute(
                     agent,
                     payload.context,
@@ -674,6 +682,7 @@ async def _stream_execute(
                 mark_terminal()
             await queue.put(frame)
         finally:
+            redaction.reset_current(token)
             await queue.put(sentinel)
 
     task = asyncio.create_task(run())
@@ -725,6 +734,7 @@ def create_app() -> FastAPI:
                 if (
                     initialize_telemetry.cache_info().currsize
                     and (tracer_provider := initialize_telemetry()) is not None
+                    and not isinstance(tracer_provider, RunnerTraceFailure)
                 ):
                     from conductor.telemetry.subscriber import drain_tracer_provider
 

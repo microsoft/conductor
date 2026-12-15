@@ -223,13 +223,58 @@ def test_hung_exporter_warns_after_provider_close_and_does_not_block_lifespan(
     tracer.force_flush.assert_called_once_with(timeout_millis=3000)
 
 
+def test_native_exception_redacted_before_export_and_streaming(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Requirement: the same delivered secret must be masked in native spans and NDJSON.
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from conductor.aca_runner import server
+    from conductor.telemetry import guards, setup
+
+    secret = "private-test-credential"
+    sink = InMemorySpanExporter()
+    monkeypatch.setattr(setup, "_create_otlp_exporter", lambda *_: sink)
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://collector:4318/v1/traces")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/protobuf")
+    monkeypatch.setenv("OTEL_SDK_DISABLED", "false")
+
+    async def fail(*args: Any, **kwargs: Any) -> AgentOutput:
+        provider = guards.current_tracer_provider()
+        assert provider is not None
+        with provider.get_tracer("test").start_as_current_span("tool") as span:
+            span.set_attribute("detail", ["safe", secret])
+            raise RuntimeError(f"failed: {secret}")
+
+    monkeypatch.setattr(server, "OpenAIProvider", _FakeCopilotProvider)
+    monkeypatch.setattr(_FakeCopilotProvider, "execute", fail)
+    body = _execute_body(
+        inner_provider="openai",
+        inner_provider_settings={"api_key": secret},
+        trace_context={"traceparent": f"00-{1:032x}-{2:016x}-01", "run_id": "redaction"},
+    )
+    with TestClient(server.create_app()) as client:
+        response = client.post("/execute", json=body)
+    assert secret not in response.text
+    assert _parse_ndjson(response.text)[-1]["data"]["message"] == f"failed: {REDACTED_MARKER}"
+    (span,) = sink.get_finished_spans()
+    assert secret not in span.to_json()
+    assert span.attributes and span.attributes["detail"] == ("safe", REDACTED_MARKER)
+    assert span.status.description and REDACTED_MARKER in span.status.description
+    (event,) = span.events
+    assert event.attributes
+    assert event.attributes["exception.message"] == f"failed: {REDACTED_MARKER}"
+
+
+@pytest.mark.parametrize("failure", [None, "configuration", "exporter"])
 def test_native_concurrent_requests_use_independent_parents(
     monkeypatch: pytest.MonkeyPatch,
     record_property: Callable[[str, str], None],
+    failure: str | None,
 ) -> None:
     # Requirement: concurrent invocations of one cached provider export under their own parents.
     pytest.importorskip("opentelemetry.sdk")
-    from opentelemetry.sdk.trace import export
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
     from pydantic_ai.models.test import TestModel
 
@@ -239,10 +284,15 @@ def test_native_concurrent_requests_use_independent_parents(
     sink = InMemorySpanExporter()
     exporter = MagicMock(return_value=sink)
     monkeypatch.setattr(setup, "_create_otlp_exporter", exporter)
-    monkeypatch.setattr(export, "BatchSpanProcessor", export.SimpleSpanProcessor)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", raising=False)
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
     monkeypatch.setenv("OTEL_SDK_DISABLED", "false")
+    if failure == "configuration":
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://private:password@collector")
+    elif failure == "exporter":
+        exporter.side_effect = RuntimeError("private exporter details")
 
     tool_name = "fixture__echo"
     monkeypatch.setattr(
@@ -311,6 +361,19 @@ def test_native_concurrent_requests_use_independent_parents(
 
     assert manager.call_tool.await_count == 3
     assert provider_factory.call_count == 1
+    if failure:
+        # Requirement: cached setup failures reach each traced request without disabling fallback.
+        for number, frames in enumerate(receipts, start=1):
+            warnings = [f["data"] for f in frames if f["type"] == "runner_telemetry_warning"]
+            assert warnings == ([{"reason": failure}] if number <= 2 else [])
+            assert "private" not in json.dumps(frames)
+            assert [
+                f["data"]["native_otel_spans_active"]
+                for f in frames
+                if f["type"] in {"agent_tool_start", "agent_tool_complete"}
+            ] == [False, False]
+        assert not sink.get_finished_spans()
+        return
     tools = [span for span in sink.get_finished_spans() if span.name == f"execute_tool {tool_name}"]
     assert len(tools) == 2
     wrappers = {span.context.span_id: span for span in sink.get_finished_spans() if span.context}

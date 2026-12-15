@@ -1756,6 +1756,45 @@ async def test_unconfirmed_classified_error_stays_fatal(
         await backend.finalize_run(lease, "failed")
 
 
+def _bridge_process(monkeypatch: pytest.MonkeyPatch, frames: list[dict[str, Any]]) -> MagicMock:
+    stdout = asyncio.StreamReader()
+    stdout.feed_data(b"".join(json.dumps(frame).encode() + b"\n" for frame in frames))
+    stdout.feed_eof()
+    stderr = asyncio.StreamReader()
+    stderr.feed_eof()
+    process = MagicMock(
+        stdout=stdout,
+        stderr=stderr,
+        returncode=0,
+        wait=AsyncMock(return_value=0),
+    )
+    process.stdin.drain = AsyncMock()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    return process
+
+
+@pytest.mark.parametrize(
+    ("reason", "diagnostic"), [("configuration", "endpoint or protocol"), ("exporter", "exporter")]
+)
+async def test_runner_telemetry_warning_is_safe_on_host(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, reason: str, diagnostic: str
+) -> None:
+    # Requirement: even without an event sink the host warns without trusting runner messages.
+    _bridge_process(
+        monkeypatch,
+        [
+            {"type": "runner_telemetry_warning", "data": {"reason": reason, "message": "private"}},
+            {"type": "result", "data": {"content": {"answer": "done"}}},
+        ],
+    )
+    result = await docker_agent.stream_agent(
+        "docker", {}, "c", _spec(), None, None, False, AsyncMock()
+    )
+    assert result.content == {"answer": "done"}
+    assert diagnostic in caplog.text and "docker.env" in caplog.text
+    assert "private" not in caplog.text
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "trailing_frame",
@@ -1778,19 +1817,7 @@ async def test_frame_after_classified_error_is_not_routable(
         {"type": "error", "data": {"message": "slow", "failure_kind": "timeout"}},
         trailing_frame,
     ]
-    stdout = asyncio.StreamReader()
-    stdout.feed_data(b"".join(json.dumps(frame).encode() + b"\n" for frame in frames))
-    stdout.feed_eof()
-    stderr = asyncio.StreamReader()
-    stderr.feed_eof()
-    process = MagicMock(
-        stdout=stdout,
-        stderr=stderr,
-        returncode=0,
-        wait=AsyncMock(return_value=0),
-    )
-    process.stdin.drain = AsyncMock()
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    process = _bridge_process(monkeypatch, frames)
     on_event = MagicMock()
     send_interrupt = AsyncMock()
 

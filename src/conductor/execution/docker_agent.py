@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import subprocess
 import sys
 from collections.abc import Awaitable, Callable, Mapping
@@ -18,6 +19,8 @@ from conductor.execution.agent_wire import (
 )
 from conductor.execution.errors import ContinuationUnavailable
 from conductor.execution.types import AgentEventSink, AgentResult, AgentSpec
+
+logger = logging.getLogger(__name__)
 
 _MAX_FRAME_BYTES = 1024 * 1024
 _MAX_STDERR_BYTES = 8192
@@ -289,6 +292,18 @@ async def stream_agent(
                     interrupt_task = None
             elif terminal is not None:
                 raise ConfigurationError("Docker runner emitted an event after its terminal frame")
+            elif frame_type == "runner_telemetry_warning":
+                # Never print runner-supplied diagnostics or endpoint values.
+                if data.get("reason") == "configuration":
+                    logger.warning(
+                        "Docker runner rejected the OTLP endpoint or protocol; check docker.env "
+                        "for a valid endpoint and grpc or http/protobuf. Using tool span fallback."
+                    )
+                else:
+                    logger.warning(
+                        "Docker runner could not initialize the OTLP exporter; check the runner "
+                        "image's telemetry dependencies and docker.env. Using tool span fallback."
+                    )
             elif isinstance(frame_type, str) and on_event is not None:
                 on_event(frame_type, data)
         cancelled = await wait_transport(_reap(process, kill=False))

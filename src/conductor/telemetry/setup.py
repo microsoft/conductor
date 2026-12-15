@@ -7,6 +7,7 @@ import os
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+from enum import StrEnum
 from importlib import import_module
 from typing import TYPE_CHECKING, Protocol
 from urllib.parse import urlsplit
@@ -19,7 +20,7 @@ from conductor.telemetry.semconv import CONDUCTOR_RUN_ID
 if TYPE_CHECKING:
     from opentelemetry.sdk.resources import Resource
     from opentelemetry.sdk.trace import TracerProvider
-    from opentelemetry.sdk.trace.export import SpanExporter
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter
     from opentelemetry.sdk.trace.sampling import Sampler
 
     from conductor.runner.protocol import RunnerTraceContext
@@ -107,7 +108,14 @@ def _resolve_otlp_protocol(environment: Mapping[str, str] | None = None) -> str:
     ).strip().lower() or "grpc"
 
 
-def init_runner_tracer_provider() -> TracerProvider | None:
+class RunnerTraceFailure(StrEnum):
+    """Safe wire categories, distinct from intentionally disabled tracing."""
+
+    CONFIGURATION = "configuration"
+    EXPORTER = "exporter"
+
+
+def init_runner_tracer_provider() -> TracerProvider | RunnerTraceFailure | None:
     """Build the runner's direct exporter without latching CLI or global state."""
     if guards.sdk_disabled():
         return None
@@ -116,7 +124,7 @@ def init_runner_tracer_provider() -> TracerProvider | None:
         return None
     if not _safe_runner_endpoint(config):
         logger.warning("Runner OpenTelemetry endpoint or protocol is invalid; using tool fallback")
-        return None
+        return RunnerTraceFailure.CONFIGURATION
     if not guards.OTEL_SDK_AVAILABLE:
         _warn_sdk_unavailable_once()
         return None
@@ -124,16 +132,22 @@ def init_runner_tracer_provider() -> TracerProvider | None:
     from opentelemetry.sdk.resources import Resource
     from opentelemetry.sdk.trace.sampling import ALWAYS_ON, ParentBased
 
+    from conductor.telemetry.runner_spans import RunnerSpanProcessor
+
     resource = Resource(
         {"service.name": os.environ.get("OTEL_SERVICE_NAME") or _DEFAULT_SERVICE_NAME}
     )
     try:
         return _build_provider(
-            resource, config.exporter_endpoint, config.protocol, sampler=ParentBased(ALWAYS_ON)
+            resource,
+            config.exporter_endpoint,
+            config.protocol,
+            sampler=ParentBased(ALWAYS_ON),
+            processor_factory=RunnerSpanProcessor,
         )
     except Exception:  # noqa: BLE001 -- runner execution must retain its fallback.
         logger.warning("Runner OpenTelemetry initialization failed; using tool fallback")
-        return None
+        return RunnerTraceFailure.EXPORTER
 
 
 def _safe_runner_endpoint(config: _OtlpConfig) -> bool:
@@ -163,14 +177,14 @@ def _safe_runner_endpoint(config: _OtlpConfig) -> bool:
 @contextmanager
 def runner_trace_context(
     carrier: RunnerTraceContext | None,
-    initialize: Callable[[], TracerProvider | None],
+    initialize: Callable[[], TracerProvider | RunnerTraceFailure | None],
     *,
     pydantic_provider: bool,
-) -> Iterator[None]:
+) -> Iterator[RunnerTraceFailure | None]:
     """Extract into an empty W3C context and attach only on the executing task."""
     if carrier is None or not guards.OTEL_SDK_AVAILABLE:
         with guards.runner_trace_scope(None, None):
-            yield
+            yield None
         return
 
     from opentelemetry.context import Context, attach, detach
@@ -182,15 +196,16 @@ def runner_trace_context(
         headers["tracestate"] = carrier.tracestate
     context = TraceContextTextMapPropagator().extract(headers, context=Context())
     parent = get_current_span(context).get_span_context()
-    provider = (
+    result = (
         initialize()
         if pydantic_provider and parent.is_valid and parent.trace_flags & TraceFlags.SAMPLED
         else None
     )
+    provider = None if isinstance(result, RunnerTraceFailure) else result
     token = attach(context)
     try:
         with guards.runner_trace_scope(provider, carrier.run_id if parent.is_valid else None):
-            yield
+            yield result if isinstance(result, RunnerTraceFailure) else None
     finally:
         detach(token)
 
@@ -233,7 +248,12 @@ def _build_tracer_provider(run_id: str, endpoint: str, protocol: str) -> TracerP
 
 
 def _build_provider(
-    resource: Resource, endpoint: str, protocol: str, *, sampler: Sampler | None = None
+    resource: Resource,
+    endpoint: str,
+    protocol: str,
+    *,
+    sampler: Sampler | None = None,
+    processor_factory: type[BatchSpanProcessor] | None = None,
 ) -> TracerProvider:
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import BatchSpanProcessor
@@ -249,7 +269,7 @@ def _build_provider(
         _rollback_resource(provider, "provider")
         raise
     try:
-        processor = BatchSpanProcessor(exporter)
+        processor = (processor_factory or BatchSpanProcessor)(exporter)
     except Exception:
         _rollback_resource(exporter, "exporter")
         _rollback_resource(provider, "provider")
