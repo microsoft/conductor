@@ -177,7 +177,7 @@ def record_receipt(
     )
     _record_exact(receipt, auth=auth)
     if not reference.is_digest:
-        record_tag_pointer(reference, manifest_digest)
+        record_tag_pointer(reference, manifest_digest, retry_auth=auth if config.children else None)
     return receipt
 
 
@@ -206,12 +206,23 @@ def _record_exact(receipt: OciReceipt, *, auth: AuthBackend) -> None:
         ) from exc
 
 
-def record_tag_pointer(reference: OciReference, digest: str) -> None:
+def record_tag_pointer(
+    reference: OciReference, digest: str, *, retry_auth: AuthBackend | None
+) -> None:
     """Update the ordinary tag independently of requested-selector readiness."""
     pointer = _TagPointer(version=1, ref=str(reference), manifest_digest=digest)
     try:
         _write(_directory(create=True), pointer, pointer.model_dump_json().encode("utf-8"))
     except (OSError, OciReceiptError) as exc:
+        # A composition needs selector-specific readiness, not just the immutable receipt.
+        if retry_auth is not None:
+            target = f'"{reference}"' if reference.authority.startswith("[") else str(reference)
+            auth_option = " --auth basic" if retry_auth == "basic" else ""
+            raise OciReceiptError(
+                f"Could not update the local tag pointer: {exc}\n"
+                "Fix local metadata storage, then retry the original tag online:\n"
+                f"conductor bundle pull {target}{auth_option}"
+            ) from exc
         immutable = replace(reference, selector=digest)
         raise OciReceiptError(
             f"Could not update the local tag pointer: {exc}\n"
@@ -297,7 +308,11 @@ def read_snapshot(digest: str) -> OciSnapshot:
 
 
 def publish_ready(
-    reference: OciReference, pin: OciReference, snapshot: OciSnapshot | None
+    reference: OciReference,
+    pin: OciReference,
+    snapshot: OciSnapshot | None,
+    *,
+    auth: AuthBackend = "token",
 ) -> str | None:
     """Publish snapshot, then ordinary root pointer, then the only ready marker."""
     digest = None
@@ -316,7 +331,7 @@ def publish_ready(
         else:
             read_snapshot(digest)
     if not reference.is_digest:
-        record_tag_pointer(reference, pin.selector)
+        record_tag_pointer(reference, pin.selector, retry_auth=auth if snapshot else None)
     ready = OciReady(
         version=1,
         ref=str(reference),

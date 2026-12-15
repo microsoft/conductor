@@ -655,7 +655,7 @@ def _acquire_composition(
         else None
     )
     graph = _finish_composition(walk, snapshot) if snapshot is not None else None
-    return receipt, publish_ready(reference, pin, snapshot), graph
+    return receipt, publish_ready(reference, pin, snapshot, auth=auth), graph
 
 
 def _not_ready(reference: OciReference) -> OciReceiptError:

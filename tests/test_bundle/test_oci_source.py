@@ -825,6 +825,36 @@ def test_composition_cross_authority_uses_primed_selector_not_its_snapshot(
     assert not registry.credentials
 
 
+def test_first_composed_tag_pointer_failure_requires_online_retry(
+    composition_registry: CompositionRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A receipt alone cannot open a composition by pin after the first tag update fails.
+    child = "oci://registry.example/child:X"
+    pin = composition_registry.add(TAG, "root", (child,))
+    composition_registry.add(child, "child")
+    selector = parse_oci_reference(TAG)
+    pointer = bundle_store_base() / "oci-receipts" / f"{sha256(TAG.encode()).hexdigest()}.json"
+    replace_file = os.replace
+
+    def fail_pointer(source: Path, target: Path) -> None:
+        if target == pointer:
+            raise PermissionError("injected pointer failure")
+        replace_file(source, target)
+
+    monkeypatch.setattr("oras.auth.BasicAuth.load_configs", lambda *_: None)
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(os, "replace", fail_pointer)
+        with pytest.raises(BundleError, match="injected pointer failure") as failure:
+            oci_source.acquire_oci_composition(selector, auth="basic")
+    with pytest.raises(BundleError, match="No ready OCI composition"):
+        oci_source.open_oci_composition(pin)
+    diagnostic = str(failure.value)
+    assert "available offline" not in diagnostic
+    assert f"conductor bundle pull {TAG} --auth basic" in diagnostic.splitlines()
+    retried = oci_source.acquire_oci_composition(selector, auth="basic")
+    assert oci_source.open_oci_composition(selector) == retried
+
+
 def test_composition_reacquires_moved_tag_and_keeps_old_ready_on_publish_failure(
     composition_registry: CompositionRegistry, monkeypatch: pytest.MonkeyPatch
 ) -> None:
