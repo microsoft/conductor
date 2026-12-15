@@ -157,13 +157,15 @@ async def test_image_otel_runner_reuses_container_and_cleans_all_resources(
 
 
 @pytest.mark.asyncio
-async def test_runner_stop_timeout_warns_but_removal_still_confirms(
+@pytest.mark.parametrize("failure", ["timeout", "nonzero", "exception", "absent"])
+async def test_runner_stop_failure_warns_but_removal_still_confirms(
+    failure: str,
     fake_realm: tuple[DockerRunnerBackend, Path, Path],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    # Requirement: a bounded stop timeout is visible even if subsequent removal succeeds.
+    # Requirement: removal confirms cleanup, not a graceful telemetry drain.
     from conductor.execution.docker import _CLI_TIMEOUT_RC
 
     backend, log, state = fake_realm
@@ -172,16 +174,27 @@ async def test_runner_stop_timeout_warns_but_removal_still_confirms(
     assert (await backend.run_agent(_spec(), lease)).content == {"answer": "agent"}
     run_docker = backend._run_docker
 
-    async def timeout_stop(args: tuple[str, ...], **kwargs: Any) -> tuple[int, str, str]:
+    async def fail_stop(args: tuple[str, ...], **kwargs: Any) -> tuple[int, str, str]:
         if args[0] == "stop":
             assert args[:3] == ("stop", "-t", "5")
             assert kwargs["timeout"] == 10
+            if failure == "exception":
+                raise OSError("private diagnostic")
+            if failure == "nonzero":
+                return 1, "", "private diagnostic"
+            if failure == "absent":
+                return 1, "", f"No such container: {args[-1]}"
             return _CLI_TIMEOUT_RC, "", "Docker CLI command timed out"
         return await run_docker(args, **kwargs)
 
-    monkeypatch.setattr(backend, "_run_docker", timeout_stop)
+    monkeypatch.setattr(backend, "_run_docker", fail_stop)
     await backend.finalize_run(lease, "succeeded")
-    assert "Docker runner stop timed out" in caplog.text
+    if failure == "absent":
+        assert "Docker runner stop" not in caplog.text
+    else:
+        reason = "timed out" if failure == "timeout" else "failed"
+        assert f"Docker runner stop {reason}" in caplog.text
+    assert "private diagnostic" not in caplog.text
     assert "cleanup unconfirmed" not in caplog.text
     assert not any(row["argv"][0] == "kill" for row in _rows(log))
     assert json.loads(state.read_text(encoding="utf-8"))["containers"] == {}

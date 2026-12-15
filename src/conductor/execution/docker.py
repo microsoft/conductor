@@ -1700,18 +1700,13 @@ class DockerRunnerBackend:
         absent = False
         if kill:
             action = "stop" if graceful else "kill"
+            timed_out = False
             try:
                 if graceful:
                     rc, _stdout, stderr = await self._run_docker(
                         ("stop", "-t", "5", name), timeout=10
                     )
-                    if rc == _CLI_TIMEOUT_RC:
-                        logger.warning(
-                            "Docker runner stop timed out for run_id=%s container=%s; "
-                            "continuing with removal",
-                            lease.lease_id,
-                            name,
-                        )
+                    timed_out = rc == _CLI_TIMEOUT_RC
                 else:
                     rc, _stdout, stderr = await self._run_docker(("kill", name))
                 if rc != 0:
@@ -1720,6 +1715,14 @@ class DockerRunnerBackend:
                         failures.append(f"{action}: {_bounded(stderr)} (exit {rc})")
             except Exception as exc:
                 failures.append(f"{action}: {_bounded(str(exc))}")
+            if graceful and failures:
+                logger.warning(
+                    "Docker runner stop %s for run_id=%s container=%s; "
+                    "buffered spans may be lost; continuing with removal",
+                    "timed out" if timed_out else "failed",
+                    lease.lease_id,
+                    name,
+                )
         try:
             rc, _stdout, stderr = await self._run_docker(("rm", "-f", name))
             missing = "no such container" in stderr.lower()
