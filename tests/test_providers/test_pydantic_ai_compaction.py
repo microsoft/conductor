@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from pydantic_ai import Agent
 from pydantic_ai.messages import (
+    ModelMessage,
     ModelRequest,
     ModelResponse,
     SystemPromptPart,
@@ -976,10 +977,11 @@ class TestHysteresis:
         big_messages = [ModelRequest(parts=[UserPromptPart(content="x" * 80_000)])]
         request_context = _request_context_with_messages(big_messages)
 
-        result1 = await capability.before_model_request(None, request_context)  # type: ignore[arg-type]
+        ctx = _make_run_context()
+        result1 = await capability.before_model_request(ctx, request_context)
         assert inner.before_model_request.call_count == 1
 
-        result2 = await capability.before_model_request(None, result1)  # type: ignore[arg-type]
+        result2 = await capability.before_model_request(ctx, result1)
         assert inner.before_model_request.call_count == 1
         assert result2 is result1
 
@@ -1735,6 +1737,162 @@ class MockResolution:
 
 class TestMultiTurnCompaction:
     """Requirement: a long TestModel run crosses the trigger and compacts."""
+
+    @pytest.mark.parametrize(
+        ("large_tool_result", "window", "estimator_failure"),
+        [
+            (True, 10_000, False),
+            (False, 10_000, False),
+            (False, 12_000, False),
+            (True, 10_000, True),
+        ],
+        ids=["guard-cleanup", "guard-summary", "reserve-summary", "independent-cleanup"],
+    )
+    async def test_next_step_uses_compacted_history(
+        self, large_tool_result: bool, window: int, estimator_failure: bool
+    ) -> None:
+        # A retained usage anchor must not force another tier after sufficient cleanup
+        # or summarization. The next tool step and continuation must see the same rewrite.
+        from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+        requests: list[list[ModelMessage]] = []
+        events: list[tuple[str, dict[str, Any]]] = []
+        cfg = _make_config(
+            window_tokens=window,
+            trigger_tokens=8_000,
+            target_tokens=5_000,
+            output_limit_tokens=1_000,
+            event_callback=lambda t, d: events.append((t, d)),
+        )
+
+        def lookup() -> str:
+            return "next result"
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not info.function_tools:
+                return ModelResponse(parts=[TextPart("saved decision")])
+            requests.append(list(messages))
+            if len(requests) == 1:
+                return ModelResponse(parts=[ToolCallPart("lookup", {})])
+            return ModelResponse(parts=[TextPart("done")])
+
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[SystemPromptPart("rules"), UserPromptPart("original task")])
+        ]
+        large = "old " * 8_000
+        for i in range(15):
+            call = ToolCallPart("lookup", {})
+            response = ModelResponse(
+                parts=[TextPart(large), call] if i == 0 and not large_tool_result else [call]
+            )
+            result = large if i == 0 and large_tool_result else "small"
+            if i == 14:
+                response.usage = RequestUsage(input_tokens=9_500, output_tokens=20)
+                result = "new " * 600
+            history.extend(
+                [
+                    response,
+                    ModelRequest(parts=[ToolReturnPart("lookup", result, call.tool_call_id)]),
+                ]
+            )
+
+        agent = Agent(
+            FunctionModel(respond), tools=[lookup], capabilities=[build_tiered_compaction(cfg)]
+        )
+        if estimator_failure:
+            # A broken harness text collector must not break fallback remeasurement.
+            with patch(
+                "pydantic_ai_harness.compaction._shared._collect_message_text",
+                side_effect=RuntimeError("text collection failed"),
+            ):
+                run = await agent.run(None, message_history=history)
+        else:
+            run = await agent.run(None, message_history=history)
+
+        assert run.usage.requests == (2 if large_tool_result else 3)
+        assert len(requests) == 2
+        for messages in [*requests, run.all_messages()]:
+            parts = [part for message in messages for part in message.parts]
+            assert sum(isinstance(p, SystemPromptPart) and p.content == "rules" for p in parts) == 1
+            assert any(
+                isinstance(p, UserPromptPart) and p.content == "original task" for p in parts
+            )
+            assert not any(
+                isinstance(p, (TextPart, ToolReturnPart)) and p.content == large for p in parts
+            )
+            if not large_tool_result:
+                assert any(
+                    isinstance(p, SystemPromptPart) and "saved decision" in p.content for p in parts
+                )
+        complete = [d for t, d in events if t == "agent_compaction_complete"]
+        assert [d["still_over_window"] for d in complete] == [False]
+        assert complete[0]["degraded_estimators"] == (["primary"] if estimator_failure else [])
+
+    async def test_preserved_task_alone_is_not_summarized(self) -> None:
+        # With only the retained task before the protected tail, a summary cannot
+        # remove any history and must not consume another request slot.
+        ctx = _make_run_context()
+        cfg = _make_config(trigger_tokens=100, target_tokens=50)
+        messages = [ModelRequest(parts=[UserPromptPart("keep " * 500)])]
+        messages.extend(ModelRequest(parts=[UserPromptPart(f"turn {i}")]) for i in range(20))
+        request = _request_context_with_messages(messages)
+        request.model = ctx.model
+        await build_tiered_compaction(cfg).before_model_request(ctx, request)
+        assert ctx.usage.requests == 0
+
+    @pytest.mark.parametrize("large_task", [True, False], ids=["large-task", "large-results"])
+    async def test_reserve_pressure_preserves_tool_budget(self, large_task: bool) -> None:
+        # The retained task or recent results exceed the target. After the tail
+        # fills up, discarded summaries must not displace any of the 15 requests.
+        from pydantic_ai.models.function import AgentInfo, FunctionModel
+        from pydantic_ai.usage import UsageLimits
+
+        cfg = _make_config(
+            window_tokens=20_000,
+            trigger_tokens=11_000,
+            target_tokens=10_000,
+            output_limit_tokens=4_000,
+        )
+        steps = 0
+
+        def lookup() -> str:
+            nonlocal steps
+            steps += 1
+            return "small" if large_task else "data " * 3_200
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not info.function_tools:
+                return ModelResponse(parts=[TextPart("summary")])
+            return ModelResponse(
+                parts=[ToolCallPart("lookup", {}) if steps < 14 else TextPart("done")],
+                usage=RequestUsage(input_tokens=12_500, output_tokens=20),
+            )
+
+        agent = Agent(
+            FunctionModel(respond), tools=[lookup], capabilities=[build_tiered_compaction(cfg)]
+        )
+        task = "task " * 9_600 if large_task else "task"
+        result = await agent.run(task, usage_limits=UsageLimits(request_limit=15))
+        assert result.output == "done"
+        assert result.usage.requests == 15
+
+    async def test_guard_does_not_pay_for_a_summary_that_cannot_fit(self) -> None:
+        # A dense result in the protected tail can exceed the target by itself.
+        # Keep the task and tool pair, but do not spend a request on a doomed summary.
+        ctx = _make_run_context()
+        cfg = _make_config(window_tokens=10_000, trigger_tokens=8_000, target_tokens=5_000)
+        task = ModelRequest(parts=[UserPromptPart("original task")])
+        call = ToolCallPart("lookup", {})
+        response = ModelResponse(parts=[call], usage=RequestUsage(input_tokens=4_000))
+        latest = ModelRequest(parts=[ToolReturnPart("lookup", "日" * 6_000, call.tool_call_id)])
+        history = [task, *[ModelRequest(parts=[UserPromptPart("old " * 120)]) for _ in range(30)]]
+        request = _request_context_with_messages([*history, response, latest])
+        request.model = ctx.model
+        result = await build_tiered_compaction(cfg).before_model_request(ctx, request)
+        assert ctx.usage.requests == 0
+        assert result.messages[0] == task
+        assert result.messages[-2:] == [response, latest]
+        assert len(result.messages) < len(history)
 
     @pytest.mark.asyncio
     async def test_multi_turn_run_compacts_and_completes(self) -> None:

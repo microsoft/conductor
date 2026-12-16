@@ -3742,6 +3742,16 @@ Conductor uses three sequential tiers to compress the history down to the target
 2.  **Summarize History:** Summarizes older messages using an internal model call. The model preserves the most recent 20 messages in their original form.
 3.  **Sliding Window:** Discards the oldest messages. This is a deterministic final fallback that runs if summarization fails or doesn't reclaim enough tokens.
 
+Conductor stops as soon as the estimated size reaches the target. When the
+window guard fires, it accounts for text removed from the previous request
+and measures new content separately. During a tool loop, if the recent messages
+and original task alone already fill the target, Conductor can use the sliding
+window without spending a request on a summary it would discard.
+
+The compacted history replaces the agent's working history. Subsequent tool
+steps start from that history, including any retained summary, rather than
+bringing back the original messages.
+
 ### Resolution Cascades
 
 Conductor resolves the context window and output limit via these priority cascades:

@@ -30,7 +30,7 @@ from typing import Any, cast
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, SystemPromptPart
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import UsageLimits
@@ -180,18 +180,25 @@ async def _estimate_context_tokens_independent(messages: list[ModelMessage]) -> 
     tool-schema accounting) and is used only when the primary measurement
     itself failed.
     """
-    anchor_tokens = 0
-    anchor_index = -1
+    end, anchor_tokens = _usage_anchor(messages)
+    return anchor_tokens + _independent_text_tokens(messages[end:])
+
+
+def _usage_anchor(messages: list[ModelMessage]) -> tuple[int, int]:
+    """Return the end (exclusive) and reported tokens of the anchored prefix."""
     for index in range(len(messages) - 1, -1, -1):
         message = messages[index]
         usage = getattr(message, "usage", None)
         input_tokens = getattr(usage, "input_tokens", 0) or 0
         if isinstance(message, ModelResponse) and input_tokens:
-            anchor_tokens = int(input_tokens) + int(getattr(usage, "output_tokens", 0) or 0)
-            anchor_index = index
-            break
+            return index + 1, int(input_tokens) + int(getattr(usage, "output_tokens", 0) or 0)
+    return 0, 0
+
+
+def _independent_text_tokens(messages: list[ModelMessage]) -> int:
+    """Measure text without consulting either the harness or a usage anchor."""
     suffix = 0
-    for message in messages[anchor_index + 1 :]:
+    for message in messages:
         for part in getattr(message, "parts", []):
             try:
                 content = getattr(part, "content", "")
@@ -199,13 +206,15 @@ async def _estimate_context_tokens_independent(messages: list[ModelMessage]) -> 
                 suffix += _density_text_token_bound(text)
             except Exception:  # noqa: BLE001 - one bad part must not zero the estimate
                 continue
-    return anchor_tokens + suffix
+    return suffix
 
 
 def _estimate_after_compaction_tokens(
     before_messages: list[ModelMessage],
     after_messages: list[ModelMessage],
     before_estimate: int,
+    *,
+    independent: bool = False,
 ) -> int:
     """Estimate the post-compaction token count, compensating for the anchor.
 
@@ -217,20 +226,17 @@ def _estimate_after_compaction_tokens(
     much history was dropped. ``TieredCompaction._escalate`` compensates for
     this internally by subtracting the tier's measured heuristic reclaim from
     its anchored baseline; this helper mirrors that compensation so the
-    telemetry reports the same scale of numbers the escalation loop acted on.
-    Two caveats: the inputs must all be on the token scale (a baseline
-    produced by a different estimator invalidates the subtraction), and on a
-    window-guard compaction — where the anchor may be dropped and the real
-    reclaim is density-scale, which the heuristic under-measures — the
-    reported ``after`` overstates the remaining tokens and understates the
-    savings. That is the cheap direction: ``still_over_trigger`` stays honest
-    because it compares token-scale numbers against the token trigger.
+    telemetry stays on the primary scale. For the window guard, apply this
+    correction only to the anchored prefix: the suffix is measured afresh.
     """
-    from pydantic_ai_harness.compaction import estimate_token_count
+    if independent:
+        reclaimed = _independent_text_tokens(before_messages) - _independent_text_tokens(
+            after_messages
+        )
+    else:
+        from pydantic_ai_harness.compaction import estimate_token_count
 
-    reclaimed = estimate_token_count(before_messages, None) - estimate_token_count(
-        after_messages, None
-    )
+        reclaimed = estimate_token_count(before_messages) - estimate_token_count(after_messages)
     return max(before_estimate - reclaimed, 0)
 
 
@@ -395,18 +401,23 @@ class _FailOpenCompactionWrapper(AbstractCapability[Any]):
 
         The inner strategy's own gate measures with the primary estimator —
         the same heuristic that under-counted this content — so delegating to
-        it would no-op exactly where the window guard is needed. Driving the
-        tiers directly keeps the stop decision on the density-calibrated
-        scale. Escalation order and per-tier failure handling are unchanged:
-        a tier that raises is caught by its :class:`_TierWrapper` and named in
-        ``degraded_tiers``.
+        it would no-op exactly where the window guard is needed. Both the
+        summary and the fallback keep the same recent tail.
         """
-        compacted = list(messages)
-        for tier in self._tier_wrappers:
-            if await density_of(compacted) <= self._config.target_tokens:
-                break
-            compacted = await tier.compact(compacted, ctx)
-        return compacted
+        clear, summarize, slide = self._tier_wrappers
+        cleaned = await clear.compact(messages, ctx)
+        if await density_of(cleaned) <= self._config.target_tokens:
+            return cleaned
+
+        # Sliding is deterministic and does not mutate the input. If even the
+        # tail cannot fit, escalation would immediately throw the summary away.
+        fallback = await slide.compact(cleaned, ctx)
+        if not slide.failed and await density_of(fallback) > self._config.target_tokens:
+            return fallback
+        summarized = await summarize.compact(cleaned, ctx)
+        if slide.failed or await density_of(summarized) <= self._config.target_tokens:
+            return summarized
+        return fallback
 
     async def before_model_request(
         self,
@@ -489,21 +500,33 @@ class _FailOpenCompactionWrapper(AbstractCapability[Any]):
         if not trigger_tripped and not window_guard_tripped:
             return request_context
 
-        # The density re-measurement used by the window-guard path: the shared
-        # harness-backed estimator normally, the independent fallback when the
-        # primary path is broken.
-        if primary_estimate is not None:
+        end, anchor_tokens = _usage_anchor(before_messages) if window_guard_tripped else (0, 0)
 
-            async def density_of(messages: list[ModelMessage]) -> int:
-                return await _estimate_context_tokens_density(
+        async def density_of(messages: list[ModelMessage]) -> int:
+            if primary_estimate is None:
+                estimate = await _estimate_context_tokens_independent(messages)
+            else:
+                estimate = await _estimate_context_tokens_density(
                     messages,
                     request_context.model_request_parameters,
                 )
 
-        else:
-
-            async def density_of(messages: list[ModelMessage]) -> int:
-                return await _estimate_context_tokens_independent(messages)
+            # Only a surviving anchor still charges for removed history. Do not
+            # subtract suffix changes twice, or credit dense text at a higher
+            # rate than the provider actually billed for the entire prefix.
+            retained, _ = _usage_anchor(messages)
+            if not end or not retained or messages[retained - 1] is not before_messages[end - 1]:
+                return estimate
+            return (
+                estimate
+                - anchor_tokens
+                + _estimate_after_compaction_tokens(
+                    before_messages[:end],
+                    messages[:retained],
+                    anchor_tokens,
+                    independent=primary_estimate is None,
+                )
+            )
 
         self._on_before(
             estimate=before_estimate,
@@ -516,10 +539,8 @@ class _FailOpenCompactionWrapper(AbstractCapability[Any]):
         start = time.monotonic()
 
         # Inner strategy. Fail open with the original context, emit the
-        # errored event, and latch the per-execution disable flag. When the
-        # window guard fired and the tier chain is available, drive it
-        # directly: delegating would re-gate on the same primary heuristic
-        # that under-counted this content and no-op.
+        # errored event, and latch the per-execution disable flag. Keep the
+        # harness's ordinary reserve path, including its compaction span.
         try:
             if window_guard_tripped and self._tier_wrappers:
                 # The tiers get the request's context, not the run's: a tier
@@ -537,6 +558,10 @@ class _FailOpenCompactionWrapper(AbstractCapability[Any]):
                 result = request_context
             else:
                 result = await self._inner.before_model_request(ctx, request_context)
+            # Replacing request_context.messages only affects this send. Persist
+            # the rewrite for the next tool step and all_messages() as well.
+            if result.messages != before_messages:
+                ctx.messages[:] = result.messages
         except Exception as exc:  # noqa: BLE001 - compaction must never fail the run
             logger.warning(
                 "Compaction failed for agent %r: %s. Continuing without compaction.",
@@ -568,6 +593,7 @@ class _FailOpenCompactionWrapper(AbstractCapability[Any]):
                 before_messages,
                 after_messages,
                 before_estimate,
+                independent=primary_estimate is None,
             )
             self._on_after(
                 before_messages=before_messages,
@@ -622,15 +648,51 @@ def build_tiered_compaction(config: CompactionConfig) -> AbstractCapability[Any]
     # long run needs it most. This subclass has the nested run inherit the
     # limits the parent run is already enforcing; the summary call still
     # consumes one shared request slot, so a genuinely exhausted budget still
-    # refuses it. Remove once the minimum pinned harness version passes the
-    # run's `usage_limits` itself.
+    # refuses it. Remove the _summarize override once the minimum pinned
+    # harness version passes the run's `usage_limits` itself.
     class _RunLimitsInheritingSummarizingCompaction(SummarizingCompaction[Any]):
         """Summarizing tier whose nested run inherits the parent run's usage limits.
 
-        The body mirrors the upstream ``SummarizingCompaction._summarize``
+        The _summarize override mirrors the upstream ``SummarizingCompaction._summarize``
         behavior and control flow except for the ``agent.run`` call; keep it in
         sync with the pinned harness while this workaround lives.
         """
+
+        async def compact(
+            self, messages: list[ModelMessage], ctx: RunContext[Any]
+        ) -> list[ModelMessage]:
+            """Only summarize when something besides the retained task can be replaced."""
+            from pydantic_ai_harness.compaction._shared import (
+                estimate_token_count,
+                find_first_user_message,
+                find_safe_cutoff,
+                prepend_first_user_message,
+            )
+
+            cutoff = find_safe_cutoff(messages, self.keep_messages)
+            task = find_first_user_message(messages)
+            if all(
+                message is task or all(isinstance(p, SystemPromptPart) for p in message.parts)
+                for message in messages[:cutoff]
+            ):
+                return messages
+            # On the reserve path a tool loop can keep crossing the trigger
+            # even after sliding. Don't pay to summarize another pair when the
+            # retained task and recent turns alone already fill the target.
+            if any(isinstance(m, ModelResponse) for m in messages[cutoff:]):
+                retained = prepend_first_user_message(messages, cutoff, messages[cutoff:])
+                if estimate_token_count(retained) >= config.target_tokens:
+                    return messages
+            compacted = await super().compact(messages, ctx)
+            # The harness copies leading system parts into the summary and also
+            # keeps the entire first user request. Conductor sends both together.
+            summary = compacted[0]
+            if task is not None and isinstance(summary, ModelRequest):
+                compacted[0] = replace(
+                    summary,
+                    parts=[p for p in summary.parts if all(p is not item for item in task.parts)],
+                )
+            return compacted
 
         async def _summarize(
             self,
