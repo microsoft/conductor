@@ -69,3 +69,34 @@ def test_run_record_dirs_are_isolated_from_the_real_home(tmp_path: Path) -> None
     legacy_dir = pid_dir()
     assert legacy_dir.is_relative_to(tmp_path)
     assert legacy_dir != real_runs
+
+
+class TestCliVerbosityIsolation:
+    """``--silent``/``--quiet`` CLI runs must not leak verbosity state across tests."""
+
+    def test_first_mutates_contextvars_to_silent(self) -> None:
+        from conductor.cli.app import (
+            ConsoleVerbosity,
+            console_verbosity,
+            full_mode,
+            verbose_mode,
+        )
+
+        console_verbosity.set(ConsoleVerbosity.SILENT)
+        verbose_mode.set(False)
+        full_mode.set(False)
+        assert verbose_mode.get() is False
+
+    def test_next_sees_clean_default_verbosity(self) -> None:
+        from conductor.cli.app import (
+            ConsoleVerbosity,
+            console_verbosity,
+            full_mode,
+            is_full,
+            is_verbose,
+        )
+
+        assert console_verbosity.get() is ConsoleVerbosity.FULL
+        assert is_verbose() is True
+        assert is_full() is True
+        assert full_mode.get() is True
