@@ -11,6 +11,32 @@ Pending changes are collected as fragment files in [`changelog.d/`](changelog.d/
 and compiled into this file at release time.
 
 <!-- towncrier release notes start -->
+## [0.1.55] - 2026-12-16
+
+### Added
+
+- Docker execution profiles now accept `docker.env` for explicit non-secret
+  environment values and `docker.extra_hosts` for hostname mappings in script,
+  direct MCP and agent runner containers. These values are recorded in run
+  manifests and checkpoints; use scoped secret delivery for credentials instead.
+  See `docs/configuration.md`. (#735)
+
+### Fixed
+
+- Docker agent tool calls are visible in workflow traces again. With host
+  tracing enabled, a rebuilt compatible runner and explicit container telemetry
+  settings, `claude` and `openai` agents can export native spans into the host
+  workflow trace. Docker Copilot and supported older runners use Conductor's
+  tool-event fallback. Host `OTEL_*` settings aren't forwarded automatically.
+  Successful runs give idle runners a bounded, best-effort telemetry flush
+  before removal; cancellation and forced cleanup are unchanged. The runner
+  Dockerfile's default pinned ref predates this support, so build from a ref
+  containing it. See `docs/telemetry.md#docker-agent-tracing`. (#735)
+- Cost estimates for `gpt-5.4-nano`, `gpt-5.4-pro` and `gpt-5.5-pro` in the
+  built-in pricing table now use each model's own rates instead of the base
+  `gpt-5.4` or `gpt-5.5` rate. (#736)
+
+
 ## [0.1.54] - 2026-12-12
 
 ### Fixed
