@@ -346,7 +346,8 @@ jobs:
         run: uv sync --group dev
 
       - name: Run install-script integration tests
-        timeout-minutes: 10
+        # windows-latest takes 7.5-10 minutes (the service-refresh cases alone take ~6).
+        timeout-minutes: 20
         run: uv run pytest -n 0 -m install_scripts -v
 
   web-bg-smoke:
