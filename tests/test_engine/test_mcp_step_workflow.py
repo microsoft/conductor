@@ -580,6 +580,12 @@ async def test_cancel_during_stdio_start_closes_unpublished_peer(realm, monkeypa
             yield transport
 
     monkeypatch.setattr(module, "stdio_client", held_stdio)
+    # The SDK kills the server tree 2s after closing stdin. Cancelled this early, the fake
+    # launcher still has interpreters to start, so a slow runner hit that kill before the
+    # launcher joined its peer and wrote its final receipt.
+    import mcp.client.stdio as mcp_stdio
+
+    monkeypatch.setattr(mcp_stdio, "PROCESS_TERMINATION_TIMEOUT", 30.0)
     async with placement_engine(placement_config(), realm) as engine:
         opening = asyncio.create_task(engine._get_mcp_step_manager("srv", None, step_key="call"))
         try:

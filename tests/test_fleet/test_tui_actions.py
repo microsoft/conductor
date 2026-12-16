@@ -46,21 +46,28 @@ from tests.test_fleet.conftest import settle, wait_for
 # ---------------------------------------------------------------------------
 
 
-def _alive_then_dead():
-    """``is_process_alive`` side_effect: alive on first probe per PID, dead after.
+class _DiesWhenSignalled:
+    """Liveness stubs for a process that runs until it is signalled.
 
-    Simulates a process that is running during the Runs screen's discovery
-    (the first probe ``read_run_records()`` performs for that PID) and has
-    actually terminated by the time ``_stop_process`` polls again after
-    signalling it (E3-T10) -- without waiting out the real grace period.
+    Patch ``is_process_alive`` with :meth:`is_alive` and ``cli.app.os.kill``
+    with :meth:`kill`, so ``_stop_process`` sees the target gone after
+    signalling it (E3-T10) without waiting out the real grace period.
+
+    Liveness is keyed to the signal, not to a probe count: the Runs screen's
+    real 2s poll timer rescans records, and on a loaded CI runner it can
+    fire before the test presses a key. A count-based stub then reported
+    the runs dead, the rescan deleted their records and the kill action
+    found nothing to confirm.
     """
-    seen: dict[int, int] = {}
 
-    def _is_alive(pid: int) -> bool:
-        seen[pid] = seen.get(pid, 0) + 1
-        return seen[pid] == 1
+    def __init__(self) -> None:
+        self.signalled: set[int] = set()
 
-    return _is_alive
+    def is_alive(self, pid: int) -> bool:
+        return pid not in self.signalled
+
+    def kill(self, pid: int, sig: int) -> None:
+        self.signalled.add(pid)
 
 
 @contextlib.contextmanager
@@ -216,10 +223,11 @@ class TestKillAction:
         pid = os.getpid()
         _write_record(tmp_path, "run-a", pid=pid, mode="bg")
 
+        process = _DiesWhenSignalled()
         with (
             _fast_grace_period(),
-            patch("conductor.cli.pid.is_process_alive", side_effect=_alive_then_dead()),
-            patch("conductor.cli.app.os.kill") as mock_kill,
+            patch("conductor.cli.pid.is_process_alive", side_effect=process.is_alive),
+            patch("conductor.cli.app.os.kill", side_effect=process.kill) as mock_kill,
         ):
             app = FleetApp()
             async with app.run_test() as pilot:
@@ -247,10 +255,11 @@ class TestKillAction:
         pid = os.getpid()
         _write_record(tmp_path, "run-fg", pid=pid, port=None, mode="fg")
 
+        process = _DiesWhenSignalled()
         with (
             _fast_grace_period(),
-            patch("conductor.cli.pid.is_process_alive", side_effect=_alive_then_dead()),
-            patch("conductor.cli.app.os.kill") as mock_kill,
+            patch("conductor.cli.pid.is_process_alive", side_effect=process.is_alive),
+            patch("conductor.cli.app.os.kill", side_effect=process.kill) as mock_kill,
         ):
             app = FleetApp()
             async with app.run_test() as pilot:
@@ -387,10 +396,11 @@ class TestKillAllAction:
         _write_record(tmp_path, "run-a", pid=pid_a, mode="bg")
         _write_record(tmp_path, "run-b", pid=pid_b, mode="bg")
 
+        process = _DiesWhenSignalled()
         with (
             _fast_grace_period(),
-            patch("conductor.cli.pid.is_process_alive", side_effect=_alive_then_dead()),
-            patch("conductor.cli.app.os.kill") as mock_kill,
+            patch("conductor.cli.pid.is_process_alive", side_effect=process.is_alive),
+            patch("conductor.cli.app.os.kill", side_effect=process.kill) as mock_kill,
             patch.object(
                 tui_actions, "ConfirmKillModal", wraps=tui_actions.ConfirmKillModal
             ) as modal_spy,
@@ -2058,10 +2068,11 @@ class TestKillConfirmationRendering:
         pre-existing `test_kill_all_declines_signals_nothing`)."""
         self._many_foreground_records(tmp_path)
 
+        process = _DiesWhenSignalled()
         with (
             _fast_grace_period(),
-            patch("conductor.cli.pid.is_process_alive", side_effect=_alive_then_dead()),
-            patch("conductor.cli.app.os.kill") as mock_kill,
+            patch("conductor.cli.pid.is_process_alive", side_effect=process.is_alive),
+            patch("conductor.cli.app.os.kill", side_effect=process.kill) as mock_kill,
         ):
             app = FleetApp()
             async with app.run_test(size=(80, 24)) as pilot:
