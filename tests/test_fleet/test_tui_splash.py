@@ -20,6 +20,7 @@ from textual.screen import ModalScreen
 from conductor.fleet.tui.app import FleetApp
 from conductor.fleet.tui.screens.runs import RunsScreen
 from conductor.fleet.tui.screens.splash import SPLASH_SECONDS, SplashScreen
+from tests.test_fleet.conftest import wait_for
 
 
 @pytest.fixture(autouse=True)
@@ -61,8 +62,11 @@ class TestSplash:
         app = FleetApp()
         async with app.run_test() as pilot:
             await pilot.pause()
-            await asyncio.sleep(SPLASH_SECONDS + 0.4)
-            assert isinstance(app.screen, RunsScreen)
+            await wait_for(
+                pilot,
+                lambda: isinstance(app.screen, RunsScreen),
+                message="splash did not dismiss itself",
+            )
 
     async def test_any_key_dismisses_it(self) -> None:
         """The second time a user sees a splash is one time too many if they
