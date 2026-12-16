@@ -236,6 +236,54 @@ class TestWindowsSharingViolation:
             StateStore(tmp_path / "state.json").save(_sample())
         assert calls["n"] == state_mod._SHARING_VIOLATION_RETRIES
 
+    def test_read_is_retried_then_succeeds(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = StateStore(tmp_path / "state.json")
+        store.save(_sample())
+        heartbeat_path = tmp_path / "heartbeat.json"
+        write_heartbeat(heartbeat_path, {"pid": 1, "updated_at_epoch": 2.0})
+        real_read_bytes = Path.read_bytes
+        calls = {"n": 0}
+
+        def _flaky(path: Path) -> bytes:
+            calls["n"] += 1
+            if calls["n"] % 3 != 0:
+                raise PermissionError("sharing violation")
+            return real_read_bytes(path)
+
+        monkeypatch.setattr(state_mod.sys, "platform", "win32")
+        monkeypatch.setattr(state_mod.time, "sleep", lambda _s: None)
+        monkeypatch.setattr(Path, "read_bytes", _flaky)
+        assert store.load() == _sample()
+        assert calls["n"] == 3
+        assert read_heartbeat(heartbeat_path) == {"pid": 1, "updated_at_epoch": 2.0}
+        assert calls["n"] == 6
+
+    def test_persistent_read_violation_is_bounded_and_surfaces(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = StateStore(tmp_path / "state.json")
+        store.save(_sample())
+        heartbeat_path = tmp_path / "heartbeat.json"
+        write_heartbeat(heartbeat_path, {"pid": 1, "updated_at_epoch": 2.0})
+        calls = {"n": 0}
+
+        def _locked(path: Path) -> bytes:
+            calls["n"] += 1
+            raise PermissionError("sharing violation")
+
+        monkeypatch.setattr(state_mod.sys, "platform", "win32")
+        monkeypatch.setattr(state_mod.time, "sleep", lambda _s: None)
+        monkeypatch.setattr(Path, "read_bytes", _locked)
+        with pytest.raises(ServiceStateError):
+            store.load()
+        assert calls["n"] == state_mod._SHARING_VIOLATION_RETRIES
+        calls["n"] = 0
+        with pytest.raises(ServiceStateError):
+            read_heartbeat(heartbeat_path)
+        assert calls["n"] == state_mod._SHARING_VIOLATION_RETRIES
+
 
 class TestHeartbeat:
     def test_round_trip(self, tmp_path: Path) -> None:

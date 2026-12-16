@@ -26,7 +26,8 @@ Request ids are validated UUIDs and the only part of a file name taken from inpu
 payloads are size-bounded and type-checked. Requests reject non-regular paths before
 claiming; all reads require regular opened files and reject final symlinks on platforms
 with ``O_NOFOLLOW``. POSIX directories are owner-only; Windows relies on inherited
-filesystem ACLs, and renames and unlinks are retried briefly on a sharing violation.
+filesystem ACLs, and reads, renames and unlinks are retried briefly on a sharing
+violation.
 
 This module has no CLI or fleet dependencies, so the commands can import it cheaply.
 """
@@ -355,7 +356,7 @@ def result_from_dict(data: Any, request_id: str) -> ControlResult:
 def _read_bounded(path: Path, limit: int) -> bytes:
     """Read a regular file, rejecting final symlinks when ``O_NOFOLLOW`` is available."""
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    fd = os.open(path, flags)
+    fd = _retry_sharing_violation(lambda: os.open(path, flags))
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
