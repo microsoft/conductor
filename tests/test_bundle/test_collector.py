@@ -121,9 +121,11 @@ agents:
 def test_oci_child_also_declared_as_asset_opens(
     imported_workflow_files: OciWorkflowFiles, filename: str
 ) -> None:
-    # Requirement: a reachable child remains openable when an asset stages it first.
+    # Requirement: a child staged as an asset still resolves to its exact packed workflow path.
     files = imported_workflow_files
-    assert files.child(files.entrypoint, f"./{filename}") == files.entrypoint.parent / filename
+    resolution = files.child(files.entrypoint, f"./{filename}")
+    assert resolution is not None
+    assert resolution.path == files.entrypoint.parent / filename
 
 
 def test_oci_overlapping_skill_selections_keep_exact_targets(

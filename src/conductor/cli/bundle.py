@@ -265,20 +265,25 @@ def pull_bundle(
 ) -> None:
     """Verify and import an OCI run bundle, or check a previously verified local copy."""
     from conductor.bundle.errors import BundleError
+    from conductor.bundle.importer import oci_store_path
     from conductor.bundle.oci import OciFormatError, parse_oci_reference
-    from conductor.bundle.oci_receipts import resolve_receipt
-    from conductor.bundle.oci_source import pull_oci_bundle
+    from conductor.bundle.oci_source import acquire_oci_composition, open_oci_composition
 
     store_path: Path | None = None
     try:
         reference = parse_oci_reference(ref)
         if offline:
-            receipt = resolve_receipt(reference)
+            receipt, snapshot = open_oci_composition(reference)
         else:
-            receipt, store_path = pull_oci_bundle(reference, auth=auth)
+            receipt, snapshot = acquire_oci_composition(reference, auth=auth)
+            store_path = oci_store_path(receipt.bundle_digest)
     except (BundleError, OciFormatError, OSError) as exc:
         _fail(exc, copyable=True)
     _print_oci_result(receipt)
+    if snapshot is not None:
+        output_console.print(
+            styled("[bold]Composition snapshot:[/bold] {}", snapshot), soft_wrap=True
+        )
     if store_path is not None:
         output_console.print(styled("[bold]Store:[/bold] {}", store_path), soft_wrap=True)
 

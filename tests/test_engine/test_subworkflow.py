@@ -211,6 +211,140 @@ async def test_oci_preview_and_run_use_the_imported_file_child(
     )
 
 
+@pytest.mark.parametrize(
+    ("case", "diagnostic"),
+    [
+        ("leaf-at-ten", None),
+        ("edge-at-ten", "depth limit"),
+        ("deeper-shared", "max_depth"),
+        ("unused-declaration", "declarations disagree"),
+    ],
+)
+async def test_composed_depth_covers_unselected_branches(case: str, diagnostic: str | None) -> None:
+    # Requirement: run accepts a leaf at depth ten and rejects invalid unselected branches.
+    from conductor.bundle.oci import OciChild
+    from conductor.bundle.oci_source import OciWorkflowFiles
+    from conductor.config.loader import ConfigLoader
+    from conductor.config.validator import validate_workflow_config
+    from conductor.exceptions import ConfigurationError
+    from tests.oci_handoff_fixture import publish_artifact, publish_composition
+
+    parent = "oci://registry.example/parent:live"
+    child = "oci://registry.example/child:live"
+    step = "- {name: step, type: set, value: done, routes: [{to: '$end'}]}\n"
+    invoke = "- {name: call, type: workflow, workflow: %s, routes: [{to: '$end'}]}\n"
+    level = "workflow: {name: level, entry_point: %s}\nagents:\n%s"
+    packed = {
+        f"level-{i}.yaml": level % ("call", invoke % f"./level-{i + 1}.yaml") for i in range(1, 10)
+    }
+    packed["level-10.yaml"] = level % ("step", step)
+    if case == "edge-at-ten":
+        packed["level-10.yaml"] = level % ("call", invoke % "./level-11.yaml")
+        packed["level-11.yaml"] = level % ("step", step)
+
+    child_steps = step
+    if case == "deeper-shared":
+        child_steps += "- {name: limited, type: workflow, workflow: ./limited.yaml, max_depth: 2}\n"
+        packed = {"level-1.yaml": level % ("call", invoke % child)}
+    steps = step + (invoke % child if case != "unused-declaration" else "")
+    steps += "- {name: other, type: workflow, workflow: ./level-1.yaml}\n"
+    source = publish_composition(
+        parent,
+        {
+            parent: publish_artifact(
+                "parent",
+                authored_steps=steps,
+                children=(child,),
+                packed=packed,
+                packed_children=(OciChild(owner="tree/main/level-1.yaml", ref=child),)
+                if case == "deeper-shared"
+                else (),
+            ),
+            child: publish_artifact(
+                "child", authored_steps=child_steps, packed={"limited.yaml": level % ("step", step)}
+            ),
+        },
+    )
+    files = OciWorkflowFiles(source)
+    config = ConfigLoader(oci_files=files).load(files.entrypoint)
+    engine = WorkflowEngine(config, workflow_path=files.entrypoint, oci_files=files)
+
+    if diagnostic is None:
+        validate_workflow_config(config, files.entrypoint, oci_files=files)
+        engine.check_oci_composition()
+        assert await engine.run({}) == {"branch": "parent"}
+    else:
+        with pytest.raises(ConfigurationError, match=diagnostic):
+            validate_workflow_config(config, files.entrypoint, oci_files=files)
+        with pytest.raises(ConfigurationError, match=diagnostic):
+            await engine.run({})
+
+
+@pytest.mark.parametrize("inline", [False, True])
+@pytest.mark.parametrize(
+    ("default", "selector", "diagnostic"),
+    [
+        ("copilot", None, None),
+        ("claude", None, "dependency flavor"),
+        ("claude", "copilot", None),
+        ("copilot", "${WAVE4_PROVIDER:-copilot}", "literal provider"),
+    ],
+)
+def test_composed_skill_consumer_uses_authored_artifact_provider(
+    inline: bool,
+    default: str,
+    selector: str | None,
+    diagnostic: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Requirement: skill-only ordinary and inline consumers cannot change packing flavor.
+    from conductor.bundle.oci_source import OciWorkflowFiles
+    from conductor.config.loader import ConfigLoader
+    from conductor.exceptions import ConfigurationError
+    from tests.oci_handoff_fixture import INCLUDE, publish_artifact, publish_composition
+
+    parent = "oci://registry.example/parent:live"
+    child = "oci://registry.example/child:live"
+    step = "name: step\nprompt: Fixture\nskills: [./fixture-skill]\n"
+    if selector is not None:
+        step += f"provider: '{selector}'\n"
+    child_root = (
+        f"workflow: {{name: child, entry_point: step, runtime: {{provider: {default}}}}}\n"
+        f"agents: !yamlfile {INCLUDE}\n"
+    )
+    if inline:
+        child_root += (
+            "for_each:\n- name: batch\n  type: for_each\n"
+            "  source: step.output.items\n  as: item\n  agent:\n" + textwrap.indent(step, "    ")
+        )
+        child_steps = "- {name: step, type: set, value: done}\n"
+    else:
+        child_steps = "- " + step.replace("\n", "\n  ").rstrip() + "\n"
+    source = publish_composition(
+        parent,
+        {
+            parent: publish_artifact(
+                "parent",
+                authored_steps=f"- {{name: step, type: workflow, workflow: {child}}}\n",
+                children=(child,),
+            ),
+            child: publish_artifact("child", authored_root=child_root, authored_steps=child_steps),
+        },
+    )
+    monkeypatch.delenv("WAVE4_PROVIDER", raising=False)
+    files = OciWorkflowFiles(source)
+    engine = WorkflowEngine(
+        ConfigLoader(oci_files=files).load(files.entrypoint),
+        workflow_path=files.entrypoint,
+        oci_files=files,
+    )
+    if diagnostic is None:
+        engine.check_oci_composition()
+    else:
+        with pytest.raises(ConfigurationError, match=diagnostic):
+            engine.check_oci_composition()
+
+
 def _usage_provider(
     responses: dict[str, tuple[dict[str, Any], int, int, str]],
 ) -> CopilotProvider:

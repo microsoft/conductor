@@ -214,6 +214,25 @@ def _check_portable_workflow_refs(data: dict[str, Any], source: str) -> None:
             )
 
 
+def _raw_provider_selectors(data: dict[str, Any]) -> tuple[bool, frozenset[int]]:
+    """Keep authored selectors distinguishable from their post-expansion values."""
+    workflow = data.get("workflow")
+    runtime = workflow.get("runtime") if isinstance(workflow, dict) else None
+    provider = runtime.get("provider") if isinstance(runtime, dict) else None
+    if isinstance(provider, dict):
+        provider = provider.get("name")
+    return (
+        isinstance(provider, str)
+        and (isinstance(provider, FileString) or bool(ENV_VAR_PATTERN.search(provider))),
+        frozenset(
+            index
+            for index, step in enumerate(_raw_steps(data))
+            if isinstance(selector := step.get("provider"), str)
+            and (isinstance(selector, FileString) or ENV_VAR_PATTERN.search(selector))
+        ),
+    )
+
+
 class _FileTagConstructorType(Protocol):
     """Protocol for the dynamically-created FileTagConstructor class."""
 
@@ -377,6 +396,7 @@ class ConfigLoader:
         self._yaml.Constructor = self._constructor_cls
         self._constructor_cls._oci_files = oci_files
         self._portable_workflow_refs = portable_workflow_refs or oci_files is not None
+        self.nonliteral_provider_selectors: tuple[bool, frozenset[int]] = (False, frozenset())
 
     def load(self, path: str | Path) -> WorkflowConfig:
         """Load a workflow configuration from a YAML file.
@@ -550,6 +570,8 @@ class ConfigLoader:
                 _check_portable_workflow_refs(data, source)
             if self._constructor_cls._oci_files is not None and source_path is not None:
                 _check_oci_inline_prompts(data, source_path)
+                if self._constructor_cls._oci_files.source.composition is not None:
+                    self.nonliteral_provider_selectors = _raw_provider_selectors(data)
 
             # Resolve environment variables
             try:

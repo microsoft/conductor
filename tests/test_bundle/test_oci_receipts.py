@@ -17,6 +17,7 @@ from conductor.bundle.oci import (
     prepare_oci_config,
 )
 from conductor.bundle.oci_receipts import OciReceiptError, record_receipt, resolve_receipt
+from conductor.bundle.oci_source import open_oci_composition
 from conductor.bundle.store import bundle_store_base, publish_bundle
 
 _DIGEST = "sha256:" + "a" * 64
@@ -169,3 +170,35 @@ def test_record_receipt_reports_recovery_for_local_failure(
             resolve_receipt(parse_oci_reference(_REF))
     if stage in ("immutable", "pointer"):
         assert resolve_receipt(tag).ref == _OLD_REF
+
+
+@pytest.mark.parametrize("damage", ["digest", "duplicate", "oversize", "missing", "ready"])
+def test_snapshot_open_does_not_fall_back_on_corrupt_ready_closure(
+    damage: str, verified_config: OciConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Requirement: invalid readiness and snapshot bytes cannot fall back to a valid leaf pointer.
+    selector = parse_oci_reference(_TAG)
+    pin = parse_oci_reference(_REF)
+    peer = _REF.replace("/bundle@", "/peer@")
+    snapshot = oci_receipts.OciSnapshot(version=1, root=_REF, resolutions={peer: peer})
+    snapshot_id = oci_receipts.publish_ready(selector, pin, snapshot)
+    assert snapshot_id is not None
+    record_receipt(selector, _OLD_DIGEST, verified_config)
+    path = bundle_store_base() / "oci-snapshots" / f"{snapshot_id.replace(':', '-')}.json"
+    raw = path.read_bytes()
+    if damage == "digest":
+        path.write_bytes(raw.replace(peer.encode(), peer.replace("/peer@", "/swap@").encode()))
+    elif damage == "duplicate":
+        path.write_bytes(raw.replace(b'"version":1', b'"version":1,"version":1'))
+    elif damage == "oversize":
+        monkeypatch.setattr(oci_receipts, "_SNAPSHOT_LIMIT", len(raw) - 1)
+    elif damage == "missing":
+        path.rename(tmp_path / "missing.json")
+    else:
+        ready = bundle_store_base() / "oci-ready" / f"{sha256(_TAG.encode()).hexdigest()}.json"
+        ready.write_bytes(b'{"ref":"bad","secret":"synthetic secret"}')
+    expected = "read OCI readiness" if damage == "ready" else "snapshot"
+    with pytest.raises(OciReceiptError, match=expected) as failure:
+        open_oci_composition(selector)
+    assert "synthetic secret" not in str(failure.value)
+    assert resolve_receipt(selector).ref == _OLD_REF

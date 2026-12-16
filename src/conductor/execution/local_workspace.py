@@ -252,7 +252,7 @@ def stage(run: RunSpec, lease: WorkspaceLease, bundle: BundleRef) -> LocalIdenti
         raise ExecutionSpecError(
             "Managed workspace already exists; attach requires verified identity"
         )
-    source = Path(bundle.store_path) / "tree"
+    source = Path(bundle.projection_path or bundle.store_path) / "tree"
     _components(source)
     temporary = Path(tempfile.mkdtemp(prefix=".local-", dir=root.parent))
     owned = _directory(temporary)
@@ -265,7 +265,7 @@ def stage(run: RunSpec, lease: WorkspaceLease, bundle: BundleRef) -> LocalIdenti
             run.run_id,
             lease.lease_id,
             lease.incarnation,
-            bundle.digest,
+            bundle.staging_digest,
             "ready",
             "idle",
             info.st_dev,
@@ -353,7 +353,7 @@ def verify(
         run.run_id,
         lease.lease_id,
         lease.incarnation,
-        bundle.digest,
+        bundle.staging_digest,
         "ready",
         identity.runtime_state,
         info.st_dev,
