@@ -11,6 +11,46 @@ Pending changes are collected as fragment files in [`changelog.d/`](changelog.d/
 and compiled into this file at release time.
 
 <!-- towncrier release notes start -->
+## [0.1.55] - 2026-12-16
+
+### Added
+
+- OCI workflows can call separately published OCI sub-workflows, including
+  from inline `for_each` steps. Online `bundle pull` recursively acquires and
+  verifies the graph; `run` acquires it when no ready snapshot exists for the
+  requested selector and selected root manifest. Runs reuse ready child
+  selections until an online pull refreshes them for the same root selector
+  (tag or pin); root tags are still resolved online. Resume restores the exact
+  recorded snapshot locally, without refreshing tags or fetching missing
+  artifacts.
+
+  Composed steps share the root working-directory base while keeping workflow
+  paths, settings and dependencies bound to their source artifact. Validation
+  rejects literal `settings_dir` paths that cross that boundary. Children on
+  another registry host or port must already be verified in the local cache;
+  child tags also need a local readiness record for that exact tag. See
+  [OCI runs](docs/cli-reference.md#running-workflows-from-oci-bundles). (#569)
+- Docker execution profiles now accept `docker.env` for explicit non-secret
+  container environment values and `docker.extra_hosts` for host mappings.
+  These settings apply to scripts, direct MCP servers and agent runners.
+  With explicit telemetry configuration and a compatible runner image, Docker
+  `claude` and `openai` agents can export Pydantic AI spans into the host
+  workflow trace; `copilot` and older supported runners retain Conductor's
+  tool-event fallback. Host `OTEL_*` settings are not forwarded automatically.
+  Build the runner from a ref containing this feature; the example Dockerfile's
+  default pinned ref predates it. See
+  [Docker agent tracing](docs/telemetry.md#docker-agent-tracing). (#735)
+
+### Fixed
+
+- Cost estimates for `gpt-5.4-nano`, `gpt-5.4-pro` and `gpt-5.5-pro` in the
+  built-in pricing table now use each model's own rates instead of the base
+  `gpt-5.4` or `gpt-5.5` rate. (#736)
+- The `hermes` provider now includes structured-output parse-recovery calls
+  in token totals and cost estimates, including cache read/write tokens,
+  instead of counting only the initial attempt. (#737)
+
+
 ## [0.1.54] - 2026-12-12
 
 ### Fixed
