@@ -2695,3 +2695,33 @@ class TestScriptStdinField:
         with pytest.raises(ValidationError) as exc_info:
             step_class.model_validate({"name": "a", "stdin": "data", **valid_kwargs})
         _assert_extra_forbidden(exc_info, "stdin")
+
+
+class TestDuplicateStepNames:
+    """Two steps of the same kind cannot share a name."""
+
+    @pytest.mark.parametrize("kind", ["agent", "parallel group", "for-each group"])
+    def test_duplicate_name_is_rejected(self, kind: str) -> None:
+        data: dict = {
+            "workflow": {"name": "w", "entry_point": "a"},
+            "agents": [{"name": "a", "prompt": "x"}, {"name": "b", "prompt": "y"}],
+        }
+        if kind == "agent":
+            data["agents"].append({"name": "a", "prompt": "z"})
+            name = "a"
+        elif kind == "parallel group":
+            data["parallel"] = [{"name": "g", "agents": ["a", "b"]}] * 2
+            name = "g"
+        else:
+            group = {
+                "name": "g",
+                "type": "for_each",
+                "source": "a.output.items",
+                "as": "item",
+                "agent": {"name": "worker", "prompt": "p"},
+            }
+            data["for_each"] = [group, group]
+            name = "g"
+
+        with pytest.raises(ValidationError, match=f"Duplicate {kind} name '{name}'"):
+            WorkflowConfig.model_validate(data)
