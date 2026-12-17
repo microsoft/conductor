@@ -11,10 +11,10 @@ Input and environment mappings are not stored directly. Operational identifiers
 and free-form diagnostics are stored; diagnostics may contain sensitive values
 from launch failures. Run ownership is rediscovered from the runs' own metadata.
 
-Writes are atomic (same-directory temporary file, ``os.replace``), retried
-briefly on a Windows sharing violation. POSIX directories and files are
-owner-only; Windows access depends on inherited filesystem ACLs. Permission
-failures abort the write.
+Writes are atomic (same-directory temporary file, ``os.replace``); writes and
+reads are retried briefly on a Windows sharing violation. POSIX directories and
+files are owner-only; Windows access depends on inherited filesystem ACLs.
+Permission failures abort the write.
 A corrupt or unrecognized file is an error, never an empty state: an empty
 state would forget a pending launch and allow a duplicate.
 
@@ -39,6 +39,7 @@ import os
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Literal
@@ -491,18 +492,15 @@ def state_from_dict(data: Any) -> ServiceState:
     )
 
 
-def _retry_sharing_violation(op: Any) -> None:
+def _retry_sharing_violation[T](op: Callable[[], T]) -> T:
     if sys.platform != "win32":
-        op()
-        return
-    for attempt in range(_SHARING_VIOLATION_RETRIES):
+        return op()
+    for _ in range(_SHARING_VIOLATION_RETRIES - 1):
         try:
-            op()
-            return
+            return op()
         except PermissionError:
-            if attempt == _SHARING_VIOLATION_RETRIES - 1:
-                raise
             time.sleep(_SHARING_VIOLATION_DELAY_SECONDS)
+    return op()
 
 
 def ensure_private_dir(directory: Path) -> None:
@@ -552,7 +550,7 @@ class StateStore:
                 unknown version.
         """
         try:
-            raw = self.path.read_bytes()
+            raw = _retry_sharing_violation(self.path.read_bytes)
         except FileNotFoundError:
             return ServiceState()
         except OSError as exc:
@@ -586,7 +584,7 @@ def read_heartbeat(path: Path) -> dict[str, Any] | None:
         ServiceStateError: When it is unreadable or not a JSON object.
     """
     try:
-        raw = path.read_bytes()
+        raw = _retry_sharing_violation(path.read_bytes)
     except FileNotFoundError:
         return None
     except OSError as exc:

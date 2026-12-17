@@ -739,3 +739,46 @@ class TestWindowsSharingViolation:
         # The withdrawal could not be confirmed, so the outcome is not claimed either way.
         assert response.result.code == ctl.INDETERMINATE
         assert calls["n"] == state_mod._SHARING_VIOLATION_RETRIES
+
+    def test_read_reply_retries_a_sharing_violation(
+        self, sdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        endpoint = _endpoint(sdir)
+        real_open = os.open
+        calls = {"n": 0}
+
+        def _flaky(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            candidate = Path(path)
+            if candidate.parent.name == "replies" and candidate.exists():
+                calls["n"] += 1
+                if calls["n"] < 3:
+                    raise PermissionError("sharing violation")
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(state_mod.sys, "platform", "win32")
+        monkeypatch.setattr(state_mod.time, "sleep", lambda _s: None)
+        monkeypatch.setattr(os, "open", _flaky)
+        response = submit(sdir, "pause", "mon", sleep=_serving(endpoint, _ok))
+        assert response.ok
+        assert calls["n"] == 3
+
+    def test_persistent_violation_on_read_reply_is_bounded(
+        self, sdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        endpoint = _endpoint(sdir)
+        real_open = os.open
+        calls = {"n": 0}
+
+        def _locked(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            candidate = Path(path)
+            if candidate.parent.name == "replies" and candidate.exists():
+                calls["n"] += 1
+                raise PermissionError("sharing violation")
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(state_mod.sys, "platform", "win32")
+        monkeypatch.setattr(state_mod.time, "sleep", lambda _s: None)
+        monkeypatch.setattr(os, "open", _locked)
+        response = submit(sdir, "pause", "mon", sleep=_serving(endpoint, _ok))
+        assert response.result.code == ctl.INDETERMINATE
+        assert calls["n"] == state_mod._SHARING_VIOLATION_RETRIES
