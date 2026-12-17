@@ -11,6 +11,18 @@ Pending changes are collected as fragment files in [`changelog.d/`](changelog.d/
 and compiled into this file at release time.
 
 <!-- towncrier release notes start -->
+## [0.1.56] - 2026-12-16
+
+### Fixed
+
+- **Duplicate step names are rejected**: a workflow that defines two agents,
+  two parallel groups, or two for-each groups with the same `name` now fails to
+  load with an error naming the duplicate. (#734)
+- **Windows service file reads**: `conductor service` now briefly retries
+  reads of control-channel files, saved state and heartbeats when Windows
+  reports a transient sharing violation, instead of failing immediately. (#750)
+
+
 ## [0.1.55] - 2026-12-16
 
 ### Added
