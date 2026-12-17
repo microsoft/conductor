@@ -73,6 +73,20 @@ def _priced() -> ModelPricing:
     return ModelPricing(input_per_mtok=1.0, output_per_mtok=2.0)
 
 
+def _workflow_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """Filter caplog to warnings emitted by ``conductor.engine.workflow``.
+
+    ``caplog.at_level(..., logger=...)`` still captures root-level errors from
+    unrelated background GC finalizers (such as ``asyncio`` logging
+    ``Event loop is closed`` for an earlier test's client).
+    """
+    return [
+        r
+        for r in caplog.records
+        if r.name == "conductor.engine.workflow" and r.levelno >= logging.WARNING
+    ]
+
+
 class TestSilentPricingHookIsSurfaced:
     def test_warns_once_when_nothing_is_ever_priced(self, caplog: pytest.LogCaptureFixture) -> None:
         r = _Recorder()
@@ -83,7 +97,7 @@ class TestSilentPricingHookIsSurfaced:
             r._warn_if_pricing_hook_silent()
             r._warn_if_pricing_hook_silent()
 
-        assert len(caplog.records) == 1
+        assert len(_workflow_warnings(caplog)) == 1
 
     def test_warning_names_the_models(self, caplog: pytest.LogCaptureFixture) -> None:
         r = _Recorder()
@@ -93,7 +107,7 @@ class TestSilentPricingHookIsSurfaced:
         with caplog.at_level(logging.WARNING, logger="conductor.engine.workflow"):
             r._warn_if_pricing_hook_silent()
 
-        message = caplog.records[0].getMessage()
+        message = _workflow_warnings(caplog)[0].getMessage()
         assert "claude-opus-5" in message
         assert "gpt-5.6-sol" in message
 
@@ -110,7 +124,7 @@ class TestSilentPricingHookIsSurfaced:
         with caplog.at_level(logging.WARNING, logger="conductor.engine.workflow"):
             r._warn_if_pricing_hook_silent()
 
-        assert len(caplog.records) == 1
+        assert len(_workflow_warnings(caplog)) == 1
 
     def test_quiet_when_anything_was_priced(self, caplog: pytest.LogCaptureFixture) -> None:
         r = _Recorder()
@@ -121,13 +135,13 @@ class TestSilentPricingHookIsSurfaced:
         with caplog.at_level(logging.WARNING, logger="conductor.engine.workflow"):
             r._warn_if_pricing_hook_silent()
 
-        assert caplog.records == []
+        assert _workflow_warnings(caplog) == []
 
     def test_quiet_when_the_hook_was_never_asked(self, caplog: pytest.LogCaptureFixture) -> None:
         r = _Recorder()
         with caplog.at_level(logging.WARNING, logger="conductor.engine.workflow"):
             r._warn_if_pricing_hook_silent()
-        assert caplog.records == []
+        assert _workflow_warnings(caplog) == []
 
     def test_declining_then_pricing_never_warns(self, caplog: pytest.LogCaptureFixture) -> None:
         """The bug in an early verdict: order decides the answer.
@@ -146,7 +160,7 @@ class TestSilentPricingHookIsSurfaced:
         with caplog.at_level(logging.WARNING, logger="conductor.engine.workflow"):
             r._warn_if_pricing_hook_silent()
 
-        assert caplog.records == []
+        assert _workflow_warnings(caplog) == []
 
 
 class TestVerdictIsAlsoAnEvent:
@@ -298,8 +312,9 @@ class TestTheVerdictIsReachedByRealRuns:
         with caplog.at_level(logging.WARNING, logger="conductor.engine.workflow"):
             await engine.run({})
 
-        assert len(caplog.records) == 1
-        assert "no pricing for any" in caplog.records[0].getMessage()
+        records = _workflow_warnings(caplog)
+        assert len(records) == 1
+        assert "no pricing for any" in records[0].getMessage()
 
     @pytest.mark.asyncio
     async def test_a_run_that_dies_half_way_still_warns(

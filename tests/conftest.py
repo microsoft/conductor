@@ -8,7 +8,9 @@ the full rationale.
 """
 
 import re
+import sys
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import cast
 
@@ -251,3 +253,33 @@ def _stub_claude_auth_readiness(
         )
 
     monkeypatch.setattr(ClaudeAgentSdkProvider, "_check_auth_readiness", _always_ready)
+
+
+@pytest.fixture(autouse=True)
+def _reset_cli_verbosity() -> Iterator[None]:
+    """Reset CLI verbosity ContextVars so ``--silent``/``--quiet`` CLI tests cannot leak.
+
+    ``conductor.cli.app.main`` writes ``console_verbosity``, ``verbose_mode``,
+    and ``full_mode`` directly into module-level ``ContextVar``s and never
+    resets them (a real CLI invocation exits afterwards). Under ``pytest -n``
+    an in-process ``CliRunner().invoke(..., ["--silent", ...])`` leaves
+    ``verbose_mode`` set to ``False`` for every subsequent test on the same
+    worker, causing helpers gated on ``is_verbose()`` (such as
+    ``display_usage_summary``) to silently no-op.
+
+    Only touches ``conductor.cli.app`` when it is already imported so tests
+    that never load the CLI pay no import cost.
+    """
+
+    def _restore() -> None:
+        app_mod = sys.modules.get("conductor.cli.app")
+        if app_mod is not None:
+            app_mod.console_verbosity.set(app_mod.ConsoleVerbosity.FULL)
+            app_mod.verbose_mode.set(True)
+            app_mod.full_mode.set(True)
+
+    _restore()
+    try:
+        yield
+    finally:
+        _restore()
