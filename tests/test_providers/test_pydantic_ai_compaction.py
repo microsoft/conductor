@@ -1738,24 +1738,77 @@ class MockResolution:
 class TestMultiTurnCompaction:
     """Requirement: a long TestModel run crosses the trigger and compacts."""
 
+    async def test_continuation_replaces_the_previous_summary(self) -> None:
+        # A continuation can merge the summary and task. Only the latest decision
+        # must survive and become the next incremental summarization input.
+        from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+        prompts: list[str] = []
+        decisions = ["decision-1 " + "old " * 3_200, "decision-2", "decision-3"]
+        cfg = _make_config(trigger_tokens=8_000, target_tokens=5_000)
+
+        def lookup() -> str:
+            return "unused"
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if info.function_tools:
+                return ModelResponse(parts=[TextPart("done")])
+            prompt = messages[-1].parts[-1]
+            assert isinstance(prompt, UserPromptPart) and isinstance(prompt.content, str)
+            prompts.append(prompt.content)
+            return ModelResponse(parts=[TextPart(decisions[len(prompts) - 1])])
+
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[SystemPromptPart("rules"), UserPromptPart("original task")])
+        ]
+        # On the second pass only a replacement fits, not both summaries.
+        for decision, old_size in zip(decisions, (8_000, 3_600, 8_000), strict=True):
+            for i in range(15):
+                response = ModelResponse(parts=[TextPart("old " * old_size if i == 0 else "ok")])
+                if i == 14:
+                    response.usage = RequestUsage(input_tokens=9_500)
+                history.extend([ModelRequest(parts=[UserPromptPart(f"turn {i}")]), response])
+            agent = Agent(
+                FunctionModel(respond), tools=[lookup], capabilities=[build_tiered_compaction(cfg)]
+            )
+            run = await agent.run("continue", message_history=history)
+            history = run.all_messages()
+            parts = [p for m in history for p in m.parts]
+            systems = [p.content for p in parts if isinstance(p, SystemPromptPart)]
+            assert systems.count("rules") == 1
+            assert (
+                sum(isinstance(p, UserPromptPart) and p.content == "original task" for p in parts)
+                == 1
+            )
+            assert len(systems) == 2
+            assert any(s.endswith(decision.strip()) for s in systems)
+        assert len(prompts) == 3
+        assert prompts[2].count("decision-2") == 1
+        assert "decision-1" not in prompts[2]
+
     @pytest.mark.parametrize(
-        ("large_tool_result", "window", "estimator_failure"),
+        ("scenario", "window", "estimator_failure"),
         [
-            (True, 10_000, False),
-            (False, 10_000, False),
-            (False, 12_000, False),
-            (True, 10_000, True),
+            ("cleanup", 10_000, False),
+            ("summary", 10_000, False),
+            ("summary", 12_000, False),
+            ("cleanup", 10_000, True),
+            ("summary", 10_000, True),
+            ("compressed", 10_000, False),
+            ("compressed", 12_000, False),
+            ("unmeasured", 10_000, False),
+            ("parallel", 10_000, False),
         ],
-        ids=["guard-cleanup", "guard-summary", "reserve-summary", "independent-cleanup"],
     )
     async def test_next_step_uses_compacted_history(
-        self, large_tool_result: bool, window: int, estimator_failure: bool
+        self, scenario: str, window: int, estimator_failure: bool
     ) -> None:
         # A retained usage anchor must not force another tier after sufficient cleanup
         # or summarization. The next tool step and continuation must see the same rewrite.
         from pydantic_ai.models.function import AgentInfo, FunctionModel
 
         requests: list[list[ModelMessage]] = []
+        large_tool_result = scenario == "cleanup"
         events: list[tuple[str, dict[str, Any]]] = []
         cfg = _make_config(
             window_tokens=window,
@@ -1772,29 +1825,51 @@ class TestMultiTurnCompaction:
             if not info.function_tools:
                 return ModelResponse(parts=[TextPart("saved decision")])
             requests.append(list(messages))
-            if len(requests) == 1:
-                return ModelResponse(parts=[ToolCallPart("lookup", {})])
-            return ModelResponse(parts=[TextPart("done")])
+            response = ModelResponse(
+                parts=[ToolCallPart("lookup", {}) if len(requests) == 1 else TextPart("done")]
+            )
+            if scenario == "unmeasured":
+                response.usage = RequestUsage(unmeasured_requests=1)
+            return response
 
         history: list[ModelMessage] = [
             ModelRequest(parts=[SystemPromptPart("rules"), UserPromptPart("original task")])
         ]
         large = "old " * 8_000
-        for i in range(15):
+        for i in range(14):
             call = ToolCallPart("lookup", {})
             response = ModelResponse(
                 parts=[TextPart(large), call] if i == 0 and not large_tool_result else [call]
             )
             result = large if i == 0 and large_tool_result else "small"
-            if i == 14:
-                response.usage = RequestUsage(input_tokens=9_500, output_tokens=20)
-                result = "new " * 600
+            if i == 10 and scenario == "compressed":
+                # The raw retained text exceeds target, but the measured prefix
+                # minus the discarded text leaves enough room for the summary.
+                response = ModelResponse(parts=[TextPart("kept " * 4_100), call])
             history.extend(
                 [
                     response,
                     ModelRequest(parts=[ToolReturnPart("lookup", result, call.tool_call_id)]),
                 ]
             )
+
+        # Only the last three parallel results are protected. Counting the first
+        # two twice would skip the summary required by the retained dense text.
+        outputs = ["new " * 600]
+        if scenario == "parallel":
+            outputs = ["drop " * 5_600, "b", "c", "d", "日" * 2_000]
+        calls = [ToolCallPart("lookup", {}) for _ in outputs]
+        history.append(
+            ModelResponse(parts=calls, usage=RequestUsage(input_tokens=9_500, output_tokens=20))
+        )
+        history.append(
+            ModelRequest(
+                parts=[
+                    ToolReturnPart("lookup", text, c.tool_call_id)
+                    for c, text in zip(calls, outputs, strict=True)
+                ]
+            )
+        )
 
         agent = Agent(
             FunctionModel(respond), tools=[lookup], capabilities=[build_tiered_compaction(cfg)]
@@ -1811,6 +1886,19 @@ class TestMultiTurnCompaction:
 
         assert run.usage.requests == (2 if large_tool_result else 3)
         assert len(requests) == 2
+        if scenario == "unmeasured":
+            # A new capability using all_messages() must keep the correction
+            # without changing the last measured response's billing counters.
+            resumed = Agent(
+                FunctionModel(respond), tools=[lookup], capabilities=[build_tiered_compaction(cfg)]
+            )
+            await resumed.run("continue", message_history=run.all_messages())
+            assert len(requests) == 3
+            assert [
+                m.usage.input_tokens
+                for m in requests[-1]
+                if isinstance(m, ModelResponse) and m.usage.input_tokens
+            ] == [9_500]
         for messages in [*requests, run.all_messages()]:
             parts = [part for message in messages for part in message.parts]
             assert sum(isinstance(p, SystemPromptPart) and p.content == "rules" for p in parts) == 1
@@ -1824,6 +1912,10 @@ class TestMultiTurnCompaction:
                 assert any(
                     isinstance(p, SystemPromptPart) and "saved decision" in p.content for p in parts
                 )
+            if scenario == "parallel":
+                results = [p.content for p in parts if isinstance(p, ToolReturnPart)]
+                assert "日" * 2_000 in results
+                assert "drop " * 5_600 not in results
         complete = [d for t, d in events if t == "agent_compaction_complete"]
         assert [d["still_over_window"] for d in complete] == [False]
         assert complete[0]["degraded_estimators"] == (["primary"] if estimator_failure else [])
