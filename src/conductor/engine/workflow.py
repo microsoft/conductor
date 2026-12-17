@@ -3740,7 +3740,12 @@ class WorkflowEngine:
                 f"server={server!r} tool={tool!r} ===\n"
             )
             if metadata_only:
-                diagnostic += f"category=mcp_failure exception_type={type(exc).__name__}\n"
+                from conductor.mcp.manager import McpTimeoutError
+
+                diagnostic += f"category=mcp_failure exception_type={type(exc).__name__}"
+                if isinstance(exc, McpTimeoutError):
+                    diagnostic += f" timeout_ms={exc.timeout_ms}"
+                diagnostic += "\n"
             elif exc is not None:
                 diagnostic += "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
             elif detail is not None:

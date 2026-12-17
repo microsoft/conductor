@@ -72,6 +72,18 @@ class McpTransportError(RuntimeError):
     """The tool exchange lost its transport, independently of response processing."""
 
 
+class McpTimeoutError(RuntimeError):
+    """The server's configured ``timeout`` expired.
+
+    Messages are authored by Conductor and never carry server-provided text.
+    Deliberately not a ``TimeoutError``, which callers treat as the step timeout.
+    """
+
+    def __init__(self, message: str, *, timeout_ms: int) -> None:
+        super().__init__(message)
+        self.timeout_ms = timeout_ms
+
+
 @dataclass
 class _ConnectionOwner:
     """Retain an attempted connection and its cleanup outcome, independently of pools."""
@@ -550,7 +562,10 @@ class MCPManager:
             raise
         except Exception as exc:
             self._begin_cleanup(owner)
-            await self._join_owners([task])
+            cancelled = await self._join_owners([task])
+            # Other startup failures keep their primary error through cancellation.
+            if cancelled and isinstance(exc, McpTimeoutError):
+                raise asyncio.CancelledError from exc
             if safe_transport_diagnostics:
                 logger.error("Docker MCP startup failed; stderr suppressed for secrets")
             elif redact_errors:
@@ -568,9 +583,19 @@ class MCPManager:
                 else:
                     logger.error("Failed to connect to MCP server '%s': %s", name, scrubbed_exc)
             if safe_transport_diagnostics:
+                if isinstance(exc, McpTimeoutError):
+                    raise McpTimeoutError(
+                        f"Docker MCP startup failed for server '{name}': {exc}; "
+                        "stderr suppressed for secrets",
+                        timeout_ms=exc.timeout_ms,
+                    ) from None
                 raise RuntimeError(
                     f"Docker MCP startup failed for server '{name}'; stderr suppressed for secrets"
                 ) from None
+            if isinstance(exc, McpTimeoutError):
+                raise McpTimeoutError(
+                    f"Failed to connect to MCP server '{name}': {exc}", timeout_ms=exc.timeout_ms
+                ) from exc
             raise RuntimeError(
                 f"Failed to connect to MCP server '{name}': {_scrub_log_value(str(exc))}"
             ) from exc
@@ -596,7 +621,9 @@ class MCPManager:
         except TimeoutError:
             if not deadline.expired():
                 raise
-            raise RuntimeError(f"timed out after {timeout_ms} ms") from None
+            raise McpTimeoutError(
+                f"timed out after {timeout_ms} ms", timeout_ms=timeout_ms
+            ) from None
 
     async def call_tool(
         self,
@@ -715,6 +742,11 @@ class MCPManager:
         except Exception as e:
             scrubbed_error = _scrub_log_value(str(e))
             logger.error("MCP tool call failed: %s: %s", prefixed_name, scrubbed_error)
+            if isinstance(e, McpTimeoutError):
+                raise McpTimeoutError(
+                    f"MCP tool call failed: {prefixed_name}: {scrubbed_error}",
+                    timeout_ms=e.timeout_ms,
+                ) from e
             raise RuntimeError(f"MCP tool call failed: {prefixed_name}: {scrubbed_error}") from e
 
     async def call_tool_structured(
@@ -805,6 +837,11 @@ class MCPManager:
             ) from None
         except (TimeoutError, ProtocolValidationError):
             raise
+        except McpTimeoutError as e:
+            suffix = "; stderr suppressed for secrets" if safe else ""
+            raise McpTimeoutError(
+                f"MCP tool call failed: {tool_name}: {e}{suffix}", timeout_ms=e.timeout_ms
+            ) from None
         except Exception as e:
             if safe:
                 raise RuntimeError(
