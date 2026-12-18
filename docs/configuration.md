@@ -338,6 +338,8 @@ silently produce a no-op SDK call:
 - Unsupported structured provider fields for the selected provider name.
   For `name: claude`, only `base_url`, `api_key`, and `auth_token` are supported
   (fields `type`, `wire_api`, `headers`, `azure`, `bearer_token`, `runtime_url`, and `runtime_token` remain Copilot-only and are rejected for `claude`).
+  For `name: openai`, `base_url`, `api_key`, and `headers` are supported; the
+  other Copilot fields are rejected.
 - `type: azure` without an `azure: { api_version: ... }` block
   (and the reverse: `azure` block without `type: azure`).
 - Anchorless routing fields: `wire_api`, `type`, `headers`,

@@ -142,6 +142,22 @@ class TestProviderConstruction:
         assert p._base_url == "http://custom:1234/v1"
         assert p._client is not None
 
+    def test_headers_become_client_default_headers(self) -> None:
+        """Requirement: configured headers are sent on every request by the SDK client."""
+        p = OpenAIProvider(
+            api_key="sk-explicit",
+            base_url="http://custom:1234/v1",
+            headers={"X-Run-Id": "run-42"},
+        )
+        assert p._client is not None
+        assert p._client.default_headers["X-Run-Id"] == "run-42"
+
+    def test_no_headers_leaves_client_defaults_untouched(self) -> None:
+        p = OpenAIProvider(api_key="sk-explicit", base_url="http://custom:1234/v1")
+        assert p._headers is None
+        assert p._client is not None
+        assert "X-Run-Id" not in p._client.default_headers
+
     def test_api_key_stays_none_when_only_ambient_key_is_used(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -222,6 +238,22 @@ class TestFactoryIntegration:
         assert p._base_url == "http://localhost:1234/v1"
         await p.close()
 
+    @pytest.mark.asyncio
+    async def test_factory_forwards_headers(self) -> None:
+        """YAML headers for name='openai' reach the provider and its client."""
+        settings = ProviderSettings(
+            name="openai",
+            api_key=SecretStr("sk-test"),
+            base_url="http://localhost:1234/v1",
+            headers={"X-Run-Id": "run-42"},
+        )
+        p = await create_provider("openai", validate=False, provider_settings=settings)
+        assert isinstance(p, OpenAIProvider)
+        assert p._headers == {"X-Run-Id": "run-42"}
+        assert p._client is not None
+        assert p._client.default_headers["X-Run-Id"] == "run-42"
+        await p.close()
+
 
 class TestExecute:
     """Tests for the execute() path."""
@@ -249,6 +281,7 @@ class TestExecute:
         assert captured_kwargs.get("backend") == "openai"
         assert captured_kwargs.get("http_client") is None
         assert captured_kwargs.get("api_key") == "test-key"
+        assert captured_kwargs.get("headers") is None
 
     async def test_execute_continuation_state_reaches_the_pydantic_run(
         self, provider: OpenAIProvider, no_mcp_manager: Any

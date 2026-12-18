@@ -2580,7 +2580,22 @@ class ProviderSettings(BaseModel):
     """
 
     headers: dict[str, str] | None = None
-    """Extra HTTP headers to send with every request. Copilot-only."""
+    """Extra HTTP headers to send with every request. ``copilot`` and ``openai``.
+
+    For ``openai`` the headers become the SDK client's ``default_headers``, so
+    they ride on every request to ``base_url``. A typical use is tagging
+    requests for a gateway (for example a run or session ID read from
+    ``${...}`` interpolation) so the gateway can group them.
+
+    Example::
+
+        provider:
+          name: openai
+          base_url: https://my-gateway.example.com/v1
+          api_key: ${GATEWAY_TOKEN}
+          headers:
+            x-run-id: ${BUILD_ID}
+    """
 
     setting_sources: list[Literal["user", "project", "local"]] | None = None
     """Claude Code settings tiers the session may load. claude-agent-sdk-only.
@@ -2800,7 +2815,13 @@ class ProviderSettings(BaseModel):
             "auth": self.auth,
         }
         if self.name != "copilot":
-            extras = sorted(k for k, v in copilot_only_fields.items() if v is not None)
+            # ``headers`` is shared with ``openai``; every other Copilot field stays Copilot-only.
+            openai_shared = {"headers"} if self.name == "openai" else set()
+            extras = sorted(
+                k
+                for k, v in copilot_only_fields.items()
+                if v is not None and k not in openai_shared
+            )
             if self.name == "openai" and extras:
                 if "wire_api" in extras:
                     raise ValueError(

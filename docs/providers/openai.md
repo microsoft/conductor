@@ -106,6 +106,7 @@ workflow:
 |-------|-------------|--------------|
 | `base_url` | Custom OpenAI-compatible base URL (typically ending in `/v1`) | `OPENAI_BASE_URL` |
 | `api_key` | API key for authentication | `OPENAI_API_KEY`, but only when no custom `base_url` is in effect (see [Precedence Rules](#precedence-rules)) |
+| `headers` | Extra HTTP headers sent with every request (requires `base_url` or `api_key`) | None |
 
 > Setting `OPENAI_BASE_URL` and `OPENAI_API_KEY` together in the environment is **not** a
 > working configuration: the custom endpoint activates, the ambient key is refused, and
@@ -124,6 +125,24 @@ workflow:
       base_url: "https://omniroute.example.com/v1"
       api_key: "${OMNIROUTE_API_KEY}"
     default_model: gpt-4o
+```
+
+### Recipe: Tag Requests for a Gateway
+
+`headers` are sent on every request the provider makes, so a gateway can group
+one run's requests, for example for per-run cost or tracing. Values support
+`${VAR}` interpolation. Header values are plain strings, not secrets: keep
+credentials in `api_key`.
+
+```yaml
+workflow:
+  runtime:
+    provider:
+      name: openai
+      base_url: "https://gateway.example.com/v1"
+      api_key: "${GATEWAY_API_KEY}"
+      headers:
+        x-run-id: "${BUILD_ID}"
 ```
 
 ### Recipe: OpenRouter
