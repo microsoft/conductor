@@ -11,6 +11,15 @@ Pending changes are collected as fragment files in [`changelog.d/`](changelog.d/
 and compiled into this file at release time.
 
 <!-- towncrier release notes start -->
+## [0.1.57] - 2026-12-18
+
+### Fixed
+
+- The `claude` and `openai` providers now keep compacted history across tool
+  calls. Compaction accounts for content already removed, avoiding unnecessary
+  summary requests and preserving summaries that fit the target. (#744)
+
+
 ## [0.1.56] - 2026-12-16
 
 ### Fixed
