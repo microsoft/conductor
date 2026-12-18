@@ -206,6 +206,7 @@ class OpenAIProvider(AgentProvider):
         max_session_seconds: float | None = None,
         default_reasoning_effort: ReasoningEffort | None = None,
         tool_output: ToolOutputConfig | None = None,
+        headers: dict[str, str] | None = None,
         *,
         resolve_environment: bool = True,
     ) -> None:
@@ -236,6 +237,8 @@ class OpenAIProvider(AgentProvider):
                 when an agent does not declare its own ``reasoning`` config. Mapped to
                 OpenAI's ``reasoning_effort`` parameter on supported models.
             tool_output: MCP tool result output-size configuration.
+            headers: Extra HTTP headers sent with every request, as the SDK
+                client's ``default_headers``.
             resolve_environment: Resolve missing credentials and endpoint from
                 the environment. False preserves host-effective settings.
 
@@ -255,6 +258,7 @@ class OpenAIProvider(AgentProvider):
         self._api_key = api_key
         self._resolve_environment = resolve_environment
         self._base_url = base_url
+        self._headers = dict(headers) if headers else None
         self._model_user_configured = model is not None
         self._default_model = model or "gpt-5.6-terra"
 
@@ -343,6 +347,9 @@ class OpenAIProvider(AgentProvider):
             client_kwargs["base_url"] = self._base_url
         elif not self._resolve_environment:
             client_kwargs["base_url"] = "https://api.openai.com/v1"
+
+        if self._headers:
+            client_kwargs["default_headers"] = dict(self._headers)
 
         self._client = AsyncOpenAI(**client_kwargs)
         self._owned_client = self._client
@@ -997,6 +1004,7 @@ class OpenAIProvider(AgentProvider):
                 default_model=self._default_model,
                 api_key=self._api_key,
                 base_url=self._base_url,
+                headers=self._headers,
                 timeout=self._timeout,
                 resolve_environment=self._resolve_environment,
             )
@@ -1232,6 +1240,7 @@ class OpenAIProvider(AgentProvider):
                 max_parse_recovery_attempts=max_parse_recovery_attempts,
                 api_key=self._api_key,
                 base_url=self._base_url,
+                headers=self._headers,
                 timeout=self._timeout,
                 resolve_environment=self._resolve_environment,
                 toolsets=toolsets,

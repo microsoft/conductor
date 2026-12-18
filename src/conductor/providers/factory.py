@@ -175,13 +175,16 @@ async def create_provider(
                 )
             openai_api_key: str | None = None
             openai_base_url: str | None = None
+            openai_headers: dict[str, str] | None = None
             if provider_settings is not None and provider_settings.name == "openai":
                 if provider_settings.api_key is not None:
                     openai_api_key = provider_settings.api_key.get_secret_value()
                 openai_base_url = provider_settings.base_url
+                openai_headers = provider_settings.headers
             provider = OpenAIProvider(
                 api_key=openai_api_key,
                 base_url=openai_base_url,
+                headers=openai_headers,
                 model=default_model,
                 temperature=temperature,
                 max_tokens=max_tokens,
