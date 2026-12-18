@@ -145,8 +145,16 @@ workflow:
         
         # Common fields
         tools: ["*"]           # Tool filter (default: all)
-        timeout: <int>         # Timeout in milliseconds
+        timeout: <int>         # Timeout in milliseconds (enforcement depends on the provider)
 ```
+
+How `timeout` is applied depends on who owns the MCP connection:
+
+- Conductor-managed stdio connections (Claude and OpenAI agents, and `type: mcp`
+  steps) enforce it on server startup (initialization and tool discovery) and on
+  each tool call.
+- Copilot delegates timeout handling to its SDK.
+- Claude Agent SDK ignores this setting and logs a warning.
 
 ### Tool Naming
 

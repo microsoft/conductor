@@ -24,6 +24,7 @@ import stat
 import sys
 import tempfile
 import uuid
+from collections.abc import Awaitable
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -69,6 +70,18 @@ _PENDING_LIFECYCLES: set[asyncio.Task[None]] = set()
 
 class McpTransportError(RuntimeError):
     """The tool exchange lost its transport, independently of response processing."""
+
+
+class McpTimeoutError(RuntimeError):
+    """The server's configured ``timeout`` expired.
+
+    Messages are authored by Conductor and never carry server-provided text.
+    Deliberately not a ``TimeoutError``, which callers treat as the step timeout.
+    """
+
+    def __init__(self, message: str, *, timeout_ms: int) -> None:
+        super().__init__(message)
+        self.timeout_ms = timeout_ms
 
 
 @dataclass
@@ -209,6 +222,7 @@ class MCPManager:
         install_safe_record_factory()
         self._safe_transport_diagnostics: dict[str, bool] = {}
         self._stdio: dict[str, StdioHealth] = {}
+        self._timeouts_ms: dict[str, int] = {}
         self.sessions: dict[str, Any] = {}
         self.tools: dict[str, list[dict[str, Any]]] = {}  # server -> tools
         self.tool_to_server: dict[str, str] = {}  # prefixed_name -> server
@@ -281,7 +295,9 @@ class MCPManager:
             command: Command to execute (e.g., "npx", "node").
             args: Command arguments.
             env: Environment variables for the server process.
-            timeout: Connection timeout in seconds (not currently used).
+            timeout: Timeout in milliseconds, applied to server startup
+                (initialize and tool listing) and to each tool call. None or a
+                non-positive value means no limit.
             cwd: Working directory for the spawned server process. When None,
                 the server inherits the conductor process's current working
                 directory (pre-pool legacy behavior).
@@ -346,6 +362,10 @@ class MCPManager:
             safe_transport_diagnostics=safe_transport_diagnostics,
         )
         self._safe_transport_diagnostics[name] = safe_transport_diagnostics
+        if timeout is not None and timeout > 0:
+            self._timeouts_ms[name] = timeout
+        else:
+            self._timeouts_ms.pop(name, None)
         registered = asyncio.Event()
 
         async def own_connection_lifecycle() -> None:
@@ -417,20 +437,27 @@ class MCPManager:
                         owner.resources.append(session_context)
                         session = await stack.enter_async_context(session_context)
                         owner.resources.append(session)
-                        await session.initialize()
 
-                        tools: list[dict[str, Any]] = []
-                        for tool in await _list_all_tools(session):
-                            prefixed_name = f"{name}__{tool.name}"
-                            tools.append(
-                                {
-                                    "name": prefixed_name,
-                                    "description": tool.description or "",
-                                    "input_schema": _mcp_field(tool, "input_schema", "inputSchema"),
-                                    "server": name,
-                                    "original_name": tool.name,
-                                }
-                            )
+                        async def start() -> list[dict[str, Any]]:
+                            await session.initialize()
+
+                            tools: list[dict[str, Any]] = []
+                            for tool in await _list_all_tools(session):
+                                prefixed_name = f"{name}__{tool.name}"
+                                tools.append(
+                                    {
+                                        "name": prefixed_name,
+                                        "description": tool.description or "",
+                                        "input_schema": _mcp_field(
+                                            tool, "input_schema", "inputSchema"
+                                        ),
+                                        "server": name,
+                                        "original_name": tool.name,
+                                    }
+                                )
+                            return tools
+
+                        tools = await self._bounded(name, start())
 
                         if stop.is_set() or (
                             managed is not None
@@ -535,7 +562,10 @@ class MCPManager:
             raise
         except Exception as exc:
             self._begin_cleanup(owner)
-            await self._join_owners([task])
+            cancelled = await self._join_owners([task])
+            # Other startup failures keep their primary error through cancellation.
+            if cancelled and isinstance(exc, McpTimeoutError):
+                raise asyncio.CancelledError from exc
             if safe_transport_diagnostics:
                 logger.error("Docker MCP startup failed; stderr suppressed for secrets")
             elif redact_errors:
@@ -553,9 +583,19 @@ class MCPManager:
                 else:
                     logger.error("Failed to connect to MCP server '%s': %s", name, scrubbed_exc)
             if safe_transport_diagnostics:
+                if isinstance(exc, McpTimeoutError):
+                    raise McpTimeoutError(
+                        f"Docker MCP startup failed for server '{name}': {exc}; "
+                        "stderr suppressed for secrets",
+                        timeout_ms=exc.timeout_ms,
+                    ) from None
                 raise RuntimeError(
                     f"Docker MCP startup failed for server '{name}'; stderr suppressed for secrets"
                 ) from None
+            if isinstance(exc, McpTimeoutError):
+                raise McpTimeoutError(
+                    f"Failed to connect to MCP server '{name}': {exc}", timeout_ms=exc.timeout_ms
+                ) from exc
             raise RuntimeError(
                 f"Failed to connect to MCP server '{name}': {_scrub_log_value(str(exc))}"
             ) from exc
@@ -568,6 +608,22 @@ class MCPManager:
             f"{[tool['original_name'] for tool in tools]}"
         )
         return tools
+
+    async def _bounded[T](self, server_name: str, awaitable: Awaitable[T]) -> T:
+        """Await under the server's configured timeout, if it has one."""
+        timeout_ms = self._timeouts_ms.get(server_name)
+        if timeout_ms is None:
+            return await awaitable
+        deadline = asyncio.timeout(timeout_ms / 1000)
+        try:
+            async with deadline:
+                return await awaitable
+        except TimeoutError:
+            if not deadline.expired():
+                raise
+            raise McpTimeoutError(
+                f"timed out after {timeout_ms} ms", timeout_ms=timeout_ms
+            ) from None
 
     async def call_tool(
         self,
@@ -610,7 +666,9 @@ class MCPManager:
         )
 
         try:
-            result = await session.call_tool(original_name, arguments=arguments)
+            result = await self._bounded(
+                server_name, session.call_tool(original_name, arguments=arguments)
+            )
 
             # Extract text content from result
             # The result.content is a list of content items
@@ -684,6 +742,11 @@ class MCPManager:
         except Exception as e:
             scrubbed_error = _scrub_log_value(str(e))
             logger.error("MCP tool call failed: %s: %s", prefixed_name, scrubbed_error)
+            if isinstance(e, McpTimeoutError):
+                raise McpTimeoutError(
+                    f"MCP tool call failed: {prefixed_name}: {scrubbed_error}",
+                    timeout_ms=e.timeout_ms,
+                ) from e
             raise RuntimeError(f"MCP tool call failed: {prefixed_name}: {scrubbed_error}") from e
 
     async def call_tool_structured(
@@ -749,7 +812,9 @@ class MCPManager:
                 if transport.closed:
                     raise anyio.EndOfStream
                 transport.observe(session)
-            result = await session.call_tool(tool_name, arguments=arguments)
+            result = await self._bounded(
+                server_name, session.call_tool(tool_name, arguments=arguments)
+            )
         except (
             anyio.EndOfStream,
             anyio.BrokenResourceError,
@@ -772,6 +837,11 @@ class MCPManager:
             ) from None
         except (TimeoutError, ProtocolValidationError):
             raise
+        except McpTimeoutError as e:
+            suffix = "; stderr suppressed for secrets" if safe else ""
+            raise McpTimeoutError(
+                f"MCP tool call failed: {tool_name}: {e}{suffix}", timeout_ms=e.timeout_ms
+            ) from None
         except Exception as e:
             if safe:
                 raise RuntimeError(
