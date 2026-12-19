@@ -450,15 +450,12 @@ def emit_compaction_complete(
     """Emit a success-shaped ``agent_compaction_complete`` event.
 
     This event fires after compaction finishes, regardless of which tier
-    produced the final context. ``degraded_tiers`` names the tiers whose own
-    ``compact`` raised and were skipped (recovered by a later tier), and
+    produced the final context. ``degraded_tiers`` names failed tiers, and
     ``still_over_trigger`` reports that the post-compaction estimate remains
     above the trigger, so consumers can distinguish a full success from a
     degraded outcome instead of reading both as false success.
-    ``degraded_estimators`` names the measurements that were lost before
-    compaction ran — ``"primary"`` when the token gate fell back to the
-    density-calibrated estimate, ``"density"`` when the window guard was
-    disarmed for the request. ``still_over_window`` reports that a
+    ``degraded_estimators`` includes ``"density"`` when the window guard was
+    unavailable and only the primary estimate was used. ``still_over_window`` reports that a
     window-guard compaction could not bring the density-calibrated estimate
     back below the known context window — the request may still be rejected
     by the provider.
@@ -548,8 +545,8 @@ def emit_compaction_skipped(
 
     This event fires when compaction did not run for a reason other than the
     gate staying below its thresholds — currently only
-    ``reason="estimate_unavailable"``, when both the primary and the fallback
-    context measurements failed. It exists so a silently skipped safety gate
+    ``reason="estimate_unavailable"``, when the primary context measurement
+    failed. It exists so a silently skipped safety gate
     is visible in the JSONL log and dashboard instead of being
     indistinguishable from a request that simply needed no compaction.
     """

@@ -3775,13 +3775,27 @@ When a workflow runs the same agent multiple times using loop-back routing, the 
 
 ### Usage limits and Costs
 
-A summarizing compaction step runs a nested model call that inherits the parent agent's configuration. This summary call consumes one request slot from the agent's `max_agent_iterations` budget. If your agent uses low iteration limits, compaction can cause a `UsageLimitExceeded` error, which maps to a non-retryable provider error. We recommend setting `max_agent_iterations` to at least 5 when expecting heavy compaction.
+Each model request used to write a summary counts against the agent's
+`max_agent_iterations` budget, even if the summary turns out to be too large
+to keep. When the remaining budget is too small to start a summary and leave
+room for the pending request and another turn, Conductor uses the sliding window
+instead. We recommend setting `max_agent_iterations` to at least 5 when
+expecting heavy compaction.
 
 All tokens consumed by summarizing compaction are added to the workflow's total usage and cost metrics.
 
 ### Observability and Events
 
-Compaction operates in a fail-open manner. If an error occurs during compaction, Conductor logs a warning, disables compaction for the rest of that agent's execution, and continues with the uncompacted history. A failed context measurement never disables anything: the primary estimate falls back to an independent density-calibrated one, and only when both fail is compaction skipped for that request alone, reported as `agent_compaction_skipped` with `reason: "estimate_unavailable"`.
+If the primary context estimate fails, Conductor logs a warning, emits
+`agent_compaction_skipped` with `reason: "estimate_unavailable"` and sends
+that request unchanged. The provider may reject it if it exceeds the context
+window. Conductor tries to measure the next request again. If only the
+density estimate fails, the primary trigger still applies.
+
+If a tier fails, Conductor reports it in `degraded_tiers` and uses the
+remaining strategies where possible. An unexpected error in the strategy
+selection itself disables compaction for the rest of that agent's execution
+and leaves the history unchanged.
 
 Conductor emits four event types to track compaction:
 *   `agent_compaction_config`: Emitted once at the start of agent execution to log resolved window and limit values.
