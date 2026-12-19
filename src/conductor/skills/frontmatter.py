@@ -90,7 +90,7 @@ def read_skill_frontmatter(skill_dir: Path) -> SkillFrontmatter:
             "'description'."
         )
     try:
-        text = skill_md.read_text(encoding="utf-8")
+        text = skill_md.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError) as exc:
         raise SkillManifestError(f"Skill manifest at {skill_md} could not be read: {exc}") from exc
 

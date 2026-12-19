@@ -57,6 +57,18 @@ class TestLoadSkillContent:
         # No SKILL.md, no references/.
         assert load_skill_content([("empty", tmp_path)]) == ""
 
+    def test_strips_utf8_bom_from_manifest_and_references(self, tmp_path: Path) -> None:
+        skill = tmp_path / "bom-skill"
+        (skill / "references").mkdir(parents=True)
+        (skill / "SKILL.md").write_bytes(
+            b"\xef\xbb\xbf---\nname: bom-skill\ndescription: BOM test.\n---\nBody\n"
+        )
+        (skill / "references" / "ref.md").write_bytes(b"\xef\xbb\xbfReference body\n")
+        content = load_skill_content([("bom-skill", skill)])
+        assert "\ufeff" not in content
+        assert "# SKILL.md\n\n---\nname: bom-skill" in content
+        assert "# references/ref.md\n\nReference body" in content
+
 
 class TestUnreadableContentFailsLoudly:
     """A skill file that cannot be read must raise, not be skipped.

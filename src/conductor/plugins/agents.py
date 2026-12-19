@@ -227,7 +227,7 @@ def read_plugin_agent(path: Path, plugin_name: str) -> PluginAgent:
             cannot use, or drop one the workflow asked for — both silent.
     """
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError) as exc:
         raise PluginManifestError(f"Agent definition at {path} could not be read: {exc}") from exc
 
