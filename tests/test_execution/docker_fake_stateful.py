@@ -9,6 +9,7 @@ import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from uuid import uuid4
 
 
 def option(argv: list[str], flag: str) -> str:
@@ -59,6 +60,7 @@ def dispatch(store: Path) -> int:
     volumes.mkdir(parents=True, exist_ok=True)
     containers_path = store / "containers.json"
     containers = json.loads(containers_path.read_text()) if containers_path.exists() else {}
+    names = {metadata["Id"]: name for name, metadata in containers.items()}
     with Path(os.environ["FAKE_DOCKER_LOG"]).open("a", encoding="utf-8") as log:
         log.write(json.dumps(argv) + "\n")
 
@@ -91,19 +93,21 @@ def dispatch(store: Path) -> int:
         if not (volumes / volume).exists():
             (volumes / volume).mkdir()
             (volumes / volume / "labels.json").write_text("{}", encoding="utf-8")
-        containers[name] = {"volume": volume, "labels": labels(argv)}
+        identifier = uuid4().hex + uuid4().hex
+        containers[name] = {"volume": volume, "labels": labels(argv), "Id": identifier}
         containers_path.write_text(json.dumps(containers), encoding="utf-8")
-        print(name)
+        print(identifier)
         return 0
     if argv[0] == "cp":
         source, target = argv[-2:]
-        if source.startswith("conductor-"):
+        if argv[1] != "-a":
             failure = store / "fail-probe-once"
             if failure.exists():
                 failure.unlink()
                 print("marker probe failed", file=sys.stderr)
                 return 1
             name, relative = source.split(":", 1)
+            name = names.get(name, name)
             file = volumes / containers[name]["volume"] / relative.removeprefix("/workspace/")
             if not file.exists():
                 print(f"Could not find the file {relative} in container {name}", file=sys.stderr)
@@ -111,6 +115,7 @@ def dispatch(store: Path) -> int:
             Path(target).write_bytes(file.read_bytes())
             return 0
         name, relative = target.split(":", 1)
+        name = names.get(name, name)
         volume = volumes / containers[name]["volume"]
         if source.endswith("/."):
             failure = store / "fail-tree-once"
@@ -133,11 +138,12 @@ def dispatch(store: Path) -> int:
         print("command output")
         return 0
     if argv[0] == "inspect":
-        name = argv[-1]
+        name = names.get(argv[-1], argv[-1])
         if name not in containers:
             print("no such container", file=sys.stderr)
             return 1
         data = {
+            "Id": containers[name]["Id"],
             "Name": "/" + name,
             "Config": {"Labels": containers[name]["labels"]},
             "State": {"ExitCode": 0},
@@ -167,7 +173,7 @@ def dispatch(store: Path) -> int:
         )
         return 0
     if argv[:2] == ["rm", "-f"]:
-        containers.pop(argv[-1], None)
+        containers.pop(names.get(argv[-1], argv[-1]), None)
         containers_path.write_text(json.dumps(containers), encoding="utf-8")
         return 0
     print(f"unsupported fake Docker command: {argv}", file=sys.stderr)

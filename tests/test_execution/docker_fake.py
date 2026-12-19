@@ -233,12 +233,14 @@ def _dispatch(
         # (docker cp <scratch>:/workspace/.conductor-staged) sees what was staged.
         marker_path = ":/workspace/.conductor-staged"
         markers = state.setdefault("markers", {})
+        containers = state["containers"].copy()
+        containers.update({c["Id"]: c for c in state["containers"].values() if "Id" in c})
         workspace_root = os.environ.get("FAKE_DOCKER_WORKSPACE_ROOT")
         if workspace_root and argv[-2].endswith("/."):
             from shutil import copytree
 
             name = argv[-1].split(":", 1)[0]
-            volume = state["containers"][name]["Volume"]
+            volume = containers[name]["Volume"]
             copytree(
                 argv[-2][:-2],
                 Path(workspace_root) / volume,
@@ -246,13 +248,13 @@ def _dispatch(
                 symlinks=True,
             )
         if argv[-1].endswith(marker_path):
-            container = state["containers"].get(argv[-1][: -len(marker_path)], {})
+            container = containers.get(argv[-1][: -len(marker_path)], {})
             if container.get("Volume"):
                 markers[container["Volume"]] = Path(argv[-2]).read_text(encoding="utf-8")
                 _save(state_path, state)
         elif argv[1].endswith(marker_path):
             name = argv[1][: -len(marker_path)]
-            marker = markers.get(state["containers"].get(name, {}).get("Volume"))
+            marker = markers.get(containers.get(name, {}).get("Volume"))
             if marker is None:
                 print(
                     f"Could not find the file /workspace/.conductor-staged in container {name}",
