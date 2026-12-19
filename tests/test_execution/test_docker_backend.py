@@ -689,7 +689,8 @@ async def test_timeout_with_unconfirmed_termination_warns_and_preserves_outcome(
     assert "kill denied" in caplog.text and "remove denied" in caplog.text
     assert f"container={name}" in caplog.text
     assert f"docker rm -f {name}" in caplog.text
-    assert name in json.loads(Path(os.environ["FAKE_DOCKER_STATE"]).read_text())["containers"]
+    containers = json.loads(Path(os.environ["FAKE_DOCKER_STATE"]).read_text())["containers"]
+    assert [container["Id"] for container in containers.values()] == [name]
     assert sum(row["argv"][:2] == ["rm", "-f"] for row in _records(log)) >= 2
 
 
@@ -912,6 +913,84 @@ async def test_incarnation_mismatch_recreates_volume(
     assert sum(row["argv"][:2] == ["volume", "create"] for row in records) == 2
 
 
+@pytest.mark.parametrize("conflict", ["foreign", "retained", "incomplete"])
+async def test_ephemeral_run_preserves_conflicting_volume(
+    fake_docker: tuple[DockerRunnerBackend, Path], conflict: str
+) -> None:
+    # Requirement: only an identifiable older ephemeral workspace may be replaced.
+    backend, log = fake_docker
+    old = await _lease(backend)
+    labels = backend._labels(old, "workspace")
+    if conflict == "foreign":
+        labels["io.conductor.run_id"] = "other"
+    elif conflict == "retained":
+        labels["io.conductor.retention"] = "durable"
+    else:
+        del labels["io.conductor.incarnation"]
+    volume = backend._volume_name(old)
+    rc, _, _ = await backend._run_docker(("volume", "create", *backend._label_args(labels), volume))
+    assert rc == 0
+    lease = await _lease(backend)
+    with pytest.raises(WorkspaceAttachError):
+        await backend.run_command(CommandSpec("true", execution=_minimal()), lease)
+    await backend.finalize_run(lease, "failed")
+    assert await backend._inspect_labels("volume", volume) == labels
+    assert not any(row["argv"][:2] == ["volume", "rm"] for row in _records(log))
+
+
+async def test_scratch_name_conflict_preserves_existing_container(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path],
+    mcp_run: RunSpec,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Requirement: failed staging create grants no right to remove the conflicting container.
+    backend, _, store = fake_realm
+    lease = await backend.prepare_run(mcp_run)
+    original = backend._run_docker
+    foreign = ""
+
+    async def occupy_name(argv: Sequence[str], **kwargs: object) -> tuple[int, str, str]:
+        nonlocal foreign
+        if argv[0] == "create" and "io.conductor.resource=scratch" in argv:
+            name = argv[argv.index("--name") + 1]
+            rc, output, _ = await original(("create", "--name", name, "other"))
+            assert rc == 0
+            foreign = output.strip()
+        return await original(argv)
+
+    monkeypatch.setattr(backend, "_run_docker", occupy_name)
+    result = await backend.run_command(CommandSpec("true", execution=_minimal()), lease)
+    assert result.outcome == "start_failed" and "already in use" in result.stderr
+    await backend.finalize_run(lease, "failed")
+    assert [c["Id"] for c in json.loads(store.read_text())["containers"].values()] == [foreign]
+
+
+async def test_script_does_not_remove_same_name_replacement(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: a name reassigned after exit cannot redirect step cleanup or the final sweep.
+    backend, _, store = fake_realm
+    lease = await _lease(backend)
+    original = backend._run_docker
+    replacement_id = "b" * 64
+
+    async def replace_after_exit(argv: Sequence[str], **kwargs: object) -> tuple[int, str, str]:
+        result = await original(argv)
+        if "{{json .State}}" in argv:
+            state = json.loads(store.read_text())
+            (container,) = state["containers"].values()
+            container["Id"] = replacement_id
+            store.write_text(json.dumps(state))
+        return result
+
+    monkeypatch.setattr(backend, "_run_docker", replace_after_exit)
+    result = await backend.run_command(CommandSpec("true", execution=_minimal()), lease)
+    assert result.outcome == "completed"
+    await backend.finalize_run(lease, "succeeded", retain=True)
+    containers = json.loads(store.read_text())["containers"]
+    assert [c["Id"] for c in containers.values()] == [replacement_id]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("scenario", "detail"),
@@ -997,6 +1076,8 @@ async def test_volume_inspect_failure_warns_on_finalize(
     await backend.finalize_run(lease, "succeeded")
     assert f"Docker cleanup failed for run_id={lease.lease_id}" in caplog.text
     assert detail in caplog.text
+    # Requirement: an unverified volume must not trigger destructive recovery advice.
+    assert "docker volume rm" not in caplog.text and "xargs" not in caplog.text
     assert not any(row["argv"][:3] == ["volume", "rm", "-f"] for row in _records(log))
     state = json.loads(Path(os.environ["FAKE_DOCKER_STATE"]).read_text(encoding="utf-8"))
     assert backend._volume_name(lease) in state["volumes"]
@@ -1044,10 +1125,12 @@ async def test_finalize_refuses_spoofed_container_name(
     lease = await _lease(backend)
     state_path = Path(os.environ["FAKE_DOCKER_STATE"])
     labels = backend._labels(lease, "exec")
+    identifier = "a" * 64
     state = {
         "volumes": {},
         "containers": {
             "unrelated-service": {
+                "Id": identifier,
                 "Name": "/unrelated-service",
                 "Config": {"Labels": labels},
                 "State": {"ExitCode": 0},
@@ -1058,8 +1141,8 @@ async def test_finalize_refuses_spoofed_container_name(
     state_path.write_text(json.dumps(state), encoding="utf-8")
     await backend.finalize_run(lease, "failed")
     remaining = json.loads(state_path.read_text(encoding="utf-8"))["containers"]
-    assert "unrelated-service" in remaining
-    assert not any(row["argv"][:3] == ["rm", "-f", "unrelated-service"] for row in _records(log))
+    assert remaining["unrelated-service"]["Id"] == identifier
+    assert not any(row["argv"][0] == "rm" for row in _records(log))
 
 
 @pytest.mark.asyncio
@@ -1126,7 +1209,7 @@ async def test_finalize_during_scratch_removal_cleans_host_staging(
         connected.set_result((reader, writer))
 
     async with await asyncio.start_server(accept, "127.0.0.1", 0) as server:
-        monkeypatch.setenv("FAKE_DOCKER_DELAY_COMMAND", "rm -f conductor-stage-")
+        monkeypatch.setenv("FAKE_DOCKER_DELAY_COMMAND", "rm -f")
         monkeypatch.setenv("FAKE_DOCKER_DELAY_READY_PORT", str(server.sockets[0].getsockname()[1]))
         backend = DockerRunnerBackend("docker")
         lease = await _lease(backend, bundle=BundleRef("sha256:test", str(store)))
@@ -1142,7 +1225,10 @@ async def test_finalize_during_scratch_removal_cleans_host_staging(
             reader, writer = await connected
             try:
                 _pid, scratch = (await reader.readline()).decode().split()
-                assert scratch.startswith("conductor-stage-")
+                state = json.loads(Path(os.environ["FAKE_DOCKER_STATE"]).read_text())
+                (container,) = state["containers"].values()
+                assert container["Name"].startswith("/conductor-stage-")
+                assert scratch == container["Id"]
                 source = next(row["argv"][2] for row in _records(log) if row["argv"][0] == "cp")
                 staging = Path(source.removesuffix("/."))
                 assert staging.exists()
@@ -1966,11 +2052,15 @@ async def test_retain_skips_volume_removal_but_reclaims_containers(
     # Requirement: retain only the owned volume; orphaned managed containers are still removed.
     backend, log, store, _binary = stateful_docker
     lease = await backend.prepare_run(RunSpec("keep", workspace_persistence="durable"))
-    await backend._run_docker(backend._scratch_argv(lease, _minimal(), "conductor-orphan"))
+    rc, output, _ = await backend._run_docker(
+        backend._scratch_argv(lease, _minimal(), "conductor-orphan")
+    )
+    assert rc == 0 and len(output.strip()) == 64
     before = len(_stateful_commands(log))
     await backend.finalize_run(lease, "failed", retain=True)
     commands = _stateful_commands(log)[before:]
-    assert any(argv[:3] == ["rm", "-f", "conductor-orphan"] for argv in commands)
+    assert ["rm", "-f", output.strip()] in commands
+    assert json.loads((store / "containers.json").read_text()) == {}
     assert not any(argv[:2] == ["volume", "rm"] for argv in commands)
     assert (store / "volumes/conductor-ws-keep").exists()
 

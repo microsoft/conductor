@@ -21,12 +21,14 @@ from conductor.exceptions import ConfigurationError, ProviderError
 from conductor.execution import docker_agent
 from conductor.execution.docker import DockerRunnerBackend
 from conductor.execution.docker_paths import map_agent_paths
+from conductor.execution.errors import WorkspaceAttachError
 from conductor.execution.types import (
     AgentResult,
     AgentSpec,
     BundleRef,
     ResolvedExecutionSpec,
     RunSpec,
+    WorkspaceIdentity,
 )
 
 
@@ -55,6 +57,56 @@ def _spec(image: str = "runner:2") -> AgentSpec:
 
 def _rows(log: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+
+
+@pytest.mark.parametrize("change", ["missing-labels", "retained"])
+async def test_runner_refuses_replaced_workspace_before_start(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    # Requirement: losing the volume during runner creation must prevent start and dispatch.
+    backend, log, store = fake_realm
+    lease = await backend.prepare_run(RunSpec("race", bundle=_bundle(tmp_path)))
+    original = backend._run_docker
+
+    async def lose_volume(argv: list[str], **kwargs: Any) -> tuple[int, str, str]:
+        result = await original(argv, **kwargs)
+        if argv[0] == "create" and "io.conductor.resource=runner" in argv:
+            state = json.loads(store.read_text())
+            labels = state["volumes"][backend._volume_name(lease)]
+            if change == "retained":
+                labels["io.conductor.retention"] = "durable"
+            else:
+                labels.clear()
+            store.write_text(json.dumps(state))
+        return result
+
+    monkeypatch.setattr(backend, "_run_docker", lose_volume)
+    with pytest.raises(WorkspaceAttachError, match="label mismatch"):
+        await backend.run_agent(_spec(), lease)
+    assert not any(row["argv"][0] in {"start", "exec"} for row in _rows(log))
+    assert json.loads(store.read_text())["containers"] == {}
+
+
+async def test_surviving_runner_blocks_resume_without_mutation(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path], tmp_path: Path
+) -> None:
+    # Requirement: an unconfirmed runner can still write to a retained workspace.
+    backend, _, store = fake_realm
+    run = RunSpec("survivor", bundle=_bundle(tmp_path), workspace_persistence="durable")
+    lease = await backend.prepare_run(run)
+    await backend.run_agent(_spec(), lease)
+    backend._cli_env["FAKE_DOCKER_SCENARIO"] = "termination-fails"
+    await backend.finalize_run(lease, "cancelled", retain=True)
+    before = store.read_bytes()
+    (runner,) = json.loads(before)["containers"].values()
+    assert runner["Config"]["Labels"]["io.conductor.resource"] == "runner"
+    identity = WorkspaceIdentity("docker", lease.lease_id, lease.incarnation)
+    with pytest.raises(WorkspaceAttachError, match="surviving"):
+        await DockerRunnerBackend().attach_run(run, identity, expect_staged=True)
+    assert store.read_bytes() == before
 
 
 @pytest.mark.asyncio
@@ -140,17 +192,18 @@ async def test_image_otel_runner_reuses_container_and_cleans_all_resources(
     assert any(
         row["argv"][:2] == ["exec", "-i"] and "--health" in row["argv"] for row in _rows(log)
     )
+    runner_name = argv[argv.index("--name") + 1]
+    identifier = json.loads(state.read_text())["containers"][runner_name]["Id"]
     await backend.finalize_run(lease, "succeeded")
     await backend.finalize_run(lease, "succeeded")
     # Requirement: normal runner retirement allows a graceful stop before removal.
-    runner_name = argv[argv.index("--name") + 1]
     assert [
         row["argv"]
         for row in _rows(log)
-        if row["argv"][-1] == runner_name and row["argv"][0] in {"kill", "stop", "rm"}
+        if row["argv"][-1] in (identifier, runner_name) and row["argv"][0] in {"kill", "stop", "rm"}
     ] == [
-        ["stop", "-t", "5", runner_name],
-        ["rm", "-f", runner_name],
+        ["stop", "-t", "5", identifier],
+        ["rm", "-f", identifier],
     ]
     assert backend.capabilities().interrupt is False
     assert json.loads(state.read_text(encoding="utf-8"))["containers"] == {}
@@ -586,8 +639,9 @@ async def test_cancellation_and_lease_finalization_share_runner_retirement(
     requests = 0
 
     async def hold_cleanup(lease, name, *, kill):
-        retiring.set()
-        await release_cleanup.wait()
+        if kill:
+            retiring.set()
+            await release_cleanup.wait()
         return await cleanup_container(lease, name, kill=kill)
 
     def observe_retirement(*args):

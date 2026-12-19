@@ -165,10 +165,18 @@ class _LeaseState:
     confirmed_ids: dict[str, str] = field(default_factory=dict)
     warned_missing_trace_context: bool = False
 
+    def record_container(self, name: str, output: str) -> str:
+        """Keep the create receipt through the final sweep, even after direct removal."""
+        identifier = output.strip()
+        if not re.fullmatch(r"[0-9a-f]{64}", identifier):
+            raise ExecutionSpecError("Docker create did not confirm a container ID")
+        self.confirmed_ids[name] = identifier
+        return identifier
+
 
 @dataclass(frozen=True)
 class _RunnerState:
-    name: str
+    identifier: str
     features: frozenset[str]
 
 
@@ -518,11 +526,10 @@ class DockerRunnerBackend:
         ) as path:
             argv = self._create_argv(command, lease, execution, name, attempt, path)
             rc, output, _stderr = await self._run_docker(argv)
-            identifier = output.strip()
-            if rc or not re.fullmatch(r"[0-9a-f]{64}", identifier):
+            if rc:
                 raise ExecutionSpecError("Docker MCP create did not confirm a container ID")
             # Keep the create receipt even if unlinking the env-file or inspection fails.
-            state.confirmed_ids[name] = identifier
+            identifier = state.record_container(name, output)
         labels = self._labels(lease, "exec") | {
             "io.conductor.step": spec.server,
             "io.conductor.attempt": str(attempt),
@@ -602,7 +609,7 @@ class DockerRunnerBackend:
                     (
                         "exec",
                         "-i",
-                        runner.name,
+                        runner.identifier,
                         "python",
                         "-m",
                         "conductor.runner.bridge",
@@ -789,18 +796,19 @@ class DockerRunnerBackend:
                 "conductor.aca_runner",
             )
         )
-        created = False
+        identifier = None
         try:
             with self._container_env_file(env) as env_file:
                 argv[1:1] = ("--env-file", env_file)
-                rc, _stdout, stderr = await self._run_docker(argv)
+                rc, stdout, stderr = await self._run_docker(argv)
             if rc != 0:
                 raise ConfigurationError(f"Docker runner create failed: {_bounded(stderr)}")
-            created = True
-            rc, _stdout, stderr = await self._run_docker(("start", name))
+            identifier = self._lease_states[self._lease_key(lease)].record_container(name, stdout)
+            await self._verify_created_volume(lease)
+            rc, _stdout, stderr = await self._run_docker(("start", identifier))
             if rc != 0:
                 raise ConfigurationError(f"Docker runner start failed: {_bounded(stderr)}")
-            health = await self._bridge_health(name, execution.image)
+            health = await self._bridge_health(identifier, execution.image)
             version = health.get("protocol_version")
             if version != 2:
                 raise _runner_rebuild_error(execution.image, f"reports protocol {version!r}")
@@ -811,14 +819,14 @@ class DockerRunnerBackend:
                 )
             features = health.get("features")
             return _RunnerState(
-                name=name,
+                identifier=identifier,
                 features=frozenset(feature for feature in features if isinstance(feature, str))
                 if isinstance(features, list)
                 else frozenset(),
             )
         except BaseException:
-            if created:
-                cleanup = asyncio.create_task(self._cleanup_container(lease, name, kill=True))
+            if identifier is not None:
+                cleanup = asyncio.create_task(self._cleanup_container(lease, identifier, kill=True))
                 await _await_task_cleanup(cast(asyncio.Task[object], cleanup))
             raise
 
@@ -853,9 +861,9 @@ class DockerRunnerBackend:
         except Exception:
             return  # Startup already cleaned a partially created container.
         removed = (
-            await self._cleanup_container(lease, runner.name, kill=True, graceful=True)
+            await self._cleanup_container(lease, runner.identifier, kill=True, graceful=True)
             if graceful
-            else await self._cleanup_container(lease, runner.name, kill=True)
+            else await self._cleanup_container(lease, runner.identifier, kill=True)
         )
         if not removed:
             raise _DockerFailure("Previous Docker runner could not be removed")
@@ -898,9 +906,9 @@ class DockerRunnerBackend:
             _WORKING_DIR_PROBE.encode("utf-8").hex() + "\n" + json.dumps(candidates)
         ).encode("ascii")
         try:
+            probe = ("python", "-I", "-S", "-c", _WORKING_DIR_BOOTSTRAP)
             rc, stdout, stderr = await self._run_docker(
-                ("exec", "-i", runner.name, "python", "-I", "-S", "-c", _WORKING_DIR_BOOTSTRAP),
-                stdin_bytes=stdin_bytes,
+                ("exec", "-i", runner.identifier, *probe), stdin_bytes=stdin_bytes
             )
         except OSError as exc:
             raise ConfigurationError(
@@ -1001,7 +1009,7 @@ class DockerRunnerBackend:
                 (
                     "exec",
                     "-i",
-                    runner.name,
+                    runner.identifier,
                     "python",
                     "-m",
                     "conductor.runner.bridge",
@@ -1022,17 +1030,17 @@ class DockerRunnerBackend:
         if (
             interrupt_signal is not None
             and "interrupt" not in runner.features
-            and runner.name not in self._warned_missing_interrupt
+            and runner.identifier not in self._warned_missing_interrupt
         ):
             logger.warning("Docker runner does not advertise interrupt; stopping the stream only")
-            self._warned_missing_interrupt.add(runner.name)
+            self._warned_missing_interrupt.add(runner.identifier)
         supports_trace_context = RUNNER_TRACE_CONTEXT_FEATURE in runner.features
         if on_dispatch is not None:
             on_dispatch()
         result = await stream_agent(
             binary,
             self._cli_env,
-            runner.name,
+            runner.identifier,
             mapped,
             on_event,
             interrupt_signal,
@@ -1108,6 +1116,17 @@ class DockerRunnerBackend:
             labels["io.conductor.retention"] = state.run.workspace_persistence
         return labels
 
+    def _matches_volume(
+        self, lease: WorkspaceLease, state: _LeaseState, labels: Mapping[str, str]
+    ) -> bool:
+        # Older retained volumes can lack the policy label. An explicit one must agree.
+        if (
+            "io.conductor.retention" in labels
+            and labels["io.conductor.retention"] != state.run.workspace_persistence
+        ):
+            return False
+        return all(labels.get(k) == v for k, v in self._volume_labels(lease, state).items())
+
     async def _ensure_volume(self, lease: WorkspaceLease, state: _LeaseState) -> bool:
         """Return whether our volume already existed; attached leases never mutate it."""
         volume = self._volume_name(lease)
@@ -1119,17 +1138,24 @@ class DockerRunnerBackend:
                     f"could not verify Docker workspace {volume}: {exc}"
                 ) from exc
             raise
-        expected = self._volume_labels(lease, state)
-        if existing is not None and all(existing.get(k) == v for k, v in expected.items()):
+        if existing is not None and self._matches_volume(lease, state, existing):
             return True
         if state.attached or (existing is not None and state.run.workspace_persistence is not None):
             reason = "missing" if existing is None else "label mismatch"
             raise WorkspaceAttachError(f"Docker workspace {volume} {reason}")
         if existing is not None:
+            # Only a previous ephemeral incarnation of this run may be restaged.
+            previous = existing.get("io.conductor.incarnation")
+            if (
+                not isinstance(previous, str)
+                or not re.fullmatch(r"[0-9a-f]{12}", previous)
+                or not self._matches_volume(replace(lease, incarnation=previous), state, existing)
+            ):
+                raise WorkspaceAttachError(f"Docker workspace {volume} label mismatch")
             rc, _stdout, stderr = await self._run_docker(("volume", "rm", "-f", volume))
             if rc != 0:
                 raise _DockerFailure(f"could not replace stale Docker volume: {_bounded(stderr)}")
-        create = ["volume", "create", *self._label_args(expected), volume]
+        create = ["volume", "create", *self._label_args(self._volume_labels(lease, state)), volume]
         rc, _stdout, stderr = await self._run_docker(create)
         if rc != 0:
             raise _DockerFailure(f"docker volume create failed: {_bounded(stderr)}")
@@ -1311,17 +1337,18 @@ class DockerRunnerBackend:
         """Read the committed marker via a stopped scratch container, not labels."""
         scratch = f"conductor-stage-{lease.lease_id[:8]}-{uuid4().hex[:6]}"
         destination = Path(tempfile.mkdtemp(prefix="conductor-probe-"))
-        created = False
+        identifier = None
         try:
-            rc, _stdout, stderr = await self._run_docker(
+            rc, stdout, stderr = await self._run_docker(
                 self._scratch_argv(lease, execution, scratch)
             )
             if rc != 0:
                 raise WorkspaceAttachError(f"Docker marker probe create failed: {_bounded(stderr)}")
-            created = True
+            state = self._lease_states[self._lease_key(lease)]
+            identifier = state.record_container(scratch, stdout)
             await self._verify_created_volume(lease)
             rc, _stdout, stderr = await self._run_docker(
-                ("cp", f"{scratch}:/workspace/.conductor-staged", str(destination / "marker"))
+                ("cp", f"{identifier}:/workspace/.conductor-staged", str(destination / "marker"))
             )
             if rc != 0:
                 error = stderr.strip().lower()
@@ -1338,9 +1365,11 @@ class DockerRunnerBackend:
         except OSError as exc:
             raise WorkspaceAttachError(f"Docker marker probe failed: {exc}") from exc
         finally:
-            if created:
-                await self._run_docker(("rm", "-f", scratch))
-            _remove_tree_with_retry(destination)
+            try:
+                if identifier is not None:
+                    await self._cleanup_container(lease, identifier, kill=False)
+            finally:
+                _remove_tree_with_retry(destination)
 
     async def _verify_attached_volume(self, lease: WorkspaceLease) -> None:
         state = self._lease_states[self._lease_key(lease)]
@@ -1358,9 +1387,7 @@ class DockerRunnerBackend:
             raise WorkspaceAttachError(
                 f"could not verify Docker workspace {volume}: {exc}"
             ) from exc
-        if labels is None or not all(
-            labels.get(key) == value for key, value in self._volume_labels(lease, state).items()
-        ):
+        if labels is None or not self._matches_volume(lease, state, labels):
             raise WorkspaceAttachError(f"Docker workspace {volume} missing or label mismatch")
 
     async def _stage_workspace(
@@ -1392,25 +1419,27 @@ class DockerRunnerBackend:
         scratch = f"conductor-stage-{lease.lease_id[:8]}-{uuid4().hex[:6]}"
         create_scratch = self._scratch_argv(lease, execution, scratch)
         staging = Path(tempfile.mkdtemp(prefix=f"conductor-stage-{lease.lease_id[:8]}-"))
+        identifier = None
         try:
             self._build_staging_tree(bundle, staging)
-            rc, _stdout, stderr = await self._run_docker(create_scratch)
+            rc, stdout, stderr = await self._run_docker(create_scratch)
             if rc != 0:
                 raise _DockerFailure(
                     self._version_hint(stderr)
                     or f"docker staging create failed: {_bounded(stderr)}"
                 )
+            identifier = state.record_container(scratch, stdout)
             await self._verify_created_volume(lease)
             source = PurePath(staging).as_posix().rstrip("/") + "/."
             rc, _stdout, stderr = await self._run_docker(
-                ("cp", "-a", source, f"{scratch}:/workspace")
+                ("cp", "-a", source, f"{identifier}:/workspace")
             )
             if rc != 0:
                 raise _DockerFailure(f"docker cp staging failed: {_bounded(stderr)}")
             marker = staging / ".conductor-staged"
             marker.write_text(bundle.staging_digest, encoding="utf-8")
             rc, _stdout, stderr = await self._run_docker(
-                ("cp", "-a", str(marker), f"{scratch}:/workspace/.conductor-staged")
+                ("cp", "-a", str(marker), f"{identifier}:/workspace/.conductor-staged")
             )
             if rc != 0:
                 raise _DockerFailure(f"docker cp marker failed: {_bounded(stderr)}")
@@ -1419,8 +1448,8 @@ class DockerRunnerBackend:
 
             async def cleanup_staging() -> None:
                 try:
-                    with contextlib.suppress(Exception):
-                        await self._run_docker(("rm", "-f", scratch))
+                    if identifier is not None:
+                        await self._cleanup_container(lease, identifier, kill=False)
                 finally:
                     try:
                         _remove_tree_with_retry(staging)
@@ -1577,7 +1606,7 @@ class DockerRunnerBackend:
         execution = spec.execution
         attempt = self._next_attempt(lease)
         name = self._exec_container_name(spec, lease, attempt)
-        created = False
+        identifier = None
         try:
             try:
                 await self._verify_attached_volume(lease)
@@ -1588,19 +1617,19 @@ class DockerRunnerBackend:
                     create_argv = self._create_argv(spec, lease, execution, name, attempt, env_file)
                     if on_dispatch is not None:
                         on_dispatch()
-                    rc, _stdout, stderr = await self._run_docker(create_argv)
+                    rc, output, stderr = await self._run_docker(create_argv)
                 if rc != 0:
                     return self._start_failed(
                         name, self._version_hint(stderr) or _bounded(stderr), started_at
                     )
-                created = True
+                identifier = self._lease_states[key].record_container(name, output)
                 # A vanished volume is silently auto-created by Docker on -v; detect
                 # the race after create and remove the container in finally.
                 await self._verify_created_volume(lease)
                 start_argv = ["start", "--attach"]
                 if spec.stdin is not None:
                     start_argv.append("--interactive")
-                start_argv.append(name)
+                start_argv.append(identifier)
                 start_rc, stdout, stderr = await self._run_docker(
                     start_argv,
                     stdin_bytes=spec.stdin,
@@ -1609,22 +1638,24 @@ class DockerRunnerBackend:
                 )
                 if start_rc == _CLI_TIMEOUT_RC:
                     cleanup_task = asyncio.create_task(
-                        self._cleanup_container(lease, name, kill=True)
+                        self._cleanup_container(lease, identifier, kill=True)
                     )
                     try:
                         removed = await asyncio.shield(cleanup_task)
                     except asyncio.CancelledError:
                         await _await_task_cleanup(cast(asyncio.Task[object], cleanup_task))
-                        created = not cleanup_task.result()
+                        if cleanup_task.result():
+                            identifier = None
                         raise
-                    created = not removed
+                    if removed:
+                        identifier = None
                     return CommandResult(
                         outcome="timed_out",
                         resolved_command=spec.command,
                         duration_seconds=time.monotonic() - started_at,
                     )
                 rc, inspect_stdout, inspect_stderr = await self._run_docker(
-                    ("inspect", "--format", "{{json .State}}", name)
+                    ("inspect", "--format", "{{json .State}}", identifier)
                 )
                 if rc != 0:
                     message = inspect_stderr or stderr
@@ -1657,14 +1688,19 @@ class DockerRunnerBackend:
             except json.JSONDecodeError as exc:
                 return self._start_failed(name, str(exc), started_at)
         except asyncio.CancelledError:
-            if created:
-                cleanup_task = asyncio.create_task(self._cleanup_container(lease, name, kill=True))
+            if identifier is not None:
+                cleanup_task = asyncio.create_task(
+                    self._cleanup_container(lease, identifier, kill=True)
+                )
                 await _await_task_cleanup(cast(asyncio.Task[object], cleanup_task))
-                created = not cleanup_task.result()
+                if cleanup_task.result():
+                    identifier = None
             raise
         finally:
-            if created:
-                cleanup_task = asyncio.create_task(self._cleanup_container(lease, name, kill=False))
+            if identifier is not None:
+                cleanup_task = asyncio.create_task(
+                    self._cleanup_container(lease, identifier, kill=False)
+                )
                 try:
                     await asyncio.shield(cleanup_task)
                 except asyncio.CancelledError:
@@ -1694,8 +1730,6 @@ class DockerRunnerBackend:
     async def _cleanup_container(
         self, lease: WorkspaceLease, name: str, *, kill: bool, graceful: bool = False
     ) -> bool:
-        state = self._lease_states.get(self._lease_key(lease))
-        confirmed_id = state is not None and name in state.confirmed_ids.values()
         failures: list[str] = []
         absent = False
         if kill:
@@ -1725,18 +1759,13 @@ class DockerRunnerBackend:
                 )
         try:
             rc, _stdout, stderr = await self._run_docker(("rm", "-f", name))
-            missing = "no such container" in stderr.lower()
-            if confirmed_id:
-                missing = (
-                    re.fullmatch(
-                        r"(?:error response from daemon: |error: )?no such (?:container|object): "
-                        + re.escape(name),
-                        stderr.strip(),
-                        re.IGNORECASE,
-                    )
-                    is not None
-                )
-            removed = rc == 0 or (rc != _CLI_TIMEOUT_RC and missing)
+            missing = re.fullmatch(
+                r"(?:error response from daemon: |error: )?no such (?:container|object): "
+                + re.escape(name),
+                stderr.strip(),
+                re.IGNORECASE,
+            )
+            removed = rc == 0 or (rc != _CLI_TIMEOUT_RC and missing is not None)
             if not removed:
                 failures.append(f"rm -f: {_bounded(stderr)} (exit {rc})")
         except Exception as exc:
@@ -1745,10 +1774,10 @@ class DockerRunnerBackend:
         if not removed and not absent:
             logger.warning(
                 "Docker cleanup unconfirmed for run_id=%s container=%s: %s. "
-                "Manual cleanup: docker rm -f %s",
+                "Only after confirming ownership and that the run has stopped: docker rm -f %s",
                 lease.lease_id,
                 name,
-                "removal not confirmed" if confirmed_id else _bounded("; ".join(failures)),
+                _bounded("; ".join(failures)) if kill else "removal not confirmed",
                 name,
             )
         return removed or absent
@@ -1781,8 +1810,6 @@ class DockerRunnerBackend:
                     "label=io.conductor.managed=true",
                     "--filter",
                     f"label=io.conductor.run_id={lease.lease_id}",
-                    "--filter",
-                    "label=io.conductor.resource=exec",
                 )
             )
             if rc != 0:
@@ -1813,7 +1840,12 @@ class DockerRunnerBackend:
                     raise WorkspaceAttachError(
                         f"Docker execution container {candidate} has unverifiable labels"
                     )
-                if not all(labels.get(k) == v for k, v in self._labels(lease, "exec").items()):
+                resource = labels.get("io.conductor.resource")
+                if resource == "scratch":
+                    continue  # Staging containers are never started.
+                if resource not in ("exec", "runner") or not all(
+                    labels.get(k) == v for k, v in self._labels(lease, resource).items()
+                ):
                     raise WorkspaceAttachError(
                         f"Docker execution container {candidate} has mismatched ownership labels"
                     )
@@ -1826,8 +1858,7 @@ class DockerRunnerBackend:
                 names = ", ".join(survivors)
                 raise WorkspaceAttachError(
                     f"Docker workspace has surviving execution containers: {names}. "
-                    f"Inspect them and clean up manually with docker rm -f {' '.join(survivors)} "
-                    "before resuming"
+                    "Verify their ownership and stop the previous run before manual cleanup."
                 )
         except (OSError, _DockerFailure) as exc:
             raise WorkspaceAttachError(
@@ -1918,34 +1949,34 @@ class DockerRunnerBackend:
             return
         try:
             data = json.loads(stdout)
-            labels = (
-                data[0]["Config"]["Labels"] if isinstance(data, list) else data["Config"]["Labels"]
-            )
-            name = data[0]["Name"] if isinstance(data, list) else data["Name"]
-        except (KeyError, TypeError, json.JSONDecodeError):
+            metadata = data[0] if isinstance(data, list) else data
+            labels = metadata["Config"]["Labels"]
+            name = metadata["Name"]
+            identifier = metadata["Id"]
+        except (IndexError, KeyError, TypeError, json.JSONDecodeError):
             self._warn_cleanup(lease, f"container {candidate} returned unverifiable metadata")
             return
-        expected = self._labels(lease, cast(str, labels.get("io.conductor.resource")))
-        valid_resource = labels.get("io.conductor.resource") in {"exec", "scratch", "runner"}
-        valid_labels = valid_resource and all(labels.get(k) == v for k, v in expected.items())
-        if not valid_labels or not isinstance(name, str) or _CONTAINER_NAME.match(name) is None:
-            self._warn_cleanup(lease, f"container {candidate} failed label/name verification")
+        resource = labels.get("io.conductor.resource") if isinstance(labels, dict) else None
+        if (
+            resource not in ("exec", "scratch", "runner")
+            or not all(labels.get(k) == v for k, v in self._labels(lease, resource).items())
+            or not isinstance(name, str)
+            or _CONTAINER_NAME.match(name) is None
+            or not isinstance(identifier, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", identifier)
+        ):
+            self._warn_cleanup(lease, f"container {candidate} failed ownership verification")
             return
         state = self._lease_states.get(self._lease_key(lease))
-        if state is not None and (identifier := state.confirmed_ids.get(name.removeprefix("/"))):
-            metadata = data[0] if isinstance(data, list) else data
-            if metadata.get("Id") != identifier:
-                logger.warning(
-                    "Skipping replacement Docker container %s (run_id=%s)",
-                    candidate,
-                    lease.lease_id,
-                )
-                return
-            await self._cleanup_container(lease, identifier, kill=False)
+        if state is None:
             return
-        rc, _stdout, stderr = await self._run_docker(("rm", "-f", candidate))
-        if rc != 0 and "no such container" not in stderr.lower():
-            self._warn_cleanup(lease, f"could not remove container {candidate}: {_bounded(stderr)}")
+        expected = state.confirmed_ids.get(name.removeprefix("/"))
+        if expected is not None and identifier != expected:
+            logger.warning(
+                "Skipping replacement Docker container %s (run_id=%s)", candidate, lease.lease_id
+            )
+            return
+        await self._cleanup_container(lease, identifier, kill=False)
 
     async def _finalize_volume(self, lease: WorkspaceLease) -> None:
         volume = self._volume_name(lease)
@@ -1957,7 +1988,12 @@ class DockerRunnerBackend:
         if labels is None:
             return
         expected = self._labels(lease, "workspace")
-        if not all(labels.get(k) == v for k, v in expected.items()):
+        state = self._lease_states.get(self._lease_key(lease))
+        if (
+            not all(labels.get(k) == v for k, v in expected.items())
+            or state is None
+            or labels.get("io.conductor.retention") != state.run.workspace_persistence
+        ):
             self._warn_cleanup(lease, f"volume {volume} failed label verification")
             return
         rc, _stdout, stderr = await self._run_docker(("volume", "rm", "-f", volume))
@@ -1967,11 +2003,10 @@ class DockerRunnerBackend:
     @staticmethod
     def _warn_cleanup(lease: WorkspaceLease, reason: str) -> None:
         logger.warning(
-            "Docker cleanup failed for run_id=%s: %s. Manual cleanup: "
-            "docker ps -aq --filter label=io.conductor.run_id=%s | xargs docker rm -f; "
-            "docker volume rm -f conductor-ws-%s",
+            "Docker cleanup failed for run_id=%s: %s. Before manual cleanup, confirm the run "
+            "has stopped and verify resource labels, incarnation %s and mounts. "
+            "Preserve retained workspaces.",
             lease.lease_id,
             reason,
-            lease.lease_id,
-            lease.lease_id,
+            lease.incarnation,
         )
