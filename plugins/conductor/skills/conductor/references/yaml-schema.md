@@ -184,6 +184,8 @@ agents:
         maximum: number             # Inclusive upper bound, number type only
         minLength: int              # Inclusive min length, string type only
         maxLength: int              # Inclusive max length, string type only
+        minItems: int               # Inclusive min count, array type only
+        maxItems: int               # Inclusive max count, array type only
         nullable: bool              # Allow null (default false)
         required: bool              # Default true; false only inside properties
         items:                      # For array types: schema of items
@@ -690,7 +692,9 @@ output:
 output:
   items:
     type: array
-    description: List of items
+    description: One to three items
+    minItems: 1
+    maxItems: 3
     items:
       type: string
 ```
@@ -724,11 +728,13 @@ Constraints apply recursively inside object properties and array items.
 | `pattern` | `string` | Regex, Python `re.search` semantics on every provider. Unanchored unless you write `^`/`$`. Bounded to 1 second, so a backtracking pattern fails validation instead of hanging the run. |
 | `minimum` / `maximum` | `number` | Inclusive numeric bounds. |
 | `minLength` / `maxLength` | `string` | Inclusive length bounds. |
+| `minItems` / `maxItems` | `array` | Inclusive, non-negative integer counts. Either bound works without `items`. |
 | `nullable` | any | Permit null. Default `false`. |
 | `required` | object properties | Default `true`. Rejected on a root-level output field — valid only inside `properties`. |
 
 Illegal combinations fail at load time: `pattern` on a number, an `enum` member
-that does not match the declared type, `minLength` above `maxLength`, a regex
+that does not match the declared type, `minLength` above `maxLength`,
+`minItems` above `maxItems`, a regex
 that does not compile. Unknown keys are rejected too, so a misspelled
 `minlength` fails validation rather than silently leaving the field
 unconstrained.

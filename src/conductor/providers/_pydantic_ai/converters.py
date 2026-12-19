@@ -368,6 +368,7 @@ def _map_output_field_type(
     if field.type == "boolean":
         return bool
     if field.type == "array":
+        item_type = Any
         if field.items:
             item_type = _build_array_item_type(
                 field.items,
@@ -375,8 +376,12 @@ def _map_output_field_type(
                 depth=depth + 1,
                 max_depth=max_depth,
             )
-            return list[item_type]
-        return list[Any]
+        # Bind the bounds to the list itself, including when it is a nested array item.
+        if field.minItems is not None or field.maxItems is not None:
+            return Annotated[
+                list[item_type], Field(min_length=field.minItems, max_length=field.maxItems)
+            ]
+        return list[item_type]
     if field.type == "object":
         if field.properties:
             return _build_pydantic_model(

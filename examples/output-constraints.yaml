@@ -5,6 +5,7 @@
 # - `pattern`: regular expression matching (Python re.search semantics)
 # - `minimum` and `maximum`: numeric range boundaries
 # - `minLength` and `maxLength`: string length boundaries
+# - `minItems` and `maxItems`: array size boundaries
 # - `required`: optional object properties (`required: false` inside object)
 # - `nullable`: fields that permit null values (`nullable: true`)
 #
@@ -14,7 +15,7 @@
 
 workflow:
   name: output-constraints
-  description: Workflow demonstrating all eight output field schema constraints
+  description: Workflow demonstrating output field constraints
   version: "1.0.0"
   entry_point: audit_evaluator
 
@@ -34,7 +35,8 @@ agents:
     model: gpt-5.5
     prompt: |
       Evaluate the audit ticket {{ workflow.input.ticket_id }}.
-      Return the verdict, score, reference ticket, summary, optional notes, and metadata object.
+      Return the verdict, score, reference ticket, summary, one to three reasons
+      for the verdict, optional notes, and metadata object.
     output:
       verdict:
         type: string
@@ -54,6 +56,12 @@ agents:
         minLength: 5
         maxLength: 200
         description: Brief summary string between 5 and 200 characters
+      reasons:
+        type: array
+        minItems: 1
+        maxItems: 3
+        items:
+          type: string
       notes:
         type: string
         nullable: true
@@ -82,6 +90,7 @@ output:
   ticket_ref: "{{ audit_evaluator.output.ticket_ref }}"
   score: "{{ audit_evaluator.output.score }}"
   summary: "{{ audit_evaluator.output.summary }}"
+  reasons: "{{ audit_evaluator.output.reasons | tojson }}"
   notes: "{{ audit_evaluator.output.notes if audit_evaluator.output.notes is not none else '' }}"
   comments: >-
     {{ audit_evaluator.output.details.comments

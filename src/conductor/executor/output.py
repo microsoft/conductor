@@ -72,7 +72,7 @@ def validate_output(
 
 
 def _check_constraints(field_name: str, value: Any, field_def: OutputField) -> None:
-    """Validate scalar constraints (enum, length, pattern, range) for a field.
+    """Validate scalar constraints and array lengths for a field.
 
     Called after the type check has passed, so ``value`` is known to match
     ``field_def.type``. Raises ``ValidationError`` with a suggestion on failure.
@@ -82,6 +82,19 @@ def _check_constraints(field_name: str, value: Any, field_def: OutputField) -> N
             f"Output field '{field_name}' must be one of {field_def.enum!r}, got {value!r}",
             suggestion=f"Ensure '{field_name}' is one of {field_def.enum!r}",
         )
+
+    if field_def.type == "array":
+        count = len(value)
+        if field_def.minItems is not None and count < field_def.minItems:
+            raise ValidationError(
+                f"Output field '{field_name}' requires minItems {field_def.minItems}, got {count}",
+                suggestion=f"Return at least {field_def.minItems} items for '{field_name}'",
+            )
+        if field_def.maxItems is not None and count > field_def.maxItems:
+            raise ValidationError(
+                f"Output field '{field_name}' exceeds maxItems {field_def.maxItems}, got {count}",
+                suggestion=f"Return at most {field_def.maxItems} items for '{field_name}'",
+            )
 
     if field_def.type == "string":
         if field_def.minLength is not None and len(value) < field_def.minLength:
