@@ -33,8 +33,9 @@ unless two registries publish a workflow with the same name (see
 
 ## Host Configuration
 
-`conductor mcp serve` speaks **stdio only** in v1 ([Limits](#limits),
-DD9) — the transport every current MCP host spawns a local server over.
+`conductor mcp serve` uses the MCP Python SDK v2 and speaks **stdio only**
+([Limits](#limits), DD9). Hosts using the previous SDK can still connect
+over stdio; the SDK upgrade doesn't require a new host configuration.
 Configure your host to run the command as a subprocess.
 
 ### Claude Code
@@ -519,7 +520,7 @@ carried tool payloads to begin with.
 
 ### stdio only (DD9)
 
-No Streamable HTTP transport, no OAuth, in v1. stdio is what every current
+No Streamable HTTP transport or OAuth. stdio is what every current
 MCP host already spawns, needs no auth story beyond process ownership,
 and has no observed tool-call timeout. `web/auth.py`'s existing token-file
 model is the intended reuse point when HTTP transport lands.

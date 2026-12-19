@@ -198,13 +198,13 @@ async def _launch_wait_smoke_and_get_run_id(params: StdioServerParameters) -> st
             # `middle_duration_ms` has a workflow-level default, but the
             # generated schema marks every declared input `required`
             # regardless -- supply it explicitly rather than relying on
-            # the SDK's `validate_input` accepting an omission.
+            # the server accepting an omission.
             result = await session.call_tool(
                 "wait_smoke", {"middle_duration_ms": 100, "_wait_seconds": 0}
             )
-            assert result.isError is not True, result
-            assert result.structuredContent is not None
-            return str(result.structuredContent["run_id"])
+            assert result.is_error is not True, result
+            assert result.structured_content is not None
+            return str(result.structured_content["run_id"])
 
     return await asyncio.wait_for(_dispatch(), timeout=_STARTUP_TIMEOUT_SECONDS)
 

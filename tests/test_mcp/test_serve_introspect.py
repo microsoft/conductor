@@ -13,7 +13,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from mcp.shared.memory import create_connected_server_and_client_session
+from mcp import Client
 
 from conductor.fleet.records import RunRecord, TerminalRunRecord, write_run_record
 from conductor.mcp.serve.catalogue import build_catalogue
@@ -166,7 +166,7 @@ class TestIntrospectProtocolDispatch:
     async def test_introspect_tools_absent_from_tools_list_by_default(self) -> None:
         server = build_server(_empty_catalogue(), ServeOptions())
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             result = await client.list_tools()
 
         names = {tool.name for tool in result.tools}
@@ -189,18 +189,18 @@ class TestIntrospectProtocolDispatch:
         options = ServeOptions(toolsets=("workflows", "runs", "introspect"))
         server = build_server(_empty_catalogue(), options)
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             listed = await client.list_tools()
             assert "conductor_run_events" in {tool.name for tool in listed.tools}
 
             result = await client.call_tool("conductor_run_events", {"run_id": "proto0001"})
 
-        assert result.isError is not True
-        assert result.structuredContent is not None
-        assert result.structuredContent["run_id"] == "proto0001"
+        assert result.is_error is not True
+        assert result.structured_content is not None
+        assert result.structured_content["run_id"] == "proto0001"
         # R4's default redaction must survive the real protocol round trip,
         # not just a direct function call.
-        assert _SECRET_ARGUMENT not in json.dumps(result.structuredContent)
+        assert _SECRET_ARGUMENT not in json.dumps(result.structured_content)
 
     @pytest.mark.asyncio
     async def test_introspect_full_propagates_through_call_tool(
@@ -217,10 +217,10 @@ class TestIntrospectProtocolDispatch:
         options = ServeOptions(toolsets=("workflows", "runs", "introspect"), introspect_full=True)
         server = build_server(_empty_catalogue(), options)
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             result = await client.call_tool("conductor_run_events", {"run_id": "proto0002"})
 
-        assert _SECRET_ARGUMENT in json.dumps(result.structuredContent)
+        assert _SECRET_ARGUMENT in json.dumps(result.structured_content)
 
     @pytest.mark.asyncio
     async def test_introspect_tool_call_refused_when_toolset_disabled(self) -> None:
@@ -229,10 +229,10 @@ class TestIntrospectProtocolDispatch:
         (DD3: the gate must hold regardless of what a client cached)."""
         server = build_server(_empty_catalogue(), ServeOptions())
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             result = await client.call_tool("conductor_run_events", {"run_id": "anything"})
 
-        assert result.isError is True
+        assert result.is_error is True
 
 
 class TestDiagnoseProtocolDispatch:
@@ -240,7 +240,7 @@ class TestDiagnoseProtocolDispatch:
     async def test_diagnose_tools_absent_from_tools_list_by_default(self) -> None:
         server = build_server(_empty_catalogue(), ServeOptions())
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             result = await client.list_tools()
 
         names = {tool.name for tool in result.tools}
@@ -253,23 +253,23 @@ class TestDiagnoseProtocolDispatch:
         options = ServeOptions(toolsets=("workflows", "runs", "diagnose"))
         server = build_server(_empty_catalogue(), options)
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             listed = await client.list_tools()
             assert "conductor_doctor" in {tool.name for tool in listed.tools}
 
             result = await client.call_tool("conductor_doctor", {})
 
-        assert result.isError is not True
-        assert result.structuredContent is not None
+        assert result.is_error is not True
+        assert result.structured_content is not None
 
     @pytest.mark.asyncio
     async def test_diagnose_tool_call_refused_when_toolset_disabled(self) -> None:
         server = build_server(_empty_catalogue(), ServeOptions())
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             result = await client.call_tool("conductor_doctor", {})
 
-        assert result.isError is True
+        assert result.is_error is True
 
 
 # ---------------------------------------------------------------------------

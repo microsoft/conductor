@@ -367,6 +367,10 @@ The Copilot provider passes MCP server configurations directly to the Copilot SD
 
 ### Claude Provider
 
+The `claude` and `openai` providers and direct `type: mcp` steps use the MCP
+Python SDK v2. Existing stdio servers can keep their own SDK versions. See
+[MCP tool spans](telemetry.md#mcp-tool-spans) for tracing across processes.
+
 The Claude provider uses Conductor's built-in `MCPManager` to spawn and manage MCP server connections. It:
 
 - Connects to `stdio` servers only

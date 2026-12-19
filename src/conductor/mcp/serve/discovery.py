@@ -33,7 +33,6 @@ their own ``name`` parameter.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 import jsonschema
@@ -46,12 +45,8 @@ from conductor.mcp.serve.toolgen import WAIT_SECONDS_PARAM
 if TYPE_CHECKING:
     from conductor.mcp.serve.catalogue import Catalogue
     from conductor.mcp.serve.options import ServeOptions
+    from conductor.mcp.serve.protocol import ProgressSender
     from conductor.registry.config import RegistriesConfig
-
-# Matches `invoke.py::_ProgressSender`'s own shape -- redefined locally
-# (rather than importing that private alias) since this module's only use
-# of it is forwarding straight through to `invoke_workflow_tool`.
-_ProgressSender = Callable[[str | int, float, float | None, str | None], Awaitable[None]]
 
 # NFR6: hard bound on the number of workflows `conductor_find_workflow` ever
 # returns in one call, regardless of how many entries match. A 1,000-workflow
@@ -71,16 +66,13 @@ def _validate_inputs_against_entry_schema(
     ``inputSchema`` (review round 1).
 
     The discovery pair's own fixed ``inputSchema`` (``server.py::_DISCOVERY_TOOLS``)
-    can only assert that ``inputs`` is an object -- the SDK has no way to know
-    which workflow's schema applies until ``name`` is read at call time, so it
-    cannot type-check ``inputs`` the way it type-checks a direct-mode tool's
-    flattened arguments (``jsonschema.validate(instance=arguments,
-    schema=tool.inputSchema)``, ``mcp.server.lowlevel.server.Server.call_tool``).
+    can only assert that ``inputs`` is an object. The server cannot know
+    which workflow's schema applies until ``name`` is read at call time.
     This performs that exact same check against the resolved entry's schema, so
     a wrongly-typed value (e.g. a string for a numeric input) is rejected here
     exactly as it would be at the protocol layer in direct mode, instead of
     reaching :func:`~conductor.fleet.launch.build_typed_launch_inputs`, which
-    assumes SDK-equivalent validation already happened.
+    assumes schema validation already happened.
 
     A ``name`` this catalogue does not publish is left alone here --
     :func:`~conductor.mcp.serve.invoke.invoke_workflow_tool` already raises
@@ -93,7 +85,7 @@ def _validate_inputs_against_entry_schema(
     for entry in catalogue.entries:
         if entry.tool_name == name:
             try:
-                jsonschema.validate(instance=inputs, schema=entry.tool.inputSchema)
+                jsonschema.validate(instance=inputs, schema=entry.tool.input_schema)
             except jsonschema.ValidationError as exc:
                 raise LaunchError(f"Invalid input for {name!r}: {exc.message}") from exc
             return
@@ -139,7 +131,7 @@ def conductor_find_workflow(query: str = "", *, catalogue: Catalogue) -> dict[st
                 {
                     "name": entry.tool_name,
                     "description": entry.tool.description,
-                    "input_schema": entry.tool.inputSchema,
+                    "input_schema": entry.tool.input_schema,
                     "registry": entry.registry,
                     "workflow": entry.workflow,
                 }
@@ -161,8 +153,7 @@ async def conductor_run_workflow(
     options: ServeOptions,
     tracker: LaunchTracker,
     registries_config: RegistriesConfig | None = None,
-    progress_token: str | int | None = None,
-    send_progress: _ProgressSender | None = None,
+    send_progress: ProgressSender | None = None,
 ) -> tuple[list[TextContent | ResourceLink], dict[str, Any]]:
     """``conductor_run_workflow(name, inputs, _wait_seconds?)`` (E12-T1, FR9).
 
@@ -188,7 +179,6 @@ async def conductor_run_workflow(
         tracker: This server process's :class:`~conductor.mcp.serve.invoke.LaunchTracker` (R3).
         registries_config: The configured registries; defaults to
             ``registry.config.load_config()``.
-        progress_token: The caller-supplied MCP progress token, if any.
         send_progress: Forwarded to ``invoke_workflow_tool`` unchanged.
 
     Returns:
@@ -224,6 +214,5 @@ async def conductor_run_workflow(
         options=options,
         tracker=tracker,
         registries_config=registries_config,
-        progress_token=progress_token,
         send_progress=send_progress,
     )

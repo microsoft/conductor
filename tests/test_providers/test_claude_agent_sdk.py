@@ -3537,7 +3537,7 @@ class TestSettingsDirAddDirs:
         Asserting ``options.add_dirs`` alone proves only that Conductor set the
         field. ``settings_dir`` has no fallback delivery path -- there is no
         prompt-injection equivalent that could carry a settings tier -- and the
-        pin is ``claude-agent-sdk>=0.2.82``, a floor with no ceiling, so a lock
+        SDK requirement has a floor with no ceiling, so a lock
         bump that renamed or dropped the flag would leave every other test in
         this class green with the feature silently dead.
         """

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import sys
-from datetime import timedelta
 from pathlib import Path
 from typing import Literal
 
@@ -80,13 +79,13 @@ async def test_environment_delivery_through_real_sdk(
                 with anyio.fail_after(15):
                     async with (
                         stdio_client(params) as (reader, writer),
-                        ClientSession(reader, writer, timedelta(seconds=5)) as session,
+                        ClientSession(reader, writer, read_timeout_seconds=5.0) as session,
                     ):
                         await session.initialize()
                         await session.list_tools()
                         await target.validate_started()
                         result = await session.call_tool("receive")
-                        assert result.isError is (failure == "call")
+                        assert result.is_error is (failure == "call")
             except ExceptionGroup as error:
                 assert failure == "startup"
                 assert _CANARY not in str(error)
@@ -126,7 +125,7 @@ async def test_environment_sdk_defaults_do_not_preserve_operator_context(realm: 
         async with stdio_client(
             StdioServerParameters(command=sys.executable, args=[str(_PEER), "--peer", str(receipt)])
         ) as (reader, writer):
-            async with ClientSession(reader, writer, timedelta(seconds=5)) as session:
+            async with ClientSession(reader, writer, read_timeout_seconds=5.0) as session:
                 await session.initialize()
                 await session.call_tool("receive")
     peer = PeerReceipt.model_validate_json(receipt.read_text())

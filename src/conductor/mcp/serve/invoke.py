@@ -41,9 +41,8 @@ Flow, in order (data flows A/B in the design doc):
    completion, bounded in size (NFR6, E9-T6); a run handle in every other
    case.
 
-Argument validation against a tool's ``inputSchema`` is the SDK's own job
-(``@server.call_tool(validate_input=True)``, the default) -- this module
-does not duplicate it.
+The server validates arguments against the published ``inputSchema``
+before dispatch. Discovery also validates the selected workflow's inputs.
 """
 
 from __future__ import annotations
@@ -52,14 +51,12 @@ import json
 import os
 import tempfile
 import time
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from mcp.types import ResourceLink, TextContent
-from pydantic import AnyUrl
 
 from conductor.cli.bg_runner import BackgroundLaunch, launch_background
 from conductor.cli.pid import is_process_alive
@@ -75,6 +72,9 @@ from conductor.mcp.serve.toolgen import WAIT_SECONDS_PARAM
 from conductor.registry.cache import fetch_workflow
 from conductor.registry.config import RegistriesConfig
 from conductor.registry.config import load_config as load_registries_config
+
+if TYPE_CHECKING:
+    from conductor.mcp.serve.protocol import ProgressSender
 
 # ---------------------------------------------------------------------------
 # Errors
@@ -375,23 +375,18 @@ Matches the Fleet Manager Runs screen's own ~2s poll cadence
 server's own polling needs to be finer-grained than the UI that already
 polls the same event log."""
 
-_ProgressSender = Callable[[str | int, float, float | None, str | None], Awaitable[None]]
-
 
 async def _await_terminal_or_gate(
     run_id: str,
     *,
     deadline: float,
-    progress_token: str | int | None,
-    send_progress: _ProgressSender | None,
+    send_progress: ProgressSender | None,
 ) -> tuple[RunSummary | None, TerminalRunRecord | None]:
     """Poll ``run_id`` until a terminal state or ``at-gate`` is derived, or
     ``deadline`` (a ``time.monotonic()`` timestamp) passes (E9-T4).
 
-    Emits progress via ``send_progress`` once per poll iteration when both
-    it and ``progress_token`` were supplied (E9-T5); silently skipped
-    otherwise -- DD2's caveat that this liveness channel only works when
-    the caller opted into a ``progressToken``.
+    Reports progress once per poll iteration. The request-scoped sender
+    only emits notifications when the caller opted in (E9-T5).
 
     Returns ``(summary, terminal)``. At most one is non-``None``: a live
     run yields ``summary`` (whose ``status`` may be ``"running"``,
@@ -419,12 +414,10 @@ async def _await_terminal_or_gate(
         if now >= deadline:
             return summary, None
 
-        if progress_token is not None and send_progress is not None:
+        if send_progress is not None:
             progress += 1.0
             status_label = summary.status if summary is not None else "starting"
-            await send_progress(
-                progress_token, progress, None, f"Waiting for run {run_id} ({status_label})..."
-            )
+            await send_progress(progress, None, f"Waiting for run {run_id} ({status_label})...")
 
         remaining = max(deadline - now, 0.0)
         await _sleep(min(_POLL_INTERVAL_SECONDS, remaining))
@@ -557,9 +550,9 @@ def _shape_output_result(
     size = path.stat().st_size
     link = ResourceLink(
         type="resource_link",
-        uri=AnyUrl(path.resolve().as_uri()),
+        uri=path.resolve().as_uri(),
         name=f"{run_id}-output",
-        mimeType="application/json",
+        mime_type="application/json",
         size=size,
     )
     text = TextContent(
@@ -738,20 +731,16 @@ async def invoke_workflow_tool(
     options: ServeOptions,
     tracker: LaunchTracker,
     registries_config: RegistriesConfig | None = None,
-    progress_token: str | int | None = None,
-    send_progress: _ProgressSender | None = None,
+    send_progress: ProgressSender | None = None,
 ) -> tuple[list[TextContent | ResourceLink], dict[str, Any]]:
     """Handle one ``tools/call`` for a generated workflow tool (E9).
 
-    Returns a ``(content, structuredContent)`` pair -- the exact shape the
-    pinned SDK's ``@server.call_tool()`` decorator accepts as
-    ``CombinationContent`` -- so a future caller wiring this onto the live
-    ``Server`` (e.g. a later epic's toolset dispatch) can simply forward the
-    return value.
+    Returns a ``(content, structuredContent)`` pair for the server to
+    forward without replacing the text or resource links.
 
     Args:
         tool_name: The tool name from the ``tools/call`` request.
-        arguments: The (already schema-validated, per the SDK) tool
+        arguments: The already schema-validated tool
             arguments, including the reserved ``_wait_seconds`` if the
             caller supplied it.
         catalogue: The frozen catalogue built at startup.
@@ -759,13 +748,7 @@ async def invoke_workflow_tool(
         tracker: This server process's :class:`LaunchTracker` (R3).
         registries_config: The configured registries; defaults to
             ``registry.config.load_config()``, overridable for tests.
-        progress_token: The caller-supplied MCP progress token, if any
-            (usually read from ``request_context.meta.progressToken``).
-        send_progress: An async callable matching
-            ``ServerSession.send_progress_notification``'s signature, used
-            to emit ``notifications/progress`` during a bounded wait
-            (E9-T5). ``None`` (the default) silently disables progress
-            regardless of ``progress_token``.
+        send_progress: Request-scoped progress reporter for bounded waits (E9-T5).
 
     Raises:
         UnknownToolError: If ``tool_name`` isn't in the catalogue, or its
@@ -853,7 +836,6 @@ async def invoke_workflow_tool(
     summary, terminal = await _await_terminal_or_gate(
         launch.run_id,
         deadline=deadline,
-        progress_token=progress_token,
         send_progress=send_progress,
     )
     return _final_result(launch, entry, started_at, summary, terminal)

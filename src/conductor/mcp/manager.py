@@ -27,7 +27,7 @@ import uuid
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import anyio
 from pydantic import ValidationError as ProtocolValidationError
@@ -40,28 +40,29 @@ from conductor.execution.types import ManagedWorkspaceContext, ProcessLaunchSpec
 from conductor.mcp.diagnostics import (
     SAFE_TRANSPORT_DIAGNOSTICS,
     install_safe_record_factory,
+    without_mcp_baggage,
 )
 from conductor.mcp.stdio_health import StdioHealth
 
 logger = logging.getLogger(__name__)
 
-# Try to import the MCP SDK
-try:
-    from mcp import ClientSession
-    from mcp.client.stdio import StdioServerParameters, stdio_client
-    from mcp.types import PaginatedRequestParams, TextContent
+if TYPE_CHECKING:
+    from mcp import ClientSession as Session
+    from mcp.types import Tool
 
+try:
+    import mcp
 except ImportError:
-    ClientSession = None  # type: ignore[misc, assignment]
-    StdioServerParameters = None  # type: ignore[misc, assignment]
-    stdio_client = None  # type: ignore[misc, assignment]
-    TextContent = None  # type: ignore[misc, assignment]
-    PaginatedRequestParams = None  # type: ignore[misc, assignment]
+    ClientSession = StdioServerParameters = stdio_client = TextContent = None
+else:
+    ClientSession = mcp.ClientSession
+    StdioServerParameters = mcp.StdioServerParameters
+    stdio_client = mcp.stdio_client
+    TextContent = mcp.types.TextContent
 
 MCP_SDK_AVAILABLE = ClientSession is not None
 
 
-_MISSING: Any = object()
 _CLEANUP_TIMEOUT_SECONDS = 30.0
 # The event loop only weakly references tasks blocked in transport teardown.
 _PENDING_LIFECYCLES: set[asyncio.Task[None]] = set()
@@ -100,20 +101,14 @@ def _scrub_log_value(obj: Any) -> Any:
     return active.scrub(obj)
 
 
-def _mcp_field(model: Any, current_name: str, legacy_name: str) -> Any:
-    """Read a model field renamed between MCP 1.x and 2.x."""
-    value = getattr(model, current_name, _MISSING)
-    if value is _MISSING:
-        value = getattr(model, legacy_name)
-    return value
-
-
-async def _list_all_tools(session: Any) -> list[Any]:
+async def _list_all_tools(session: Session) -> list[Tool]:
     """Return every tool a server advertises, following ``tools/list`` pagination."""
+    from mcp.types import PaginatedRequestParams
+
     response = await session.list_tools()
     tools = list(response.tools)
     seen: set[str] = set()
-    while isinstance(cursor := _mcp_field(response, "next_cursor", "nextCursor"), str):
+    while isinstance(cursor := response.next_cursor, str):
         if cursor in seen:
             raise RuntimeError("MCP server repeated a tools/list pagination cursor")
         seen.add(cursor)
@@ -204,7 +199,7 @@ class MCPManager:
             ImportError: If MCP SDK is not installed.
         """
         if not MCP_SDK_AVAILABLE:
-            raise ImportError("MCP SDK not installed. Install with: uv add 'mcp>=1.0.0'")
+            raise ImportError("MCP SDK not installed. Install with: uv add 'mcp>=2.4.0,<3'")
 
         install_safe_record_factory()
         self._safe_transport_diagnostics: dict[str, bool] = {}
@@ -409,6 +404,7 @@ class MCPManager:
                             transport_context = open_stdio(params, errlog=sink)
                         else:
                             transport_context = open_stdio(params)
+                        stack.enter_context(without_mcp_baggage())
                         owner.resources.append(transport_context)
                         transport = await stack.enter_async_context(transport_context)
                         owner.resources.append(transport)
@@ -426,7 +422,7 @@ class MCPManager:
                                 {
                                     "name": prefixed_name,
                                     "description": tool.description or "",
-                                    "input_schema": _mcp_field(tool, "input_schema", "inputSchema"),
+                                    "input_schema": tool.input_schema,
                                     "server": name,
                                     "original_name": tool.name,
                                 }
@@ -610,7 +606,8 @@ class MCPManager:
         )
 
         try:
-            result = await session.call_tool(original_name, arguments=arguments)
+            with without_mcp_baggage():
+                result = await session.call_tool(original_name, arguments=arguments)
 
             # Extract text content from result
             # The result.content is a list of content items
@@ -628,7 +625,7 @@ class MCPManager:
             response_text = "\n".join(text_parts) if text_parts else ""
 
             # If no text content, try structured content
-            structured = _mcp_field(result, "structured_content", "structuredContent")
+            structured = result.structured_content
             if not response_text and structured:
                 response_text = str(structured)
 
@@ -701,10 +698,10 @@ class MCPManager:
 
             {"content": [...], "structured": dict | None, "is_error": bool}
 
-        where each entry of ``content`` is a JSON-safe dict produced by
-        ``block.model_dump(mode="json")`` (with a ``{"type", "text"}`` fallback
+        where each entry of ``content`` retains the workflow keys ``mimeType``
+        and ``meta`` (with a ``{"type", "text"}`` fallback
         for blocks that are not pydantic models). ``structured`` is read from
-        the ``structuredContent``/``structured_content`` field and is strictly
+        the ``structured_content`` field and is strictly
         ``dict | None`` — any other shape is a malformed MCP response.
         ``is_error`` mirrors the result's error flag.
 
@@ -739,17 +736,21 @@ class MCPManager:
         if not session:
             raise RuntimeError(f"No session for server: {server_name}")
 
+        from mcp import ConnectionClosedError, MCPError
+
         safe = self._safe_transport_diagnostics.get(server_name, False)
         token = SAFE_TRANSPORT_DIAGNOSTICS.set(safe)
-        from mcp import McpError
-
         transport = self._stdio.get(server_name)
         try:
-            if transport is not None:
-                if transport.closed:
-                    raise anyio.EndOfStream
-                transport.observe(session)
-            result = await session.call_tool(tool_name, arguments=arguments)
+            if transport is not None and transport.closed:
+                raise anyio.EndOfStream
+            with without_mcp_baggage():
+                result = await session.call_tool(tool_name, arguments=arguments)
+        except ConnectionClosedError:
+            # Only the SDK synthesizes this subclass; a peer can send the same code before EOF.
+            raise McpTransportError(
+                f"MCP tool transport closed for server '{server_name}'"
+            ) from None
         except (
             anyio.EndOfStream,
             anyio.BrokenResourceError,
@@ -764,13 +765,7 @@ class MCPManager:
             raise McpTransportError(
                 f"MCP tool call failed: {tool_name}: {_scrub_log_value(str(error))}"
             ) from error
-        except McpError as error:
-            if transport is None or not transport.lost_response(error.error):
-                raise
-            raise McpTransportError(
-                f"MCP tool transport closed for server '{server_name}'"
-            ) from None
-        except (TimeoutError, ProtocolValidationError):
+        except (MCPError, TimeoutError, ProtocolValidationError):
             raise
         except Exception as e:
             if safe:
@@ -787,9 +782,16 @@ class MCPManager:
         content: list[dict[str, Any]] = []
         for block in result.content or []:
             try:
-                dumped = block.model_dump(mode="json")
+                dumped = block.model_dump(mode="json", by_alias=True)
             except Exception:
                 dumped = {"type": getattr(block, "type", "unknown"), "text": str(block)}
+            # SDK v1 exposed wire names except for _meta. Rename only protocol
+            # fields, not keys inside the server's opaque metadata.
+            if "_meta" in dumped:
+                dumped["meta"] = dumped.pop("_meta")
+            resource = dumped.get("resource")
+            if isinstance(resource, dict) and "_meta" in resource:
+                resource["meta"] = resource.pop("_meta")
             # ``truncated`` / ``spill_path`` are Conductor-local metadata
             # generated by the truncation pass below — a server must not set
             # them. A forged ``spill_path`` would otherwise be forwarded into
@@ -801,7 +803,7 @@ class MCPManager:
             dumped.pop("spill_path", None)
             content.append(dumped)
 
-        structured = _mcp_field(result, "structured_content", "structuredContent")
+        structured = result.structured_content
         if structured is not None and not isinstance(structured, dict):
             raise RuntimeError(
                 f"MCP tool '{tool_name}' on server '{server_name}' returned malformed "
@@ -838,7 +840,7 @@ class MCPManager:
         return {
             "content": content,
             "structured": structured,
-            "is_error": bool(_mcp_field(result, "is_error", "isError")),
+            "is_error": result.is_error,
         }
 
     def _maybe_truncate_response(

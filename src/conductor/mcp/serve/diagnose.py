@@ -25,7 +25,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from mcp.types import ResourceLink
-from pydantic import AnyUrl
 
 from conductor.cli.validate import validate_workflow
 from conductor.console import make_console
@@ -238,9 +237,9 @@ def _resource_link(info: dict[str, Any], *, name: str, mime_type: str) -> Resour
     path = Path(info["path"])
     return ResourceLink(
         type="resource_link",
-        uri=AnyUrl(path.resolve().as_uri()),
+        uri=path.resolve().as_uri(),
         name=name,
-        mimeType=mime_type,
+        mime_type=mime_type,
         size=info["size"],
         description=_RESOURCE_LINK_DESCRIPTION,
     )

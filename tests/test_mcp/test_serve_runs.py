@@ -20,7 +20,9 @@ from conductor.fleet.records import (
     TerminalRunRecord,
     write_run_record,
 )
-from conductor.fleet.summary import GateInfo, RunSummary
+from conductor.fleet.summary import GateInfo, RunStatus, RunSummary
+from conductor.mcp.serve.catalogue import build_catalogue
+from conductor.mcp.serve.options import ServeOptions
 from conductor.mcp.serve.runs import (
     conductor_await_run,
     conductor_cancel_run,
@@ -28,6 +30,9 @@ from conductor.mcp.serve.runs import (
     conductor_run_status,
     resolve_run,
 )
+from conductor.mcp.serve.server import build_server
+from conductor.registry.config import RegistriesConfig
+from tests.test_mcp.serve_progress import check_progress_delivery
 
 # ---------------------------------------------------------------------------
 # Shared fixtures / builders
@@ -78,7 +83,7 @@ def _live_record(
 def _summary(
     run_id: str,
     *,
-    status: str,
+    status: RunStatus,
     workflow_name: str = "review-pr",
     port: int | None = 9101,
     gate: GateInfo | None = None,
@@ -90,7 +95,7 @@ def _summary(
         mode="bg",
         port=port,
         started_at="2026-01-01T00:00:00+00:00",
-        status=status,  # type: ignore[arg-type]
+        status=status,
         current_step="worker",
         current_step_type="agent",
         current_step_started_at=time.time(),
@@ -505,32 +510,16 @@ class TestConductorAwaitRun:
             lambda record: _summary(record.run_id, status="running"),
         )
 
-        progress_calls: list[tuple[Any, ...]] = []
-
-        async def _record_progress(
-            token: Any, progress: float, total: float | None, message: str | None
-        ) -> None:
-            progress_calls.append((token, progress, total, message))
-
-        await conductor_await_run(
-            "await005",
-            wait_seconds=0.1,
-            max_wait_seconds=300,
-            progress_token="tok-1",
-            send_progress=_record_progress,
+        # Awaiting an existing run must honor the request's progress token.
+        options = ServeOptions()
+        catalogue = build_catalogue(
+            options, registries_config=RegistriesConfig(), allow_network=False
         )
-        assert len(progress_calls) >= 1
-        assert progress_calls[0][0] == "tok-1"
-
-        progress_calls.clear()
-        await conductor_await_run(
-            "await005",
-            wait_seconds=0.1,
-            max_wait_seconds=300,
-            progress_token=None,
-            send_progress=_record_progress,
+        await check_progress_delivery(
+            build_server(catalogue, options),
+            "conductor_await_run",
+            {"run_id": "await005", "wait_seconds": 0.1},
         )
-        assert progress_calls == []
 
 
 # ---------------------------------------------------------------------------
