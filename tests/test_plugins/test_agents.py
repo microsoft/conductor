@@ -60,6 +60,17 @@ class TestReadPluginAgent:
         path = write_agent(tmp_path / "agents", "review")
         assert "tools" not in read_plugin_agent(path, "p").to_custom_agent_config()
 
+    def test_utf8_bom_agent_definition_parses(self, tmp_path: Path) -> None:
+        """Windows-authored *.agent.md files with a UTF-8 BOM must parse."""
+        path = tmp_path / "bom-agent.agent.md"
+        path.write_bytes(
+            b"\xef\xbb\xbf---\nname: bom-agent\ndescription: Handles BOM.\n---\nYou are helpful.\n"
+        )
+        agent = read_plugin_agent(path, "prs")
+        assert agent.name == "bom-agent"
+        assert agent.description == "Handles BOM."
+        assert agent.prompt == "You are helpful."
+
 
 class TestRejections:
     """Each of these would otherwise register an unusable agent."""

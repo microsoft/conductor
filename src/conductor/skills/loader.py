@@ -74,7 +74,7 @@ def _read_file(path: Path, label: str) -> str:
     from conductor.skills.frontmatter import SkillManifestError
 
     try:
-        return path.read_text(encoding="utf-8").strip()
+        return path.read_text(encoding="utf-8-sig").strip()
     except (OSError, UnicodeDecodeError) as exc:
         raise SkillManifestError(
             f"Skill {label} at {path} could not be read: {exc}. It is part of the "
