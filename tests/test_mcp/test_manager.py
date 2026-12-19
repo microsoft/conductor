@@ -20,29 +20,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import anyio
 import pytest
-from pydantic import BaseModel, Field
+from mcp.types import CallToolResult, ListToolsResult, PaginatedRequestParams, Tool
 
 
-class MCP2Tool(BaseModel):
-    """MCP 2.x-shaped stand-in for Tool with snake-case field names."""
-
-    name: str
-    description: str | None = None
-    input_schema: dict[str, Any] = Field(alias="inputSchema")
-
-
-class MCP2CallToolResult(BaseModel):
-    """MCP 2.x-shaped stand-in for CallToolResult with snake-case fields."""
-
-    content: list[Any] = []
-    structured_content: Any | None = Field(alias="structuredContent", default=None)
-    isError: bool = False
-
-
-def _make_mcp1_tool() -> Any:
-    """Build a real mcp.types.Tool using its 1.x field name."""
-    from mcp.types import Tool
-
+def _wire_tool() -> Tool:
+    """Parse the server's camelCase tool definition."""
     return Tool.model_validate(
         {
             "name": "search",
@@ -55,17 +37,12 @@ def _make_mcp1_tool() -> Any:
     )
 
 
-def _make_mcp2_tool() -> MCP2Tool:
-    """Build an MCP 2.x-shaped Tool stand-in."""
-    return MCP2Tool.model_validate(
-        {
-            "name": "search",
-            "description": "Search the web",
-            "inputSchema": {
-                "type": "object",
-                "properties": {"query": {"type": "string"}},
-            },
-        }
+def _native_tool() -> Tool:
+    """Build the same definition through the SDK's Python API."""
+    return Tool(
+        name="search",
+        description="Search the web",
+        input_schema={"type": "object", "properties": {"query": {"type": "string"}}},
     )
 
 
@@ -320,7 +297,7 @@ class TestMCPManagerCallTool:
         # Create mock result
         mock_result = MagicMock()
         mock_result.content = [mock_text_content]
-        mock_result.structuredContent = None
+        mock_result.structured_content = None
 
         # Create mock session
         mock_session = AsyncMock()
@@ -338,10 +315,8 @@ class TestMCPManagerCallTool:
         mock_session.call_tool.assert_called_once_with("my-tool", arguments={"arg": "value"})
 
     async def test_call_tool_structured_content_both_shapes(self, manager: Any) -> None:
-        """Requirement: call_tool reads structuredContent from both MCP 1.x and 2.x results."""
-        from mcp.types import CallToolResult
-
-        async def _run_case(result: Any) -> str:
+        # Requirement: native and wire results expose the same structured fallback.
+        async def _run_case(result: CallToolResult) -> str:
             mock_session = AsyncMock()
             mock_session.call_tool.return_value = result
 
@@ -359,14 +334,13 @@ class TestMCPManagerCallTool:
         )
         assert await _run_case(real_result) == str({"answer": 42})
 
-        mcp2_result = MCP2CallToolResult.model_validate(
-            {
-                "content": [],
-                "structuredContent": {"answer": 42},
-                "isError": False,
-            }
-        )
-        assert await _run_case(mcp2_result) == str({"answer": 42})
+        assert real_result.structured_content == {"answer": 42}
+        assert real_result.is_error is False
+        native = CallToolResult(content=[], structured_content={"answer": 42}, is_error=True)
+        wire = native.model_dump(mode="json", by_alias=True)
+        assert wire["structuredContent"] == {"answer": 42}
+        assert wire["isError"] is True
+        assert await _run_case(native) == str({"answer": 42})
 
 
 class TestMCPManagerConnectServer:
@@ -384,17 +358,17 @@ class TestMCPManagerConnectServer:
     @pytest.mark.parametrize(
         "make_tool",
         [
-            pytest.param(_make_mcp1_tool, id="mcp1-real"),
-            pytest.param(_make_mcp2_tool, id="mcp2-standin"),
+            pytest.param(_wire_tool, id="wire"),
+            pytest.param(_native_tool, id="native"),
         ],
     )
     async def test_connect_server_mocked(self, manager: Any, make_tool: Any) -> None:
-        """Requirement: tool discovery reads both MCP 1.x and 2.x Tool field names."""
+        # Requirement: discovery preserves the input schema from both wire and native tools.
         mock_tool = make_tool()
+        assert mock_tool.model_dump(by_alias=True)["inputSchema"] == mock_tool.input_schema
 
         # Create mock list_tools response
-        mock_list_tools_response = MagicMock()
-        mock_list_tools_response.tools = [mock_tool]
+        mock_list_tools_response = ListToolsResult(tools=[mock_tool])
 
         # Create mock session
         mock_session = AsyncMock()
@@ -603,14 +577,14 @@ class TestMCPManagerConnectServer:
 class TestMCPManagerToolPagination:
     async def test_connect_server_collects_every_tools_list_page(self) -> None:
         """Requirement: tools on later ``tools/list`` pages are discovered and routable."""
-        from mcp.types import ListToolsResult, Tool
-
         pages = {
-            None: ListToolsResult(tools=[Tool(name="first", inputSchema={})], nextCursor="p2"),
-            "p2": ListToolsResult(tools=[Tool(name="second", inputSchema={})]),
+            None: ListToolsResult.model_validate(
+                {"tools": [{"name": "first", "inputSchema": {}}], "nextCursor": "p2"}
+            ),
+            "p2": ListToolsResult(tools=[Tool(name="second", input_schema={})]),
         }
 
-        async def list_tools(*, params: Any = None) -> ListToolsResult:
+        async def list_tools(*, params: PaginatedRequestParams | None = None) -> ListToolsResult:
             return pages[params.cursor if params else None]
 
         session = AsyncMock()

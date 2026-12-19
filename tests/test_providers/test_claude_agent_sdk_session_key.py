@@ -854,7 +854,7 @@ class TestSessionLookupUnavailableWarning:
             ClaudeAgentSdkProvider()
 
         assert "session_key" in caplog.text
-        assert "claude-agent-sdk>=0.2.82" in caplog.text
+        assert "claude-agent-sdk>=0.2.140" in caplog.text
 
     def test_the_warning_fires_only_once(self, caplog: Any) -> None:
         with self._missing_lookup(), caplog.at_level("WARNING"):

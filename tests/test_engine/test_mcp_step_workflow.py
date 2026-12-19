@@ -609,8 +609,7 @@ async def test_docker_transport_only_invalidates_failed_tool_exchange(realm, mon
     # Requirement: only a wire transport failure evicts; later explicit calls never reuse it.
     from types import SimpleNamespace
 
-    from mcp import McpError
-    from mcp.types import ErrorData
+    from mcp import MCPError
 
     config = placement_config(failure="transport" if failure == "transport" else "none")
     async with placement_engine(config, realm) as engine:
@@ -626,9 +625,9 @@ async def test_docker_transport_only_invalidates_failed_tool_exchange(realm, mon
                     content=result.content, structured_content=[], is_error=False
                 )
             if failure == "protocol":
-                raise McpError(ErrorData(code=-32602, message="protocol-canary"))
+                raise MCPError(code=-32602, message="protocol-canary")
             if failure == "is_error":
-                return result.model_copy(update={"isError": True})
+                return result.model_copy(update={"is_error": True})
             return result
 
         monkeypatch.setattr(manager.sessions["srv"], "call_tool", exchange)

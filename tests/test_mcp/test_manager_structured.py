@@ -32,10 +32,10 @@ def _make_result(
     structured: Any = None,
     is_error: bool = False,
 ) -> Any:
-    """Build a real mcp CallToolResult (1.x field names)."""
+    """Build a native SDK result."""
     from mcp.types import CallToolResult
 
-    return CallToolResult(content=content, structuredContent=structured, isError=is_error)
+    return CallToolResult(content=content, structured_content=structured, is_error=is_error)
 
 
 def _text_block(text: str) -> Any:
@@ -48,12 +48,29 @@ def _text_block(text: str) -> Any:
 @pytest.mark.asyncio
 async def test_envelope_shape_happy_path() -> None:
     # Requirement: a successful call returns {"content", "structured", "is_error"}
-    # where content blocks are model_dump(mode="json") dicts, structured is the
+    # where content blocks retain the workflow's v1 keys, structured is the
     # structuredContent payload, and is_error mirrors the result flag.
+    from mcp.types import EmbeddedResource, ImageContent
+
     manager = _make_manager()
     session = manager.sessions["server"]
     session.call_tool.return_value = _make_result(
-        content=[_text_block("hello")],
+        content=[
+            _text_block("hello"),
+            ImageContent.model_validate(
+                {"type": "image", "data": "YQ==", "mimeType": "image/png", "_meta": {"key": 1}}
+            ),
+            EmbeddedResource.model_validate(
+                {
+                    "type": "resource",
+                    "resource": {
+                        "uri": "file:///example",
+                        "text": "example",
+                        "_meta": {"_meta": "opaque"},
+                    },
+                }
+            ),
+        ],
         structured={"rows": [1, 2]},
         is_error=False,
     )
@@ -63,6 +80,10 @@ async def test_envelope_shape_happy_path() -> None:
     session.call_tool.assert_awaited_once_with("my_tool", arguments={"a": 1})
     assert envelope["content"][0]["type"] == "text"
     assert envelope["content"][0]["text"] == "hello"
+    image = envelope["content"][1]
+    assert image["mimeType"] == "image/png" and image["meta"] == {"key": 1}
+    assert "mime_type" not in image and "_meta" not in image
+    assert envelope["content"][2]["resource"]["meta"] == {"_meta": "opaque"}
     assert envelope["structured"] == {"rows": [1, 2]}
     assert envelope["is_error"] is False
 
@@ -128,7 +149,7 @@ async def test_non_dict_structured_is_malformed_response() -> None:
     mock_result = MagicMock()
     mock_result.content = [_text_block("ok")]
     mock_result.structured_content = ["not", "a", "dict"]
-    mock_result.isError = False
+    mock_result.is_error = False
     manager.sessions["server"].call_tool.return_value = mock_result
 
     with pytest.raises(RuntimeError, match="malformed"):
@@ -150,8 +171,6 @@ async def test_block_without_model_dump_uses_fallback_dict() -> None:
     mock_result = MagicMock()
     mock_result.content = [_PlainBlock()]
     mock_result.structured_content = None
-    mock_result.structuredContent = None
-    mock_result.isError = False
     mock_result.is_error = False
     manager.sessions["server"].call_tool.return_value = mock_result
 
@@ -296,17 +315,17 @@ async def test_transport_signal_is_classified_only_at_tool_await(kind) -> None:
     assert "private" not in str(caught.value)
 
 
-@pytest.mark.parametrize("kind", ["protocol", "rpc_closed", "timeout", "cancel"])
+@pytest.mark.parametrize("kind", ["protocol", "rpc_closed", "sdk_timeout", "timeout", "cancel"])
 async def test_protocol_and_control_errors_preserve_type_and_session(kind) -> None:
     # Requirement: ordinary protocol failures and control flow never invalidate a healthy session.
     import asyncio
 
-    from mcp import McpError
-    from mcp.types import ErrorData
+    from mcp import MCPError, RequestTimeoutError
 
     errors = {
-        "protocol": McpError(ErrorData(code=-32602, message="invalid parameters")),
-        "rpc_closed": McpError(ErrorData(code=-32000, message="private RPC value")),
+        "protocol": MCPError(code=-32602, message="invalid parameters"),
+        "rpc_closed": MCPError(code=-32000, message="private RPC value"),
+        "sdk_timeout": RequestTimeoutError(code=-32001, message="timed out"),
         "timeout": TimeoutError(),
         "cancel": asyncio.CancelledError(),
     }

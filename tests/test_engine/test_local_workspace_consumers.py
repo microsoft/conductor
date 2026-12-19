@@ -39,8 +39,8 @@ from conductor.executor.script import ScriptExecutor
 
 MCP_READER = """
 from pathlib import Path
-from mcp.server.fastmcp import FastMCP
-server = FastMCP("workspace-reader")
+from mcp.server.mcpserver import MCPServer
+server = MCPServer("workspace-reader")
 @server.tool()
 def read_file() -> str:
     return Path("file").read_text()
@@ -661,8 +661,8 @@ async def test_authored_argv_and_env_are_not_path_rewritten(tmp_path, monkeypatc
 
 MCP_COUNTED_READER = """
 from pathlib import Path
-from mcp.server.fastmcp import FastMCP
-server = FastMCP("admission-reader")
+from mcp.server.mcpserver import MCPServer
+server = MCPServer("admission-reader")
 @server.tool()
 def read_file() -> str:
     counter = Path("rpc-count")

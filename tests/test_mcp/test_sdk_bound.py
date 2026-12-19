@@ -1,19 +1,4 @@
-"""Regression tests for the `mcp` SDK version bound (DD0).
-
-The existing MCP *client* (`conductor.mcp.manager`) reads the camelCase
-`tool.inputSchema` attribute (`mcp/manager.py:207`), which `mcp` 2.0.0
-renamed to `input_schema`. A lock refresh that silently pulls `mcp` 2.x
-would raise `AttributeError` on every server connection — an error the
-`except ImportError` guard in `manager.py` cannot catch, since the import
-itself still succeeds under 2.x.
-
-These tests assert against the *attributes and importability* the bound
-protects, not the version string, so a future incompatible SDK release
-fails here for the reason that actually matters (E1-T3), and separately
-assert the declared `pyproject.toml` specifier itself excludes `2.0.0`
-(E1-T4), so a future widening of the bound fails here rather than
-surfacing in a user's lockfile.
-"""
+"""Regression tests for the MCP SDK range and the wire contract it protects."""
 
 from __future__ import annotations
 
@@ -37,60 +22,48 @@ def _mcp_requirement() -> Requirement:
     raise AssertionError("mcp is not declared in [project].dependencies")
 
 
-def test_mcp_types_tool_exposes_camel_case_input_schema() -> None:
-    """`mcp.types.Tool` must expose `inputSchema`, the attribute
-    `mcp/manager.py:207` reads. `mcp` 2.0.0 renamed this to `input_schema`,
-    which would raise `AttributeError` on every server connection.
-    """
+def test_tool_schema_keeps_its_wire_name() -> None:
+    # Clients read snake_case in Python, but existing peers send and expect inputSchema.
     from mcp.types import Tool
 
-    tool = Tool(name="example", description="An example tool", inputSchema={"type": "object"})
-
-    # Accessing the camelCase attribute must not raise.
-    assert tool.inputSchema == {"type": "object"}
-
-
-def test_mcp_types_call_tool_result_exposes_is_error() -> None:
-    """`mcp.types.CallToolResult` must expose `isError` (camelCase), the
-    same naming convention the SDK uses elsewhere and that 2.x is known to
-    have reshaped.
-    """
-    from mcp.types import CallToolResult, TextContent
-
-    result = CallToolResult(content=[TextContent(type="text", text="ok")], isError=False)
-
-    assert result.isError is False
+    tool = Tool.model_validate({"name": "example", "inputSchema": {"type": "object"}})
+    assert tool.input_schema == {"type": "object"}
+    assert tool.model_dump(by_alias=True)["inputSchema"] == {"type": "object"}
 
 
-def test_mcp_server_fastmcp_imports() -> None:
-    """`mcp.server.fastmcp` must remain importable under the pinned SDK."""
-    import mcp.server.fastmcp  # noqa: F401
+def test_tool_error_keeps_its_wire_name() -> None:
+    # A peer's non-default error flag must survive deserialization and forwarding.
+    from mcp.types import CallToolResult
+
+    result = CallToolResult.model_validate({"content": [], "isError": True})
+    assert result.is_error is True
+    assert result.model_dump(by_alias=True)["isError"] is True
+
+
+def test_mcp_server_tool_registration() -> None:
+    # The stdio test peers rely on the high-level server's tool decorator.
+    from mcp.server import MCPServer
+
+    assert callable(MCPServer("peer").tool)
 
 
 def test_mcp_server_lowlevel_server_imports() -> None:
-    """`mcp.server.lowlevel.Server` must remain importable under the pinned
-    SDK; this is the low-level server class `conductor mcp serve` will wire
-    the catalogue onto.
-    """
-    from mcp.server.lowlevel import Server  # noqa: F401
+    # The CLI uses the low-level server to expose a fixed catalogue.
+    from mcp.server.lowlevel import Server
 
-    assert Server is not None
+    assert callable(Server("conductor").run)
 
 
 def test_pyproject_declares_mcp_lower_bound() -> None:
-    """The declared specifier must keep the known-good floor (1.28.1)."""
+    # Keep the tested floor for the v2 client and server APIs.
     req = _mcp_requirement()
-    assert req.specifier.contains(Version("1.28.1"), prereleases=True)
+    assert Version("2.4.0") in req.specifier
+    assert Version("2.3.0") not in req.specifier
+    assert Version("1.30.0") not in req.specifier
 
 
-def test_pyproject_mcp_bound_excludes_2x() -> None:
-    """The declared specifier must exclude `mcp` 2.0.0 and later.
-
-    This is the regression the bound exists to prevent: a future
-    widening of the `mcp` dependency specifier (e.g. dropping the upper
-    bound during a routine version bump) must fail here rather than
-    silently letting a lock refresh pull an incompatible major version.
-    """
+def test_pyproject_mcp_bound_excludes_next_major() -> None:
+    # A lock refresh must not silently switch either side to a new major SDK.
     req = _mcp_requirement()
-    assert not req.specifier.contains(Version("2.0.0"), prereleases=True)
-    assert not req.specifier.contains(Version("2.5.0"), prereleases=True)
+    assert Version("3.0.0") not in req.specifier
+    assert Version("3.5.0") not in req.specifier

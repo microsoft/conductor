@@ -92,9 +92,9 @@ def peer(receipt: Path, *, system_root_carrier: bool = False) -> int:
         receipt.write_text(json.dumps(snapshot), encoding="utf-8")
         return 23
 
-    from mcp.server.fastmcp import FastMCP
+    from mcp.server import MCPServer
 
-    server = FastMCP("environment-witness")
+    server = MCPServer("environment-witness")
 
     @server.tool()
     def receive() -> str:

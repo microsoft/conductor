@@ -6,7 +6,7 @@ from pathlib import Path
 
 import anyio
 import pytest
-from mcp import McpError
+from mcp import ConnectionClosedError, MCPError
 from mcp.types import CallToolResult
 
 from conductor.mcp.manager import MCPManager, McpTransportError
@@ -32,8 +32,9 @@ async def manager(tmp_path: Path) -> AsyncIterator[MCPManager]:
 
 async def test_server_connection_closed_error_keeps_session(manager: MCPManager) -> None:
     # Requirement: even the exact SDK closed error can come from a healthy peer.
-    with pytest.raises(McpError) as exc:
+    with pytest.raises(MCPError) as exc:
         await manager.call_tool_structured("srv", "probe", {"reply": "error"})
+    assert type(exc.value) is MCPError
     assert (exc.value.error.code, exc.value.error.message) == (-32000, "Connection closed")
     assert not manager.transport_closed("srv")
     result = await manager.call_tool_structured("srv", "probe", {"reply": "result"})
@@ -62,8 +63,9 @@ async def test_last_response_survives_eof(
 
     async def last_response() -> None:
         if reply == "error":
-            with pytest.raises(McpError) as exc:
+            with pytest.raises(MCPError) as exc:
                 await manager.call_tool_structured("srv", "probe", {"reply": reply})
+            assert type(exc.value) is MCPError
             assert (exc.value.error.code, exc.value.error.message) == (-32000, "Connection closed")
         else:
             result = await manager.call_tool_structured("srv", "probe", {"reply": reply})
@@ -73,8 +75,11 @@ async def test_last_response_survives_eof(
         async with anyio.create_task_group() as group:
             group.start_soon(last_response)
             await received.wait()
-            with pytest.raises(McpTransportError):
+            with pytest.raises(McpTransportError) as lost:
                 await manager.call_tool_structured("srv", "probe", {"reply": "eof"})
+            closed = lost.value.__context__
+            assert isinstance(closed, ConnectionClosedError)
+            assert (closed.code, closed.message) == (-32000, "Connection closed")
             resume.set()
     assert manager.transport_closed("srv")
     with anyio.fail_after(5), pytest.raises(McpTransportError):

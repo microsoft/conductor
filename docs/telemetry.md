@@ -214,7 +214,24 @@ If you connect to an external runtime via `runtime_url`, the operator must instr
 
 ### MCP Tool Spans
 
-Conductor emits its own spans for MCP tool calls from the workflow's tool events. The `mcp` Python SDK can additionally export native spans starting with version `2.0.0`; Conductor currently depends on `mcp>=1.28.1,<2`, so those native spans become available only once that upgrade lands.
+With tracing enabled, a direct `type: mcp` step creates an `execute_tool`
+span. The MCP Python SDK v2 records the requests it sends underneath it,
+including `MCP send tools/call <tool>`. The first call can also include
+`initialize` and `tools/list`; a reused connection doesn't need to repeat
+discovery. The client runs on the host even when the direct MCP server
+runs in Docker.
+
+For `claude` and `openai` agents, look for the MCP request under the
+provider's tool span. Docker agents need a rebuilt runner with the SDK
+upgrade and [runner tracing](#docker-agent-tracing) enabled. Calls managed
+by an external CLI don't use Conductor's Python MCP client.
+
+The SDK propagates trace context in request `_meta`. A server that extracts
+that context and exports its own spans can join the same trace. Configuring
+the client doesn't configure the server's exporter. Conductor clears ambient
+OpenTelemetry baggage for these MCP requests without changing the caller's context.
+Conductor's OTLP exporter keeps MCP client error codes and status but omits
+peer error descriptions and diagnostic events, which may contain private data.
 
 ### Human-Gate Spans
 

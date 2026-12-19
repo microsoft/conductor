@@ -9,7 +9,7 @@
 # Full documentation: docs/workflow-syntax.md, "Session Continuity".
 #
 # Pre-requisites:
-#   pip install conductor[claude-agent-sdk]      # or: uv add 'claude-agent-sdk>=0.2.82'
+#   pip install 'conductor-cli[claude-agent-sdk]'  # or: uv add 'claude-agent-sdk>=0.2.140'
 #   npm install -g @anthropic-ai/claude-code     # the `claude` CLI
 #   claude login
 #

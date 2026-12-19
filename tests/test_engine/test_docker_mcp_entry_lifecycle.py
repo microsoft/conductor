@@ -225,7 +225,7 @@ async def test_server_error_then_eof_replaces_peer_only_on_next_step(
         assert isinstance(step, MCPStepDef) and isinstance(following, MCPStepDef)
         with pytest.raises(ExecutionError):
             await engine._run_mcp_step(step, {})
-        assert [e.data["error_type"] for e in events if e.type == "mcp_failed"] == ["McpError"]
+        assert [e.data["error_type"] for e in events if e.type == "mcp_failed"] == ["MCPError"]
         (first_receipt,) = realm.root.glob("*.launcher.json")
         assert not json.loads(first_receipt.read_text())["joined"]
 

@@ -51,11 +51,13 @@ def factory_witness(monkeypatch):
         logging.setLogRecordFactory(previous)
 
 
-@pytest.mark.parametrize("mode,logger", [("root", "root"), ("client", "client")])
+@pytest.mark.parametrize(
+    "mode,logger", [("root", "mcp.shared.jsonrpc_dispatcher"), ("client", "client")]
+)
 async def test_diagnostic_real_sdk_source_and_factory_delegation(
     realm, mode, logger, caplog, factory_witness
 ):
-    # Requirement: actual root/client SDK diagnostics are safe without changing application records.
+    # Requirement: dispatcher and client diagnostics are safe without changing application records.
     config = placement_config(failure=f"diagnostic-{mode}")
     caplog.set_level(logging.DEBUG)
     async with placement_engine(config, realm) as engine:
@@ -210,9 +212,9 @@ async def test_diagnostic_caller_child_and_concurrent_local_context(
         assert not diagnostics.SAFE_TRANSPORT_DIAGNOSTICS.get()
         assert CANARY not in caplog.text
         assert any(
-            record.name == "root"
+            record.name == "mcp.shared.jsonrpc_dispatcher"
             and "ordinary-sdk-control" in record.getMessage()
-            and record.levelno == logging.WARNING
+            and record.levelno == logging.DEBUG
             for record in caplog.records
         )
         assert any(record.msg == "request arguments %r" for record in caplog.records)

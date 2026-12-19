@@ -19,6 +19,11 @@ def main() -> None:
             request = json.loads(line)
             if "id" not in request:
                 continue
+            if mode == "trace":
+                # Record only propagation keys, never baggage or argument values.
+                meta = request.get("params", {}).get("_meta", {})
+                with Path(f"trace-{os.getpid()}.jsonl").open("a", encoding="utf-8") as stream:
+                    print(json.dumps([request["method"], sorted(meta)]), file=stream)
             response = {"jsonrpc": "2.0", "id": request["id"]}
             match request["method"]:
                 case "initialize":

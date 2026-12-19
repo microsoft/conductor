@@ -12,9 +12,22 @@ from pydantic import model_validator
 
 from conductor.aca_runner import server
 from conductor.exceptions import ProviderError
+from conductor.mcp.manager import MCPManager
 from conductor.providers._pydantic_ai.retry import RetryConfig, execute_with_retry
 from conductor.providers.base import AgentOutput
 from conductor.telemetry.guards import current_tracer_provider
+
+_MCP_PEER = """
+from mcp.server import MCPServer
+
+peer = MCPServer("runner-probe")
+
+@peer.tool()
+def probe() -> str:
+    return "received"
+
+peer.run(transport="stdio")
+"""
 
 
 class PreTraceRequest(server.RunnerAgentRequest):
@@ -88,6 +101,16 @@ class FixtureProvider:
                     callback("agent_tool_start", event)
                     if native:
                         with tracer.start_as_current_span(f"execute_tool {phase}"):
+                            if phase == "correction":
+                                # Exercise the SDK's global tracer on a reused runner.
+                                manager = MCPManager()
+                                try:
+                                    await manager.connect_server(
+                                        "srv", sys.executable, ["-I", "-c", _MCP_PEER]
+                                    )
+                                    assert await manager.call_tool("srv__probe", {}) == "received"
+                                finally:
+                                    await manager.close(strict=True)
                             callback("agent_tool_complete", event)
                     else:
                         callback("agent_tool_complete", {**event, "success": False})

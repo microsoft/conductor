@@ -36,13 +36,13 @@ def diagnostic_peer(receipt: Path) -> int:
             method = request.get("method")
             if method == "initialize":
                 if mode == "diagnostic-root":
+                    # SDK 2 logs an unmatched response ID, not an unknown server request.
                     print(
                         json.dumps(
                             {
                                 "jsonrpc": "2.0",
-                                "id": "server-request",
-                                "method": "unrecognized-" + canary,
-                                "params": {"payload": canary},
+                                "id": "unrecognized-" + canary,
+                                "result": {},
                             }
                         ),
                         flush=True,

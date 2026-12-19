@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from mcp.shared.memory import create_connected_server_and_client_session
+from mcp import Client
 
 from conductor.cli.bg_runner import BackgroundLaunch
 from conductor.fleet.launch import LaunchError
@@ -238,7 +238,7 @@ class TestConductorFindWorkflow:
 
         found = result["workflows"][0]
         assert found["description"] == entry.tool.description
-        assert found["input_schema"] == entry.tool.inputSchema
+        assert found["input_schema"] == entry.tool.input_schema
         assert found["registry"] == entry.registry
         assert found["workflow"] == entry.workflow
 
@@ -432,7 +432,7 @@ class TestModeGatesTheToolList:
         catalogue, options, _ = _over_cap_catalogue(tmp_path)
         server = build_server(catalogue, dataclasses.replace(options, toolsets=("workflows",)))
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             result = await client.list_tools()
 
         names = sorted(tool.name for tool in result.tools)
@@ -448,7 +448,7 @@ class TestModeGatesTheToolList:
         assert catalogue.mode == "direct"
         server = build_server(catalogue, ServeOptions(toolsets=("workflows",)))
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             result = await client.list_tools()
 
         names = sorted(tool.name for tool in result.tools)
@@ -465,11 +465,11 @@ class TestModeGatesTheToolList:
         catalogue, options, _ = _over_cap_catalogue(tmp_path)
         server = build_server(catalogue, options)
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             first = await client.list_tools()
             second = await client.list_tools()
 
-        async with create_connected_server_and_client_session(server) as another_client:
+        async with Client(server, mode="legacy") as another_client:
             third = await another_client.list_tools()
 
         assert first.tools == second.tools == third.tools
@@ -484,7 +484,7 @@ class TestModeGatesTheToolList:
         catalogue, _ = _two_tool_catalogue(tmp_path)
         server = build_server(catalogue, ServeOptions())
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             for _ in range(3):
                 result = await client.list_tools()
                 names = {tool.name for tool in result.tools}
@@ -500,11 +500,11 @@ class TestDiscoveryToolsAreCallableOnlyInDiscoveryMode:
         catalogue, options, _ = _over_cap_catalogue(tmp_path)
         server = build_server(catalogue, options)
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             result = await client.call_tool("conductor_find_workflow", {"query": ""})
 
-        assert result.structuredContent is not None
-        assert result.structuredContent["count"] == len(catalogue.entries)
+        assert result.structured_content is not None
+        assert result.structured_content["count"] == len(catalogue.entries)
 
     @pytest.mark.asyncio
     async def test_conductor_run_workflow_is_callable_in_discovery_mode(
@@ -519,10 +519,10 @@ class TestDiscoveryToolsAreCallableOnlyInDiscoveryMode:
         _patch_registries_config(monkeypatch, registries_config)
         tool_name = catalogue.entries[0].tool_name
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             result = await client.call_tool("conductor_run_workflow", {"name": tool_name})
 
-        assert result.isError is not True
+        assert result.is_error is not True
         assert len(calls) == 1
         # issue #544: the live discovery-dispatch path also carries the
         # server's frozen launch directory.
@@ -538,10 +538,10 @@ class TestDiscoveryToolsAreCallableOnlyInDiscoveryMode:
         server = build_server(catalogue, options)
         tool_name = catalogue.entries[0].tool_name
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             result = await client.call_tool(tool_name, {})
 
-        assert result.isError is True
+        assert result.is_error is True
 
     @pytest.mark.asyncio
     async def test_wrongly_typed_input_is_rejected_through_the_live_server(
@@ -568,13 +568,13 @@ class TestDiscoveryToolsAreCallableOnlyInDiscoveryMode:
         )
         _patch_registries_config(monkeypatch, registries_config)
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             result = await client.call_tool(
                 "conductor_run_workflow",
                 {"name": "review_pr", "inputs": {"pr_number": "not-a-number"}},
             )
 
-        assert result.isError is True
+        assert result.is_error is True
         assert calls == []
 
 
@@ -668,14 +668,11 @@ class TestCollisionCheckIsScopedToSimultaneouslyPublishedTools:
 
 class TestLiveDiscoveryProgressNotifications:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["legacy", "auto"])
     async def test_progress_token_and_sender_reach_the_bounded_wait(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
     ) -> None:
-        """The request's `progressToken` and the session's
-        `send_progress_notification` must reach `_run_workflow`'s bounded
-        wait -- without this wiring, `_run_workflow` always receives its
-        `None` defaults and E9-T5 progress notifications are unreachable
-        from a live server, regardless of what the caller requests."""
+        """A discovery call must report progress throughout its bounded wait."""
         catalogue, options, registries_config = _over_cap_catalogue(tmp_path)
         server = build_server(catalogue, options)
         calls: list[dict[str, Any]] = []
@@ -712,13 +709,14 @@ class TestLiveDiscoveryProgressNotifications:
         ) -> None:
             progress_calls.append((progress, total, message))
 
-        async with create_connected_server_and_client_session(server) as client:
+        # Progress must reach both stream clients and direct SDK callers.
+        async with Client(server, mode=mode) as client:
             result = await client.call_tool(
                 "conductor_run_workflow",
                 {"name": tool_name, "_wait_seconds": 0.1},
                 progress_callback=_record_progress,
             )
 
-        assert result.isError is not True
+        assert result.is_error is not True
         assert len(calls) == 1
         assert progress_calls, "expected at least one progress notification"

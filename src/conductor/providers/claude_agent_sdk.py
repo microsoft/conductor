@@ -89,8 +89,8 @@ except ImportError:
 try:
     # Separate try from the required symbols above so a missing lookup helper
     # degrades the session_key transcript guard rather than disabling the whole
-    # provider. Not a version floor: every supported build (0.2.82 -> 0.2.134)
-    # exports both, and one import statement binds both or neither. The
+    # provider. The minimum supported SDK exports both, and one import
+    # statement binds both or neither. The
     # reachable failure is upstream moving ``project_key_for_directory``, which
     # is re-exported from ``_internal.session_store`` — hence the one-time
     # warning in ``__init__`` (see :func:`_warn_if_session_lookup_unavailable`),
@@ -99,7 +99,7 @@ try:
         get_session_info,
         project_key_for_directory,
     )
-except ImportError:  # pragma: no cover - both symbols exist at our >=0.2.82 floor
+except ImportError:  # pragma: no cover - both symbols exist at our SDK floor
     get_session_info: Any = None
     project_key_for_directory: Any = None
 
@@ -445,7 +445,7 @@ _NATIVE_TOOLS_VALUES: Final[frozenset[str]] = frozenset({"none", "claude_code"})
 # MCP-only agent workable without ``bypassPermissions``: the declared servers
 # are pre-approved by name in ``allowed_tools`` and nothing else is. Present in
 # the SDK's ``PermissionMode`` literal since 0.1.51, well below this project's
-# ``claude-agent-sdk>=0.2.82`` floor.
+# minimum supported SDK version.
 _DENY_UNAPPROVED_PERMISSION_MODE: Final[str] = "dontAsk"
 
 # Native CLI tool that loads an enabled skill on demand. An explicit
@@ -611,7 +611,7 @@ def _warn_if_session_lookup_unavailable() -> None:
         "project_key_for_directory, so a session's transcript cannot be verified "
         "before resuming it. Agents declaring 'session_key' will start a fresh "
         "session on every execution instead of continuing one. Reinstall or pin "
-        "'claude-agent-sdk>=0.2.82'."
+        "'claude-agent-sdk>=0.2.140'."
     )
 
 
@@ -1768,7 +1768,7 @@ class ClaudeAgentSdkProvider(AgentProvider):
         # key never reconnects to a previous generation's session.
         generation_reset=True,
         max_temperature=1.0,
-        upstream_pin="claude-agent-sdk>=0.2.82",
+        upstream_pin="claude-agent-sdk>=0.2.140",
         maintainer="@lesandiz (best-effort)",
     )
 
