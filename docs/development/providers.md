@@ -122,8 +122,9 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
   iteration limits, startup/configuration refusals and opaque exceptions stay unclassified.
 - Intentional wrapping (exhausted or declined retries) MUST carry the classification forward
   (`failure_kind=failure_kind_of(cause)`; Pydantic AI uses `_terminal_failure_kind`).
-  Pydantic AI's `UnexpectedModelBehavior` is classified only with output-retry exhaustion evidence
-  (`_OUTPUT_EXHAUSTED_PREFIX`), pinned against real in-process agent runs in
+  Pydantic AI's `OutputRetriesExceeded` proves output exhaustion; `ToolRetriesExceeded` does
+  not. For a plain `UnexpectedModelBehavior`, require the legacy `_OUTPUT_EXHAUSTED_PREFIX`.
+  The distinction is pinned against real in-process agent runs in
   `tests/test_providers/test_failure_classification.py`.
 - When cleanup or ownership cannot be confirmed (an unconfirmed session disconnect, managed
   release/join, Docker runner retirement, Claude CLI shutdown), keep the original exception
@@ -497,11 +498,15 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
   4) + 15000` (`tool_buffer_tokens`).
 - A density-calibrated second estimate guards the hard window against token-dense content; when it
   fires the tier chain is driven against that measurement. Telemetry stays on the primary scale.
-- Fail-open (`_FailOpenCompactionWrapper` in `src/conductor/providers/_pydantic_ai/compaction.py`):
-  an inner strategy failure emits an errored complete event and latches compaction off for the rest
-  of the execution; both estimators failing emits `agent_compaction_skipped` without latching.
-- The summarizing tier's nested model call consumes a request slot from the agent's
-  `max_agent_iterations` budget (not refunded) and inherits the parent run's usage limits.
+- `src/conductor/providers/_pydantic_ai/compaction.py::_TieredCompaction` requests compaction
+  in `prepare_model_request` and returns a `CompactionResult` from `compact_history`. Let
+  Pydantic AI persist the selected history and invalidate stale usage measurements. Keep the
+  sliding window's full first task and tool-safe tail when installing a summary.
+- If primary measurement fails, emit `agent_compaction_skipped` for this request only. An
+  unexpected strategy failure emits an errored complete event and disables compaction for
+  the rest of the execution. See [context compaction](../workflow-syntax.md#context-compaction).
+- Summary requests count against `max_agent_iterations`. Return the summary's usage even
+  when the sliding window wins; the SDK accounts for it when it accepts the result.
 
 ## Change checklist
 
