@@ -400,12 +400,22 @@ Output field definitions support optional validation constraints to enforce valu
 | `maximum` | `number` | Inclusive maximum numeric bound | Value must be less than or equal to `maximum`. |
 | `minLength` | `string` | Inclusive minimum string length | String length must be greater than or equal to `minLength`. |
 | `maxLength` | `string` | Inclusive maximum string length | String length must be less than or equal to `maxLength`. |
+| `minItems` | `array` | Minimum item count | The array must contain at least this many items. |
+| `maxItems` | `array` | Maximum item count | The array must contain at most this many items. |
 | `required` | Any (object property only) | Whether the object property must be present | Default: `true`. **Must be `true` for root-level fields**; setting `required: false` at the root level is rejected by `conductor validate`. |
 | `nullable` | Any | Whether `null` is an acceptable value | Default: `false`. When `true`, renders as `type: [T, "null"]` in JSON Schema. |
 
 #### JSON Schema and Validation Semantics
 
 - **Inclusive Bounds**: `minimum`, `maximum`, `minLength`, and `maxLength` represent inclusive bounds.
+- **Array Length**: Set either `minItems` or `maxItems`, or both, to non-negative
+  integers. Omit a bound instead of setting it to `null`. Equal bounds
+  require an exact count. `minItems` cannot exceed
+  `maxItems`. Bounds apply to the array where you declare them, even without
+  an `items` schema. A nullable array can still be `null`; a `null` element
+  counts as one item. Conductor rejects an out-of-range array rather than
+  truncating it. Providers that support output recovery can ask the model to
+  correct the result.
 - **Regex Pattern Matching**: `pattern` uses Python `re.search` semantics across all providers (including Claude). It matches anywhere in the target string unless explicitly anchored with `^` and `$`. Matching runs on a `re`-compatible engine with a 1-second wall-clock deadline per check: model output is untrusted input, so a pattern with catastrophic backtracking raises a validation error (which drives the provider's output-recovery loop) instead of stalling the workflow.
 - **Nullable Fields**: Setting `nullable: true` renders the JSON Schema type as `type: [T, "null"]`, allowing the field to hold `null` or a value matching `type`.
 - **Optional Object Properties**: The `required: false` constraint is permitted **only inside nested object properties** (e.g. `properties.details.required: false`). All root-level output fields must be required, so setting `required: false` on a root-level agent output field will be rejected during workflow validation (`conductor validate`).
@@ -432,6 +442,12 @@ agents:
         minLength: 7
         maxLength: 7
         description: "Error code in format ERR-123"
+      sources:
+        type: array
+        maxItems: 3
+        items:
+          type: string
+        description: "Up to three sources supporting the evaluation"
       notes:
         type: string
         nullable: true

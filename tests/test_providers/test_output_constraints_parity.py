@@ -21,6 +21,7 @@ from conductor.exceptions import ValidationError as ConductorValidationError
 from conductor.executor.output import validate_output
 from conductor.providers._pydantic_ai.agent_builder import build_agent
 from conductor.providers._pydantic_ai.converters import output_schema_to_pydantic_model
+from conductor.providers._schema import build_json_schema_properties, build_prompt_schema_properties
 from conductor.providers.copilot import CopilotProvider
 
 
@@ -74,6 +75,8 @@ SHARED_OUTPUT_SCHEMA = {
     "nullable_enum": OutputField(type="string", enum=["A", "B"], nullable=True),
     "rows": OutputField(
         type="array",
+        minItems=0,
+        maxItems=2,
         items=OutputField(
             type="object",
             nullable=True,
@@ -360,6 +363,8 @@ class TestClaudeValidateOutputParity:
             ({**_BASE, "nullable_enum": "Z"}, False),
             ({**_BASE, "score": None}, False),
             ({**_BASE, "rows": [{"name": 7}]}, False),
+            # Null items still count towards the array limit on both paths.
+            ({**_BASE, "rows": [None, None, None]}, False),
             ({**_BASE, "nested": {"req": "r", "opt": 5}}, False),
             ({**_BASE, "nested": {}}, False),
             ({**_BASE, "code": "AB"}, False),
@@ -397,6 +402,27 @@ class TestClaudeValidateOutputParity:
 
 class TestClaudeToolSchemaHygiene:
     """The Pydantic AI output tool schema must sanitize internal pydantic keys."""
+
+    def test_nested_array_bounds_reach_all_schema_formats(self) -> None:
+        # A nullable inner array must advertise its own bounds, not its parent's.
+        fields = {
+            "matrix": OutputField(
+                type="array",
+                items=OutputField(type="array", nullable=True, minItems=0, maxItems=2),
+            )
+        }
+        definition = AgentDef.model_validate({"name": "matrix", "output": fields})
+        agent = build_agent(definition, "", "go", api_key="test")
+        tool = _extract_output_tool_schema(agent)
+        assert tool is not None
+        for properties in (
+            build_json_schema_properties(fields),
+            build_prompt_schema_properties(fields),
+            tool["properties"],
+        ):
+            assert properties["matrix"]["items"]["type"] == ["array", "null"]
+            assert properties["matrix"]["items"]["minItems"] == 0
+            assert properties["matrix"]["items"]["maxItems"] == 2
 
     def test_tool_schema_for_shared_schema_carries_constraints_and_no_defaults(self) -> None:
         """The schema attached to the output tool must advertise nullable range
@@ -574,6 +600,8 @@ class TestAcaWireBoundary:
             assert original.maximum == rebuilt.maximum
             assert original.minLength == rebuilt.minLength
             assert original.maxLength == rebuilt.maxLength
+            assert original.minItems == rebuilt.minItems
+            assert original.maxItems == rebuilt.maxItems
             assert original.required == rebuilt.required
             assert original.nullable == rebuilt.nullable
 
