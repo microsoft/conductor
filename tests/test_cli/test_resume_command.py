@@ -21,6 +21,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from pydantic import JsonValue
 from typer.testing import CliRunner
 
 from conductor.cli.app import app
@@ -60,8 +61,10 @@ def test_oci_resume_hint_prints_a_copyable_powershell_command() -> None:
         ("pinned", None),
         ("different-checkpoint", "does not match the checkpoint"),
         ("missing-identity", "Missing OCI background workflow identity"),
+        ("run-instead-of-file", "requires an exact checkpoint"),
         ("missing-marker", "OCI handoff is only valid for a background worker"),
         ("latest-v1", "Unsupported checkpoint version: 1"),
+        ("other-run", "for run absent"),
     ],
 )
 def test_oci_background_resume_checks_identity_before_dispatch(
@@ -110,8 +113,9 @@ def test_oci_background_resume_checks_identity_before_dispatch(
     ) as transport:
         selected = publish_artifact("selected-a", provider_probe=True).select()
         checkpoint = checkpoint_for(selected)
-        if case == "latest-v1":
-            # Requirement: discovery selects a newer v1 for the same OCI identity before refusal.
+        if case in {"latest-v1", "other-run"}:
+            # A matching OCI reference alone must not select a different run's checkpoint.
+            selector = ["--run-id", "absent"] if case == "other-run" else []
             previous = json.loads(checkpoint.read_text())
             previous.update(version=1, created_at="2099-01-01T00:00:00+00:00")
             del previous["working_dir_base"]
@@ -122,7 +126,9 @@ def test_oci_background_resume_checks_identity_before_dispatch(
                 patch.object(WorkflowEngine, "resume") as resume,
             ):
                 for flag in ("--web", "--web-bg"):
-                    result = runner.invoke(app, ["resume", selected.identity.authored_ref, flag])
+                    result = runner.invoke(
+                        app, ["resume", selected.identity.authored_ref, flag, *selector]
+                    )
                     assert result.exit_code == 1, result.output
                     assert error is not None and error in " ".join(result.output.split())
             spawn.assert_not_called()
@@ -134,7 +140,7 @@ def test_oci_background_resume_checks_identity_before_dispatch(
             bg_runner.launch_background_resume(
                 workflow_path=None, checkpoint_path=checkpoint, web_port=9401
             )
-        args = spawn.call_args.kwargs["cmd"][4:]
+        args: list[str] = spawn.call_args.kwargs["cmd"][4:]
 
         moved = publish_artifact("moved-b", provider_probe=True).select()
         assert moved.identity.pinned_ref != selected.identity.pinned_ref
@@ -142,6 +148,10 @@ def test_oci_background_resume_checks_identity_before_dispatch(
             checkpoint.write_bytes(checkpoint_for(moved).read_bytes())
         if case == "missing-identity":
             del args[1 : args.index("--oci-handoff") + 2]
+        if case == "run-instead-of-file":
+            # A background worker must use the exact file selected by its parent.
+            index = args.index("--from")
+            args[index : index + 2] = ["--run-id", "handoff-test"]
 
         monkeypatch.setenv("CONDUCTOR_WEB_PORT", "9401")
         if case == "missing-marker":
@@ -453,6 +463,95 @@ def _write_checkpoint(
 
 def _write_discoverable_checkpoint(workflow: Path) -> Path:
     return _write_checkpoint(CheckpointManager.get_checkpoints_dir(), workflow)
+
+
+@pytest.fixture
+def concurrent_runs(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Two checkpoints for one run, plus newer files that must not match."""
+    workflow = _write_workflow(tmp_path)
+    directory = CheckpointManager.get_checkpoints_dir()
+    first = _write_checkpoint(directory, workflow, run_id="Run-A")
+    data: dict[str, JsonValue] = json.loads(first.read_text())
+
+    def save(minute: int, run_id: str | None, path: Path = workflow) -> Path:
+        payload = dict(data, created_at=f"2026-02-24T15:{minute}:00+00:00", workflow_path=str(path))
+        if run_id is None:
+            del payload["run_id"]
+        else:
+            payload["run_id"] = run_id
+        checkpoint = directory / f"snapshot-{minute}.json"
+        checkpoint.write_text(json.dumps(payload))
+        return checkpoint
+
+    latest = save(31, "Run-A")
+    save(32, "run-a")
+    save(33, None)
+    save(34, "Run-A", tmp_path / "other" / workflow.name)
+    return workflow, first, latest
+
+
+def test_list_run_checkpoints_as_json(concurrent_runs: tuple[Path, Path, Path]) -> None:
+    # Automation needs ordered, complete paths without the checkpoint's private state.
+    workflow, first, latest = concurrent_runs
+    result = runner.invoke(
+        app, ["checkpoint", "list", str(workflow), "--run-id", "Run-A", "--json"]
+    )
+    assert result.exit_code == 0, result.output
+    metadata = {
+        "workflow": str(workflow),
+        "run_id": "Run-A",
+        "trigger": "failure",
+        "generation": 1,
+        "current_agent": "greeter",
+        "error_type": "ProviderError",
+    }
+    assert json.loads(result.stdout) == [
+        {**metadata, "created_at": "2026-02-24T15:31:00+00:00", "file_path": str(latest)},
+        {**metadata, "created_at": "2026-02-24T15:30:00+00:00", "file_path": str(first)},
+    ]
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_resume_selects_latest_for_run(
+    concurrent_runs: tuple[Path, Path, Path], background: bool
+) -> None:
+    # Both execution modes must pin the newest matching file before dispatch.
+    workflow, _, latest = concurrent_runs
+    args = ["resume", str(workflow), "--run-id", "Run-A"]
+    with (
+        patch("conductor.cli.run.resume_workflow_async", return_value={}) as resume,
+        patch("conductor.cli.bg_runner.launch_background_resume") as launch,
+    ):
+        result = runner.invoke(app, [*args, "--web-bg"] if background else args)
+    assert result.exit_code == 0, result.output
+    assert (launch if background else resume).call_args.kwargs["checkpoint_path"] == latest
+
+
+def test_unknown_run_has_no_fallback(concurrent_runs: tuple[Path, Path, Path]) -> None:
+    # A missing ID is an empty query result, never permission to resume another run.
+    workflow, _, _ = concurrent_runs
+    args = [str(workflow), "--run-id", "absent"]
+    listing = runner.invoke(app, ["checkpoint", "list", *args, "--json"])
+    assert listing.exit_code == 0 and json.loads(listing.stdout) == []
+    with patch("conductor.cli.run.resume_workflow_async") as resume:
+        result = runner.invoke(app, ["resume", *args])
+    assert result.exit_code == 1 and "absent" in result.stderr
+    resume.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("args", "reason"),
+    [
+        (["checkpoint", "list", "--run-id", ""], "non-empty"),
+        (["resume", "workflow.yaml", "--run-id", ""], "non-empty"),
+        (["resume", "--from", "file.json", "--run-id", "Run-A"], "mutually exclusive"),
+    ],
+)
+def test_reject_invalid_run_selector(args: list[str], reason: str) -> None:
+    # Reject ambiguous or empty selectors before looking for files.
+    result = runner.invoke(app, args)
+    assert result.exit_code == 2
+    assert reason in " ".join(result.stderr.split())
 
 
 # ---------------------------------------------------------------------------

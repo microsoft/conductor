@@ -56,7 +56,7 @@ app = typer.Typer(
 
 # Register subcommand groups
 from conductor.cli.bundle import bundle_app  # noqa: E402
-from conductor.cli.checkpoint import checkpoint_app  # noqa: E402
+from conductor.cli.checkpoint import CheckpointRunId, checkpoint_app  # noqa: E402
 from conductor.cli.fleet import fleet_app  # noqa: E402
 from conductor.cli.gate import gate_app  # noqa: E402
 from conductor.cli.mcp import mcp_app  # noqa: E402
@@ -1307,6 +1307,7 @@ def resume(
             help="Path to a specific checkpoint file to resume from.",
         ),
     ] = None,
+    run_id: CheckpointRunId = None,
     oci_handoff: Annotated[str | None, typer.Option("--oci-handoff", hidden=True)] = None,
     provider: Annotated[
         str | None,
@@ -1422,8 +1423,8 @@ def resume(
     the agent that failed. The checkpoint contains all prior agent
     outputs so execution continues seamlessly.
 
-    Either provide a workflow file (to find the latest checkpoint) or
-    use --from to specify a checkpoint file directly.
+    Provide a workflow to find its latest checkpoint, optionally restricted
+    to one run with --run-id. Use --from instead to select a specific file.
 
     Note: when running with --web or --web-bg, the dashboard only shows
     events from the resumed agent forward. Agent runs that completed
@@ -1433,6 +1434,7 @@ def resume(
     \b
     Examples:
         conductor resume workflow.yaml
+        conductor resume workflow.yaml --run-id abc123
         conductor resume --from /tmp/conductor/checkpoints/my-workflow-20260224-153000.json
         conductor resume workflow.yaml --skip-gates
         conductor resume workflow.yaml --log-file auto
@@ -1454,6 +1456,8 @@ def resume(
     )
 
     # Validate arguments
+    if run_id is not None and from_checkpoint is not None:
+        raise typer.BadParameter("--run-id and --from are mutually exclusive")
     if workflow is None and from_checkpoint is None:
         console.print(
             Text.from_markup(
@@ -1482,24 +1486,27 @@ def resume(
     expected_identity = None
     resolved_checkpoint = from_checkpoint.resolve() if from_checkpoint is not None else None
     oci_selector = workflow if workflow is not None and workflow.startswith("oci://") else None
+    # Pin a run-scoped selection to one file before either execution path starts.
+    select_latest = resolved_checkpoint is None and (web_bg or run_id is not None)
+    run_hint = f" for run {run_id}" if run_id is not None else ""
     try:
-        if web_bg:
-            if resolved_checkpoint is None and oci_selector is not None:
-                matches = CheckpointManager.list_checkpoint_metadata(oci_ref=oci_selector)
-                if not matches:
-                    raise CheckpointError(
-                        "No OCI checkpoints match the requested workflow selector."
-                    )
-                resolved_checkpoint = matches[0].file_path.resolve()
-            if resolved_checkpoint is not None:
-                background_checkpoint = CheckpointManager.load_checkpoint(resolved_checkpoint)
-        else:
+        if not web_bg:
             expected_identity = _parse_oci_handoff(
                 workflow, oci_handoff, web=web, web_port=web_port
             )
             if expected_identity is not None and resolved_checkpoint is None:
                 raise CheckpointError("OCI background resume requires an exact checkpoint.")
-        if background_checkpoint is not None:
+        if select_latest and oci_selector is not None:
+            matches = CheckpointManager.list_checkpoint_metadata(
+                oci_ref=oci_selector, run_id=run_id
+            )
+            if not matches:
+                raise CheckpointError(
+                    f"No OCI checkpoints match the requested workflow selector{run_hint}."
+                )
+            resolved_checkpoint = matches[0].file_path.resolve()
+        if web_bg and resolved_checkpoint is not None:
+            background_checkpoint = CheckpointManager.load_checkpoint(resolved_checkpoint)
             checkpoint_identity = background_checkpoint.workflow_source
             if checkpoint_identity is None:
                 if oci_selector is not None:
@@ -1538,15 +1545,16 @@ def resume(
             raise typer.Exit(code=1) from None
 
     try:
-        if web_bg and background_checkpoint is None:
+        if select_latest and oci_selector is None:
             assert resolved_workflow is not None
-            latest = CheckpointManager.find_latest_checkpoint(resolved_workflow)
+            latest = CheckpointManager.find_latest_checkpoint(resolved_workflow, run_id=run_id)
             if latest is None:
                 raise CheckpointError(
-                    f"No checkpoints found for workflow: {resolved_workflow.name}"
+                    f"No checkpoints found for workflow: {resolved_workflow.name}{run_hint}"
                 )
             resolved_checkpoint = latest.resolve()
-            background_checkpoint = CheckpointManager.load_checkpoint(resolved_checkpoint)
+            if web_bg:
+                background_checkpoint = CheckpointManager.load_checkpoint(resolved_checkpoint)
         if web_bg:
             _parse_oci_handoff(workflow, oci_handoff, web=web, web_port=web_port)
     except ConductorError as e:
