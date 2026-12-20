@@ -946,7 +946,7 @@ class CheckpointManager:
         )
 
     @staticmethod
-    def find_latest_checkpoint(workflow_path: Path) -> Path | None:
+    def find_latest_checkpoint(workflow_path: Path, *, run_id: str | None = None) -> Path | None:
         """Find the most recent checkpoint for a workflow.
 
         Returns the checkpoint with the latest ``created_at`` timestamp
@@ -960,11 +960,12 @@ class CheckpointManager:
 
         Args:
             workflow_path: Path to the workflow YAML file.
+            run_id: Restrict selection to this exact run, if supplied.
 
         Returns:
             Path to the most recent checkpoint, or ``None`` if none exist.
         """
-        checkpoints = CheckpointManager.list_checkpoint_metadata(workflow_path)
+        checkpoints = CheckpointManager.list_checkpoint_metadata(workflow_path, run_id=run_id)
         if not checkpoints:
             return None
         # list_checkpoints sorts by created_at descending (newest first).
@@ -992,11 +993,13 @@ class CheckpointManager:
 
     @staticmethod
     def list_checkpoint_metadata(
-        workflow_path: Path | None = None, *, oci_ref: str | None = None
+        workflow_path: Path | None = None, *, oci_ref: str | None = None, run_id: str | None = None
     ) -> list[CheckpointData]:
         """List v1 and v2 for display and selection only, not for execution."""
         files = CheckpointManager.get_checkpoints_dir().glob("*.json")
         checkpoints = CheckpointManager._read_checkpoints(files, oci_ref=oci_ref, include_v1=True)
+        if run_id is not None:
+            checkpoints = (cp for cp in checkpoints if cp.run_id and cp.run_id == run_id)
         if workflow_path is not None:
             workflow_identity = workflow_path.resolve()
             checkpoints = (

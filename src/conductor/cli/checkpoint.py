@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Annotated
 
@@ -10,6 +11,7 @@ from rich.table import Table
 from rich.text import Text
 
 from conductor.console import make_console, styled
+from conductor.run_id import is_valid_run_id
 
 console = make_console(stderr=True)
 output_console = make_console()
@@ -21,6 +23,22 @@ checkpoint_app = typer.Typer(
 )
 
 
+def _validate_run_id(value: str | None) -> str | None:
+    if value is not None and not is_valid_run_id(value):
+        raise typer.BadParameter("Expected a valid, non-empty run ID.")
+    return value
+
+
+CheckpointRunId = Annotated[
+    str | None,
+    typer.Option(
+        "--run-id",
+        callback=_validate_run_id,
+        help="Only consider checkpoints with this exact run ID.",
+    ),
+]
+
+
 @checkpoint_app.command("list")
 def list_checkpoints(
     workflow: Annotated[
@@ -29,6 +47,10 @@ def list_checkpoints(
             help="Path to a workflow YAML file. Filters checkpoints to this workflow only.",
         ),
     ] = None,
+    run_id: CheckpointRunId = None,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Print checkpoint metadata as a JSON array.")
+    ] = False,
 ) -> None:
     """List available workflow checkpoints.
 
@@ -46,12 +68,15 @@ def list_checkpoints(
     Examples:
         conductor checkpoint list
         conductor checkpoint list workflow.yaml
+        conductor checkpoint list workflow.yaml --run-id abc123 --json
     """
-    _list_checkpoints_impl(workflow)
+    _list_checkpoints_impl(workflow, run_id=run_id, as_json=as_json)
 
 
-def _list_checkpoints_impl(workflow: Path | None) -> None:
-    """Render the checkpoints table.
+def _list_checkpoints_impl(
+    workflow: Path | None, *, run_id: str | None = None, as_json: bool = False
+) -> None:
+    """Render checkpoint metadata as a table or JSON.
 
     Shared implementation behind ``conductor checkpoint list`` and the
     deprecated ``conductor checkpoints`` alias, so both stay in lockstep.
@@ -68,7 +93,27 @@ def _list_checkpoints_impl(workflow: Path | None) -> None:
             )
             raise typer.Exit(code=1)
 
-    checkpoint_list = CheckpointManager.list_checkpoint_metadata(resolved_workflow)
+    checkpoint_list = CheckpointManager.list_checkpoint_metadata(resolved_workflow, run_id=run_id)
+
+    if as_json:
+        # Keep workflow state private and paths intact regardless of terminal width.
+        rows = [
+            {
+                "workflow": cp.workflow_source.pinned_ref
+                if cp.workflow_source
+                else cp.workflow_path,
+                "run_id": cp.run_id or None,
+                "created_at": cp.created_at,
+                "trigger": cp.trigger,
+                "generation": cp.generation,
+                "current_agent": cp.current_agent,
+                "error_type": cp.failure.get("error_type"),
+                "file_path": str(cp.file_path),
+            }
+            for cp in checkpoint_list
+        ]
+        print(json.dumps(rows))
+        return
 
     if not checkpoint_list:
         if resolved_workflow:
