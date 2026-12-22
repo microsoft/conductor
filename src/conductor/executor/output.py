@@ -273,7 +273,12 @@ def parse_json_output(raw_response: str) -> dict[str, Any]:
     """
     import json
 
-    text = raw_response.strip()
+    text = re.sub(
+        r"^(?:\s*<think>.*?</think>\s*)+",
+        "",
+        raw_response.strip(),
+        flags=re.DOTALL | re.IGNORECASE,
+    )
 
     # Try to extract JSON from markdown code blocks. Two-stage strategy:
     # 1. Non-greedy findall + try-parse each candidate (first valid wins).
@@ -298,25 +303,52 @@ def parse_json_output(raw_response: str) -> dict[str, Any]:
     if greedy:
         text = greedy.group(1).strip()
 
-    # Try to find JSON object or array
-    if not text.startswith(("{", "[")):
-        # Try to find first { or [
-        obj_start = text.find("{")
-        arr_start = text.find("[")
-
+    # Scan for the first valid JSON object (or array fallback) using raw_decode
+    # so trailing prose and earlier non-JSON braces/brackets do not break parsing.
+    decoder = json.JSONDecoder()
+    first_non_dict: Any = None
+    has_non_dict = False
+    last_error: json.JSONDecodeError | None = None
+    pos = 0
+    while pos < len(text):
+        obj_start = text.find("{", pos)
+        arr_start = text.find("[", pos)
+        if obj_start < 0 and arr_start < 0:
+            break
         if obj_start >= 0 and (arr_start < 0 or obj_start < arr_start):
-            text = text[obj_start:]
-        elif arr_start >= 0:
-            text = text[arr_start:]
+            idx = obj_start
+        else:
+            idx = arr_start
+        try:
+            result, end = decoder.raw_decode(text, idx)
+            if isinstance(result, dict):
+                return result
+            if not has_non_dict:
+                first_non_dict = result
+                has_non_dict = True
+            pos = end
+        except json.JSONDecodeError as e:
+            last_error = e
+            if text[idx + 1 : e.pos].strip():
+                # Partial JSON structure was already parsed before failing;
+                # do not descend into nested objects/arrays of a truncated or
+                # malformed outer payload.
+                break
+            pos = max(idx + 1, e.pos)
 
-    try:
-        result = json.loads(text)
-        if isinstance(result, dict):
-            return result
-        # If result is not a dict, wrap it
-        return {"result": result}
-    except json.JSONDecodeError as e:
-        raise ValidationError(
-            f"Failed to parse JSON from agent response: {e}",
-            suggestion="Ensure agent outputs valid JSON format",
-        ) from e
+    if has_non_dict:
+        return {"result": first_non_dict}
+
+    if last_error is None:
+        try:
+            result = json.loads(text)
+            if isinstance(result, dict):
+                return result
+            return {"result": result}
+        except json.JSONDecodeError as e:
+            last_error = e
+
+    raise ValidationError(
+        f"Failed to parse JSON from agent response: {last_error}",
+        suggestion="Ensure agent outputs valid JSON format",
+    ) from last_error
