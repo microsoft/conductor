@@ -2807,14 +2807,20 @@ class CopilotProvider(AgentProvider):
         Raises:
             ValueError: If no valid JSON found.
         """
+        import re
+
+        text = re.sub(
+            r"^(?:\s*<think>.*?</think>\s*)+",
+            "",
+            content.strip(),
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+
         # Try direct parse first
         try:
-            return json.loads(content)
+            return json.loads(text)
         except json.JSONDecodeError:
             pass
-
-        # Try to find JSON in code blocks
-        import re
 
         # Two-stage strategy (kept in parity with executor.output.parse_json_output):
         # 1. Non-greedy findall + try-parse each candidate. First valid JSON
@@ -2823,26 +2829,40 @@ class CopilotProvider(AgentProvider):
         # 2. Greedy single capture as fallback. Handles literal ``` inside a
         #    JSON string field, which breaks non-greedy matching at the inner
         #    fence but is recovered by closing at the LAST fence.
-        candidates = re.findall(r"```(?:json)?\s*\n?(.*?)\n?```", content, re.DOTALL)
+        candidates = re.findall(r"```(?:json)?\s*\n?(.*?)\n?```", text, re.DOTALL)
         for candidate in candidates:
             try:
                 return json.loads(candidate.strip())
             except json.JSONDecodeError:
                 continue
-        json_match = re.search(r"```(?:json)?\s*\n?(.*)\n?```", content, re.DOTALL)
+        json_match = re.search(r"```(?:json)?\s*\n?(.*)\n?```", text, re.DOTALL)
         if json_match:
             try:
                 return json.loads(json_match.group(1).strip())
             except json.JSONDecodeError:
                 pass
 
-        # Look for {...} pattern
-        brace_match = re.search(r"\{.*\}", content, re.DOTALL)
-        if brace_match:
+        # Scan for the first valid JSON object using raw_decode so trailing
+        # prose and earlier non-JSON braces do not break extraction.
+        decoder = json.JSONDecoder()
+        pos = 0
+        while pos < len(text):
+            idx = text.find("{", pos)
+            if idx < 0:
+                break
             try:
-                return json.loads(brace_match.group(0))
-            except json.JSONDecodeError:
-                pass
+                result, _ = decoder.raw_decode(text, idx)
+                if isinstance(result, dict):
+                    return result
+            except json.JSONDecodeError as e:
+                if text[idx + 1 : e.pos].strip():
+                    # Partial JSON structure was already parsed before failing;
+                    # do not descend into nested objects of a truncated or
+                    # malformed outer payload.
+                    break
+                pos = max(idx + 1, e.pos)
+                continue
+            pos = idx + 1
 
         raise ValueError(f"Could not extract JSON from response: {content[:500]}...")
 
