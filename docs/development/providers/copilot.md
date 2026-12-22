@@ -86,6 +86,50 @@ runtime, dead-runtime recovery, usage and pricing, and per-agent tool allowlists
   `tests/test_providers/test_copilot_working_dir.py`,
   `tests/test_integration/test_checkpoint_session_isolation.py`.
 
+### Session continuity (`session_key`, #665)
+
+- `session_continuity=True`. Keyed sessions live in `_keyed_sessions` (this run) and
+  `_keyed_resume_sessions` (restored), keyed by `(session_key, cwd)` with value
+  `(session_id, access fingerprint)`; this run's entry wins. They are never keyed by agent name,
+  and a keyed call never goes through `_take_resume_session` or the recovery ledger (its `scope`
+  is `None`), so automatic checkpoint recovery and explicit continuity cannot cross.
+- `_execute_sdk_call` claims the `(session_key, cwd)` slot for the whole call
+  (`_in_flight_keyed_slots`) and refuses a second concurrent claim with a non-retryable
+  `ProviderError`; the static validator cannot see a keyed agent inside a concurrent
+  `type: workflow` step.
+- Access isolation (the main risk): on a warm (resident) resume SDK 2.x keeps the previous value
+  of any omitted option, and a resident resume cannot stop MCP servers already running.
+  `_access_fingerprint` digests the resolved `available_tools` (`None` and `[]` differ), MCP servers
+  (workflow and plugin), `skill_directories` and `custom_agents`; a later execution with a
+  different digest is refused before any SDK call. Only the digest is stored or checkpointed. The
+  static validator enforces the same rule on declared `tools:`, `skills:` and `plugins:`
+  (`config/validator.py`, "A Copilot session_key must not carry access between agents").
+- `_keyed_resume_options` copies the resolved create kwargs (model, `streaming=True`, reasoning
+  effort, context tier, `capi`, BYOK registration and budgets, `github_token`, `large_output`) and
+  always sends `mcp_servers`, `skill_directories`, `custom_agents` (empty when unset) and
+  `system_message` (`{"mode": "append"}` when the agent has none). `available_tools` is omitted
+  only when it is `None`, which the fingerprint proves the session was created with.
+- Unavailable vs failing: `client.get_session_metadata(sid)` returning `None` logs a warning,
+  drops the entry and creates a fresh session. Any exception from the lookup or from
+  `resume_session` propagates; the keyed path never silently starts over.
+- A partial keyed execution keeps its session for a guidance follow-up
+  (`_interrupted_session`). If none claimed it, the next keyed execution on that session
+  disconnects the lingering handle first (`_release_interrupted_session`).
+- Managed workspaces: each call owns a fresh client, so every keyed resume is cold and goes
+  through the same map, fingerprint, metadata check and option re-send.
+- Checkpoints: `get_session_ids()` adds `copilot:["<key>", "<cwd>", "<access>"]` entries
+  (restored ones included); `set_resume_session_ids()` routes them to the keyed map and skips
+  malformed ones. The engine merges only these namespaced entries from Copilot's map, and
+  `session_resume._EXPLICIT_SESSION_PREFIXES` keeps them through `conductor resume`.
+  `reset_for_generation()` clears both keyed maps.
+- `assistant.usage` accounting is per execution: a resumed session's earlier calls are not
+  billed again.
+- `aca` keeps `session_continuity=False` (ephemeral sandboxes).
+- Tests: `tests/test_providers/test_copilot_session_key.py`,
+  `tests/test_providers/test_copilot_session_key_managed.py`,
+  `tests/test_config/test_validator_session_key_access.py`,
+  `tests/test_integration/test_copilot_session_key_continuity.py`.
+
 ### BYOK model budgets (`model_limits`, #603)
 
 - `ProviderSettings.model_limits` maps exact model IDs to complete `CopilotModelLimits` profiles
@@ -288,7 +332,8 @@ runtime, dead-runtime recovery, usage and pricing, and per-agent tool allowlists
 - [ ] Model-entry change (`byok_model`, `byok_model_limits`) re-sent on create, resume, failed-resume
       fallback, dialog and managed continuation, and pinned to `ProviderModelConfig`.
 - [ ] Session kwargs change applied to create, resume, and dialog paths, and mapped to its SDK
-      option group in `_sdk_session_options`.
+      option group in `_sdk_session_options`. An access-relevant option also joins
+      `_access_fingerprint`, and `_keyed_resume_options` sends it even when empty.
 - [ ] Anything touching `_client`/`_started` keeps the invalidate-before-rebuild order and
       invalidates the decision-model catalog.
 - [ ] Allowlist change covered in `tests/test_providers/test_copilot_tools_allowlist.py` for both
@@ -328,5 +373,5 @@ repeated event double-billed.
 - [Configuration: Copilot Fusion and Auto
   routing](../../configuration.md#copilot-fusion-and-auto-routing)
 - Examples: `examples/copilot-local-llm.yaml`, `examples/copilot-existing-runtime.yaml`,
-  `examples/copilot-fusion.yaml`
+  `examples/copilot-fusion.yaml`, `examples/copilot-session-key.yaml`
 - [Providers (shared contract)](../providers.md)

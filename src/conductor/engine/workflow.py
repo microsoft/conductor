@@ -178,6 +178,7 @@ from conductor.session_resume import (
     InvocationIdentity,
     ResumeRecord,
     parse_records,
+    partition_legacy_session_map,
 )
 from conductor.telemetry import guards
 from conductor.templating import is_jinja_template
@@ -5989,8 +5990,9 @@ class WorkflowEngine:
         """Gather explicit continuity maps and automatic-recovery records.
 
         A provider with structured recovery (``get_resume_records``) exports
-        only those records: its historical per-agent-name session map is never
-        recovery state. Other providers contribute their explicit
+        those records plus only the explicit ``session_key`` entries of its
+        session map: its historical per-agent-name entries are never recovery
+        state. Other providers contribute their explicit
         ``get_session_ids`` map. Each provider is isolated, so one that raises
         costs only its own sessions.
 
@@ -6016,6 +6018,12 @@ class WorkflowEngine:
                 get_records = getattr(provider, "get_resume_records", None)
                 if callable(get_records):
                     records.extend(get_records())
+                    # Only explicit ``session_key`` entries (namespaced, e.g.
+                    # Copilot's ``copilot:[...]``) leave such a provider's map;
+                    # its per-agent-name entries are never recovery state.
+                    if hasattr(provider, "get_session_ids"):
+                        explicit, _ = partition_legacy_session_map(provider.get_session_ids())
+                        merged_ids.update(explicit)
                     continue
                 if not hasattr(provider, "get_session_ids"):
                     continue

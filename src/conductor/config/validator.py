@@ -4816,6 +4816,45 @@ def _validate_provider_capabilities(
                 f"This provider is not safe to run in parallel."
             )
 
+    # ----- A Copilot session_key must not carry access between agents -----
+    # A continued Copilot session can keep the tools, MCP servers and skills
+    # it was created with (a resident resume cannot stop running MCP servers),
+    # so every agent sharing one (session_key, working_dir) on Copilot must
+    # declare the same tools, skills and plugins. Prompt, system prompt and
+    # model may differ: each resume re-sends them. The provider enforces the
+    # same rule at run time, where sub-workflows are visible too.
+    keyed_access: dict[tuple[str, str | None], tuple[str, object]] = {}
+    keyed_agents = [*config.agents, *(fe.agent for fe in config.for_each)]
+    for keyed in keyed_agents:
+        if not _is_llm_agent(keyed) or keyed.session_key is None:
+            continue
+        if _resolved_provider_name(keyed, default_provider) != "copilot":
+            continue
+        effective_tools = keyed.tools if keyed.tools is not None else config.tools
+        effective_skills = keyed.skills if keyed.skills is not None else runtime_skills
+        effective_plugins = (
+            keyed.plugins if keyed.plugins is not None else config.workflow.runtime.plugins
+        )
+        access = (
+            # ``None`` is the CLI's default catalog, distinct from ``[]``.
+            None if keyed.tools is None and not config.tools else sorted(effective_tools),
+            sorted(effective_skills),
+            sorted(plugin.model_dump_json() for plugin in effective_plugins),
+        )
+        slot = (keyed.session_key, keyed.working_dir or runtime_working_dir)
+        first = keyed_access.get(slot)
+        if first is None:
+            keyed_access[slot] = (keyed.name, access)
+        elif first[1] != access:
+            errors.append(
+                f"Agent '{keyed.name}' shares session_key '{keyed.session_key}' with "
+                f"agent '{first[0]}' on the copilot provider, but their tools, skills or "
+                f"plugins differ. A continued Copilot session can keep the access it was "
+                f"created with, so agents sharing a key must declare the same tools, "
+                f"skills and plugins (prompt, system prompt and model may differ). Align "
+                f"them, or give the agents different session_key values."
+            )
+
     # ----- Concurrent executions must not share a session -----
     # Two executions resuming one session leaves two CLI processes appending to
     # one transcript. Sessions are scoped to (session_key, working directory),

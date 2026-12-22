@@ -207,7 +207,7 @@ agents:
     max_agent_iterations: integer   # Max tool-use roundtrips for this agent (1-500, optional)
     max_session_seconds: float      # Soft wall-clock timeout per session (checked between iterations)
     session_key: string             # Optional. Executions sharing this key continue ONE provider
-                                    # session. Static label, never rendered. claude-agent-sdk only.
+                                    # session. Static label, never rendered. copilot and claude-agent-sdk.
     timeout_seconds: float          # Hard wall-clock timeout (>=1.0); engine wraps in asyncio.wait_for().
                                     # Effective limit = min(timeout_seconds, remaining_workflow_timeout).
                                     # Raises AgentTimeoutError; non-retryable.

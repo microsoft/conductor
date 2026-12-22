@@ -1,0 +1,543 @@
+"""Session-continuity tests for the Copilot provider (``session_key``, #665).
+
+Covers the per-agent ``session_key`` contract on Copilot: executions sharing a
+key and working directory continue one SDK session, every resume re-sends the
+current agent's options, a session the runtime no longer has degrades to a
+fresh one while other failures surface, access never carries over between
+agents, and the keyed map round-trips through a checkpoint apart from the
+automatic per-invocation recovery path.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from conductor.config.schema import AgentDef
+from conductor.exceptions import ProviderError
+from conductor.providers.aca import AcaRuntimeProvider
+from conductor.providers.copilot import CopilotProvider
+from conductor.session_resume import (
+    COPILOT_SESSION_KEY_NAMESPACE,
+    partition_legacy_session_map,
+)
+from tests.test_providers.copilot_session_harness import (
+    ScriptedCopilotClient,
+    ScriptedSession,
+    scripted_provider,
+)
+
+
+class MetadataClient(ScriptedCopilotClient):
+    """Scripted client that also answers ``get_session_metadata``.
+
+    Every session it created or resumed is known; ``forget`` drops one, as the
+    runtime does when a session is deleted or pruned. ``metadata_error`` makes
+    the lookup itself fail, like an auth or transport error would.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.known: set[str] = set()
+        self.metadata_calls: list[str] = []
+        self.metadata_error: Exception | None = None
+        # Markers whose next send is accepted but never answered, so only an
+        # interrupt (abort) ends the turn.
+        self.silent_once: set[str] = set()
+
+    def forget(self, session_id: str) -> None:
+        self.known.discard(session_id)
+
+    async def create_session(self, **kwargs: Any) -> ScriptedSession:
+        session = await super().create_session(**kwargs)
+        self.known.add(session.session_id)
+        return session
+
+    async def respond(self, session: ScriptedSession, prompt: str) -> None:
+        marker = next((m for m in self.silent_once if f"TASK:{m}" in prompt), None)
+        if marker is not None:
+            self.silent_once.discard(marker)
+            return
+        await super().respond(session, prompt)
+
+    async def get_session_metadata(self, session_id: str) -> Any | None:
+        self.metadata_calls.append(session_id)
+        if self.metadata_error is not None:
+            raise self.metadata_error
+        if session_id not in self.known:
+            return None
+        return {"sessionId": session_id}
+
+
+def _agent(name: str, key: str | None = "investigation", **fields: Any) -> AgentDef:
+    fields.setdefault("model", "gpt-5")
+    return AgentDef(name=name, prompt=f"TASK:{name}", session_key=key, **fields)
+
+
+def _keyed(ids: dict[str, str]) -> dict[tuple[str, str], str]:
+    """Keyed entries of an exported session map, as ``{(key, cwd): session_id}``."""
+    keyed: dict[tuple[str, str], str] = {}
+    for raw_key, session_id in ids.items():
+        if raw_key.startswith(COPILOT_SESSION_KEY_NAMESPACE):
+            key, cwd, _access = json.loads(raw_key.removeprefix(COPILOT_SESSION_KEY_NAMESPACE))
+            keyed[(key, cwd)] = session_id
+    return keyed
+
+
+def _slot(key: str = "investigation") -> tuple[str, str]:
+    return (key, os.getcwd())
+
+
+async def _run(provider: CopilotProvider, agent: AgentDef, **kwargs: Any) -> Any:
+    # The executor resolves ``tools`` before the provider sees them; for an
+    # agent-level list that is the list itself.
+    kwargs.setdefault("tools", agent.tools)
+    return await provider.execute(agent, {}, agent.prompt, **kwargs)
+
+
+@pytest.fixture
+def client() -> MetadataClient:
+    return MetadataClient()
+
+
+@pytest.fixture
+def provider(client: MetadataClient, monkeypatch: pytest.MonkeyPatch) -> CopilotProvider:
+    return scripted_provider(client, monkeypatch)
+
+
+class TestCapabilities:
+    def test_copilot_declares_session_continuity(self) -> None:
+        assert CopilotProvider.CAPABILITIES.session_continuity is True
+
+    def test_aca_stays_without_session_continuity(self) -> None:
+        """ACA sandboxes are ephemeral: a session never outlives the call."""
+        assert AcaRuntimeProvider.CAPABILITIES.session_continuity is False
+
+    def test_session_continuity_is_not_listed_as_a_limitation(self) -> None:
+        limitations = CopilotProvider.CAPABILITIES.declared_limitations()
+        assert "no session_key continuity" not in limitations
+
+
+class TestContinuity:
+    @pytest.mark.asyncio
+    async def test_two_agents_sharing_a_key_continue_one_session(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        await _run(provider, _agent("plan"))
+        await _run(provider, _agent("build"))
+
+        assert [sid for sid, _ in client.creates] == ["sid-1"]
+        assert [sid for sid, _ in client.resumes] == ["sid-1"]
+        # The second agent receives its own freshly rendered prompt.
+        assert client.answered == [("plan", "sid-1"), ("build", "sid-1")]
+
+    @pytest.mark.asyncio
+    async def test_a_loop_back_continues_the_same_session(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        for name in ("review", "fix", "review"):
+            await _run(provider, _agent(name))
+
+        assert len(client.creates) == 1
+        assert [sid for sid, _ in client.resumes] == ["sid-1", "sid-1"]
+
+    @pytest.mark.asyncio
+    async def test_different_keys_get_different_sessions(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        await _run(provider, _agent("a", key="one"))
+        await _run(provider, _agent("b", key="two"))
+
+        assert [sid for sid, _ in client.creates] == ["sid-1", "sid-2"]
+        assert client.resumes == []
+
+    @pytest.mark.asyncio
+    async def test_different_working_directories_get_different_sessions(
+        self, provider: CopilotProvider, client: MetadataClient, tmp_path: Path
+    ) -> None:
+        first = tmp_path / "first"
+        second = tmp_path / "second"
+        first.mkdir()
+        second.mkdir()
+
+        await _run(provider, _agent("a", working_dir=str(first)))
+        await _run(provider, _agent("b", working_dir=str(second)))
+
+        assert [sid for sid, _ in client.creates] == ["sid-1", "sid-2"]
+        assert client.resumes == []
+
+    @pytest.mark.asyncio
+    async def test_without_a_key_every_execution_creates_a_session(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        await _run(provider, _agent("a", key=None))
+        await _run(provider, _agent("a", key=None))
+
+        assert [sid for sid, _ in client.creates] == ["sid-1", "sid-2"]
+        assert client.resumes == []
+        assert client.metadata_calls == []
+        assert not any(
+            k.startswith(COPILOT_SESSION_KEY_NAMESPACE) for k in provider.get_session_ids()
+        )
+
+    @pytest.mark.asyncio
+    async def test_token_usage_is_per_execution(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        """A resumed session's earlier calls are never billed again."""
+        first = await _run(provider, _agent("plan"))
+        second = await _run(provider, _agent("build"))
+
+        assert first.input_tokens == 1
+        assert second.input_tokens == 1
+        assert second.output_tokens == 1
+
+
+class TestResumeOptions:
+    """Every keyed resume re-sends the current agent's full configuration."""
+
+    @pytest.mark.asyncio
+    async def test_resume_resends_model_streaming_effort_and_tier(
+        self, provider: CopilotProvider, client: MetadataClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def _accept(model: str, effort: str) -> None:
+            return None
+
+        monkeypatch.setattr(provider, "_validate_reasoning_effort_for_model", _accept)
+        await _run(provider, _agent("plan", model="gpt-5", reasoning={"effort": "low"}))
+        await _run(
+            provider,
+            _agent(
+                "build",
+                model="claude-sonnet-4.5",
+                reasoning={"effort": "high"},
+                context_tier="long_context",
+            ),
+        )
+
+        _, options = client.resumes[0]
+        assert options["model"] == "claude-sonnet-4.5"
+        assert options["events"]["streaming"] is True
+        assert options["inference"]["reasoning_effort"] == "high"
+        assert options["inference"]["context_tier"] == "long_context"
+
+    @pytest.mark.asyncio
+    async def test_resume_sends_access_options_explicitly_even_when_empty(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        """Omitted options keep a resident session's previous values, so an
+        empty value must be sent as empty, never left out."""
+        await _run(provider, _agent("plan", tools=[]))
+        await _run(provider, _agent("build", tools=[]))
+
+        _, options = client.resumes[0]
+        assert options["tools"]["available_tools"] == []
+        assert options["mcp"]["servers"] == {}
+        assert options["skills"]["directories"] == []
+        assert options["agents"]["definitions"] == []
+        assert options["system_message"] == {"mode": "append"}
+
+    @pytest.mark.asyncio
+    async def test_resume_sends_the_current_agents_system_prompt(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        await _run(provider, _agent("plan", system_prompt="You plan."))
+        await _run(provider, _agent("build", system_prompt="You build."))
+
+        _, options = client.resumes[0]
+        assert options["system_message"] == {"mode": "replace", "content": "You build."}
+
+
+class TestUnavailableSessions:
+    @pytest.mark.asyncio
+    async def test_a_session_the_runtime_no_longer_has_starts_fresh_with_a_warning(
+        self,
+        provider: CopilotProvider,
+        client: MetadataClient,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        await _run(provider, _agent("plan"))
+        client.forget("sid-1")
+
+        with caplog.at_level(logging.WARNING, logger="conductor.providers.copilot"):
+            await _run(provider, _agent("build"))
+
+        assert client.resumes == []
+        assert [sid for sid, _ in client.creates] == ["sid-1", "sid-2"]
+        assert any(
+            "sid-1" in r.getMessage() and r.levelno == logging.WARNING for r in caplog.records
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_fresh_session_becomes_the_keyed_session(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        await _run(provider, _agent("plan"))
+        client.forget("sid-1")
+        await _run(provider, _agent("build"))
+        await _run(provider, _agent("ship"))
+
+        assert [sid for sid, _ in client.resumes] == ["sid-2"]
+
+    @pytest.mark.asyncio
+    async def test_a_failing_metadata_lookup_surfaces(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        """Auth, protocol and runtime errors are not "session unavailable"."""
+        await _run(provider, _agent("plan"))
+        client.metadata_error = RuntimeError("authentication failed")
+
+        with pytest.raises(ProviderError, match="authentication failed"):
+            await _run(provider, _agent("build"))
+        assert len(client.creates) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_failing_resume_surfaces_instead_of_starting_fresh(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        await _run(provider, _agent("plan"))
+        client.resume_error = RuntimeError("protocol violation")
+
+        with pytest.raises(ProviderError, match="protocol violation"):
+            await _run(provider, _agent("build"))
+        assert len(client.creates) == 1
+
+
+class TestAccessIsolation:
+    """A shared key must never carry one agent's access into another."""
+
+    @pytest.mark.asyncio
+    async def test_different_tools_are_refused(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        await _run(provider, _agent("plan", tools=["view"]))
+
+        with pytest.raises(ProviderError) as exc_info:
+            await _run(provider, _agent("build", tools=["view", "bash"]))
+
+        assert exc_info.value.is_retryable is False
+        assert "session_key" in str(exc_info.value)
+        assert client.resumes == []
+        assert len(client.creates) == 1
+
+    @pytest.mark.asyncio
+    async def test_different_mcp_servers_are_refused(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        await _run(provider, _agent("plan"))
+
+        with pytest.raises(ProviderError):
+            await _run(
+                provider,
+                _agent("build"),
+                extra_mcp_servers={"web": {"type": "http", "url": "http://localhost:1"}},
+            )
+        assert client.resumes == []
+
+    @pytest.mark.asyncio
+    async def test_different_skills_are_refused(
+        self, provider: CopilotProvider, client: MetadataClient, tmp_path: Path
+    ) -> None:
+        await _run(provider, _agent("plan"))
+
+        with pytest.raises(ProviderError):
+            await _run(provider, _agent("build"), skill_directories=[str(tmp_path)])
+        assert client.resumes == []
+
+    @pytest.mark.asyncio
+    async def test_different_plugin_agents_are_refused(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        await _run(provider, _agent("plan"))
+
+        with pytest.raises(ProviderError):
+            await _run(
+                provider,
+                _agent("build"),
+                custom_agents=[{"name": "kit:helper", "prompt": "help"}],
+            )
+        assert client.resumes == []
+
+    @pytest.mark.asyncio
+    async def test_same_access_with_different_prompt_and_model_is_allowed(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        await _run(provider, _agent("plan", tools=["view"], system_prompt="A", model="gpt-5"))
+        await _run(
+            provider,
+            _agent("build", tools=["view"], system_prompt="B", model="claude-sonnet-4.5"),
+        )
+
+        assert [sid for sid, _ in client.resumes] == ["sid-1"]
+
+    @pytest.mark.asyncio
+    async def test_the_refusal_holds_after_checkpoint_resume(
+        self, client: MetadataClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        first = scripted_provider(client, monkeypatch)
+        await _run(first, _agent("plan", tools=["view"]))
+
+        restored = scripted_provider(client, monkeypatch)
+        restored.set_resume_session_ids(first.get_session_ids())
+
+        with pytest.raises(ProviderError):
+            await _run(restored, _agent("build", tools=["bash"]))
+        assert client.resumes == []
+
+
+class TestConcurrency:
+    @pytest.mark.asyncio
+    async def test_a_second_concurrent_execution_on_one_slot_is_refused(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        client.hang_once.add("plan")
+        first = asyncio.create_task(_run(provider, _agent("plan")))
+        await client.hung.wait()
+
+        try:
+            with pytest.raises(ProviderError, match="still running") as exc_info:
+                await _run(provider, _agent("build"))
+            assert exc_info.value.is_retryable is False
+        finally:
+            first.cancel()
+            with pytest.raises((asyncio.CancelledError, ProviderError)):
+                await first
+
+    @pytest.mark.asyncio
+    async def test_the_slot_is_released_after_a_failure(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        client.fail_once.add("plan")
+        with pytest.raises(ProviderError):
+            await _run(provider, _agent("plan"))
+
+        await _run(provider, _agent("build"))
+
+
+class TestCheckpointMap:
+    @pytest.mark.asyncio
+    async def test_keyed_sessions_are_exported_under_their_own_namespace(
+        self, provider: CopilotProvider
+    ) -> None:
+        await _run(provider, _agent("plan"))
+
+        raw = [k for k in provider.get_session_ids() if k.startswith(COPILOT_SESSION_KEY_NAMESPACE)]
+        assert len(raw) == 1
+        key, cwd, access = json.loads(raw[0].removeprefix(COPILOT_SESSION_KEY_NAMESPACE))
+        assert (key, cwd) == _slot()
+        assert access  # an opaque access fingerprint, never the access itself
+        assert _keyed(provider.get_session_ids()) == {_slot(): "sid-1"}
+
+    @pytest.mark.asyncio
+    async def test_unkeyed_agent_name_entries_are_unchanged(
+        self, provider: CopilotProvider
+    ) -> None:
+        await _run(provider, _agent("solo", key=None))
+
+        assert provider.get_session_ids() == {"solo": "sid-1"}
+
+    def test_the_namespace_survives_the_legacy_partition(self) -> None:
+        """``conductor resume`` keeps explicit continuity entries only."""
+        key = f'{COPILOT_SESSION_KEY_NAMESPACE}["investigation", "/repo", "abc"]'
+        explicit, discarded = partition_legacy_session_map({key: "sid-1", "plan": "sid-9"})
+
+        assert explicit == {key: "sid-1"}
+        assert discarded == ["plan"]
+
+    @pytest.mark.asyncio
+    async def test_a_restored_map_resumes_the_keyed_session(
+        self, client: MetadataClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        first = scripted_provider(client, monkeypatch)
+        await _run(first, _agent("plan"))
+
+        restored = scripted_provider(client, monkeypatch)
+        restored.set_resume_session_ids(first.get_session_ids())
+        await _run(restored, _agent("build"))
+        await _run(restored, _agent("ship"))
+
+        assert [sid for sid, _ in client.resumes] == ["sid-1", "sid-1"]
+        assert _keyed(restored.get_session_ids()) == {_slot(): "sid-1"}
+
+    @pytest.mark.asyncio
+    async def test_restored_entries_are_re_exported_before_they_are_used(
+        self, client: MetadataClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        first = scripted_provider(client, monkeypatch)
+        await _run(first, _agent("plan"))
+
+        restored = scripted_provider(client, monkeypatch)
+        restored.set_resume_session_ids(first.get_session_ids())
+
+        assert _keyed(restored.get_session_ids()) == {_slot(): "sid-1"}
+
+    @pytest.mark.parametrize(
+        "raw_key",
+        [
+            f"{COPILOT_SESSION_KEY_NAMESPACE}not-json",
+            f"{COPILOT_SESSION_KEY_NAMESPACE}[1, 2]",
+            f"{COPILOT_SESSION_KEY_NAMESPACE}" + '"ab"',
+            f"{COPILOT_SESSION_KEY_NAMESPACE}" + '["only-one"]',
+            f"{COPILOT_SESSION_KEY_NAMESPACE}" + '["key", "/cwd"]',
+        ],
+    )
+    def test_malformed_entries_are_skipped(self, raw_key: str) -> None:
+        provider = CopilotProvider()
+        provider.set_resume_session_ids({raw_key: "sid-x"})
+
+        assert not any(
+            k.startswith(COPILOT_SESSION_KEY_NAMESPACE) for k in provider.get_session_ids()
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_keyed_agent_never_consumes_the_agent_name_entry(
+        self, client: MetadataClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The automatic recovery map and the keyed map stay apart."""
+        provider = scripted_provider(client, monkeypatch)
+        provider.set_resume_session_ids({"plan": "sid-legacy"})
+        client.known.add("sid-legacy")
+
+        await _run(provider, _agent("plan"))
+
+        assert client.resumes == []
+
+    @pytest.mark.asyncio
+    async def test_generation_reset_clears_keyed_sessions(self) -> None:
+        provider = CopilotProvider()
+        provider.set_resume_session_ids(
+            {f'{COPILOT_SESSION_KEY_NAMESPACE}["investigation", "/repo", "abc"]': "sid-1"}
+        )
+
+        await provider.reset_for_generation()
+
+        assert provider.get_session_ids() == {}
+
+
+class TestInterruptedSession:
+    @pytest.mark.asyncio
+    async def test_a_lingering_interrupted_session_is_released_before_the_next_keyed_run(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        """A partial keyed run keeps its session alive for a follow-up. If no
+        follow-up claims it, the next execution on the key must not resume
+        the session while that handle is still attached."""
+        interrupt = asyncio.Event()
+        interrupt.set()
+        client.silent_once.add("plan")
+        partial = await _run(provider, _agent("plan"), interrupt_signal=interrupt)
+        assert partial.partial is True
+        lingering = client.sessions["sid-1"]
+        assert lingering.disconnected is False
+
+        await _run(provider, _agent("build"))
+
+        assert lingering.disconnected is True
+        assert provider.get_interrupted_session() is None
+        assert [sid for sid, _ in client.resumes] == ["sid-1"]

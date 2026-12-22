@@ -29,6 +29,7 @@ from conductor.exceptions import (
 )
 from conductor.executor.agent import AgentExecutor, resolve_agent_tools
 from conductor.providers.base import AgentOutput, AgentProvider, EventCallback
+from conductor.providers.capabilities import get_capabilities, known_provider_names
 from conductor.providers.claude import ClaudeProvider
 from conductor.providers.copilot import CopilotProvider
 
@@ -1011,17 +1012,47 @@ class TestSettingsDirCapabilityRejection:
         assert output.content == {"answer": "x"}
 
 
+_PROVIDERS_WITHOUT_CONTINUITY = tuple(
+    name for name in known_provider_names() if not get_capabilities(name).session_continuity
+)
+
+
 class TestSessionKeyCapabilityRejection:
     """``capabilities.session_continuity=False`` must hold at run time too.
 
     ``conductor run`` never calls the static validator, so without this the
     declaration was enforced in one command and quietly contradicted in the
-    other: a ``session_key`` on copilot / claude / hermes / aca simply started a
+    other: a ``session_key`` on openai / claude / hermes / aca simply started a
     fresh session every execution, discarding exactly the context the key was
     written to keep, with nothing in the output to show for it.
+
+    The refusal is checked for every provider that declares
+    ``session_continuity=False``, so a provider that gains or loses the
+    capability is covered without editing this list.
     """
 
     _KEYED = AgentDef(name="analyze", prompt="hi", session_key="investigation")
+
+    @staticmethod
+    def _without_continuity(provider_name: str, calls: list[str] | None = None) -> AgentProvider:
+        """A stub carrying ``provider_name``'s real declared capabilities."""
+
+        class _Declared(_StubProvider, abstract=True):
+            CAPABILITIES = get_capabilities(provider_name)
+
+            async def execute(self, agent, context, rendered_prompt, *args, **kwargs):  # type: ignore[no-untyped-def]
+                if calls is not None:
+                    calls.append(agent.name)
+                return AgentOutput(content={"answer": "x"}, raw_response="")
+
+        return _Declared()
+
+    def test_only_copilot_and_claude_agent_sdk_continue_sessions(self) -> None:
+        continuing = {
+            name for name in known_provider_names() if get_capabilities(name).session_continuity
+        }
+        assert continuing == {"copilot", "claude-agent-sdk"}
+        assert set(_PROVIDERS_WITHOUT_CONTINUITY) == {"openai", "claude", "hermes", "aca"}
 
     @staticmethod
     def _copilot(calls: list[str] | None = None) -> CopilotProvider:
@@ -1033,22 +1064,26 @@ class TestSessionKeyCapabilityRejection:
         return CopilotProvider(mock_handler=mock_handler)
 
     @pytest.mark.asyncio
-    async def test_provider_without_continuity_is_refused(self) -> None:
-        assert CopilotProvider.CAPABILITIES.session_continuity is False
+    @pytest.mark.parametrize("provider_name", _PROVIDERS_WITHOUT_CONTINUITY)
+    async def test_provider_without_continuity_is_refused(self, provider_name: str) -> None:
+        assert get_capabilities(provider_name).session_continuity is False
 
         with pytest.raises(ExecutionError) as exc_info:
-            await AgentExecutor(self._copilot()).execute(self._KEYED, {})
+            await AgentExecutor(self._without_continuity(provider_name)).execute(self._KEYED, {})
 
         assert "does not support session continuity" in str(exc_info.value)
         assert exc_info.value.agent_name == "analyze"
 
     @pytest.mark.asyncio
-    async def test_the_refusal_precedes_the_provider_call(self) -> None:
+    @pytest.mark.parametrize("provider_name", _PROVIDERS_WITHOUT_CONTINUITY)
+    async def test_the_refusal_precedes_the_provider_call(self, provider_name: str) -> None:
         """Nothing is learned from spending a model call on a request the
         provider was always going to answer without the session."""
         calls: list[str] = []
         with pytest.raises(ExecutionError):
-            await AgentExecutor(self._copilot(calls)).execute(self._KEYED, {})
+            await AgentExecutor(self._without_continuity(provider_name, calls)).execute(
+                self._KEYED, {}
+            )
 
         assert calls == []
 
@@ -1079,18 +1114,20 @@ class TestSessionKeyCapabilityRejection:
         assert output.content == {"answer": "ok"}
 
     @pytest.mark.asyncio
-    async def test_the_static_and_runtime_checks_agree(self) -> None:
+    @pytest.mark.parametrize("provider_name", _PROVIDERS_WITHOUT_CONTINUITY)
+    async def test_the_static_and_runtime_checks_agree(self, provider_name: str) -> None:
         """Both paths must reject the same workflow, or a user hits one and not
         the other — the disagreement this check exists to close.
         """
+        keyed = self._KEYED.model_copy(update={"provider": provider_name})
         config = WorkflowConfig(
             workflow=WorkflowDef(name="w", entry_point="analyze"),
-            agents=[self._KEYED],
+            agents=[keyed],
         )
         with pytest.raises(ConfigurationError, match="does not support session continuity"):
             validate_workflow_config(config)
         with pytest.raises(ExecutionError, match="does not support session continuity"):
-            await AgentExecutor(self._copilot()).execute(self._KEYED, {})
+            await AgentExecutor(self._without_continuity(provider_name)).execute(keyed, {})
 
 
 class _NonDictContentProvider:
