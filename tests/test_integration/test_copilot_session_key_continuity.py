@@ -20,7 +20,7 @@ from conductor.config.loader import load_workflow
 from conductor.engine.workflow import WorkflowEngine
 from conductor.providers.copilot import CopilotProvider
 from conductor.providers.registry import ProviderRegistry
-from conductor.session_resume import COPILOT_SESSION_KEY_NAMESPACE
+from conductor.session_resume import CLAUDE_SESSION_KEY_NAMESPACE, COPILOT_SESSION_KEY_NAMESPACE
 from tests.test_providers.copilot_session_harness import MetadataClient, scripted_provider
 
 _WORKFLOW = """
@@ -137,3 +137,49 @@ class TestCheckpointWiring:
             provider = await registry._get_or_create_provider(registry.default_provider_type)
 
         assert provider.get_session_ids() == {stored_key: "sid-1"}
+
+    @pytest.mark.parametrize(
+        "stored_key",
+        [
+            f'{COPILOT_SESSION_KEY_NAMESPACE}["investigation", "/repo", "abc"]',
+            f'{CLAUDE_SESSION_KEY_NAMESPACE}["investigation", "/repo"]',
+        ],
+    )
+    async def test_checkpoint_before_the_provider_exists_keeps_the_restored_map(
+        self,
+        stored_key: str,
+        workflow_file: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A resumed run can stop again before any keyed agent runs. Its new
+        checkpoint must still hold the sessions the first one recorded."""
+        monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+        config = load_workflow(workflow_file)
+        async with ProviderRegistry(config) as registry:
+            registry.set_resume_session_ids({stored_key: "sid-1", "investigate": "sid-2"})
+            engine = WorkflowEngine(config, registry=registry, workflow_path=workflow_file)
+            path = engine._write_checkpoint(error=None, trigger="periodic")
+
+        assert path is not None
+        assert json.loads(Path(path).read_text())["copilot_session_ids"] == {stored_key: "sid-1"}
+
+    async def test_an_active_provider_replaces_its_restored_map(
+        self, workflow_file: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Once the provider exists its own map is current, so a session it
+        dropped must not come back from the restored one."""
+        monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+        config = load_workflow(workflow_file)
+        async with ProviderRegistry(config) as registry:
+            registry.set_resume_session_ids(
+                {f'{COPILOT_SESSION_KEY_NAMESPACE}["investigation", "/repo", "abc"]': "sid-1"}
+            )
+            provider = await registry.get_provider(config.agents[0])
+            assert isinstance(provider, CopilotProvider)
+            provider._keyed_resume_sessions.clear()
+            engine = WorkflowEngine(config, registry=registry, workflow_path=workflow_file)
+            path = engine._write_checkpoint(error=None, trigger="periodic")
+
+        assert path is not None
+        assert json.loads(Path(path).read_text())["copilot_session_ids"] == {}

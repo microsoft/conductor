@@ -6001,17 +6001,21 @@ class WorkflowEngine:
         """
         providers: dict[str, Any] = {}
         records: list[ResumeRecord] = []
+        merged_ids: dict[str, str] = {}
         if self._single_provider is not None:
             providers[type(self._single_provider).__name__] = self._single_provider
         elif self._registry is not None:
             for ptype, active in self._registry.get_active_providers().items():
                 providers[ptype] = active
-            # Restored records for providers not created yet must survive a
-            # checkpoint written before those providers run.
+            # Restored records and ``session_key`` entries for providers not
+            # created yet must survive a checkpoint written before those
+            # providers run.
             pending = getattr(self._registry, "pending_resume_records", None)
             if callable(pending):
                 records.extend(pending())
-        merged_ids: dict[str, str] = {}
+            pending_ids = getattr(self._registry, "pending_resume_session_ids", None)
+            if callable(pending_ids):
+                merged_ids.update(pending_ids())
         merged_cwds: dict[str, str] = {}
         for pname, provider in providers.items():
             try:

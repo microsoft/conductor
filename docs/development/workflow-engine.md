@@ -244,7 +244,8 @@ human-in-the-loop surfaces (gates and the Esc/Ctrl+G interrupt listener).
   saves, so unfinished records MUST survive task teardown; nothing clears them on cancellation.
   A restored record not yet consumed (the step has not dispatched) is re-exported by the next
   checkpoint, including the loop-top periodic save; records for providers the registry has not
-  created yet come from `ProviderRegistry.pending_resume_records()`.
+  created yet come from `ProviderRegistry.pending_resume_records()`, and their restored
+  `session_key` entries from `pending_resume_session_ids()`.
 - `WorkflowEngine.resume(checkpoint=...)` restores records through `_restore_resume_records` for
   registry and single-provider engines. Malformed, redacted or ineligible records are dropped with
   a warning and those invocations start fresh; nothing ever authorizes reuse by agent name. Nested
