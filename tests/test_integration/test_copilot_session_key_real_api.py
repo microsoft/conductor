@@ -6,10 +6,11 @@ it, which a fake client cannot show: that a keyed resume really continues the
 conversation, that a resumed execution reports only its own usage, that a
 deleted session is reported as missing, that an explicitly empty tool list on a
 resume really removes a tool the session was created with, that a renewed MCP
-credential reaches the server of the continued session, and that the session
-survives ``conductor resume``.
+credential reaches the server of the continued session, that the session
+survives ``conductor resume``, and that disconnecting a session stops its MCP
+servers.
 
-Opt in with ``-m real_api``; they consume Copilot quota (about thirteen
+Opt in with ``-m real_api``; they consume Copilot quota (about fifteen
 small calls) and stay out of default runs:
 
     uv run pytest tests/test_integration/test_copilot_session_key_real_api.py -m real_api -v
@@ -19,10 +20,12 @@ small calls) and stay out of default runs:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +76,34 @@ def ping() -> str:
     return "PROBE-PONG"
 
 
+server.run()
+"""
+
+
+_HEARTBEAT_SERVER = """
+import sys
+import threading
+import time
+
+from mcp.server.fastmcp import FastMCP
+
+server = FastMCP("probe")
+
+
+@server.tool()
+def ping() -> str:
+    \"\"\"Return the probe's answer.\"\"\"
+    return "PROBE-PONG"
+
+
+def beat() -> None:
+    while True:
+        with open(sys.argv[1], "a") as beats:
+            beats.write(".")
+        time.sleep(0.2)
+
+
+threading.Thread(target=beat, daemon=True).start()
 server.run()
 """
 
@@ -294,3 +325,44 @@ async def test_live_keyed_session_survives_conductor_resume(tmp_path: Path) -> N
     output = await resume_workflow_async(workflow, no_interactive=True)
 
     assert "PELICAN" in output["word"].upper()
+
+
+async def test_live_finished_execution_stops_its_mcp_servers(tmp_path: Path) -> None:
+    """``disconnect()`` must unload the session, or a later resume could reach MCP
+    servers started for an earlier agent. The server writes a heartbeat while it
+    runs, so the check needs no process ids and works on every platform."""
+    probe = tmp_path / "probe.py"
+    probe.write_text(_HEARTBEAT_SERVER)
+    beats = tmp_path / "beats.log"
+    servers = {
+        "probe": {
+            "type": "stdio",
+            "command": sys.executable,
+            "args": [str(probe), str(beats)],
+            "tools": ["*"],
+        }
+    }
+
+    async def _heartbeat_stops(within: float, quiet: float = 3.0) -> bool:
+        deadline = time.monotonic() + within
+        while time.monotonic() < deadline:
+            before = beats.stat().st_size
+            await asyncio.sleep(quiet)
+            if beats.stat().st_size == before:
+                return True
+        return False
+
+    provider = _live_provider(mcp_servers=servers)
+    try:
+        prompt = "Call the probe ping tool and reply with its answer."
+        await _run(provider, _agent("plan", prompt, tmp_path, tools=["probe__ping"]))
+        assert beats.exists(), "the session must have started the server"
+        stopped = await _heartbeat_stops(within=30)
+        # The runtime itself is still up: only the session was unloaded.
+        (session_id,) = _keyed_session_ids(provider)
+        metadata = await provider._session_client().get_session_metadata(session_id)
+    finally:
+        await provider.close()
+
+    assert stopped
+    assert metadata is not None
