@@ -950,6 +950,10 @@ class CopilotProvider(AgentProvider):
         self._keyed_sessions: dict[tuple[str, str], _KeyedSession] = {}
         self._keyed_resume_sessions: dict[tuple[str, str], _KeyedSession] = {}
         self._in_flight_keyed_slots: set[tuple[str, str]] = set()
+        # Keyed SDK handles by session id, each kept until its disconnect
+        # succeeds, so a session still attached is never resumed. Managed calls
+        # are left out: their runtime ends with the call.
+        self._attached_keyed_sessions: dict[str, Any] = {}
         self._interrupted_session: Any = None
         self._abort_supported: bool | None = None
         self._provider_settings = provider_settings
@@ -2106,6 +2110,8 @@ class CopilotProvider(AgentProvider):
                         _access_fingerprint(session_kwargs),
                         capi is not None or (previous is not None and previous.has_routing_tier),
                     )
+                    if self._managed_invocation() is None:
+                        self._attached_keyed_sessions[sid] = session
                 if scope is not None:
                     # Recorded before the first send, so a call cancelled or
                     # failed from here on is still recoverable.
@@ -2355,7 +2361,7 @@ class CopilotProvider(AgentProvider):
                     if (invocation := self._managed_invocation()) is not None:
                         invocation.begin_teardown()
                     try:
-                        await session.disconnect()
+                        await self._disconnect_session(session)
                     except asyncio.CancelledError:
                         raise
                     except Exception as error:
@@ -2958,7 +2964,7 @@ class CopilotProvider(AgentProvider):
         finally:
             if (invocation := self._managed_invocation()) is not None:
                 invocation.begin_teardown()
-            await session.disconnect()
+            await self._disconnect_session(session)
 
     def _extract_json(self, content: str) -> dict[str, Any]:
         """Extract JSON from response content.
@@ -3819,6 +3825,8 @@ class CopilotProvider(AgentProvider):
         # recovery on the next call.
         self._client = None
         self._started = False
+        # The dead process held these sessions; their handles cannot disconnect.
+        self._attached_keyed_sessions.clear()
         self._invalidate_decision_catalog()
 
         new_client = self._build_client()
@@ -4701,6 +4709,7 @@ class CopilotProvider(AgentProvider):
                 await self._client.stop()
         self._client = None
         self._started = False
+        self._attached_keyed_sessions.clear()
         self._consecutive_runtime_restarts = 0
         self._invalidate_decision_catalog()
         self._call_history.clear()
@@ -4753,8 +4762,9 @@ class CopilotProvider(AgentProvider):
             self._recovery.clear()
             self._fusion_session_ids.clear()
             self._invalidate_decision_catalog()
-            # The live SDK session (if any) was closed by client.stop() above.
+            # The live SDK sessions (if any) were closed by client.stop() above.
             self._interrupted_session = None
+            self._attached_keyed_sessions.clear()
             raise_reset_failures("copilot", "stopping the owned Copilot runtime failed", errors)
 
     def generation_reset_refusal(self) -> str | None:
@@ -5381,7 +5391,7 @@ class CopilotProvider(AgentProvider):
                 ),
                 is_retryable=False,
             )
-        await self._release_interrupted_session(session_id)
+        await self._release_attached_session(session_id)
         metadata = await self._session_client().get_session_metadata(session_id)
         if metadata is None:
             logger.warning(
@@ -5396,21 +5406,28 @@ class CopilotProvider(AgentProvider):
             return None
         return session_id
 
-    async def _release_interrupted_session(self, session_id: str) -> None:
-        """Drop a follow-up handle on ``session_id`` before it is resumed again.
+    async def _release_attached_session(self, session_id: str) -> None:
+        """Disconnect the handle still attached to ``session_id``, if any.
 
-        A partial execution keeps its session alive for a guidance follow-up
-        that may never come; one session must not be attached twice.
+        One is left when an earlier disconnect failed or was cancelled, or when
+        a partial execution kept its session for a guidance follow-up that never
+        came. Its tools and MCP servers may still be running, so a failure
+        propagates and the session is not resumed. The handle is then kept, and
+        the next attempt releases it again.
         """
-        held = self._interrupted_session
-        if held is None or getattr(held, "session_id", None) != session_id:
+        held = self._attached_keyed_sessions.get(session_id)
+        if held is None:
             return
-        disconnect = getattr(held, "disconnect", None)
-        if disconnect is not None:
-            await disconnect()
-        # Dropped only now, so a retry after a failed disconnect releases it again.
+        await self._disconnect_session(held)
         if self._interrupted_session is held:
             self._interrupted_session = None
+
+    async def _disconnect_session(self, session: Any) -> None:
+        """Disconnect ``session`` and forget its keyed handle once that succeeds."""
+        await session.disconnect()
+        session_id = getattr(session, "session_id", None)
+        if session_id is not None and self._attached_keyed_sessions.get(session_id) is session:
+            del self._attached_keyed_sessions[session_id]
 
     def get_session_ids(self) -> dict[str, str]:
         """Return a copy of the compatibility map of agent names to session IDs.

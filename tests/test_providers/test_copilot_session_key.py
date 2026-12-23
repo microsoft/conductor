@@ -16,6 +16,7 @@ import logging
 import os
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -27,7 +28,11 @@ from conductor.session_resume import (
     COPILOT_SESSION_KEY_NAMESPACE,
     partition_legacy_session_map,
 )
-from tests.test_providers.copilot_session_harness import MetadataClient, scripted_provider
+from tests.test_providers.copilot_session_harness import (
+    MetadataClient,
+    ScriptedSession,
+    scripted_provider,
+)
 
 
 def _agent(name: str, key: str | None = "investigation", **fields: Any) -> AgentDef:
@@ -731,3 +736,168 @@ class TestInterruptedSession:
         assert lingering.disconnected is True
         assert provider.get_interrupted_session() is None
         assert [sid for sid, _ in client.resumes] == ["sid-1"]
+
+
+def _fail_disconnect(
+    session: ScriptedSession,
+    monkeypatch: pytest.MonkeyPatch,
+    client: MetadataClient,
+    *,
+    times: int,
+    error: BaseException | None = None,
+) -> list[int]:
+    """Make the next ``times`` disconnects of ``session`` fail.
+
+    Returns:
+        A list that receives, for each disconnect, how many resumes had
+        happened by then.
+    """
+    release = session.disconnect
+    resumes_at_release: list[int] = []
+
+    async def disconnect() -> None:
+        resumes_at_release.append(len(client.resumes))
+        if len(resumes_at_release) <= times:
+            raise error or ConnectionError("disconnect failed")
+        await release()
+
+    monkeypatch.setattr(session, "disconnect", disconnect)
+    return resumes_at_release
+
+
+class TestUnconfirmedDisconnect:
+    """A keyed session is resumed only once its previous handle let go of it."""
+
+    @staticmethod
+    def _on_create(
+        client: MetadataClient,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        times: int,
+        error: BaseException | None = None,
+    ) -> list[list[int]]:
+        """Fail the first disconnects of every session ``client`` creates."""
+        create = client.create_session
+        releases: list[list[int]] = []
+
+        async def create_session(**kwargs: Any) -> ScriptedSession:
+            session = await create(**kwargs)
+            releases.append(
+                _fail_disconnect(session, monkeypatch, client, times=times, error=error)
+            )
+            return session
+
+        monkeypatch.setattr(client, "create_session", create_session)
+        return releases
+
+    @pytest.mark.asyncio
+    async def test_a_successful_run_whose_disconnect_failed_is_released_before_the_resume(
+        self, provider: CopilotProvider, client: MetadataClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        releases = self._on_create(client, monkeypatch, times=1)
+
+        await _run(provider, _agent("plan"))
+        first = client.sessions["sid-1"]
+        assert first.disconnected is False
+        await _run(provider, _agent("build"))
+
+        assert releases == [[0, 0]]
+        assert first.disconnected is True
+        assert [sid for sid, _ in client.resumes] == ["sid-1"]
+
+    @pytest.mark.asyncio
+    async def test_a_session_that_stays_attached_is_never_resumed(
+        self, provider: CopilotProvider, client: MetadataClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        provider._retry_config = RetryConfig(max_attempts=2, base_delay=0, max_delay=0)
+        self._on_create(client, monkeypatch, times=3)
+
+        await _run(provider, _agent("plan"))
+        with pytest.raises(ProviderError, match="disconnect failed"):
+            await _run(provider, _agent("build"))
+        assert client.resumes == []
+        assert client.answered == [("plan", "sid-1")]
+
+        # The handle is still held, so a later execution can release it.
+        await _run(provider, _agent("build"))
+        assert [sid for sid, _ in client.resumes] == ["sid-1"]
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_disconnect_is_released_before_the_resume(
+        self, provider: CopilotProvider, client: MetadataClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        releases = self._on_create(client, monkeypatch, times=1, error=asyncio.CancelledError())
+
+        with pytest.raises(asyncio.CancelledError):
+            await _run(provider, _agent("plan"))
+        await _run(provider, _agent("build"))
+
+        assert releases == [[0, 0]]
+        assert [sid for sid, _ in client.resumes] == ["sid-1"]
+
+    @pytest.mark.asyncio
+    async def test_a_followup_whose_disconnect_failed_is_released_before_the_resume(
+        self, provider: CopilotProvider, client: MetadataClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The engine takes the interrupted handle to send guidance on it."""
+        interrupt = asyncio.Event()
+        interrupt.set()
+        client.silent_once.add("plan")
+        await _run(provider, _agent("plan"), interrupt_signal=interrupt)
+        handle = provider.get_interrupted_session()
+        releases = _fail_disconnect(handle, monkeypatch, client, times=1)
+
+        with pytest.raises(ConnectionError):
+            await provider.send_followup(handle, "TASK:guidance")
+        await _run(provider, _agent("build"))
+
+        assert releases == [0, 0]
+        assert handle.disconnected is True
+
+    @pytest.mark.asyncio
+    async def test_an_interrupted_session_is_released_after_another_interrupt(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        """The provider offers only the last interrupted session for guidance,
+        but an earlier one is still attached."""
+        client.silent_once.update({"plan", "other"})
+        for agent in (_agent("plan"), _agent("other", key=None)):
+            interrupt = asyncio.Event()
+            interrupt.set()
+            await _run(provider, agent, interrupt_signal=interrupt)
+        lingering = client.sessions["sid-1"]
+
+        await _run(provider, _agent("build"))
+
+        assert lingering.disconnected is True
+        assert provider.get_interrupted_session() is client.sessions["sid-2"]
+
+    @pytest.mark.asyncio
+    async def test_a_restarted_runtime_holds_no_earlier_session(
+        self, provider: CopilotProvider, client: MetadataClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A handle of a dead runtime can never disconnect, and its process
+        took the session down with it."""
+        self._on_create(client, monkeypatch, times=100)
+        await _run(provider, _agent("plan"))
+        restarted = MetadataClient()
+        restarted.known.add("sid-1")
+        monkeypatch.setattr(restarted, "start", AsyncMock(), raising=False)
+        monkeypatch.setattr(client, "stop", AsyncMock(), raising=False)
+        monkeypatch.setattr(provider, "_build_client", lambda: restarted)
+
+        await provider._restart_spawned_runtime()
+        await _run(provider, _agent("build"))
+
+        assert [sid for sid, _ in restarted.resumes] == ["sid-1"]
+
+    @pytest.mark.asyncio
+    async def test_an_execution_without_a_key_keeps_no_handle(
+        self, provider: CopilotProvider, client: MetadataClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Nothing resumes its session, so there is nothing to release."""
+        self._on_create(client, monkeypatch, times=1)
+
+        await _run(provider, _agent("plan", key=None))
+
+        assert provider._attached_keyed_sessions == {}

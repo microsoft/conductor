@@ -116,11 +116,14 @@ runtime, dead-runtime recovery, usage and pricing, and per-agent tool allowlists
   lookup or resume failure propagates; the keyed path never silently starts over.
 - A retry resumes the keyed session and sends the prompt into it again (an unkeyed retry creates a
   new session): starting over would drop the turns of earlier agents.
-- After an interrupt that no guidance follow-up claims, the next keyed execution disconnects the
-  lingering handle first (`_release_interrupted_session`) and forgets it only once that succeeded,
-  so a retry cannot resume a session that is still attached. Checked against a live runtime: the
-  interrupted prompt stays in the history and the partial text does not, so the next agent may also
-  finish that request.
+- `_attached_keyed_sessions` keeps every keyed handle until its `disconnect()` succeeds. One is left
+  over after a failed or cancelled disconnect, or an interrupt that no guidance follow-up claims. The
+  next keyed execution disconnects it first (`_release_attached_session`); if that keeps failing the
+  agent fails, because the session's tools and MCP servers may still be running. Repeating a
+  `session.detach` is safe: the runtime reports success for a session it no longer holds (checked
+  against SDK 2.0.1). A runtime restart drops the handles, since the dead process held them.
+- Checked against a live runtime: an interrupted prompt stays in the history and the partial text
+  does not, so the next agent may also finish that request.
 - Managed workspaces own a fresh client per call, so every keyed resume there is cold; the same map,
   checks and re-send apply.
 - Checkpoint entries are `copilot:["<key>", "<cwd>", "<access>"]`, restored ones included.
