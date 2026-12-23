@@ -4,11 +4,13 @@ The hermetic tests in ``tests/test_providers/test_copilot_session_key.py`` pin
 what the provider sends to the SDK. These check what the real runtime does with
 it, which a fake client cannot show: that a keyed resume really continues the
 conversation, that a resumed execution reports only its own usage, that a
-deleted session is reported as missing, and that an explicitly empty tool list
-on a resume really removes a tool the session was created with.
+deleted session is reported as missing, that an explicitly empty tool list on a
+resume really removes a tool the session was created with, that a renewed MCP
+credential reaches the server of the continued session, and that the session
+survives ``conductor resume``.
 
-Opt in with ``-m real_api``; they consume Copilot quota (about nine small
-calls) and stay out of default runs:
+Opt in with ``-m real_api``; they consume Copilot quota (about thirteen
+small calls) and stay out of default runs:
 
     uv run pytest tests/test_integration/test_copilot_session_key_real_api.py -m real_api -v
 
@@ -27,6 +29,7 @@ from typing import Any
 import pytest
 
 import conductor.providers.copilot as copilot_module
+from conductor.cli.run import resume_workflow_async, run_workflow_async
 from conductor.config.schema import AgentDef
 from conductor.providers.copilot import CopilotProvider
 from conductor.session_resume import COPILOT_SESSION_KEY_NAMESPACE
@@ -46,6 +49,27 @@ def ping() -> str:
     \"\"\"Return the probe's answer.\"\"\"
     with open(sys.argv[1], "a") as calls:
         calls.write("ping\\n")
+    return "PROBE-PONG"
+
+
+server.run()
+"""
+
+
+_TOKEN_SERVER = """
+import os
+import sys
+
+from mcp.server.fastmcp import FastMCP
+
+server = FastMCP("probe")
+
+
+@server.tool()
+def ping() -> str:
+    \"\"\"Return the probe's answer.\"\"\"
+    with open(sys.argv[1], "a") as seen:
+        seen.write(os.environ["PROBE_TOKEN"] + "\\n")
     return "PROBE-PONG"
 
 
@@ -189,3 +213,84 @@ async def test_live_empty_tool_list_on_resume_removes_a_tool(
         await provider.close()
 
     assert _calls() == 1
+
+
+async def test_live_renewed_mcp_credential_continues_the_session(tmp_path: Path) -> None:
+    """A credential renewed between two executions must neither refuse the shared
+    key nor leave the old value in use. The server logs the value it runs with,
+    so the check does not rely on what the model says."""
+    probe = tmp_path / "probe.py"
+    probe.write_text(_TOKEN_SERVER)
+    seen = tmp_path / "seen.log"
+
+    async def _ping(provider: CopilotProvider, name: str, token: str) -> None:
+        server = {
+            "type": "stdio",
+            "command": sys.executable,
+            "args": [str(probe), str(seen)],
+            "env": {"PROBE_TOKEN": token},
+            "tools": ["*"],
+        }
+        prompt = (
+            "Call the probe ping tool now, even if you called it before. Reply with its answer."
+        )
+        agent = _agent(name, prompt, tmp_path, tools=["probe__ping"])
+        await provider.execute(
+            agent, {}, agent.prompt, tools=agent.tools, extra_mcp_servers={"probe": server}
+        )
+
+    provider = _live_provider()
+    try:
+        await _ping(provider, "plan", "old")
+        first_ids = _keyed_session_ids(provider)
+        await _ping(provider, "build", "new")
+        second_ids = _keyed_session_ids(provider)
+    finally:
+        await provider.close()
+
+    assert len(first_ids) == 1
+    assert second_ids == first_ids
+    # A model may call the tool more than once per turn; the order must hold.
+    assert list(dict.fromkeys(seen.read_text().split())) == ["old", "new"]
+
+
+async def test_live_keyed_session_survives_conductor_resume(tmp_path: Path) -> None:
+    """The run stops at a gate between the two keyed agents. The resumed run uses
+    a new provider and runtime, so only the checkpoint can lead ``build`` back to
+    the conversation ``plan`` started."""
+    _live_provider()  # Skips when the Copilot CLI is missing.
+    gate = tmp_path / "gate.py"
+    runtime: dict[str, Any] = {"provider": "copilot", "working_dir": str(tmp_path)}
+    if model := os.environ.get("CONDUCTOR_LIVE_COPILOT_MODEL"):
+        runtime["default_model"] = model
+    keyed = {"session_key": "live", "tools": []}
+    workflow = tmp_path / "resume.yaml"
+    # JSON is valid YAML, and it escapes the paths.
+    workflow.write_text(
+        json.dumps(
+            {
+                "workflow": {"name": "live-resume", "entry_point": "plan", "runtime": runtime},
+                "agents": [
+                    {"name": "plan", **keyed, "prompt": _REMEMBER, "routes": [{"to": "gate"}]},
+                    {
+                        "name": "gate",
+                        "type": "script",
+                        "command": sys.executable,
+                        "args": [str(gate)],
+                        "routes": [
+                            {"to": "build", "when": "{{ gate.output.exit_code == 0 }}"},
+                        ],
+                    },
+                    {"name": "build", **keyed, "prompt": _RECALL, "routes": [{"to": "$end"}]},
+                ],
+                "output": {"word": "{{ build.output.result }}"},
+            }
+        )
+    )
+
+    with pytest.raises(ValueError, match="No matching route"):
+        await run_workflow_async(workflow, {}, no_interactive=True)
+    gate.write_text("")
+    output = await resume_workflow_async(workflow, no_interactive=True)
+
+    assert "PELICAN" in output["word"].upper()
