@@ -104,6 +104,10 @@ runtime, dead-runtime recovery, usage and pricing, and per-agent tool allowlists
   count as the same one, and the resume re-sends the current agent's value.
 - `_keyed_resume_options` re-sends every resolved create option, and MUST send the access options and
   `system_message` even when empty. `available_tools` is omitted only for the default catalog.
+- The runtime restores an omitted effort and tier, even after a disconnect and with another model
+  (checked live). An unset tier is therefore sent as `default`. No resume option clears an effort,
+  and a model without efforts then fails the turn, so the fingerprint and the validator refuse a key
+  where only some executions set one.
 - `get_session_metadata()` returning `None` logs a warning and creates a fresh session. Any other
   lookup or resume failure propagates; the keyed path never silently starts over.
 - A retry resumes the keyed session and sends the prompt into it again (an unkeyed retry creates a

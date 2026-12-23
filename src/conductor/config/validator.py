@@ -3662,19 +3662,21 @@ def _copilot_session_key_access_errors(config: WorkflowConfig, default_provider:
     A continued Copilot session can keep the tools, MCP servers and skills it
     was created with, so every agent sharing one ``(session_key, working_dir)``
     must declare the same tools, skills and plugins. Prompt, system prompt and
-    model may differ: each resume re-sends them. The provider enforces the same
-    rule at run time, where sub-workflows are visible too.
+    model may differ: each resume re-sends them. A resume cannot clear the
+    reasoning effort, so either all of them set one or none does. The provider
+    enforces the same rules at run time, where sub-workflows are visible too.
 
     Args:
         config: The workflow being validated.
         default_provider: Provider of agents that do not override it.
 
     Returns:
-        One error per agent whose access differs from the first on its session.
+        One error per difference from the first agent on the same session.
     """
     errors: list[str] = []
     runtime = config.workflow.runtime
     first_by_slot: dict[tuple[str, str | None], tuple[str, object]] = {}
+    effort_by_slot: dict[tuple[str, str | None], tuple[str, bool]] = {}
     for agent in [*config.agents, *(fe.agent for fe in config.for_each)]:
         if not _is_llm_agent(agent) or agent.session_key is None:
             continue
@@ -3699,6 +3701,16 @@ def _copilot_session_key_access_errors(config: WorkflowConfig, default_provider:
                 f"created with, so agents sharing a key must declare the same tools, "
                 f"skills and plugins (prompt, system prompt and model may differ). Align "
                 f"them, or give the agents different session_key values."
+            )
+        sets_effort = agent.reasoning is not None or runtime.default_reasoning_effort is not None
+        first_name, first_sets_effort = effort_by_slot.setdefault(slot, (agent.name, sets_effort))
+        if first_sets_effort != sets_effort:
+            errors.append(
+                f"Agent '{agent.name}' shares session_key '{agent.session_key}' with "
+                f"agent '{first_name}' on the copilot provider, but only one of them sets "
+                f"reasoning.effort. A continued Copilot session keeps the effort of the "
+                f"earlier agent when the next one sets none. Set reasoning.effort on both "
+                f"or on neither, or give the agents different session_key values."
             )
     return errors
 

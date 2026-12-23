@@ -263,8 +263,10 @@ def _access_fingerprint(session_kwargs: dict[str, Any]) -> str:
     """Digest of the access a session is created or resumed with.
 
     A tool allowlist of ``None`` (the CLI's default catalog) differs from ``[]``.
-    Prompt, system prompt, model, effort and tier are left out: they may differ
-    between executions sharing a key, because every resume re-sends them.
+    Prompt, system prompt, model and tier are left out: they may differ between
+    executions sharing a key, because every resume re-sends them. So may the
+    effort's value, but not whether one is set: the runtime restores an effort
+    the resume leaves out, and has no option that clears it.
     """
     tools = session_kwargs.get("available_tools")
     access = {
@@ -275,6 +277,7 @@ def _access_fingerprint(session_kwargs: dict[str, Any]) -> str:
         },
         "skill_directories": sorted(session_kwargs.get("skill_directories") or []),
         "custom_agents": session_kwargs.get("custom_agents") or [],
+        "sets_reasoning_effort": "reasoning_effort" in session_kwargs,
     }
     encoded = json.dumps(access, sort_keys=True, default=str).encode()
     return hashlib.sha256(encoded).hexdigest()[:16]
@@ -284,7 +287,8 @@ def _keyed_resume_options(session_kwargs: dict[str, Any]) -> dict[str, Any]:
     """Build the options a ``session_key`` resume sends.
 
     A warm resume keeps the previous value of any option left out, so the access
-    options and the system message are sent even when empty. ``available_tools``
+    options and the system message are sent even when empty, and an unset context
+    tier as ``default`` (a cold resume restores that one too). ``available_tools``
     is left out only for the default catalog, which the access fingerprint has
     proved the session was created with.
     """
@@ -293,6 +297,7 @@ def _keyed_resume_options(session_kwargs: dict[str, Any]) -> dict[str, Any]:
     options.setdefault("skill_directories", [])
     options.setdefault("custom_agents", [])
     options.setdefault("system_message", {"mode": "append"})
+    options.setdefault("context_tier", "default")
     if "byok_model_limits" in options:
         options["byok_model_limits"] = dict(options["byok_model_limits"])
     if options.get("capi") is not None:
@@ -5315,13 +5320,14 @@ class CopilotProvider(AgentProvider):
             raise ProviderError(
                 f"Agent '{agent.name}' shares session_key={slot[0]!r} under working "
                 f"directory {slot[1]!r} with an earlier execution whose tools, MCP "
-                f"servers, skills or plugins differ. A continued Copilot session could "
-                f"keep the earlier execution's access, so it is not resumed.",
+                f"servers, skills or plugins differ, or only one of the two sets a "
+                f"reasoning effort. A continued Copilot session could keep the earlier "
+                f"execution's access or effort, so it is not resumed.",
                 suggestion=(
                     "Give agents that share a session_key the same tools, MCP servers, "
-                    "skills and plugins, or use a different session_key. 'conductor "
-                    "validate' reports agents that declare different tools, skills or "
-                    "plugins."
+                    "skills and plugins, and set reasoning.effort on all of them or on "
+                    "none, or use a different session_key. 'conductor validate' reports "
+                    "agents that differ in tools, skills, plugins or a missing effort."
                 ),
                 is_retryable=False,
             )

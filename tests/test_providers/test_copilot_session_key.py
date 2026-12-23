@@ -201,6 +201,17 @@ class TestResumeOptions:
         assert options["inference"]["context_tier"] == "long_context"
 
     @pytest.mark.asyncio
+    async def test_resume_without_a_context_tier_sends_the_default_one(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        """The runtime restores the previous tier when a resume leaves it out."""
+        await _run(provider, _agent("plan", context_tier="long_context"))
+        await _run(provider, _agent("build"))
+
+        _, options = client.resumes[0]
+        assert options["inference"]["context_tier"] == "default"
+
+    @pytest.mark.asyncio
     async def test_resume_sends_access_options_explicitly_even_when_empty(
         self, provider: CopilotProvider, client: MetadataClient
     ) -> None:
@@ -442,6 +453,43 @@ class TestAccessIsolation:
         with pytest.raises(ProviderError):
             await _run(restored, _agent("build", tools=["bash"]))
         assert client.resumes == []
+
+
+class TestReasoningEffort:
+    """The runtime keeps an effort a resume leaves out and offers no way to
+    clear it, so agents sharing a key must all set one or none."""
+
+    @pytest.fixture(autouse=True)
+    def _accept_any_effort(
+        self, provider: CopilotProvider, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def _accept(model: str, effort: str) -> None:
+            return None
+
+        monkeypatch.setattr(provider, "_validate_reasoning_effort_for_model", _accept)
+
+    @pytest.mark.asyncio
+    async def test_an_agent_without_an_effort_does_not_inherit_one(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        await _run(provider, _agent("plan", reasoning={"effort": "high"}))
+
+        with pytest.raises(ProviderError, match="reasoning effort") as refused:
+            await _run(provider, _agent("build"))
+
+        assert refused.value.is_retryable is False
+        assert client.resumes == []
+
+    @pytest.mark.asyncio
+    async def test_the_workflow_default_counts_as_an_effort(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        provider._default_reasoning_effort = "medium"
+        await _run(provider, _agent("plan", reasoning={"effort": "high"}))
+        await _run(provider, _agent("build"))
+
+        _, options = client.resumes[0]
+        assert options["inference"]["reasoning_effort"] == "medium"
 
 
 class TestConcurrency:

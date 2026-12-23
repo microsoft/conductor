@@ -125,3 +125,31 @@ class TestSharedKeyAccess:
         )
 
         assert _MARKER not in _errors(config)
+
+
+class TestSharedKeyReasoningEffort:
+    """A resumed Copilot session keeps an effort the next agent leaves out."""
+
+    def test_only_one_agent_setting_an_effort_is_refused(self) -> None:
+        errors = _errors(_config(_agent("plan", reasoning={"effort": "high"}), _agent("build")))
+
+        assert _MARKER in errors
+        assert "reasoning.effort" in errors
+        assert "'plan'" in errors and "'build'" in errors
+
+    def test_different_efforts_are_allowed(self) -> None:
+        config = _config(
+            _agent("plan", reasoning={"effort": "high"}),
+            _agent("build", reasoning={"effort": "low"}),
+        )
+
+        assert _MARKER not in _errors(config)
+
+    def test_the_workflow_default_counts_as_an_effort(self) -> None:
+        config = _config(
+            _agent("plan", reasoning={"effort": "high"}),
+            _agent("build"),
+            default_reasoning_effort="medium",
+        )
+
+        assert _MARKER not in _errors(config)
