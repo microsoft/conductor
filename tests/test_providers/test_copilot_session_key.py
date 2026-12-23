@@ -492,6 +492,62 @@ class TestReasoningEffort:
         assert options["inference"]["reasoning_effort"] == "medium"
 
 
+class TestRoutingTier:
+    """The runtime keeps a Fusion or Auto tier a resume leaves out, and clearing
+    it takes the session out of Fusion, so a routed agent must set its own."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("model", ["fusion", "auto"])
+    async def test_a_routed_agent_without_a_tier_does_not_inherit_one(
+        self, provider: CopilotProvider, client: MetadataClient, model: str
+    ) -> None:
+        await _run(provider, _agent("plan", model="fusion", fusion_tier="high"))
+
+        with pytest.raises(ProviderError, match="fusion_tier or auto_tier") as refused:
+            await _run(provider, _agent("build", model=model))
+
+        assert refused.value.is_retryable is False
+        assert client.resumes == []
+
+    @pytest.mark.asyncio
+    async def test_the_tier_is_remembered_after_an_agent_on_a_named_model(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        """A named model takes no tier, so it neither needs one nor clears it."""
+        await _run(provider, _agent("plan", model="fusion", fusion_tier="high"))
+        await _run(provider, _agent("build", model="gpt-5"))
+
+        with pytest.raises(ProviderError, match="fusion_tier or auto_tier"):
+            await _run(provider, _agent("review", model="auto"))
+
+        assert len(client.resumes) == 1
+
+    @pytest.mark.asyncio
+    async def test_routed_agents_that_never_set_a_tier_continue(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        await _run(provider, _agent("plan", model="auto"))
+        await _run(provider, _agent("build", model="gpt-5"))
+        await _run(provider, _agent("review", model="auto"))
+
+        assert [sid for sid, _ in client.resumes] == ["sid-1", "sid-1"]
+
+    @pytest.mark.asyncio
+    async def test_the_refusal_holds_after_checkpoint_resume(
+        self, provider: CopilotProvider, client: MetadataClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        await _run(provider, _agent("plan", model="fusion", fusion_tier="high"))
+        restored = scripted_provider(client, monkeypatch)
+        restored.set_resume_session_ids(provider.get_session_ids())
+        assert _keyed(restored.get_session_ids()) == {_slot(): "sid-1"}
+
+        with pytest.raises(ProviderError, match="fusion_tier or auto_tier"):
+            await _run(restored, _agent("build", model="fusion"))
+
+        await _run(restored, _agent("review", model="fusion", fusion_tier="standard"))
+        assert [sid for sid, _ in client.resumes] == ["sid-1"]
+
+
 class TestConcurrency:
     @pytest.mark.asyncio
     async def test_a_second_concurrent_execution_on_one_slot_is_refused(

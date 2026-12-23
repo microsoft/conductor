@@ -803,10 +803,11 @@ agents:
   model, reasoning effort and context tier may differ: every resume re-sends
   them. The exception is an agent that sets no `reasoning.effort`: Copilot
   would keep the effort of the agent before it, so set one on every agent
-  sharing the key (or as the workflow default), or on none. `conductor
-  validate` and the provider at run time both refuse a mismatch. A renewed MCP
-  credential (a header or `env` value) is not a mismatch. `claude-agent-sdk` is
-  not affected.
+  sharing the key (or as the workflow default), or on none. Likewise, once one
+  agent sets a `fusion_tier` or `auto_tier`, every agent on the key whose model
+  is `fusion` or `auto` must set one. `conductor validate` and the provider at
+  run time both refuse a mismatch. A renewed MCP credential (a header or `env`
+  value) is not a mismatch. `claude-agent-sdk` is not affected.
 - **Copilot: an interrupted request stays in the session.** If an agent is
   interrupted mid-turn and no guidance follow-up continues it, the request it
   was given stays in the session history, but its partial answer does not. The

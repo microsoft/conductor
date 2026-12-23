@@ -47,6 +47,7 @@ from conductor.providers.capabilities import (
 from conductor.providers.copilot_routing import (
     COPILOT_FALLBACK_MODEL,
     RoutingPreferenceError,
+    accepts_routing_tier,
     check_preference_compatibility,
     is_auto_model,
     is_fusion_model,
@@ -3663,7 +3664,8 @@ def _copilot_session_key_access_errors(config: WorkflowConfig, default_provider:
     was created with, so every agent sharing one ``(session_key, working_dir)``
     must declare the same tools, skills and plugins. Prompt, system prompt and
     model may differ: each resume re-sends them. A resume cannot clear the
-    reasoning effort, so either all of them set one or none does. The provider
+    reasoning effort, so either all of them set one or none does, nor a Fusion or
+    Auto tier, so once one agent sets a tier every routed agent must. The provider
     enforces the same rules at run time, where sub-workflows are visible too.
 
     Args:
@@ -3677,6 +3679,8 @@ def _copilot_session_key_access_errors(config: WorkflowConfig, default_provider:
     runtime = config.workflow.runtime
     first_by_slot: dict[tuple[str, str | None], tuple[str, object]] = {}
     effort_by_slot: dict[tuple[str, str | None], tuple[str, bool]] = {}
+    tiered_by_slot: dict[tuple[str, str | None], str] = {}
+    untiered: list[tuple[tuple[str, str | None], str]] = []
     for agent in [*config.agents, *(fe.agent for fe in config.for_each)]:
         if not _is_llm_agent(agent) or agent.session_key is None:
             continue
@@ -3712,6 +3716,22 @@ def _copilot_session_key_access_errors(config: WorkflowConfig, default_provider:
                 f"earlier agent when the next one sets none. Set reasoning.effort on both "
                 f"or on neither, or give the agents different session_key values."
             )
+        model = agent.model or runtime.default_model
+        default_tier = (runtime.default_fusion_tier and is_fusion_model(model)) or (
+            runtime.default_auto_tier and is_auto_model(model)
+        )
+        if agent.fusion_tier or agent.auto_tier or default_tier:
+            tiered_by_slot.setdefault(slot, agent.name)
+        elif accepts_routing_tier(model):
+            untiered.append((slot, agent.name))
+    errors.extend(
+        f"Agent '{name}' shares session_key '{slot[0]}' with agent '{tiered_by_slot[slot]}' "
+        f"on the copilot provider, but sets no fusion_tier or auto_tier while the other "
+        f"agent sets one. A continued Copilot session keeps that tier. Set a tier on both, "
+        f"or give the agents different session_key values."
+        for slot, name in untiered
+        if slot in tiered_by_slot
+    )
     return errors
 
 

@@ -153,3 +153,41 @@ class TestSharedKeyReasoningEffort:
         )
 
         assert _MARKER not in _errors(config)
+
+
+class TestSharedKeyRoutingTier:
+    """A resumed Copilot session keeps a Fusion or Auto tier left out."""
+
+    @pytest.mark.parametrize("model", ["fusion", "auto"])
+    @pytest.mark.parametrize("tier_first", [True, False])
+    def test_a_routed_agent_without_a_tier_is_refused(self, model: str, tier_first: bool) -> None:
+        agents = [
+            _agent("plan", model="fusion", fusion_tier="high"),
+            _agent("build", model=model),
+        ]
+        errors = _errors(_config(*(agents if tier_first else reversed(agents))))
+
+        assert _MARKER in errors
+        assert "fusion_tier or auto_tier" in errors
+        assert "'plan'" in errors and "'build'" in errors
+
+    def test_an_agent_on_a_named_model_needs_no_tier(self) -> None:
+        config = _config(
+            _agent("plan", model="fusion", fusion_tier="high"), _agent("build", model="gpt-5")
+        )
+
+        assert _MARKER not in _errors(config)
+
+    def test_routed_agents_without_any_tier_are_allowed(self) -> None:
+        config = _config(_agent("plan", model="auto"), _agent("build", model="auto"))
+
+        assert _MARKER not in _errors(config)
+
+    def test_the_workflow_default_counts_as_a_tier(self) -> None:
+        config = _config(
+            _agent("plan", model="fusion", fusion_tier="high"),
+            _agent("build", model="fusion"),
+            default_fusion_tier="standard",
+        )
+
+        assert _MARKER not in _errors(config)

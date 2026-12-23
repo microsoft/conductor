@@ -108,6 +108,10 @@ runtime, dead-runtime recovery, usage and pricing, and per-agent tool allowlists
   (checked live). An unset tier is therefore sent as `default`. No resume option clears an effort,
   and a model without efforts then fails the turn, so the fingerprint and the validator refuse a key
   where only some executions set one.
+- A Fusion tier is restored the same way, also when the next model is `auto`, and
+  `set_auto_tier(None)` takes the session out of Fusion (checked live).
+  `_KeyedSession.has_routing_tier` records that some execution set a tier, and a later `fusion` or
+  `auto` agent without one is refused. It is checkpointed as a `+tier` suffix of `<access>`.
 - `get_session_metadata()` returning `None` logs a warning and creates a fresh session. Any other
   lookup or resume failure propagates; the keyed path never silently starts over.
 - A retry resumes the keyed session and sends the prompt into it again (an unkeyed retry creates a

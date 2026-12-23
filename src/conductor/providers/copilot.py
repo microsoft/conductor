@@ -77,6 +77,7 @@ from conductor.providers.copilot_routing import (
     COPILOT_FALLBACK_MODEL,
     RoutingPreference,
     RoutingPreferenceError,
+    accepts_routing_tier,
     is_auto_model,
     is_composite_selector,
     is_routing_selector,
@@ -236,12 +237,22 @@ def _sdk_session_options(options: dict[str, Any]) -> dict[str, Any]:
     return translated
 
 
+_ROUTING_TIER_MARK = "+tier"
+"""Suffix of a checkpointed access digest when the session has a routing tier."""
+
+
 class _KeyedSession(NamedTuple):
     """The SDK session of one ``session_key`` slot."""
 
     session_id: str
     access: str
     """:func:`_access_fingerprint` of the execution that recorded it."""
+    has_routing_tier: bool = False
+    """Whether any execution set a Fusion or Auto tier, which the runtime keeps."""
+
+    def checkpoint_access(self) -> str:
+        """Return the third element of the checkpoint key."""
+        return self.access + (_ROUTING_TIER_MARK if self.has_routing_tier else "")
 
 
 def _mcp_server_identity(config: Any) -> Any:
@@ -2089,8 +2100,11 @@ class CopilotProvider(AgentProvider):
                 self._session_ids[agent.name] = sid
                 self._session_cwds[agent.name] = resolved_cwd
                 if keyed_slot is not None:
+                    previous = self._keyed_entry(keyed_slot)
                     self._keyed_sessions[keyed_slot] = _KeyedSession(
-                        sid, _access_fingerprint(session_kwargs)
+                        sid,
+                        _access_fingerprint(session_kwargs),
+                        capi is not None or (previous is not None and previous.has_routing_tier),
                     )
                 if scope is not None:
                     # Recorded before the first send, so a call cancelled or
@@ -5280,8 +5294,10 @@ class CopilotProvider(AgentProvider):
             The resumed SDK session, or ``None`` when a new one must be created.
 
         Raises:
-            ProviderError: If the slot's session was created with other access.
+            ProviderError: If the slot's session was created with other access,
+                or keeps a routing tier this agent would inherit.
         """
+        self._refuse_inherited_routing_tier(agent, slot, session_kwargs)
         session_id = await self._take_keyed_session(
             agent, slot, _access_fingerprint(session_kwargs)
         )
@@ -5298,6 +5314,40 @@ class CopilotProvider(AgentProvider):
         )
         return session
 
+    def _keyed_entry(self, slot: tuple[str, str]) -> _KeyedSession | None:
+        """Return the slot's session: this run's, else one from a checkpoint."""
+        return self._keyed_sessions.get(slot) or self._keyed_resume_sessions.get(slot)
+
+    def _refuse_inherited_routing_tier(
+        self, agent: AgentDef, slot: tuple[str, str], session_kwargs: dict[str, Any]
+    ) -> None:
+        """Refuse a routed agent that would run on an earlier agent's tier.
+
+        The runtime restores a Fusion or Auto tier the resume leaves out, and
+        clearing it takes the session out of Fusion.
+
+        Raises:
+            ProviderError: If the session has a tier and this agent sets none.
+        """
+        entry = self._keyed_entry(slot)
+        if (
+            entry is None
+            or not entry.has_routing_tier
+            or session_kwargs.get("capi") is not None
+            or not accepts_routing_tier(session_kwargs.get("model"))
+        ):
+            return
+        raise ProviderError(
+            f"Agent '{agent.name}' shares session_key={slot[0]!r} with an earlier execution "
+            f"that set a Fusion or Auto tier, but sets no fusion_tier or auto_tier itself. A "
+            f"continued Copilot session would keep the earlier tier, so it is not resumed.",
+            suggestion=(
+                "Set the tier on every agent sharing the key whose model is 'fusion' or "
+                "'auto', or use a different session_key."
+            ),
+            is_retryable=False,
+        )
+
     async def _take_keyed_session(
         self, agent: AgentDef, slot: tuple[str, str], access: str
     ) -> str | None:
@@ -5312,7 +5362,7 @@ class CopilotProvider(AgentProvider):
         Raises:
             ProviderError: If the access fingerprints differ.
         """
-        entry = self._keyed_sessions.get(slot) or self._keyed_resume_sessions.get(slot)
+        entry = self._keyed_entry(slot)
         if entry is None:
             return None
         session_id = entry.session_id
@@ -5372,7 +5422,8 @@ class CopilotProvider(AgentProvider):
         """
         ids = self._session_ids.copy()
         for (key, cwd), entry in {**self._keyed_resume_sessions, **self._keyed_sessions}.items():
-            raw_key = f"{COPILOT_SESSION_KEY_NAMESPACE}{json.dumps([key, cwd, entry.access])}"
+            access = entry.checkpoint_access()
+            raw_key = f"{COPILOT_SESSION_KEY_NAMESPACE}{json.dumps([key, cwd, access])}"
             ids[raw_key] = entry.session_id
         return ids
 
@@ -5394,7 +5445,11 @@ class CopilotProvider(AgentProvider):
                 logger.debug("Ignoring malformed Copilot session map entry %r", raw_key)
                 continue
             key, cwd, access = parsed
-            keyed[(key, cwd)] = _KeyedSession(session_id, access)
+            keyed[(key, cwd)] = _KeyedSession(
+                session_id,
+                access.removesuffix(_ROUTING_TIER_MARK),
+                access.endswith(_ROUTING_TIER_MARK),
+            )
         self._resume_session_ids = legacy
         self._keyed_resume_sessions = keyed
 
