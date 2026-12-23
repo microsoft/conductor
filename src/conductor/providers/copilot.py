@@ -287,7 +287,11 @@ def _access_fingerprint(session_kwargs: dict[str, Any]) -> str:
             for name, config in (session_kwargs.get("mcp_servers") or {}).items()
         },
         "skill_directories": sorted(session_kwargs.get("skill_directories") or []),
-        "custom_agents": session_kwargs.get("custom_agents") or [],
+        # Listed in plugin order, which grants nothing by itself.
+        "custom_agents": sorted(
+            session_kwargs.get("custom_agents") or [],
+            key=lambda spec: json.dumps(spec, sort_keys=True, default=str),
+        ),
         "sets_reasoning_effort": "reasoning_effort" in session_kwargs,
     }
     encoded = json.dumps(access, sort_keys=True, default=str).encode()

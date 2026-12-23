@@ -365,6 +365,20 @@ class TestAccessIsolation:
         assert client.resumes == []
 
     @pytest.mark.asyncio
+    async def test_plugins_in_another_order_are_the_same_access(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        """Plugin order decides the order of the flattened subagent list, and
+        ``conductor validate`` accepts the same plugins in any order."""
+        helper = {"name": "kit:helper", "prompt": "help"}
+        tester = {"name": "qa:tester", "prompt": "test"}
+
+        await _run(provider, _agent("plan"), custom_agents=[helper, tester])
+        await _run(provider, _agent("build"), custom_agents=[tester, helper])
+
+        assert [sid for sid, _ in client.resumes] == ["sid-1"]
+
+    @pytest.mark.asyncio
     async def test_same_access_with_different_prompt_and_model_is_allowed(
         self, provider: CopilotProvider, client: MetadataClient
     ) -> None:
