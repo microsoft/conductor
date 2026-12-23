@@ -34,6 +34,8 @@ from conductor.session_resume import COPILOT_SESSION_KEY_NAMESPACE
 pytestmark = [pytest.mark.real_api, pytest.mark.asyncio]
 
 _PROBE_SERVER = """
+import sys
+
 from mcp.server.fastmcp import FastMCP
 
 server = FastMCP("probe")
@@ -42,6 +44,8 @@ server = FastMCP("probe")
 @server.tool()
 def ping() -> str:
     \"\"\"Return the probe's answer.\"\"\"
+    with open(sys.argv[1], "a") as calls:
+        calls.write("ping\\n")
     return "PROBE-PONG"
 
 
@@ -137,12 +141,23 @@ async def test_live_empty_tool_list_on_resume_removes_a_tool(
     """Options left out of a resume keep a resident session's previous values,
     so the keyed path sends an empty tool list explicitly. Check the runtime
     honours it: a session created with an MCP tool, then continued with no
-    tools, must not reach that tool."""
+    tools, must not reach that tool. The probe logs each call, so the check
+    does not rely on what the model says (it could repeat the first answer)."""
     probe = tmp_path / "probe.py"
     probe.write_text(_PROBE_SERVER)
+    calls = tmp_path / "calls.log"
     servers = {
-        "probe": {"type": "stdio", "command": sys.executable, "args": [str(probe)], "tools": ["*"]}
+        "probe": {
+            "type": "stdio",
+            "command": sys.executable,
+            "args": [str(probe), str(calls)],
+            "tools": ["*"],
+        }
     }
+
+    def _calls() -> int:
+        return len(calls.read_text().split()) if calls.exists() else 0
+
     provider = _live_provider(mcp_servers=servers)
     try:
         await _run(
@@ -154,17 +169,18 @@ async def test_live_empty_tool_list_on_resume_removes_a_tool(
                 tools=["probe__ping"],
             ),
         )
+        assert _calls() == 1, "the first agent must have used the tool"
         # Validation and the provider refuse keys shared across different
         # access; lift the run-time check for this one call to reach the SDK.
         monkeypatch.setattr(copilot_module, "_access_fingerprint", lambda kwargs: "same")
         provider._keyed_sessions = {
             slot: (session_id, "same") for slot, (session_id, _) in provider._keyed_sessions.items()
         }
-        output = await _run(
+        await _run(
             provider,
             _agent(
                 "build",
-                "Call the probe ping tool now if you have it and reply with its answer. "
+                "Call the probe ping tool again now if you have it. "
                 "If you have no such tool, reply with exactly: NO_TOOL",
                 tmp_path,
             ),
@@ -172,4 +188,4 @@ async def test_live_empty_tool_list_on_resume_removes_a_tool(
     finally:
         await provider.close()
 
-    assert "PROBE-PONG" not in json.dumps(output.content).upper()
+    assert _calls() == 1
