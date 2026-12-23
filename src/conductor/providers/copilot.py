@@ -21,7 +21,7 @@ import subprocess
 import threading
 import time
 import traceback
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -135,6 +135,11 @@ class _ManagedCopilotSession:
     session_id: str
     cwd: str
     resume_kwargs: dict[str, Any]
+
+
+def _managed_cwd(workspace: ManagedWorkspaceContext, cwd: str | None) -> Path:
+    """Return the directory a managed call runs in."""
+    return Path(cwd) if cwd is not None else Path(workspace.root) / "work"
 
 
 _MANAGED_COPILOT: ContextVar[_ManagedCopilotInvocation | None] = ContextVar(
@@ -759,7 +764,7 @@ class CopilotProvider(AgentProvider):
         # (with the documented mock_handler exception in test contexts).
         usage_tracking=True,
         # Safe to run N parallel agents: shared maps change only on the event
-        # loop, and ``_execute_sdk_call`` refuses two executions on one
+        # loop, and ``_claim_keyed_slot`` refuses two executions on one
         # ``(session_key, cwd)``.
         concurrent_safe=True,
         # The resolved ``working_dir`` is applied to the SDK session's
@@ -1521,20 +1526,32 @@ class CopilotProvider(AgentProvider):
         logger.info(f"Executing agent '{agent.name}' with model {model_name}")
         logger.debug(f"Prompt length: {len(rendered_prompt)} chars, Tools: {tools}")
 
-        # Use retry logic for both mock and real SDK calls
-        return await self._execute_with_retry(
-            agent,
-            context,
-            rendered_prompt,
-            tools,
-            interrupt_signal=interrupt_signal,
-            event_callback=event_callback,
-            skill_directories=skill_directories,
-            custom_agents=custom_agents,
-            extra_mcp_servers=extra_mcp_servers,
-            suppress_mcp_servers=suppress_mcp_servers,
-            managed_workspace=managed_workspace,
-        )
+        claim: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
+        if agent.session_key is not None and self._mock_handler is None:
+            cwd = (
+                str(_managed_cwd(managed_workspace, agent.working_dir))
+                if managed_workspace is not None
+                else self._session_cwd(agent)
+            )
+            claim = self._claim_keyed_slot(agent.name, (agent.session_key, cwd))
+
+        # Use retry logic for both mock and real SDK calls. The claim spans the
+        # retries and their backoff, since a retry continues the keyed session,
+        # and the teardown of a managed runtime.
+        with claim:
+            return await self._execute_with_retry(
+                agent,
+                context,
+                rendered_prompt,
+                tools,
+                interrupt_signal=interrupt_signal,
+                event_callback=event_callback,
+                skill_directories=skill_directories,
+                custom_agents=custom_agents,
+                extra_mcp_servers=extra_mcp_servers,
+                suppress_mcp_servers=suppress_mcp_servers,
+                managed_workspace=managed_workspace,
+            )
 
     def _resolve_retry_config(self, agent: AgentDef) -> RetryConfig:
         """Resolve the retry config for an agent.
@@ -1798,30 +1815,22 @@ class CopilotProvider(AgentProvider):
             failure_kind=failure_kind_of(last_error),
         ) from last_error
 
-    async def _execute_sdk_call(
-        self,
-        agent: AgentDef,
-        rendered_prompt: str,
-        context: dict[str, Any],
-        tools: list[str] | None = None,
-        **kwargs: Any,
-    ) -> tuple[dict[str, Any], SDKResponse | None]:
-        """Run one SDK call, holding its ``session_key`` slot for the duration.
+    @contextlib.contextmanager
+    def _claim_keyed_slot(self, agent_name: str | None, slot: tuple[str, str]) -> Iterator[None]:
+        """Hold a ``session_key`` slot, so its session has one user at a time.
 
         Two executions resuming one session would interleave turns in a single
-        conversation. ``conductor validate`` rejects the statically visible
-        shapes, but not a keyed agent inside a concurrent ``type: workflow``
-        step, which shares this provider instance; the claim covers that.
+        conversation, or disconnect it under each other. ``conductor validate``
+        rejects the statically visible shapes, but not a keyed agent inside a
+        concurrent ``type: workflow`` step, which shares this provider instance;
+        the claim covers that.
 
         Raises:
             ProviderError: If another execution holds the same slot.
         """
-        if agent.session_key is None or self._mock_handler is not None:
-            return await self._execute_sdk_session(agent, rendered_prompt, context, tools, **kwargs)
-        slot = (agent.session_key, self._session_cwd(agent))
         if slot in self._in_flight_keyed_slots:
             raise ProviderError(
-                f"Agent '{agent.name}' declares session_key={agent.session_key!r} under "
+                f"Agent '{agent_name}' declares session_key={slot[0]!r} under "
                 f"working directory {slot[1]!r}, but another execution holding that key "
                 f"is still running. Two executions cannot continue one Copilot session.",
                 suggestion=(
@@ -1834,7 +1843,7 @@ class CopilotProvider(AgentProvider):
             )
         self._in_flight_keyed_slots.add(slot)
         try:
-            return await self._execute_sdk_session(agent, rendered_prompt, context, tools, **kwargs)
+            yield
         finally:
             self._in_flight_keyed_slots.discard(slot)
 
@@ -1843,7 +1852,7 @@ class CopilotProvider(AgentProvider):
         invocation = self._managed_invocation()
         return invocation.cwd if invocation is not None else agent.working_dir or os.getcwd()
 
-    async def _execute_sdk_session(
+    async def _execute_sdk_call(
         self,
         agent: AgentDef,
         rendered_prompt: str,
@@ -2868,7 +2877,6 @@ class CopilotProvider(AgentProvider):
         *,
         managed_workspace: ManagedWorkspaceContext | None = None,
         event_callback: EventCallback | None = None,
-        _routing_preference: RoutingPreference | None = None,
     ) -> AgentOutput:
         """Send follow-up guidance to an interrupted session.
 
@@ -2891,10 +2899,52 @@ class CopilotProvider(AgentProvider):
                 its disk SID in a fresh owned runtime with the original cwd.
             event_callback: Optional callback that receives a model mismatch
                 warning for the follow-up response.
-            _routing_preference: Retained tier reapplied by a managed resume.
 
         Returns:
             AgentOutput with the follow-up response content.
+
+        Raises:
+            ProviderError: If another execution holds the session's
+                ``session_key`` slot.
+        """
+        session_id = getattr(session, "session_id", None)
+        slot = next(
+            (
+                slot
+                for slot, entry in self._keyed_sessions.items()
+                if entry.session_id == session_id
+            ),
+            None,
+        )
+        claim = (
+            self._claim_keyed_slot(agent_name, slot)
+            if slot is not None
+            else contextlib.nullcontext()
+        )
+        with claim:
+            return await self._send_claimed_followup(
+                session,
+                guidance,
+                agent_name,
+                agent_model,
+                managed_workspace=managed_workspace,
+                event_callback=event_callback,
+            )
+
+    async def _send_claimed_followup(
+        self,
+        session: Any,
+        guidance: str,
+        agent_name: str | None,
+        agent_model: str | None,
+        *,
+        managed_workspace: ManagedWorkspaceContext | None = None,
+        event_callback: EventCallback | None = None,
+        routing_preference: RoutingPreference | None = None,
+    ) -> AgentOutput:
+        """Send the follow-up of :meth:`send_followup`, which holds the slot.
+
+        ``routing_preference`` is the retained tier a managed resume reapplies.
         """
         if managed_workspace is not None:
             if not isinstance(session, _ManagedCopilotSession) or (
@@ -2909,13 +2959,13 @@ class CopilotProvider(AgentProvider):
                 resumed = await self._session_client().resume_session(
                     session.session_id, **_sdk_session_options(session.resume_kwargs)
                 )
-                return await self.send_followup(
+                return await self._send_claimed_followup(
                     resumed,
                     guidance,
                     agent_name,
                     agent_model,
                     event_callback=event_callback,
-                    _routing_preference=RoutingPreference(
+                    routing_preference=RoutingPreference(
                         **(session.resume_kwargs.get("capi") or {})
                     ),
                 )
@@ -2937,7 +2987,7 @@ class CopilotProvider(AgentProvider):
                 verbose_enabled,
                 full_enabled,
                 agent_name=agent_name,
-                routing_preference=_routing_preference,
+                routing_preference=routing_preference,
             )
             if getattr(session, "session_id", None) in self._fusion_session_ids:
                 sdk_response = dataclasses.replace(sdk_response, fusion=True)
@@ -3964,7 +4014,7 @@ class CopilotProvider(AgentProvider):
             for entry in previous
         ):
             raise ProviderError("Managed Copilot workspace is sealed or stale", is_retryable=False)
-        directory = Path(cwd) if cwd is not None else Path(workspace.root) / "work"
+        directory = _managed_cwd(workspace, cwd)
         work_root = (Path(workspace.root) / "work").resolve()
         if (
             not directory.is_absolute()

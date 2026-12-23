@@ -92,8 +92,9 @@ runtime, dead-runtime recovery, usage and pricing, and per-agent tool allowlists
   keyed by `(session_key, cwd)` and never by agent name. A keyed call never uses
   `_take_resume_session` or the recovery ledger, so checkpoint recovery and explicit continuity
   cannot cross.
-- `_execute_sdk_call` holds the `(session_key, cwd)` slot for the whole call and refuses a second
-  claim: the static validator cannot see a keyed agent inside a concurrent `type: workflow` step.
+- `_claim_keyed_slot` holds the `(session_key, cwd)` slot and refuses a second claim: the static
+  validator cannot see a keyed agent inside a concurrent `type: workflow` step. `execute()` holds it
+  across retries, backoff and managed teardown, and `send_followup()` until the session disconnected.
 - Access isolation (the main risk): on a warm resume SDK 2.x keeps the previous value of any omitted
   option and cannot stop MCP servers already running. An execution whose `_access_fingerprint`
   (tools, MCP servers, skills, plugin agents) differs from the session's is refused before any SDK

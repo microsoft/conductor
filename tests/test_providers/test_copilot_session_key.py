@@ -586,6 +586,75 @@ class TestConcurrency:
                 await first
 
     @pytest.mark.asyncio
+    async def test_the_slot_stays_held_between_retries(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        """A retry continues the session, so no other turn may come between."""
+        provider._retry_config = RetryConfig(max_attempts=2, base_delay=0.1, max_delay=0.1)
+        client.fail_once.add("plan")
+        backing_off = asyncio.Event()
+
+        def on_event(event_type: str, data: dict[str, Any]) -> None:
+            if event_type == "agent_retry":
+                backing_off.set()
+
+        first = asyncio.create_task(_run(provider, _agent("plan"), event_callback=on_event))
+        await backing_off.wait()
+
+        with pytest.raises(ProviderError, match="still running"):
+            await _run(provider, _agent("build"))
+        await first
+        assert client.answered == [("plan", "sid-1")]
+
+    @pytest.mark.asyncio
+    async def test_the_slot_is_held_during_a_guidance_followup(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        """Another execution would disconnect the session mid-turn."""
+        interrupt = asyncio.Event()
+        interrupt.set()
+        client.silent_once.add("plan")
+        await _run(provider, _agent("plan"), interrupt_signal=interrupt)
+        handle = provider.get_interrupted_session()
+        client.hang_once.add("guidance")
+        followup = asyncio.create_task(provider.send_followup(handle, "TASK:guidance"))
+        await client.hung.wait()
+
+        try:
+            with pytest.raises(ProviderError, match="still running"):
+                await _run(provider, _agent("build"))
+            assert handle.disconnected is False
+        finally:
+            followup.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await followup
+
+        await _run(provider, _agent("build"))
+        assert [sid for sid, _ in client.resumes] == ["sid-1"]
+
+    @pytest.mark.asyncio
+    async def test_a_followup_is_refused_while_another_execution_holds_the_slot(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        interrupt = asyncio.Event()
+        interrupt.set()
+        client.silent_once.add("plan")
+        await _run(provider, _agent("plan"), interrupt_signal=interrupt)
+        handle = provider.get_interrupted_session()
+        client.hang_once.add("build")
+        running = asyncio.create_task(_run(provider, _agent("build")))
+        await client.hung.wait()
+
+        try:
+            with pytest.raises(ProviderError, match="still running"):
+                await provider.send_followup(handle, "TASK:guidance", agent_name="plan")
+        finally:
+            running.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await running
+        assert client.answered == []
+
+    @pytest.mark.asyncio
     async def test_the_slot_is_released_after_a_failure(
         self, provider: CopilotProvider, client: MetadataClient
     ) -> None:

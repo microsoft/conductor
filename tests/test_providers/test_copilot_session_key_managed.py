@@ -23,7 +23,11 @@ from conductor.execution.types import (
     ProcessScopeController,
     ShutdownResult,
 )
-from conductor.providers.copilot import CopilotProvider, RetryConfig
+from conductor.providers.copilot import (
+    CopilotProvider,
+    RetryConfig,
+    _ManagedCopilotSession,
+)
 from tests.test_providers.copilot_session_harness import MetadataClient, ScriptedSession
 
 
@@ -153,3 +157,65 @@ async def test_different_access_is_refused_before_a_runtime_resumes(managed: Any
         await _run(managed, "build", tools=["bash"])
 
     assert all(client.resumes == [] for client in managed.clients)
+
+
+async def test_the_slot_stays_held_until_the_runtime_is_torn_down(
+    managed: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first runtime still owns the session until its teardown ends."""
+    stopping = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def slow_stop(self: _ManagedClient) -> None:
+        stopping.set()
+        await stopped.wait()
+
+    monkeypatch.setattr(_ManagedClient, "stop", slow_stop)
+    first = asyncio.create_task(_run(managed, "plan"))
+    await stopping.wait()
+
+    # Bounded: an execution let through would wait for a teardown of its own.
+    second = asyncio.create_task(_run(managed, "build"))
+    await asyncio.wait({second}, timeout=1)
+    stopped.set()
+    await first
+    with pytest.raises(ProviderError, match="still running"):
+        await second
+
+    await _run(managed, "build")
+    assert [sid for sid, _ in managed.clients[-1].resumes] == ["disk-1"]
+
+
+async def test_the_slot_is_held_during_a_managed_followup(managed: Any) -> None:
+    await _run(managed, "plan")
+    handle = _ManagedCopilotSession(
+        managed.workspace.root,
+        managed.workspace.incarnation,
+        "disk-1",
+        str(managed.root / "work"),
+        {},
+    )
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def resume_session(self: _ManagedClient, session_id: str, **kwargs: Any) -> Any:
+        started.set()
+        await release.wait()
+        return await MetadataClient.resume_session(self, session_id, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(_ManagedClient, "resume_session", resume_session)
+        followup = asyncio.create_task(
+            managed.provider.send_followup(
+                handle, "TASK:guidance", managed_workspace=managed.workspace
+            )
+        )
+        await started.wait()
+        try:
+            with pytest.raises(ProviderError, match="still running"):
+                await asyncio.wait_for(_run(managed, "build"), timeout=5)
+        finally:
+            release.set()
+            await followup
+
+    await _run(managed, "build")
