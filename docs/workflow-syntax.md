@@ -818,6 +818,9 @@ agents:
   `wait`, `set`, and `terminate` — none have a provider session to continue.
   `session_key` is also rejected against a provider that does not declare the
   `session_continuity` capability, rather than being dropped at runtime.
+- **Local agents only.** An agent on a remote execution profile (Docker or ACA)
+  cannot use `session_key`: the remote runner does not receive it. `conductor
+  validate --environment <name>` and the run both refuse it.
 - **Concurrent executions cannot share a key.** `conductor validate` rejects two
   members of one parallel group with the same key, provider and working
   directory, and a for-each agent with a `session_key` and `max_concurrent > 1`.

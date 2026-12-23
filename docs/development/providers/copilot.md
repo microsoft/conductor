@@ -118,7 +118,9 @@ runtime, dead-runtime recovery, usage and pricing, and per-agent tool allowlists
 - Checkpoint entries are `copilot:["<key>", "<cwd>", "<access>"]`, restored ones included.
   Malformed entries are skipped, and `reset_for_generation()` clears both maps.
 - Usage is per execution: a resumed session's earlier calls are not billed again. `aca` keeps
-  `session_continuity=False` (ephemeral sandboxes).
+  `session_continuity=False` (ephemeral sandboxes). The capability describes the provider, not the
+  placement: `run_manifest.py::_require_agent_backend_capability` refuses a keyed agent on a remote
+  backend, because `AgentSpec` does not carry the key.
 - Tests: `tests/test_providers/test_copilot_session_key.py`,
   `tests/test_providers/test_copilot_session_key_managed.py`,
   `tests/test_config/test_validator_session_key_access.py`,
