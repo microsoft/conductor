@@ -32,7 +32,9 @@ workflow:
 
   runtime:
     provider: copilot
-    default_model: gpt-5
+    # Available when this example was written. Models are retired over time, so
+    # replace it if your Copilot account no longer offers it.
+    default_model: claude-haiku-4.5
 
   limits:
     # The loop is bounded by max_iterations as well as by the script's verdict,
