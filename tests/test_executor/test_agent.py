@@ -1088,6 +1088,15 @@ class TestSessionKeyCapabilityRejection:
         assert calls == []
 
     @pytest.mark.asyncio
+    async def test_the_suggestion_names_the_providers_that_continue_sessions(self) -> None:
+        with pytest.raises(ExecutionError) as exc_info:
+            await AgentExecutor(self._without_continuity("claude")).execute(self._KEYED, {})
+
+        suggestion = exc_info.value.suggestion or ""
+        assert "copilot" in suggestion
+        assert "claude-agent-sdk" in suggestion
+
+    @pytest.mark.asyncio
     async def test_an_agent_without_a_key_is_untouched(self) -> None:
         output = await AgentExecutor(self._copilot()).execute(
             AgentDef(name="analyze", prompt="hi"), {}

@@ -25,7 +25,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeGuard
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeGuard
 from uuid import uuid4
 
 from conductor import redaction
@@ -236,6 +236,14 @@ def _sdk_session_options(options: dict[str, Any]) -> dict[str, Any]:
     return translated
 
 
+class _KeyedSession(NamedTuple):
+    """The SDK session of one ``session_key`` slot."""
+
+    session_id: str
+    access: str
+    """:func:`_access_fingerprint` of the execution that recorded it."""
+
+
 def _mcp_server_identity(config: Any) -> Any:
     """Return an MCP server config with header and env values left out.
 
@@ -254,14 +262,9 @@ def _mcp_server_identity(config: Any) -> Any:
 def _access_fingerprint(session_kwargs: dict[str, Any]) -> str:
     """Digest of the access a session is created or resumed with.
 
-    Covers the resolved tool allowlist (``None`` is the CLI's default catalog,
-    distinct from ``[]``), the MCP servers (workflow and plugin, already
-    stamped with the session's cwd), skill directories and plugin subagents.
-    MCP servers count by :func:`_mcp_server_identity`, so a renewed credential
-    is not a change of access; every resume re-sends the current value.
-    Prompt, system prompt, model, effort and tier are deliberately excluded:
-    they may differ between executions sharing a key because every resume
-    re-sends them.
+    A tool allowlist of ``None`` (the CLI's default catalog) differs from ``[]``.
+    Prompt, system prompt, model, effort and tier are left out: they may differ
+    between executions sharing a key, because every resume re-sends them.
     """
     tools = session_kwargs.get("available_tools")
     access = {
@@ -280,13 +283,10 @@ def _access_fingerprint(session_kwargs: dict[str, Any]) -> str:
 def _keyed_resume_options(session_kwargs: dict[str, Any]) -> dict[str, Any]:
     """Build the options a ``session_key`` resume sends.
 
-    A copy of the resolved create options, so model, streaming, reasoning
-    effort, context tier, routing and budgets are re-sent. On a warm
-    (resident) resume the SDK keeps the previous value of any option left
-    out, so the access options and the system message are always sent,
-    empty when this agent has none. ``available_tools`` is left out only when
-    it is ``None`` (the default catalog), which the access fingerprint has
-    already proved the session was created with.
+    A warm resume keeps the previous value of any option left out, so the access
+    options and the system message are sent even when empty. ``available_tools``
+    is left out only for the default catalog, which the access fingerprint has
+    proved the session was created with.
     """
     options = dict(session_kwargs)
     options.setdefault("mcp_servers", {})
@@ -738,11 +738,9 @@ class CopilotProvider(AgentProvider):
         # Token counts / model / usage are populated on every AgentOutput
         # (with the documented mock_handler exception in test contexts).
         usage_tracking=True,
-        # Safe to run N parallel agents. The ``session_key`` maps are plain
-        # dicts mutated only from the event loop, and two executions continuing
-        # one ``(session_key, cwd)`` at once are refused at run time by the
-        # in-flight slot set, which also covers keyed agents inside concurrent
-        # sub-workflows that ``conductor validate`` cannot see.
+        # Safe to run N parallel agents: shared maps change only on the event
+        # loop, and ``_execute_sdk_call`` refuses two executions on one
+        # ``(session_key, cwd)``.
         concurrent_safe=True,
         # The resolved ``working_dir`` is applied to the SDK session's
         # ``working_directory`` and stamped onto each stdio MCP server
@@ -932,12 +930,9 @@ class CopilotProvider(AgentProvider):
         # Invocation-scoped checkpoint recovery (one-shot, never by agent name).
         self._recovery = RecoveryLedger("copilot")
         # Explicit ``session_key`` continuity, keyed by ``(session_key, cwd)``
-        # and never by agent name. Each slot remembers the access fingerprint
-        # of the execution that created it (``_access_fingerprint``): a later
-        # execution with different tools, MCP servers, skills or plugin agents
-        # is refused rather than resuming a session that may still hold them.
-        self._keyed_sessions: dict[tuple[str, str], tuple[str, str]] = {}
-        self._keyed_resume_sessions: dict[tuple[str, str], tuple[str, str]] = {}
+        # and never by agent name.
+        self._keyed_sessions: dict[tuple[str, str], _KeyedSession] = {}
+        self._keyed_resume_sessions: dict[tuple[str, str], _KeyedSession] = {}
         self._in_flight_keyed_slots: set[tuple[str, str]] = set()
         self._interrupted_session: Any = None
         self._abort_supported: bool | None = None
@@ -2089,7 +2084,9 @@ class CopilotProvider(AgentProvider):
                 self._session_ids[agent.name] = sid
                 self._session_cwds[agent.name] = resolved_cwd
                 if keyed_slot is not None:
-                    self._keyed_sessions[keyed_slot] = (sid, _access_fingerprint(session_kwargs))
+                    self._keyed_sessions[keyed_slot] = _KeyedSession(
+                        sid, _access_fingerprint(session_kwargs)
+                    )
                 if scope is not None:
                     # Recorded before the first send, so a call cancelled or
                     # failed from here on is still recoverable.
@@ -5313,8 +5310,8 @@ class CopilotProvider(AgentProvider):
         entry = self._keyed_sessions.get(slot) or self._keyed_resume_sessions.get(slot)
         if entry is None:
             return None
-        session_id, recorded_access = entry
-        if recorded_access != access:
+        session_id = entry.session_id
+        if entry.access != access:
             raise ProviderError(
                 f"Agent '{agent.name}' shares session_key={slot[0]!r} under working "
                 f"directory {slot[1]!r} with an earlier execution whose tools, MCP "
@@ -5346,10 +5343,8 @@ class CopilotProvider(AgentProvider):
     async def _release_interrupted_session(self, session_id: str) -> None:
         """Drop a follow-up handle on ``session_id`` before it is resumed again.
 
-        A partial execution keeps its session alive for a guidance follow-up.
-        When none claimed it, a keyed execution about to continue the same
-        session disconnects that handle first, so one session is never
-        attached twice.
+        A partial execution keeps its session alive for a guidance follow-up
+        that may never come; one session must not be attached twice.
         """
         held = self._interrupted_session
         if held is None or getattr(held, "session_id", None) != session_id:
@@ -5368,11 +5363,9 @@ class CopilotProvider(AgentProvider):
         so a checkpoint taken before a keyed agent runs again keeps them.
         """
         ids = self._session_ids.copy()
-        for (key, cwd), (session_id, access) in {
-            **self._keyed_resume_sessions,
-            **self._keyed_sessions,
-        }.items():
-            ids[f"{COPILOT_SESSION_KEY_NAMESPACE}{json.dumps([key, cwd, access])}"] = session_id
+        for (key, cwd), entry in {**self._keyed_resume_sessions, **self._keyed_sessions}.items():
+            raw_key = f"{COPILOT_SESSION_KEY_NAMESPACE}{json.dumps([key, cwd, entry.access])}"
+            ids[raw_key] = entry.session_id
         return ids
 
     def set_resume_session_ids(self, ids: dict[str, str]) -> None:
@@ -5383,7 +5376,7 @@ class CopilotProvider(AgentProvider):
         are skipped rather than raising, since the field is shared.
         """
         legacy: dict[str, str] = {}
-        keyed: dict[tuple[str, str], tuple[str, str]] = {}
+        keyed: dict[tuple[str, str], _KeyedSession] = {}
         for raw_key, session_id in ids.items():
             if not raw_key.startswith(COPILOT_SESSION_KEY_NAMESPACE):
                 legacy[raw_key] = session_id
@@ -5393,7 +5386,7 @@ class CopilotProvider(AgentProvider):
                 logger.debug("Ignoring malformed Copilot session map entry %r", raw_key)
                 continue
             key, cwd, access = parsed
-            keyed[(key, cwd)] = (session_id, access)
+            keyed[(key, cwd)] = _KeyedSession(session_id, access)
         self._resume_session_ids = legacy
         self._keyed_resume_sessions = keyed
 

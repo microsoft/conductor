@@ -27,52 +27,7 @@ from conductor.session_resume import (
     COPILOT_SESSION_KEY_NAMESPACE,
     partition_legacy_session_map,
 )
-from tests.test_providers.copilot_session_harness import (
-    ScriptedCopilotClient,
-    ScriptedSession,
-    scripted_provider,
-)
-
-
-class MetadataClient(ScriptedCopilotClient):
-    """Scripted client that also answers ``get_session_metadata``.
-
-    Every session it created or resumed is known; ``forget`` drops one, as the
-    runtime does when a session is deleted or pruned. ``metadata_error`` makes
-    the lookup itself fail, like an auth or transport error would.
-    """
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.known: set[str] = set()
-        self.metadata_calls: list[str] = []
-        self.metadata_error: Exception | None = None
-        # Markers whose next send is accepted but never answered, so only an
-        # interrupt (abort) ends the turn.
-        self.silent_once: set[str] = set()
-
-    def forget(self, session_id: str) -> None:
-        self.known.discard(session_id)
-
-    async def create_session(self, **kwargs: Any) -> ScriptedSession:
-        session = await super().create_session(**kwargs)
-        self.known.add(session.session_id)
-        return session
-
-    async def respond(self, session: ScriptedSession, prompt: str) -> None:
-        marker = next((m for m in self.silent_once if f"TASK:{m}" in prompt), None)
-        if marker is not None:
-            self.silent_once.discard(marker)
-            return
-        await super().respond(session, prompt)
-
-    async def get_session_metadata(self, session_id: str) -> Any | None:
-        self.metadata_calls.append(session_id)
-        if self.metadata_error is not None:
-            raise self.metadata_error
-        if session_id not in self.known:
-            return None
-        return {"sessionId": session_id}
+from tests.test_providers.copilot_session_harness import MetadataClient, scripted_provider
 
 
 def _agent(name: str, key: str | None = "investigation", **fields: Any) -> AgentDef:

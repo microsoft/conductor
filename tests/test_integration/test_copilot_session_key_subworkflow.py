@@ -17,8 +17,11 @@ import pytest
 
 from conductor.config.loader import load_workflow
 from conductor.engine.workflow import WorkflowEngine
-from tests.test_providers.copilot_session_harness import ScriptedSession, scripted_provider
-from tests.test_providers.test_copilot_session_key import MetadataClient
+from tests.test_providers.copilot_session_harness import (
+    MetadataClient,
+    ScriptedSession,
+    scripted_provider,
+)
 
 _PARENT_FANOUT = """
 workflow:

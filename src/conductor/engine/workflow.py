@@ -6018,9 +6018,6 @@ class WorkflowEngine:
                 get_records = getattr(provider, "get_resume_records", None)
                 if callable(get_records):
                     records.extend(get_records())
-                    # Only explicit ``session_key`` entries (namespaced, e.g.
-                    # Copilot's ``copilot:[...]``) leave such a provider's map;
-                    # its per-agent-name entries are never recovery state.
                     if hasattr(provider, "get_session_ids"):
                         explicit, _ = partition_legacy_session_map(provider.get_session_ids())
                         merged_ids.update(explicit)

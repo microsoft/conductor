@@ -21,8 +21,7 @@ from conductor.engine.workflow import WorkflowEngine
 from conductor.providers.copilot import CopilotProvider
 from conductor.providers.registry import ProviderRegistry
 from conductor.session_resume import COPILOT_SESSION_KEY_NAMESPACE
-from tests.test_providers.copilot_session_harness import scripted_provider
-from tests.test_providers.test_copilot_session_key import MetadataClient
+from tests.test_providers.copilot_session_harness import MetadataClient, scripted_provider
 
 _WORKFLOW = """
 workflow:

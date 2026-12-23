@@ -24,8 +24,7 @@ from conductor.execution.types import (
     ShutdownResult,
 )
 from conductor.providers.copilot import CopilotProvider, RetryConfig
-from tests.test_providers.copilot_session_harness import ScriptedSession
-from tests.test_providers.test_copilot_session_key import MetadataClient
+from tests.test_providers.copilot_session_harness import MetadataClient, ScriptedSession
 
 
 class _Disk:

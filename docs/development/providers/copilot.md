@@ -88,52 +88,36 @@ runtime, dead-runtime recovery, usage and pricing, and per-agent tool allowlists
 
 ### Session continuity (`session_key`, #665)
 
-- `session_continuity=True`. Keyed sessions live in `_keyed_sessions` (this run) and
-  `_keyed_resume_sessions` (restored), keyed by `(session_key, cwd)` with value
-  `(session_id, access fingerprint)`; this run's entry wins. They are never keyed by agent name,
-  and a keyed call never goes through `_take_resume_session` or the recovery ledger (its `scope`
-  is `None`), so automatic checkpoint recovery and explicit continuity cannot cross.
-- `_execute_sdk_call` claims the `(session_key, cwd)` slot for the whole call
-  (`_in_flight_keyed_slots`) and refuses a second concurrent claim with a non-retryable
-  `ProviderError`; the static validator cannot see a keyed agent inside a concurrent
-  `type: workflow` step.
-- Access isolation (the main risk): on a warm (resident) resume SDK 2.x keeps the previous value
-  of any omitted option, and a resident resume cannot stop MCP servers already running.
-  `_access_fingerprint` digests the resolved `available_tools` (`None` and `[]` differ), MCP servers
-  (workflow and plugin), `skill_directories` and `custom_agents`; a later execution with a
-  different digest is refused before any SDK call. MCP header and env **values** are left out (names
-  count, see `_mcp_server_identity`): they are resolved per run, or per execution for plugin servers,
-  so a renewed token must not read as different access. Two servers that differ only in such a value
-  are therefore treated as the same one; the resume re-sends the current agent's value. Only the
-  digest is stored or checkpointed. The
-  static validator enforces the same rule on declared `tools:`, `skills:` and `plugins:`
-  (`config/validator.py::_copilot_session_key_access_errors`).
-- `_keyed_resume_options` copies the resolved create kwargs (model, `streaming=True`, reasoning
-  effort, context tier, `capi`, BYOK registration and budgets, `github_token`, `large_output`) and
-  always sends `mcp_servers`, `skill_directories`, `custom_agents` (empty when unset) and
-  `system_message` (`{"mode": "append"}` when the agent has none). `available_tools` is omitted
-  only when it is `None`, which the fingerprint proves the session was created with.
-- Unavailable vs failing: `client.get_session_metadata(sid)` returning `None` logs a warning,
-  drops the entry and creates a fresh session. Any exception from the lookup or from
-  `resume_session` propagates; the keyed path never silently starts over.
-- A retry (`retry:`, transient errors) resumes the keyed session like any later execution, so the
-  prompt is sent into it again; an unkeyed retry creates a new session. Starting over would drop the
-  turns of earlier agents.
-- A partial keyed execution keeps its session for a guidance follow-up
-  (`_interrupted_session`). If none claimed it, the next keyed execution on that session
-  disconnects the lingering handle first (`_release_interrupted_session`).
-  Checked against a live runtime: the interrupted prompt stays in the session history and the
-  partial text does not, so the next keyed agent may also finish the interrupted request.
-- Managed workspaces: each call owns a fresh client, so every keyed resume is cold and goes
-  through the same map, fingerprint, metadata check and option re-send.
-- Checkpoints: `get_session_ids()` adds `copilot:["<key>", "<cwd>", "<access>"]` entries
-  (restored ones included); `set_resume_session_ids()` routes them to the keyed map and skips
-  malformed ones. The engine merges only these namespaced entries from Copilot's map, and
-  `session_resume._EXPLICIT_SESSION_PREFIXES` keeps them through `conductor resume`.
-  `reset_for_generation()` clears both keyed maps.
-- `assistant.usage` accounting is per execution: a resumed session's earlier calls are not
-  billed again.
-- `aca` keeps `session_continuity=False` (ephemeral sandboxes).
+- Keyed sessions live in `_keyed_sessions` (this run, wins) and `_keyed_resume_sessions` (restored),
+  keyed by `(session_key, cwd)` and never by agent name. A keyed call never uses
+  `_take_resume_session` or the recovery ledger, so checkpoint recovery and explicit continuity
+  cannot cross.
+- `_execute_sdk_call` holds the `(session_key, cwd)` slot for the whole call and refuses a second
+  claim: the static validator cannot see a keyed agent inside a concurrent `type: workflow` step.
+- Access isolation (the main risk): on a warm resume SDK 2.x keeps the previous value of any omitted
+  option and cannot stop MCP servers already running. An execution whose `_access_fingerprint`
+  (tools, MCP servers, skills, plugin agents) differs from the session's is refused before any SDK
+  call; `config/validator.py::_copilot_session_key_access_errors` applies the rule to declarations.
+  Only the digest is checkpointed.
+- The fingerprint MUST leave out MCP header and env **values** (`_mcp_server_identity`; names count):
+  a renewed token is not a change of access. Servers that differ only in such a value therefore
+  count as the same one, and the resume re-sends the current agent's value.
+- `_keyed_resume_options` re-sends every resolved create option, and MUST send the access options and
+  `system_message` even when empty. `available_tools` is omitted only for the default catalog.
+- `get_session_metadata()` returning `None` logs a warning and creates a fresh session. Any other
+  lookup or resume failure propagates; the keyed path never silently starts over.
+- A retry resumes the keyed session and sends the prompt into it again (an unkeyed retry creates a
+  new session): starting over would drop the turns of earlier agents.
+- After an interrupt that no guidance follow-up claims, the next keyed execution disconnects the
+  lingering handle first (`_release_interrupted_session`). Checked against a live runtime: the
+  interrupted prompt stays in the history and the partial text does not, so the next agent may also
+  finish that request.
+- Managed workspaces own a fresh client per call, so every keyed resume there is cold; the same map,
+  checks and re-send apply.
+- Checkpoint entries are `copilot:["<key>", "<cwd>", "<access>"]`, restored ones included.
+  Malformed entries are skipped, and `reset_for_generation()` clears both maps.
+- Usage is per execution: a resumed session's earlier calls are not billed again. `aca` keeps
+  `session_continuity=False` (ephemeral sandboxes).
 - Tests: `tests/test_providers/test_copilot_session_key.py`,
   `tests/test_providers/test_copilot_session_key_managed.py`,
   `tests/test_config/test_validator_session_key_access.py`,

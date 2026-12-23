@@ -174,7 +174,7 @@ async def test_live_empty_tool_list_on_resume_removes_a_tool(
         # access; lift the run-time check for this one call to reach the SDK.
         monkeypatch.setattr(copilot_module, "_access_fingerprint", lambda kwargs: "same")
         provider._keyed_sessions = {
-            slot: (session_id, "same") for slot, (session_id, _) in provider._keyed_sessions.items()
+            slot: entry._replace(access="same") for slot, entry in provider._keyed_sessions.items()
         }
         await _run(
             provider,
