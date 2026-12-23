@@ -253,6 +253,17 @@ class TestResumeOptions:
         _, options = client.resumes[0]
         assert options["system_message"] == {"mode": "replace", "content": "You build."}
 
+    @pytest.mark.asyncio
+    async def test_resume_sends_the_current_agents_fusion_tier(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        await _run(provider, _agent("plan", model="fusion", fusion_tier="standard"))
+        await _run(provider, _agent("build", model="fusion", fusion_tier="high"))
+
+        _, options = client.resumes[0]
+        assert options["model"] == "fusion"
+        assert options["github"]["capi"] == {"fusion_tier": "high"}
+
 
 class TestUnavailableSessions:
     @pytest.mark.asyncio

@@ -5800,7 +5800,7 @@ class WorkflowEngine:
         """Serialize the current workflow state to a checkpoint file.
 
         Shared by the on-failure and periodic checkpoint paths. Collects the
-        explicit ``session_key`` continuity maps (``claude-agent-sdk``) and the
+        explicit ``session_key`` continuity maps (``claude-agent-sdk``, ``copilot``) and the
         automatic-recovery records of the current step's unfinished
         invocations, and delegates to :meth:`CheckpointManager.save_checkpoint`,
         which never raises.

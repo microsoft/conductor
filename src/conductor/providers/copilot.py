@@ -719,7 +719,11 @@ class CopilotProvider(AgentProvider):
         # Token counts / model / usage are populated on every AgentOutput
         # (with the documented mock_handler exception in test contexts).
         usage_tracking=True,
-        # No global mutable state — safe to run N parallel agents.
+        # Safe to run N parallel agents. The ``session_key`` maps are plain
+        # dicts mutated only from the event loop, and two executions continuing
+        # one ``(session_key, cwd)`` at once are refused at run time by the
+        # in-flight slot set, which also covers keyed agents inside concurrent
+        # sub-workflows that ``conductor validate`` cannot see.
         concurrent_safe=True,
         # The resolved ``working_dir`` is applied to the SDK session's
         # ``working_directory`` and stamped onto each stdio MCP server
