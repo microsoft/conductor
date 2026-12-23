@@ -819,11 +819,11 @@ agents:
   `session_key` is also rejected against a provider that does not declare the
   `session_continuity` capability, rather than being dropped at runtime.
 - **Concurrent executions cannot share a key.** `conductor validate` rejects two
-  members of one parallel group with the same key, and a for-each agent with a
-  `session_key` and `max_concurrent > 1`. The second execution would resume a
-  session the first still has open, leaving two processes appending to one
-  conversation. Give them distinct keys, drop the key, or set
-  `max_concurrent: 1`.
+  members of one parallel group with the same key, provider and working
+  directory, and a for-each agent with a `session_key` and `max_concurrent > 1`.
+  The second execution would resume a session the first still has open, leaving
+  two processes appending to one conversation. Give them distinct keys, drop the
+  key, or set `max_concurrent: 1`.
 
 See [`examples/copilot-session-key.yaml`](../examples/copilot-session-key.yaml) and
 [`examples/claude-agent-sdk-session-key.yaml`](../examples/claude-agent-sdk-session-key.yaml).

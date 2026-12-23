@@ -4873,17 +4873,21 @@ def _validate_provider_capabilities(
 
     # ----- Concurrent executions must not share a session -----
     # Two executions resuming one session leaves two CLI processes appending to
-    # one transcript. Sessions are scoped to (session_key, working directory),
-    # so different directories are already distinct sessions and are not
-    # flagged — that is what makes multi-worktree fan-out legal.
+    # one transcript. Each provider scopes sessions to (session_key, working
+    # directory), so different providers or directories are already distinct
+    # sessions and are not flagged — that is what makes multi-worktree fan-out legal.
     for pg in config.parallel:
-        # (session_key, effective working_dir) -> first agent claiming it
-        claimed: dict[tuple[str, str | None], str] = {}
+        # (provider, session_key, effective working_dir) -> first agent claiming it
+        claimed: dict[tuple[str, str, str | None], str] = {}
         for member_name in pg.agents:
             member = agent_by_name.get(member_name)
             if member is None or not _is_llm_agent(member) or member.session_key is None:
                 continue
-            slot = (member.session_key, _effective_working_dir(member, config))
+            slot = (
+                _resolved_provider_name(member, default_provider),
+                member.session_key,
+                _effective_working_dir(member, config),
+            )
             first = claimed.get(slot)
             if first is not None:
                 errors.append(
