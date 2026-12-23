@@ -22,7 +22,7 @@ import pytest
 from conductor.config.schema import AgentDef, RetryPolicy
 from conductor.exceptions import ProviderError
 from conductor.providers.aca import AcaRuntimeProvider
-from conductor.providers.copilot import CopilotProvider
+from conductor.providers.copilot import CopilotProvider, RetryConfig
 from conductor.session_resume import (
     COPILOT_SESSION_KEY_NAMESPACE,
     partition_legacy_session_map,
@@ -591,6 +591,39 @@ class TestInterruptedSession:
 
         await _run(provider, _agent("build"))
 
+        assert lingering.disconnected is True
+        assert provider.get_interrupted_session() is None
+        assert [sid for sid, _ in client.resumes] == ["sid-1"]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_release_is_retried_before_the_session_is_resumed(
+        self,
+        provider: CopilotProvider,
+        client: MetadataClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A retry after a failed disconnect must release the old handle again,
+        not resume a session that may still be attached."""
+        provider._retry_config = RetryConfig(max_attempts=2, base_delay=0, max_delay=0)
+        interrupt = asyncio.Event()
+        interrupt.set()
+        client.silent_once.add("plan")
+        await _run(provider, _agent("plan"), interrupt_signal=interrupt)
+        lingering = client.sessions["sid-1"]
+        release = lingering.disconnect
+        resumes_at_release: list[int] = []
+
+        async def fail_once() -> None:
+            resumes_at_release.append(len(client.resumes))
+            if len(resumes_at_release) == 1:
+                raise ConnectionError("disconnect failed")
+            await release()
+
+        monkeypatch.setattr(lingering, "disconnect", fail_once)
+
+        await _run(provider, _agent("build"))
+
+        assert resumes_at_release == [0, 0]
         assert lingering.disconnected is True
         assert provider.get_interrupted_session() is None
         assert [sid for sid, _ in client.resumes] == ["sid-1"]

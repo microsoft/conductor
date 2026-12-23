@@ -5349,10 +5349,12 @@ class CopilotProvider(AgentProvider):
         held = self._interrupted_session
         if held is None or getattr(held, "session_id", None) != session_id:
             return
-        self._interrupted_session = None
         disconnect = getattr(held, "disconnect", None)
         if disconnect is not None:
             await disconnect()
+        # Dropped only now, so a retry after a failed disconnect releases it again.
+        if self._interrupted_session is held:
+            self._interrupted_session = None
 
     def get_session_ids(self) -> dict[str, str]:
         """Return a copy of the compatibility map of agent names to session IDs.

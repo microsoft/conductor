@@ -109,7 +109,8 @@ runtime, dead-runtime recovery, usage and pricing, and per-agent tool allowlists
 - A retry resumes the keyed session and sends the prompt into it again (an unkeyed retry creates a
   new session): starting over would drop the turns of earlier agents.
 - After an interrupt that no guidance follow-up claims, the next keyed execution disconnects the
-  lingering handle first (`_release_interrupted_session`). Checked against a live runtime: the
+  lingering handle first (`_release_interrupted_session`) and forgets it only once that succeeded,
+  so a retry cannot resume a session that is still attached. Checked against a live runtime: the
   interrupted prompt stays in the history and the partial text does not, so the next agent may also
   finish that request.
 - Managed workspaces own a fresh client per call, so every keyed resume there is cold; the same map,
