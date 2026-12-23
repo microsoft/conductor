@@ -803,6 +803,12 @@ agents:
   model, reasoning effort and context tier may differ: every resume re-sends
   them. `conductor validate` and the provider at run time both refuse a
   mismatch. `claude-agent-sdk` is not affected.
+- **Copilot: an interrupted request stays in the session.** If an agent is
+  interrupted mid-turn and no guidance follow-up continues it, the request it
+  was given stays in the session history, but its partial answer does not. The
+  next agent on the same key sees that unfinished request and may finish it as
+  well as its own prompt. Say in the next agent's prompt if it should ignore
+  earlier unfinished work.
 - **Rejected step types:** `script`, `human_gate`, `questions`, `workflow`,
   `wait`, `set`, and `terminate` — none have a provider session to continue.
   `session_key` is also rejected against a provider that does not declare the

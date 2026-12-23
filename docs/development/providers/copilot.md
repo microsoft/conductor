@@ -115,6 +115,8 @@ runtime, dead-runtime recovery, usage and pricing, and per-agent tool allowlists
 - A partial keyed execution keeps its session for a guidance follow-up
   (`_interrupted_session`). If none claimed it, the next keyed execution on that session
   disconnects the lingering handle first (`_release_interrupted_session`).
+  Checked against a live runtime: the interrupted prompt stays in the session history and the
+  partial text does not, so the next keyed agent may also finish the interrupted request.
 - Managed workspaces: each call owns a fresh client, so every keyed resume is cold and goes
   through the same map, fingerprint, metadata check and option re-send.
 - Checkpoints: `get_session_ids()` adds `copilot:["<key>", "<cwd>", "<access>"]` entries
