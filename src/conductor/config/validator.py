@@ -3651,6 +3651,58 @@ def _references_loop_variable(template: str, loop_var: str) -> bool:
     return bool(undeclared & {loop_var, "_index", "_key"})
 
 
+def _effective_working_dir(agent: AgentDef, config: WorkflowConfig) -> str | None:
+    """Return the (unrendered) working directory ``agent`` runs in, if declared."""
+    return agent.working_dir or config.workflow.runtime.working_dir
+
+
+def _copilot_session_key_access_errors(config: WorkflowConfig, default_provider: str) -> list[str]:
+    """Refuse a Copilot ``session_key`` shared by agents with different access.
+
+    A continued Copilot session can keep the tools, MCP servers and skills it
+    was created with, so every agent sharing one ``(session_key, working_dir)``
+    must declare the same tools, skills and plugins. Prompt, system prompt and
+    model may differ: each resume re-sends them. The provider enforces the same
+    rule at run time, where sub-workflows are visible too.
+
+    Args:
+        config: The workflow being validated.
+        default_provider: Provider of agents that do not override it.
+
+    Returns:
+        One error per agent whose access differs from the first on its session.
+    """
+    errors: list[str] = []
+    runtime = config.workflow.runtime
+    first_by_slot: dict[tuple[str, str | None], tuple[str, object]] = {}
+    for agent in [*config.agents, *(fe.agent for fe in config.for_each)]:
+        if not _is_llm_agent(agent) or agent.session_key is None:
+            continue
+        if _resolved_provider_name(agent, default_provider) != "copilot":
+            continue
+        tools = agent.tools if agent.tools is not None else config.tools
+        skills = agent.skills if agent.skills is not None else runtime.skills
+        plugins = agent.plugins if agent.plugins is not None else runtime.plugins
+        access = (
+            # ``None`` is the CLI's default catalog, distinct from ``[]``.
+            None if agent.tools is None and not config.tools else sorted(tools),
+            sorted(skills),
+            sorted(plugin.model_dump_json() for plugin in plugins),
+        )
+        slot = (agent.session_key, _effective_working_dir(agent, config))
+        first_name, first_access = first_by_slot.setdefault(slot, (agent.name, access))
+        if first_access != access:
+            errors.append(
+                f"Agent '{agent.name}' shares session_key '{agent.session_key}' with "
+                f"agent '{first_name}' on the copilot provider, but their tools, skills or "
+                f"plugins differ. A continued Copilot session can keep the access it was "
+                f"created with, so agents sharing a key must declare the same tools, "
+                f"skills and plugins (prompt, system prompt and model may differ). Align "
+                f"them, or give the agents different session_key values."
+            )
+    return errors
+
+
 def _validate_provider_capabilities(
     config: WorkflowConfig,
     workflow_path: Path | None = None,
@@ -4817,54 +4869,13 @@ def _validate_provider_capabilities(
             )
 
     # ----- A Copilot session_key must not carry access between agents -----
-    # A continued Copilot session can keep the tools, MCP servers and skills
-    # it was created with (a resident resume cannot stop running MCP servers),
-    # so every agent sharing one (session_key, working_dir) on Copilot must
-    # declare the same tools, skills and plugins. Prompt, system prompt and
-    # model may differ: each resume re-sends them. The provider enforces the
-    # same rule at run time, where sub-workflows are visible too.
-    keyed_access: dict[tuple[str, str | None], tuple[str, object]] = {}
-    keyed_agents = [*config.agents, *(fe.agent for fe in config.for_each)]
-    for keyed in keyed_agents:
-        if not _is_llm_agent(keyed) or keyed.session_key is None:
-            continue
-        if _resolved_provider_name(keyed, default_provider) != "copilot":
-            continue
-        effective_tools = keyed.tools if keyed.tools is not None else config.tools
-        effective_skills = keyed.skills if keyed.skills is not None else runtime_skills
-        effective_plugins = (
-            keyed.plugins if keyed.plugins is not None else config.workflow.runtime.plugins
-        )
-        access = (
-            # ``None`` is the CLI's default catalog, distinct from ``[]``.
-            None if keyed.tools is None and not config.tools else sorted(effective_tools),
-            sorted(effective_skills),
-            sorted(plugin.model_dump_json() for plugin in effective_plugins),
-        )
-        slot = (keyed.session_key, keyed.working_dir or runtime_working_dir)
-        first = keyed_access.get(slot)
-        if first is None:
-            keyed_access[slot] = (keyed.name, access)
-        elif first[1] != access:
-            errors.append(
-                f"Agent '{keyed.name}' shares session_key '{keyed.session_key}' with "
-                f"agent '{first[0]}' on the copilot provider, but their tools, skills or "
-                f"plugins differ. A continued Copilot session can keep the access it was "
-                f"created with, so agents sharing a key must declare the same tools, "
-                f"skills and plugins (prompt, system prompt and model may differ). Align "
-                f"them, or give the agents different session_key values."
-            )
+    errors.extend(_copilot_session_key_access_errors(config, default_provider))
 
     # ----- Concurrent executions must not share a session -----
     # Two executions resuming one session leaves two CLI processes appending to
     # one transcript. Sessions are scoped to (session_key, working directory),
     # so different directories are already distinct sessions and are not
     # flagged — that is what makes multi-worktree fan-out legal.
-    # ``runtime_working_dir`` is bound at the top of this function.
-
-    def _effective_working_dir(agent: AgentDef) -> str | None:
-        return agent.working_dir or runtime_working_dir
-
     for pg in config.parallel:
         # (session_key, effective working_dir) -> first agent claiming it
         claimed: dict[tuple[str, str | None], str] = {}
@@ -4872,7 +4883,7 @@ def _validate_provider_capabilities(
             member = agent_by_name.get(member_name)
             if member is None or not _is_llm_agent(member) or member.session_key is None:
                 continue
-            slot = (member.session_key, _effective_working_dir(member))
+            slot = (member.session_key, _effective_working_dir(member, config))
             first = claimed.get(slot)
             if first is not None:
                 errors.append(
@@ -4894,7 +4905,7 @@ def _validate_provider_capabilities(
         # a directory shared by every iteration is unsafe.
         if not _is_llm_agent(fe.agent):
             continue
-        working_dir = _effective_working_dir(fe.agent) or ""
+        working_dir = _effective_working_dir(fe.agent, config) or ""
         if _references_loop_variable(working_dir, fe.as_):
             continue
         errors.append(

@@ -802,6 +802,7 @@ agents:
   declare the same `tools:`, `skills:` and `plugins:`. Prompt, system prompt,
   model, reasoning effort and context tier may differ: every resume re-sends
   them. `conductor validate` and the provider at run time both refuse a
+  mismatch. A renewed MCP credential (a header or `env` value) is not a
   mismatch. `claude-agent-sdk` is not affected.
 - **Copilot: an interrupted request stays in the session.** If an agent is
   interrupted mid-turn and no guidance follow-up continues it, the request it
@@ -809,6 +810,10 @@ agents:
   next agent on the same key sees that unfinished request and may finish it as
   well as its own prompt. Say in the next agent's prompt if it should ignore
   earlier unfinished work.
+- **Copilot: a retry continues the session.** When a transient error makes
+  Conductor retry a keyed agent, the retry sends the prompt again into the same
+  session, so the history may contain it twice. Without a `session_key` each
+  retry starts a new session.
 - **Rejected step types:** `script`, `human_gate`, `questions`, `workflow`,
   `wait`, `set`, and `terminate` — none have a provider session to continue.
   `session_key` is also rejected against a provider that does not declare the

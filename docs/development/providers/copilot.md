@@ -101,9 +101,13 @@ runtime, dead-runtime recovery, usage and pricing, and per-agent tool allowlists
   of any omitted option, and a resident resume cannot stop MCP servers already running.
   `_access_fingerprint` digests the resolved `available_tools` (`None` and `[]` differ), MCP servers
   (workflow and plugin), `skill_directories` and `custom_agents`; a later execution with a
-  different digest is refused before any SDK call. Only the digest is stored or checkpointed. The
+  different digest is refused before any SDK call. MCP header and env **values** are left out (names
+  count, see `_mcp_server_identity`): they are resolved per run, or per execution for plugin servers,
+  so a renewed token must not read as different access. Two servers that differ only in such a value
+  are therefore treated as the same one; the resume re-sends the current agent's value. Only the
+  digest is stored or checkpointed. The
   static validator enforces the same rule on declared `tools:`, `skills:` and `plugins:`
-  (`config/validator.py`, "A Copilot session_key must not carry access between agents").
+  (`config/validator.py::_copilot_session_key_access_errors`).
 - `_keyed_resume_options` copies the resolved create kwargs (model, `streaming=True`, reasoning
   effort, context tier, `capi`, BYOK registration and budgets, `github_token`, `large_output`) and
   always sends `mcp_servers`, `skill_directories`, `custom_agents` (empty when unset) and
@@ -112,6 +116,9 @@ runtime, dead-runtime recovery, usage and pricing, and per-agent tool allowlists
 - Unavailable vs failing: `client.get_session_metadata(sid)` returning `None` logs a warning,
   drops the entry and creates a fresh session. Any exception from the lookup or from
   `resume_session` propagates; the keyed path never silently starts over.
+- A retry (`retry:`, transient errors) resumes the keyed session like any later execution, so the
+  prompt is sent into it again; an unkeyed retry creates a new session. Starting over would drop the
+  turns of earlier agents.
 - A partial keyed execution keeps its session for a guidance follow-up
   (`_interrupted_session`). If none claimed it, the next keyed execution on that session
   disconnects the lingering handle first (`_release_interrupted_session`).

@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 
-from conductor.config.schema import AgentDef
+from conductor.config.schema import AgentDef, RetryPolicy
 from conductor.exceptions import ProviderError
 from conductor.providers.aca import AcaRuntimeProvider
 from conductor.providers.copilot import CopilotProvider
@@ -197,6 +197,24 @@ class TestContinuity:
         assert first.input_tokens == 1
         assert second.input_tokens == 1
         assert second.output_tokens == 1
+
+
+class TestRetry:
+    @pytest.mark.asyncio
+    async def test_a_retry_continues_the_keyed_session(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        """Starting over would drop the earlier agents' turns, so a retry sends
+        its prompt again into the same session."""
+        await _run(provider, _agent("plan"))
+        client.fail_once.add("build")
+
+        retry = RetryPolicy(max_attempts=2, delay_seconds=0)
+        await _run(provider, _agent("build", retry=retry))
+
+        assert [sid for sid, _ in client.creates] == ["sid-1"]
+        assert [sid for sid, _ in client.resumes] == ["sid-1", "sid-1"]
+        assert client.answered == [("plan", "sid-1"), ("build", "sid-1")]
 
 
 class TestResumeOptions:
@@ -386,6 +404,75 @@ class TestAccessIsolation:
         )
 
         assert [sid for sid, _ in client.resumes] == ["sid-1"]
+
+    @pytest.mark.asyncio
+    async def test_a_renewed_mcp_credential_still_continues_the_session(
+        self, provider: CopilotProvider, client: MetadataClient
+    ) -> None:
+        """Plugin MCP credentials are resolved per execution, so an OAuth token
+        or an environment secret can change while the server stays the same.
+        The resume carries the renewed value."""
+
+        def servers(secret: str) -> dict[str, Any]:
+            return {
+                "web": {
+                    "type": "http",
+                    "url": "http://localhost:1",
+                    "headers": {"Authorization": f"Bearer {secret}"},
+                },
+                "local": {"type": "stdio", "command": "serve", "env": {"API_TOKEN": secret}},
+            }
+
+        await _run(provider, _agent("plan"), extra_mcp_servers=servers("old"))
+        await _run(provider, _agent("build"), extra_mcp_servers=servers("new"))
+
+        ((session_id, options),) = client.resumes
+        assert session_id == "sid-1"
+        resent = options["mcp"]["servers"]
+        assert resent["web"]["headers"] == {"Authorization": "Bearer new"}
+        assert resent["local"]["env"] == {"API_TOKEN": "new"}
+
+    @pytest.mark.asyncio
+    async def test_a_credential_renewed_before_checkpoint_resume_is_accepted(
+        self, client: MetadataClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def servers(token: str) -> dict[str, Any]:
+            headers = {"Authorization": f"Bearer {token}"}
+            return {"web": {"type": "http", "url": "http://localhost:1", "headers": headers}}
+
+        first = scripted_provider(client, monkeypatch, mcp_servers=servers("old"))
+        await _run(first, _agent("plan"))
+
+        restored = scripted_provider(client, monkeypatch, mcp_servers=servers("new"))
+        restored.set_resume_session_ids(first.get_session_ids())
+        await _run(restored, _agent("build"))
+
+        assert [sid for sid, _ in client.resumes] == ["sid-1"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "changed",
+        [
+            {"url": "http://localhost:2"},
+            {"tools": ["read"]},
+            {"headers": {"Authorization": "Bearer t", "X-Scope": "admin"}},
+        ],
+        ids=["url", "tools", "header-name"],
+    )
+    async def test_a_changed_server_definition_is_still_refused(
+        self, provider: CopilotProvider, client: MetadataClient, changed: dict[str, Any]
+    ) -> None:
+        server = {
+            "type": "http",
+            "url": "http://localhost:1",
+            "tools": ["*"],
+            "headers": {"Authorization": "Bearer t"},
+        }
+        await _run(provider, _agent("plan"), extra_mcp_servers={"web": server})
+
+        with pytest.raises(ProviderError, match="session_key"):
+            await _run(provider, _agent("build"), extra_mcp_servers={"web": {**server, **changed}})
+        assert client.resumes == []
 
     @pytest.mark.asyncio
     async def test_the_refusal_holds_after_checkpoint_resume(

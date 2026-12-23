@@ -236,13 +236,29 @@ def _sdk_session_options(options: dict[str, Any]) -> dict[str, Any]:
     return translated
 
 
+def _mcp_server_identity(config: Any) -> Any:
+    """Return an MCP server config with header and env values left out.
+
+    Those values are resolved per run, or per execution for plugin servers, so
+    an OAuth token or an environment secret can change while the server stays
+    the same. Their names, and every other field, still identify the server.
+    """
+    if not isinstance(config, dict):
+        return config
+    return {
+        field: sorted(value) if field in ("headers", "env") and value else value
+        for field, value in config.items()
+    }
+
+
 def _access_fingerprint(session_kwargs: dict[str, Any]) -> str:
     """Digest of the access a session is created or resumed with.
 
     Covers the resolved tool allowlist (``None`` is the CLI's default catalog,
     distinct from ``[]``), the MCP servers (workflow and plugin, already
     stamped with the session's cwd), skill directories and plugin subagents.
-    Only the digest is kept or checkpointed, so MCP credentials never are.
+    MCP servers count by :func:`_mcp_server_identity`, so a renewed credential
+    is not a change of access; every resume re-sends the current value.
     Prompt, system prompt, model, effort and tier are deliberately excluded:
     they may differ between executions sharing a key because every resume
     re-sends them.
@@ -250,7 +266,10 @@ def _access_fingerprint(session_kwargs: dict[str, Any]) -> str:
     tools = session_kwargs.get("available_tools")
     access = {
         "tools": None if tools is None else sorted(tools),
-        "mcp_servers": session_kwargs.get("mcp_servers") or {},
+        "mcp_servers": {
+            name: _mcp_server_identity(config)
+            for name, config in (session_kwargs.get("mcp_servers") or {}).items()
+        },
         "skill_directories": sorted(session_kwargs.get("skill_directories") or []),
         "custom_agents": session_kwargs.get("custom_agents") or [],
     }
@@ -709,7 +728,7 @@ class CopilotProvider(AgentProvider):
         # at ``conductor resume`` via ``set_resume_session_ids``.
         checkpoint_resume=True,
         # Executions sharing a ``session_key`` and working directory continue
-        # one SDK session (``_keyed_session_ids``), separate from the
+        # one SDK session (``_keyed_sessions``), separate from the
         # invocation-scoped checkpoint recovery above.
         session_continuity=True,
         # ``reset_for_generation`` clears session maps and stops the owned
@@ -2025,25 +2044,12 @@ class CopilotProvider(AgentProvider):
                 "context_tier": tier,
             }
             session: Any = None
-            access = _access_fingerprint(session_kwargs)
+            resume_sid: str | None = None
             if keyed_slot is not None:
-                resume_sid = await self._take_keyed_session(agent, keyed_slot, access)
+                session = await self._resume_keyed_session(agent, keyed_slot, session_kwargs)
             else:
                 resume_sid = self._take_resume_session(agent, scope, recovery_settings)
-            if resume_sid is not None and keyed_slot is not None:
-                # Omitted options keep a resident session's previous values,
-                # so access options are sent even when empty. The resume never
-                # relies on the runtime to remember model, effort or tier.
-                session = await self._session_client().resume_session(
-                    resume_sid, **_sdk_session_options(_keyed_resume_options(session_kwargs))
-                )
-                logger.info(
-                    "Resumed Copilot session %s for session_key '%s' (agent '%s')",
-                    resume_sid,
-                    agent.session_key,
-                    agent.name,
-                )
-            elif resume_sid is not None:
+            if resume_sid is not None:
                 if scope is not None:
                     self._recovery.track(
                         ResumeRecord("copilot", scope, resume_sid, recovery_settings)
@@ -2083,7 +2089,7 @@ class CopilotProvider(AgentProvider):
                 self._session_ids[agent.name] = sid
                 self._session_cwds[agent.name] = resolved_cwd
                 if keyed_slot is not None:
-                    self._keyed_sessions[keyed_slot] = (sid, access)
+                    self._keyed_sessions[keyed_slot] = (sid, _access_fingerprint(session_kwargs))
                 if scope is not None:
                     # Recorded before the first send, so a call cancelled or
                     # failed from here on is still recoverable.
@@ -5260,6 +5266,36 @@ class CopilotProvider(AgentProvider):
         except Exception:
             logger.warning("Could not deliver Copilot model mismatch warning", exc_info=True)
 
+    async def _resume_keyed_session(
+        self, agent: AgentDef, slot: tuple[str, str], session_kwargs: dict[str, Any]
+    ) -> Any | None:
+        """Resume the session of a ``session_key`` slot with this agent's options.
+
+        Unlike checkpoint recovery, a failed resume propagates: starting over
+        silently would drop the context the key was written to keep.
+
+        Returns:
+            The resumed SDK session, or ``None`` when a new one must be created.
+
+        Raises:
+            ProviderError: If the slot's session was created with other access.
+        """
+        session_id = await self._take_keyed_session(
+            agent, slot, _access_fingerprint(session_kwargs)
+        )
+        if session_id is None:
+            return None
+        session = await self._session_client().resume_session(
+            session_id, **_sdk_session_options(_keyed_resume_options(session_kwargs))
+        )
+        logger.info(
+            "Resumed Copilot session %s for session_key '%s' (agent '%s')",
+            session_id,
+            slot[0],
+            agent.name,
+        )
+        return session
+
     async def _take_keyed_session(
         self, agent: AgentDef, slot: tuple[str, str], access: str
     ) -> str | None:
@@ -5287,7 +5323,8 @@ class CopilotProvider(AgentProvider):
                 suggestion=(
                     "Give agents that share a session_key the same tools, MCP servers, "
                     "skills and plugins, or use a different session_key. 'conductor "
-                    "validate' reports this before a run starts."
+                    "validate' reports agents that declare different tools, skills or "
+                    "plugins."
                 ),
                 is_retryable=False,
             )
