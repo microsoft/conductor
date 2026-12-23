@@ -481,11 +481,11 @@ conversations are reused much more narrowly:
   name only. Those cannot be matched to a specific call, so `resume` prints one
   warning and starts those agents with new sessions. Their saved outputs are
   kept.
-- Authored `session_key` continuity (`claude-agent-sdk`) is separate and is
-  restored as before, including for sub-workflows.
+- Authored `session_key` continuity (`copilot`, `claude-agent-sdk`) is
+  separate and is restored as before, including for sub-workflows.
 
 Stopping at a human gate saves no automatic Copilot or Hermes recovery
-session: every agent call before the gate had finished. Explicit Claude
+session: every agent call before the gate had finished. Explicit
 `session_key` continuity remains available after the gate.
 
 ### Execution Environment on Resume

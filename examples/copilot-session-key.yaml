@@ -1,0 +1,109 @@
+# Session continuity with the copilot provider (`session_key`)
+#
+# Every execution tagged with the same `session_key` continues ONE Copilot
+# session. This workflow shows both uses:
+#   - a LOOP-BACK: `investigate` resumes its own session on each pass.
+#   - a CROSS-AGENT hand-off: `summarize` declares the same key, so it
+#     inherits the whole investigation instead of a summary of it.
+#
+# Agents sharing a key on Copilot must declare the same tools, skills and
+# plugins: a continued session can keep the access it was created with.
+# Prompt, system prompt and model may differ, because every resume re-sends
+# them. Reusing a session can help the prompt cache, but faster or cheaper
+# runs are not guaranteed.
+#
+# Full documentation: docs/workflow-syntax.md, "Session Continuity".
+#
+# Usage (run from the repo root):
+#   conductor run examples/copilot-session-key.yaml \
+#     --input goal="Find why tests/test_engine/test_workflow.py is slow"
+#
+# Validation only (no execution / no API calls):
+#   conductor validate examples/copilot-session-key.yaml
+
+workflow:
+  name: copilot-session-key
+  description: >
+    Investigate-check-retry loop where the investigating agent continues one
+    Copilot session across every pass, and a second agent inherits that same
+    session to write the summary.
+  version: "1.0.0"
+  entry_point: investigate
+
+  runtime:
+    provider: copilot
+    # Available when this example was written. Models are retired over time, so
+    # replace it if your Copilot account no longer offers it.
+    default_model: claude-haiku-4.5
+
+  limits:
+    # The loop is bounded by max_iterations as well as by the script's verdict,
+    # so a persistently failing check cannot spin forever.
+    max_iterations: 6
+
+  input:
+    goal:
+      type: string
+      required: true
+      description: What to investigate in the working directory.
+
+agents:
+  - name: investigate
+    description: Investigate the goal, keeping context across every pass.
+    # On a loop-back this agent still has the files it read and the hypotheses
+    # it ruled out, so each pass builds on the last instead of repeating it.
+    session_key: investigation
+    # `tools:` is omitted on both keyed agents, so both get the same default
+    # Copilot catalog. Narrowing it on only one of them would be refused.
+    prompt: |
+      Goal: {{ workflow.input.goal }}
+
+      Investigate the repository in your current working directory and write
+      your current best explanation, plus the single most useful next check.
+
+      If you have already investigated this in earlier turns, do NOT start
+      over: build on what you established and rule out one more hypothesis.
+    output:
+      finding:
+        type: string
+        description: Current best explanation.
+      confident:
+        type: boolean
+        description: Whether the explanation is well enough supported to stop.
+    routes:
+      - to: verify
+
+  - name: verify
+    description: Cheap non-LLM gate deciding whether another pass is needed.
+    type: script
+    # Script steps have no provider session, so `session_key` is rejected on
+    # them. Exit 0 = good enough; exit 1 = go around again.
+    command: sh
+    args:
+      - "-c"
+      - "exit {{ 0 if investigate.output.confident else 1 }}"
+    routes:
+      # Loop back: `investigate` resumes its own session.
+      - to: investigate
+        when: "{{ verify.output.exit_code != 0 }}"
+      - to: summarize
+
+  - name: summarize
+    description: Write the summary from inside the same investigation session.
+    # Same key as `investigate`, so this agent inherits the whole
+    # investigation transcript rather than a hand-off through context.
+    session_key: investigation
+    system_prompt: You write concise, teammate-ready engineering summaries.
+    prompt: |
+      Summarise the investigation you just carried out for a teammate who has
+      not seen it: what the problem is, the evidence, and what to do next.
+    output:
+      summary:
+        type: string
+        description: Teammate-ready write-up of the investigation.
+    routes:
+      - to: $end
+
+output:
+  finding: "{{ investigate.output.finding }}"
+  summary: "{{ summarize.output.summary }}"

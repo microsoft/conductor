@@ -742,8 +742,8 @@ does not compose with `working_dir` into "everything, anywhere":
 By default each agent execution starts a fresh provider session, so an agent
 that runs twice re-reads everything it read the first time. The optional
 per-agent `session_key` opts into continuity: every execution tagged with the
-same key continues **one** underlying session. Only the `claude-agent-sdk`
-provider supports it today.
+same key continues **one** underlying session. The `copilot` and
+`claude-agent-sdk` providers support it.
 
 ```yaml
 agents:
@@ -776,34 +776,68 @@ agents:
   the model *additionally* has the prior conversation, so it sees
   `[earlier turns] + [freshly rendered prompt]`. Omit `session_key` where an
   agent is meant to re-evaluate from scratch.
-- **Scoped to one working directory.** The `claude` CLI stores transcripts per
+- **Scoped to one working directory.** Both CLIs tie a session to its
   directory, so Conductor tracks sessions by `(session_key, working
   directory)`. Two agents sharing a key under different `working_dir` values
   get two independent sessions. Keep `working_dir` stable across executions
   meant to continue each other.
 - **Survives `conductor resume`.** The session map is written to the checkpoint
   and restored on resume. The engine merges every active provider's map, and
-  `claude-agent-sdk` namespaces its own entries (`claude-agent-sdk:["<key>",
-  "<cwd>"]`) and ignores entries that are not its own.
+  each provider namespaces its own entries (`claude-agent-sdk:["<key>",
+  "<cwd>"]`, `copilot:["<key>", "<cwd>", "<access>"]`) and ignores entries that
+  are not its own.
 - **Degrades, never fails the run.** `--resume` for a session the CLI cannot
   find makes it abort *before running the agent*. The provider therefore
   resumes only after it confirms the transcript is on disk. If a recorded
   session has since disappeared — the CLI prunes transcripts on its own
   schedule — the provider logs a warning and starts fresh. Having nothing
   recorded for a key is normal and is not logged: that is the first execution
-  under it, or one under a different `working_dir`.
+  under it, or one under a different `working_dir`. On `copilot` the provider
+  asks the runtime for the session's metadata first; a session it no longer
+  has is the same warning and fresh start, but an authentication, protocol or
+  runtime error fails the agent instead of silently starting over.
+- **Copilot: agents sharing a key must share their access.** A continued
+  Copilot session can keep the tools, MCP servers and skills it was created
+  with, so every `copilot` agent sharing one `(session_key, working_dir)` must
+  declare the same `tools:`, `skills:` and `plugins:`. Prompt, system prompt,
+  model, reasoning effort and context tier may differ: every resume re-sends
+  them. The exception is an agent that sets no `reasoning.effort`: Copilot
+  would keep the effort of the agent before it, so set one on every agent
+  sharing the key (or as the workflow default), or on none. Likewise, once one
+  agent sets a `fusion_tier` or `auto_tier`, every agent on the key whose model
+  is `fusion` or `auto` must set one. `conductor validate` and the provider at
+  run time both refuse a mismatch. A renewed MCP credential (a header or `env`
+  value) is not a mismatch. `claude-agent-sdk` is not affected.
+- **Copilot: an interrupted request stays in the session.** If an agent is
+  interrupted mid-turn and no guidance follow-up continues it, the request it
+  was given stays in the session history, but its partial answer does not. The
+  next agent on the same key sees that unfinished request and may finish it as
+  well as its own prompt. Say in the next agent's prompt if it should ignore
+  earlier unfinished work.
+- **Copilot: a retry continues the session.** When a transient error makes
+  Conductor retry a keyed agent, the retry sends the prompt again into the same
+  session, so the history may contain it twice. Without a `session_key` each
+  retry starts a new session.
 - **Rejected step types:** `script`, `human_gate`, `questions`, `workflow`,
   `wait`, `set`, and `terminate` — none have a provider session to continue.
   `session_key` is also rejected against a provider that does not declare the
   `session_continuity` capability, rather than being dropped at runtime.
+- **Local agents only.** An agent on a remote execution profile (Docker or ACA)
+  cannot use `session_key`: the remote runner does not receive it. `conductor
+  validate --environment <name>` and the run both refuse it.
 - **Concurrent executions cannot share a key.** `conductor validate` rejects two
-  members of one parallel group with the same key, and a for-each agent with a
-  `session_key` and `max_concurrent > 1`. The second execution would resume a
-  session the first still has open, leaving two `claude` processes appending to
-  one transcript. Give them distinct keys, drop the key, or set
-  `max_concurrent: 1`.
+  members of one parallel group with the same key, provider and working
+  directory, and a for-each agent with a `session_key` and `max_concurrent > 1`.
+  The second execution would resume a session the first still has open, leaving
+  two processes appending to one conversation. Give them distinct keys, drop the
+  key, or set `max_concurrent: 1`.
 
-See [`examples/claude-agent-sdk-session-key.yaml`](../examples/claude-agent-sdk-session-key.yaml).
+See [`examples/copilot-session-key.yaml`](../examples/copilot-session-key.yaml) and
+[`examples/claude-agent-sdk-session-key.yaml`](../examples/claude-agent-sdk-session-key.yaml).
+
+Session continuity is about reusing context. A provider may serve a continued
+session from its prompt cache, but cache hits, lower latency and lower cost are
+not guaranteed.
 
 ### Authentication Mode (`auth_mode`)
 

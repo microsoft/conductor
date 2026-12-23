@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import hashlib
 import ipaddress
 import json
 import logging
@@ -20,11 +21,11 @@ import subprocess
 import threading
 import time
 import traceback
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeGuard
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeGuard
 from uuid import uuid4
 
 from conductor import redaction
@@ -76,6 +77,7 @@ from conductor.providers.copilot_routing import (
     COPILOT_FALLBACK_MODEL,
     RoutingPreference,
     RoutingPreferenceError,
+    accepts_routing_tier,
     is_auto_model,
     is_composite_selector,
     is_routing_selector,
@@ -83,6 +85,7 @@ from conductor.providers.copilot_routing import (
 )
 from conductor.providers.reasoning import ReasoningEffort, resolve_reasoning_effort
 from conductor.session_resume import (
+    COPILOT_SESSION_KEY_NAMESPACE,
     InvocationIdentity,
     RecoveryLedger,
     ResumeRecord,
@@ -132,6 +135,11 @@ class _ManagedCopilotSession:
     session_id: str
     cwd: str
     resume_kwargs: dict[str, Any]
+
+
+def _managed_cwd(workspace: ManagedWorkspaceContext, cwd: str | None) -> Path:
+    """Return the directory a managed call runs in."""
+    return Path(cwd) if cwd is not None else Path(workspace.root) / "work"
 
 
 _MANAGED_COPILOT: ContextVar[_ManagedCopilotInvocation | None] = ContextVar(
@@ -232,6 +240,105 @@ def _sdk_session_options(options: dict[str, Any]) -> dict[str, Any]:
         github = translated.setdefault("github", {})
         github["capi"] = {**(github.get("capi") or {}), "enabled": False}
     return translated
+
+
+_ROUTING_TIER_MARK = "+tier"
+"""Suffix of a checkpointed access digest when the session has a routing tier."""
+
+
+class _KeyedSession(NamedTuple):
+    """The SDK session of one ``session_key`` slot."""
+
+    session_id: str
+    access: str
+    """:func:`_access_fingerprint` of the execution that recorded it."""
+    has_routing_tier: bool = False
+    """Whether any execution set a Fusion or Auto tier, which the runtime keeps."""
+
+    def checkpoint_access(self) -> str:
+        """Return the third element of the checkpoint key."""
+        return self.access + (_ROUTING_TIER_MARK if self.has_routing_tier else "")
+
+
+def _mcp_server_identity(config: Any) -> Any:
+    """Return an MCP server config with header and env values left out.
+
+    Those values are resolved per run, or per execution for plugin servers, so
+    an OAuth token or an environment secret can change while the server stays
+    the same. Their names, and every other field, still identify the server.
+    """
+    if not isinstance(config, dict):
+        return config
+    return {
+        field: sorted(value) if field in ("headers", "env") and value else value
+        for field, value in config.items()
+    }
+
+
+def _access_fingerprint(session_kwargs: dict[str, Any]) -> str:
+    """Digest of the access a session is created or resumed with.
+
+    A tool allowlist of ``None`` (the CLI's default catalog) differs from ``[]``.
+    Prompt, system prompt, model and tier are left out: they may differ between
+    executions sharing a key, because every resume re-sends them. So may the
+    effort's value, but not whether one is set: the runtime restores an effort
+    the resume leaves out, and has no option that clears it.
+    """
+    tools = session_kwargs.get("available_tools")
+    access = {
+        "tools": None if tools is None else sorted(tools),
+        "mcp_servers": {
+            name: _mcp_server_identity(config)
+            for name, config in (session_kwargs.get("mcp_servers") or {}).items()
+        },
+        "skill_directories": sorted(session_kwargs.get("skill_directories") or []),
+        # Listed in plugin order, which grants nothing by itself.
+        "custom_agents": sorted(
+            session_kwargs.get("custom_agents") or [],
+            key=lambda spec: json.dumps(spec, sort_keys=True, default=str),
+        ),
+        "sets_reasoning_effort": "reasoning_effort" in session_kwargs,
+    }
+    encoded = json.dumps(access, sort_keys=True, default=str).encode()
+    return hashlib.sha256(encoded).hexdigest()[:16]
+
+
+def _keyed_resume_options(session_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Build the options a ``session_key`` resume sends.
+
+    A warm resume keeps the previous value of any option left out, so the access
+    options and the system message are sent even when empty, and an unset context
+    tier as ``default`` (a cold resume restores that one too). ``available_tools``
+    is left out only for the default catalog, which the access fingerprint has
+    proved the session was created with.
+    """
+    options = dict(session_kwargs)
+    options.setdefault("mcp_servers", {})
+    options.setdefault("skill_directories", [])
+    options.setdefault("custom_agents", [])
+    options.setdefault("system_message", {"mode": "append"})
+    options.setdefault("context_tier", "default")
+    if "byok_model_limits" in options:
+        options["byok_model_limits"] = dict(options["byok_model_limits"])
+    if options.get("capi") is not None:
+        options["capi"] = dict(options["capi"])
+    return options
+
+
+def _parse_keyed_entry(raw_key: str) -> tuple[str, str, str] | None:
+    """Parse a ``copilot:["<key>", "<cwd>", "<access>"]`` checkpoint key."""
+    try:
+        parsed = json.loads(raw_key.removeprefix(COPILOT_SESSION_KEY_NAMESPACE))
+    except (ValueError, TypeError):
+        return None
+    if not (
+        isinstance(parsed, list)
+        and len(parsed) == 3
+        and all(isinstance(part, str) for part in parsed)
+    ):
+        return None
+    key, cwd, access = parsed
+    return key, cwd, access
 
 
 def _parse_runtime_url(url: str) -> tuple[str, int]:
@@ -645,6 +752,10 @@ class CopilotProvider(AgentProvider):
         # Copilot session IDs are persisted in checkpoints and re-applied
         # at ``conductor resume`` via ``set_resume_session_ids``.
         checkpoint_resume=True,
+        # Executions sharing a ``session_key`` and working directory continue
+        # one SDK session (``_keyed_sessions``), separate from the
+        # invocation-scoped checkpoint recovery above.
+        session_continuity=True,
         # ``reset_for_generation`` clears session maps and stops the owned
         # spawned runtime; an external ``runtime_url`` or injected client is
         # refused (see ``generation_reset_supported``).
@@ -652,7 +763,9 @@ class CopilotProvider(AgentProvider):
         # Token counts / model / usage are populated on every AgentOutput
         # (with the documented mock_handler exception in test contexts).
         usage_tracking=True,
-        # No global mutable state — safe to run N parallel agents.
+        # Safe to run N parallel agents: shared maps change only on the event
+        # loop, and ``_claim_keyed_slot`` refuses two executions on one
+        # ``(session_key, cwd)``.
         concurrent_safe=True,
         # The resolved ``working_dir`` is applied to the SDK session's
         # ``working_directory`` and stamped onto each stdio MCP server
@@ -841,6 +954,15 @@ class CopilotProvider(AgentProvider):
         self._resume_session_cwds: dict[str, str] = {}
         # Invocation-scoped checkpoint recovery (one-shot, never by agent name).
         self._recovery = RecoveryLedger("copilot")
+        # Explicit ``session_key`` continuity, keyed by ``(session_key, cwd)``
+        # and never by agent name.
+        self._keyed_sessions: dict[tuple[str, str], _KeyedSession] = {}
+        self._keyed_resume_sessions: dict[tuple[str, str], _KeyedSession] = {}
+        self._in_flight_keyed_slots: set[tuple[str, str]] = set()
+        # Keyed SDK handles by session id, each kept until its disconnect
+        # succeeds, so a session still attached is never resumed. Managed calls
+        # are left out: their runtime ends with the call.
+        self._attached_keyed_sessions: dict[str, Any] = {}
         self._interrupted_session: Any = None
         self._abort_supported: bool | None = None
         self._provider_settings = provider_settings
@@ -1404,20 +1526,32 @@ class CopilotProvider(AgentProvider):
         logger.info(f"Executing agent '{agent.name}' with model {model_name}")
         logger.debug(f"Prompt length: {len(rendered_prompt)} chars, Tools: {tools}")
 
-        # Use retry logic for both mock and real SDK calls
-        return await self._execute_with_retry(
-            agent,
-            context,
-            rendered_prompt,
-            tools,
-            interrupt_signal=interrupt_signal,
-            event_callback=event_callback,
-            skill_directories=skill_directories,
-            custom_agents=custom_agents,
-            extra_mcp_servers=extra_mcp_servers,
-            suppress_mcp_servers=suppress_mcp_servers,
-            managed_workspace=managed_workspace,
-        )
+        claim: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
+        if agent.session_key is not None and self._mock_handler is None:
+            cwd = (
+                str(_managed_cwd(managed_workspace, agent.working_dir))
+                if managed_workspace is not None
+                else self._session_cwd(agent)
+            )
+            claim = self._claim_keyed_slot(agent.name, (agent.session_key, cwd))
+
+        # Use retry logic for both mock and real SDK calls. The claim spans the
+        # retries and their backoff, since a retry continues the keyed session,
+        # and the teardown of a managed runtime.
+        with claim:
+            return await self._execute_with_retry(
+                agent,
+                context,
+                rendered_prompt,
+                tools,
+                interrupt_signal=interrupt_signal,
+                event_callback=event_callback,
+                skill_directories=skill_directories,
+                custom_agents=custom_agents,
+                extra_mcp_servers=extra_mcp_servers,
+                suppress_mcp_servers=suppress_mcp_servers,
+                managed_workspace=managed_workspace,
+            )
 
     def _resolve_retry_config(self, agent: AgentDef) -> RetryConfig:
         """Resolve the retry config for an agent.
@@ -1681,6 +1815,43 @@ class CopilotProvider(AgentProvider):
             failure_kind=failure_kind_of(last_error),
         ) from last_error
 
+    @contextlib.contextmanager
+    def _claim_keyed_slot(self, agent_name: str | None, slot: tuple[str, str]) -> Iterator[None]:
+        """Hold a ``session_key`` slot, so its session has one user at a time.
+
+        Two executions resuming one session would interleave turns in a single
+        conversation, or disconnect it under each other. ``conductor validate``
+        rejects the statically visible shapes, but not a keyed agent inside a
+        concurrent ``type: workflow`` step, which shares this provider instance;
+        the claim covers that.
+
+        Raises:
+            ProviderError: If another execution holds the same slot.
+        """
+        if slot in self._in_flight_keyed_slots:
+            raise ProviderError(
+                f"Agent '{agent_name}' declares session_key={slot[0]!r} under "
+                f"working directory {slot[1]!r}, but another execution holding that key "
+                f"is still running. Two executions cannot continue one Copilot session.",
+                suggestion=(
+                    "Give the concurrent executions distinct session_key values, run them "
+                    "under different working_dir values, or serialise them. A sub-workflow "
+                    "shares its parent's provider, so a keyed agent inside a 'type: "
+                    "workflow' step counts as concurrent too."
+                ),
+                is_retryable=False,
+            )
+        self._in_flight_keyed_slots.add(slot)
+        try:
+            yield
+        finally:
+            self._in_flight_keyed_slots.discard(slot)
+
+    def _session_cwd(self, agent: AgentDef) -> str:
+        """Return the working directory an SDK session for ``agent`` runs in."""
+        invocation = self._managed_invocation()
+        return invocation.cwd if invocation is not None else agent.working_dir or os.getcwd()
+
     async def _execute_sdk_call(
         self,
         agent: AgentDef,
@@ -1764,10 +1935,7 @@ class CopilotProvider(AgentProvider):
             # ``agent.working_dir`` (Jinja render, absolutize, is_dir check)
             # before dispatching to the provider; ``None`` keeps the legacy
             # process-cwd behavior.
-            invocation = self._managed_invocation()
-            resolved_cwd = (
-                invocation.cwd if invocation is not None else agent.working_dir or os.getcwd()
-            )
+            resolved_cwd = self._session_cwd(agent)
 
             # Build session kwargs for the SDK.
             #
@@ -1891,15 +2059,24 @@ class CopilotProvider(AgentProvider):
 
             # Resume a checkpointed session only for the exact interrupted
             # invocation, consumed once and only with unchanged settings.
-            scope = current_invocation()
+            # Keyed agents never take part: their session is chosen by
+            # ``(session_key, cwd)`` alone, so the two paths cannot cross.
+            keyed_slot = (
+                (agent.session_key, resolved_cwd) if agent.session_key is not None else None
+            )
+            scope = current_invocation() if keyed_slot is None else None
             recovery_settings: dict[str, str | None] = {
                 "cwd": resolved_cwd,
                 "model": model,
                 "reasoning_effort": effort,
                 "context_tier": tier,
             }
-            resume_sid = self._take_resume_session(agent, scope, recovery_settings)
             session: Any = None
+            resume_sid: str | None = None
+            if keyed_slot is not None:
+                session = await self._resume_keyed_session(agent, keyed_slot, session_kwargs)
+            else:
+                resume_sid = self._take_resume_session(agent, scope, recovery_settings)
             if resume_sid is not None:
                 if scope is not None:
                     self._recovery.track(
@@ -1939,6 +2116,15 @@ class CopilotProvider(AgentProvider):
                 self._check_managed_mutations()
                 self._session_ids[agent.name] = sid
                 self._session_cwds[agent.name] = resolved_cwd
+                if keyed_slot is not None:
+                    previous = self._keyed_entry(keyed_slot)
+                    self._keyed_sessions[keyed_slot] = _KeyedSession(
+                        sid,
+                        _access_fingerprint(session_kwargs),
+                        capi is not None or (previous is not None and previous.has_routing_tier),
+                    )
+                    if self._managed_invocation() is None:
+                        self._attached_keyed_sessions[sid] = session
                 if scope is not None:
                     # Recorded before the first send, so a call cancelled or
                     # failed from here on is still recoverable.
@@ -2188,7 +2374,7 @@ class CopilotProvider(AgentProvider):
                     if (invocation := self._managed_invocation()) is not None:
                         invocation.begin_teardown()
                     try:
-                        await session.disconnect()
+                        await self._disconnect_session(session)
                     except asyncio.CancelledError:
                         raise
                     except Exception as error:
@@ -2691,7 +2877,6 @@ class CopilotProvider(AgentProvider):
         *,
         managed_workspace: ManagedWorkspaceContext | None = None,
         event_callback: EventCallback | None = None,
-        _routing_preference: RoutingPreference | None = None,
     ) -> AgentOutput:
         """Send follow-up guidance to an interrupted session.
 
@@ -2714,10 +2899,52 @@ class CopilotProvider(AgentProvider):
                 its disk SID in a fresh owned runtime with the original cwd.
             event_callback: Optional callback that receives a model mismatch
                 warning for the follow-up response.
-            _routing_preference: Retained tier reapplied by a managed resume.
 
         Returns:
             AgentOutput with the follow-up response content.
+
+        Raises:
+            ProviderError: If another execution holds the session's
+                ``session_key`` slot.
+        """
+        session_id = getattr(session, "session_id", None)
+        slot = next(
+            (
+                slot
+                for slot, entry in self._keyed_sessions.items()
+                if entry.session_id == session_id
+            ),
+            None,
+        )
+        claim = (
+            self._claim_keyed_slot(agent_name, slot)
+            if slot is not None
+            else contextlib.nullcontext()
+        )
+        with claim:
+            return await self._send_claimed_followup(
+                session,
+                guidance,
+                agent_name,
+                agent_model,
+                managed_workspace=managed_workspace,
+                event_callback=event_callback,
+            )
+
+    async def _send_claimed_followup(
+        self,
+        session: Any,
+        guidance: str,
+        agent_name: str | None,
+        agent_model: str | None,
+        *,
+        managed_workspace: ManagedWorkspaceContext | None = None,
+        event_callback: EventCallback | None = None,
+        routing_preference: RoutingPreference | None = None,
+    ) -> AgentOutput:
+        """Send the follow-up of :meth:`send_followup`, which holds the slot.
+
+        ``routing_preference`` is the retained tier a managed resume reapplies.
         """
         if managed_workspace is not None:
             if not isinstance(session, _ManagedCopilotSession) or (
@@ -2732,13 +2959,13 @@ class CopilotProvider(AgentProvider):
                 resumed = await self._session_client().resume_session(
                     session.session_id, **_sdk_session_options(session.resume_kwargs)
                 )
-                return await self.send_followup(
+                return await self._send_claimed_followup(
                     resumed,
                     guidance,
                     agent_name,
                     agent_model,
                     event_callback=event_callback,
-                    _routing_preference=RoutingPreference(
+                    routing_preference=RoutingPreference(
                         **(session.resume_kwargs.get("capi") or {})
                     ),
                 )
@@ -2760,7 +2987,7 @@ class CopilotProvider(AgentProvider):
                 verbose_enabled,
                 full_enabled,
                 agent_name=agent_name,
-                routing_preference=_routing_preference,
+                routing_preference=routing_preference,
             )
             if getattr(session, "session_id", None) in self._fusion_session_ids:
                 sdk_response = dataclasses.replace(sdk_response, fusion=True)
@@ -2791,7 +3018,7 @@ class CopilotProvider(AgentProvider):
         finally:
             if (invocation := self._managed_invocation()) is not None:
                 invocation.begin_teardown()
-            await session.disconnect()
+            await self._disconnect_session(session)
 
     def _extract_json(self, content: str) -> dict[str, Any]:
         """Extract JSON from response content.
@@ -3652,6 +3879,8 @@ class CopilotProvider(AgentProvider):
         # recovery on the next call.
         self._client = None
         self._started = False
+        # The dead process held these sessions; their handles cannot disconnect.
+        self._attached_keyed_sessions.clear()
         self._invalidate_decision_catalog()
 
         new_client = self._build_client()
@@ -3785,7 +4014,7 @@ class CopilotProvider(AgentProvider):
             for entry in previous
         ):
             raise ProviderError("Managed Copilot workspace is sealed or stale", is_retryable=False)
-        directory = Path(cwd) if cwd is not None else Path(workspace.root) / "work"
+        directory = _managed_cwd(workspace, cwd)
         work_root = (Path(workspace.root) / "work").resolve()
         if (
             not directory.is_absolute()
@@ -4534,6 +4763,7 @@ class CopilotProvider(AgentProvider):
                 await self._client.stop()
         self._client = None
         self._started = False
+        self._attached_keyed_sessions.clear()
         self._consecutive_runtime_restarts = 0
         self._invalidate_decision_catalog()
         self._call_history.clear()
@@ -4579,13 +4809,16 @@ class CopilotProvider(AgentProvider):
             self._retry_history.clear()
             self._session_ids.clear()
             self._resume_session_ids.clear()
+            self._keyed_sessions.clear()
+            self._keyed_resume_sessions.clear()
             self._session_cwds.clear()
             self._resume_session_cwds.clear()
             self._recovery.clear()
             self._fusion_session_ids.clear()
             self._invalidate_decision_catalog()
-            # The live SDK session (if any) was closed by client.stop() above.
+            # The live SDK sessions (if any) were closed by client.stop() above.
             self._interrupted_session = None
+            self._attached_keyed_sessions.clear()
             raise_reset_failures("copilot", "stopping the owned Copilot runtime failed", errors)
 
     def generation_reset_refusal(self) -> str | None:
@@ -5113,19 +5346,183 @@ class CopilotProvider(AgentProvider):
         except Exception:
             logger.warning("Could not deliver Copilot model mismatch warning", exc_info=True)
 
+    async def _resume_keyed_session(
+        self, agent: AgentDef, slot: tuple[str, str], session_kwargs: dict[str, Any]
+    ) -> Any | None:
+        """Resume the session of a ``session_key`` slot with this agent's options.
+
+        Unlike checkpoint recovery, a failed resume propagates: starting over
+        silently would drop the context the key was written to keep.
+
+        Returns:
+            The resumed SDK session, or ``None`` when a new one must be created.
+
+        Raises:
+            ProviderError: If the slot's session was created with other access,
+                or keeps a routing tier this agent would inherit.
+        """
+        self._refuse_inherited_routing_tier(agent, slot, session_kwargs)
+        session_id = await self._take_keyed_session(
+            agent, slot, _access_fingerprint(session_kwargs)
+        )
+        if session_id is None:
+            return None
+        session = await self._session_client().resume_session(
+            session_id, **_sdk_session_options(_keyed_resume_options(session_kwargs))
+        )
+        logger.info(
+            "Resumed Copilot session %s for session_key '%s' (agent '%s')",
+            session_id,
+            slot[0],
+            agent.name,
+        )
+        return session
+
+    def _keyed_entry(self, slot: tuple[str, str]) -> _KeyedSession | None:
+        """Return the slot's session: this run's, else one from a checkpoint."""
+        return self._keyed_sessions.get(slot) or self._keyed_resume_sessions.get(slot)
+
+    def _refuse_inherited_routing_tier(
+        self, agent: AgentDef, slot: tuple[str, str], session_kwargs: dict[str, Any]
+    ) -> None:
+        """Refuse a routed agent that would run on an earlier agent's tier.
+
+        The runtime restores a Fusion or Auto tier the resume leaves out, and
+        clearing it takes the session out of Fusion.
+
+        Raises:
+            ProviderError: If the session has a tier and this agent sets none.
+        """
+        entry = self._keyed_entry(slot)
+        if (
+            entry is None
+            or not entry.has_routing_tier
+            or session_kwargs.get("capi") is not None
+            or not accepts_routing_tier(session_kwargs.get("model"))
+        ):
+            return
+        raise ProviderError(
+            f"Agent '{agent.name}' shares session_key={slot[0]!r} with an earlier execution "
+            f"that set a Fusion or Auto tier, but sets no fusion_tier or auto_tier itself. A "
+            f"continued Copilot session would keep the earlier tier, so it is not resumed.",
+            suggestion=(
+                "Set the tier on every agent sharing the key whose model is 'fusion' or "
+                "'auto', or use a different session_key."
+            ),
+            is_retryable=False,
+        )
+
+    async def _take_keyed_session(
+        self, agent: AgentDef, slot: tuple[str, str], access: str
+    ) -> str | None:
+        """Return the session id to resume for a ``session_key`` slot, if usable.
+
+        A session recorded this run takes precedence over one restored from a
+        checkpoint. The current execution's access must equal the access the
+        session was created with. A session the runtime reports as missing
+        (``get_session_metadata`` returns ``None``) is dropped with a warning
+        and a fresh session starts; any other lookup failure propagates.
+
+        Raises:
+            ProviderError: If the access fingerprints differ.
+        """
+        entry = self._keyed_entry(slot)
+        if entry is None:
+            return None
+        session_id = entry.session_id
+        if entry.access != access:
+            raise ProviderError(
+                f"Agent '{agent.name}' shares session_key={slot[0]!r} under working "
+                f"directory {slot[1]!r} with an earlier execution whose tools, MCP "
+                f"servers, skills or plugins differ, or only one of the two sets a "
+                f"reasoning effort. A continued Copilot session could keep the earlier "
+                f"execution's access or effort, so it is not resumed.",
+                suggestion=(
+                    "Give agents that share a session_key the same tools, MCP servers, "
+                    "skills and plugins, and set reasoning.effort on all of them or on "
+                    "none, or use a different session_key. 'conductor validate' reports "
+                    "agents that differ in tools, skills, plugins or a missing effort."
+                ),
+                is_retryable=False,
+            )
+        await self._release_attached_session(session_id)
+        metadata = await self._session_client().get_session_metadata(session_id)
+        if metadata is None:
+            logger.warning(
+                "Copilot session %s for session_key '%s' could not be found under %s; "
+                "starting a fresh session.",
+                session_id,
+                slot[0],
+                slot[1],
+            )
+            self._keyed_sessions.pop(slot, None)
+            self._keyed_resume_sessions.pop(slot, None)
+            return None
+        return session_id
+
+    async def _release_attached_session(self, session_id: str) -> None:
+        """Disconnect the handle still attached to ``session_id``, if any.
+
+        One is left when an earlier disconnect failed or was cancelled, or when
+        a partial execution kept its session for a guidance follow-up that never
+        came. Its tools and MCP servers may still be running, so a failure
+        propagates and the session is not resumed. The handle is then kept, and
+        the next attempt releases it again.
+        """
+        held = self._attached_keyed_sessions.get(session_id)
+        if held is None:
+            return
+        await self._disconnect_session(held)
+        if self._interrupted_session is held:
+            self._interrupted_session = None
+
+    async def _disconnect_session(self, session: Any) -> None:
+        """Disconnect ``session`` and forget its keyed handle once that succeeds."""
+        await session.disconnect()
+        session_id = getattr(session, "session_id", None)
+        if session_id is not None and self._attached_keyed_sessions.get(session_id) is session:
+            del self._attached_keyed_sessions[session_id]
+
     def get_session_ids(self) -> dict[str, str]:
         """Return a copy of the compatibility map of agent names to session IDs.
 
         Automatic checkpoint recovery uses :class:`ResumeRecord`, not this map.
+        Explicit ``session_key`` sessions are added under
+        ``copilot:["<key>", "<cwd>", "<access>"]``, restored entries included,
+        so a checkpoint taken before a keyed agent runs again keeps them.
         """
-        return self._session_ids.copy()
+        ids = self._session_ids.copy()
+        for (key, cwd), entry in {**self._keyed_resume_sessions, **self._keyed_sessions}.items():
+            access = entry.checkpoint_access()
+            raw_key = f"{COPILOT_SESSION_KEY_NAMESPACE}{json.dumps([key, cwd, access])}"
+            ids[raw_key] = entry.session_id
+        return ids
 
     def set_resume_session_ids(self, ids: dict[str, str]) -> None:
         """Install one-shot compatibility candidates for unscoped calls.
 
         Scoped automatic recovery uses :meth:`restore_resume_records` instead.
+        Namespaced ``session_key`` entries seed the keyed map; malformed ones
+        are skipped rather than raising, since the field is shared.
         """
-        self._resume_session_ids = dict(ids)
+        legacy: dict[str, str] = {}
+        keyed: dict[tuple[str, str], _KeyedSession] = {}
+        for raw_key, session_id in ids.items():
+            if not raw_key.startswith(COPILOT_SESSION_KEY_NAMESPACE):
+                legacy[raw_key] = session_id
+                continue
+            parsed = _parse_keyed_entry(raw_key)
+            if parsed is None or not isinstance(session_id, str):
+                logger.debug("Ignoring malformed Copilot session map entry %r", raw_key)
+                continue
+            key, cwd, access = parsed
+            keyed[(key, cwd)] = _KeyedSession(
+                session_id,
+                access.removesuffix(_ROUTING_TIER_MARK),
+                access.endswith(_ROUTING_TIER_MARK),
+            )
+        self._resume_session_ids = legacy
+        self._keyed_resume_sessions = keyed
 
     def get_session_cwds(self) -> dict[str, str]:
         """Return a copy of the compatibility map of agent names to directories.

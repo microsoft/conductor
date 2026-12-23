@@ -296,9 +296,12 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
   generation, minus invocations it settled (accepted group members, handled failures). The
   low-level `set_resume_session_ids()` hooks of Copilot and Hermes remain one-shot compatibility
   hooks for unscoped calls only; their per-agent-name maps are never checkpoint state.
-- Explicit `session_key` continuity (`claude-agent-sdk`, `session_continuity=True`) is separate: it
-  keeps its namespaced `get_session_ids()` map, which the engine still merges into
-  `copilot_session_ids` and resume still restores. Tests: `tests/test_session_resume.py`,
+- Explicit `session_key` continuity (`claude-agent-sdk`, `copilot`; `session_continuity=True`) is
+  separate: each keeps a namespaced map in `get_session_ids()` (`claude-agent-sdk:`, `copilot:`),
+  which the engine still merges into `copilot_session_ids` and resume still restores. For a
+  provider that also exports `get_resume_records()` (Copilot), only its namespaced entries are
+  merged. A new namespace MUST be added to `session_resume._EXPLICIT_SESSION_PREFIXES`, or
+  `conductor resume` discards it with the per-agent-name entries. Tests: `tests/test_session_resume.py`,
   `tests/test_integration/test_checkpoint_session_isolation.py`.
 
 ### Generation reset (continue-as-new, #669)
@@ -323,7 +326,7 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
   `ProviderRegistry.generation_reset_refusals()` maps ACTIVE provider types to reasons; for providers
   not yet created use `capabilities.py::generation_reset_supported` or
   `ProviderRegistry.supports_generation_reset`, which read settings without instantiating.
-- Per provider: Copilot clears histories, session and cwd maps, recovery records,
+- Per provider: Copilot clears histories, session and cwd maps, current and restored `session_key` maps, recovery records,
   `_fusion_session_ids` and the interrupted session, then strictly stops an owned spawned runtime so the next call spawns a fresh
   one lazily; it refuses an external `runtime_url`/`COPILOT_PROVIDER_RUNTIME_URL` and an injected
   client (one that is not `_owned_legacy_client`), and keeps `mock_handler`. `claude`/`openai`

@@ -178,6 +178,7 @@ from conductor.session_resume import (
     InvocationIdentity,
     ResumeRecord,
     parse_records,
+    partition_legacy_session_map,
 )
 from conductor.telemetry import guards
 from conductor.templating import is_jinja_template
@@ -5799,7 +5800,7 @@ class WorkflowEngine:
         """Serialize the current workflow state to a checkpoint file.
 
         Shared by the on-failure and periodic checkpoint paths. Collects the
-        explicit ``session_key`` continuity maps (``claude-agent-sdk``) and the
+        explicit ``session_key`` continuity maps (``claude-agent-sdk``, ``copilot``) and the
         automatic-recovery records of the current step's unfinished
         invocations, and delegates to :meth:`CheckpointManager.save_checkpoint`,
         which never raises.
@@ -5989,8 +5990,9 @@ class WorkflowEngine:
         """Gather explicit continuity maps and automatic-recovery records.
 
         A provider with structured recovery (``get_resume_records``) exports
-        only those records: its historical per-agent-name session map is never
-        recovery state. Other providers contribute their explicit
+        those records plus only the explicit ``session_key`` entries of its
+        session map: its historical per-agent-name entries are never recovery
+        state. Other providers contribute their explicit
         ``get_session_ids`` map. Each provider is isolated, so one that raises
         costs only its own sessions.
 
@@ -5999,23 +6001,30 @@ class WorkflowEngine:
         """
         providers: dict[str, Any] = {}
         records: list[ResumeRecord] = []
+        merged_ids: dict[str, str] = {}
         if self._single_provider is not None:
             providers[type(self._single_provider).__name__] = self._single_provider
         elif self._registry is not None:
             for ptype, active in self._registry.get_active_providers().items():
                 providers[ptype] = active
-            # Restored records for providers not created yet must survive a
-            # checkpoint written before those providers run.
+            # Restored records and ``session_key`` entries for providers not
+            # created yet must survive a checkpoint written before those
+            # providers run.
             pending = getattr(self._registry, "pending_resume_records", None)
             if callable(pending):
                 records.extend(pending())
-        merged_ids: dict[str, str] = {}
+            pending_ids = getattr(self._registry, "pending_resume_session_ids", None)
+            if callable(pending_ids):
+                merged_ids.update(pending_ids())
         merged_cwds: dict[str, str] = {}
         for pname, provider in providers.items():
             try:
                 get_records = getattr(provider, "get_resume_records", None)
                 if callable(get_records):
                     records.extend(get_records())
+                    if hasattr(provider, "get_session_ids"):
+                        explicit, _ = partition_legacy_session_map(provider.get_session_ids())
+                        merged_ids.update(explicit)
                     continue
                 if not hasattr(provider, "get_session_ids"):
                     continue

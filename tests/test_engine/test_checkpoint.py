@@ -2012,6 +2012,7 @@ class TestEngineResumeRecordCollection:
         registry = Mock()
         registry.get_active_providers.return_value = providers
         registry.pending_resume_records.return_value = []
+        registry.pending_resume_session_ids.return_value = {}
         engine = WorkflowEngine(config, registry=registry, workflow_path=_write_workflow(tmp_path))
         engine._current_agent_name = "a"
         return engine
