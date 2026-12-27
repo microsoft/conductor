@@ -326,7 +326,7 @@ class TemplateRenderer:
         result_lower = result.lower().strip()
         if result_lower in ("true", "1", "yes"):
             return True
-        if result_lower in ("false", "0", "0.0", "no", ""):
+        if result_lower in ("false", "0", "0.0", "-0.0", "no", ""):
             return False
         # A null value renders as "None". Match the exact spelling so that
         # ordinary text such as "none" stays truthy.

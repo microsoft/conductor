@@ -699,7 +699,7 @@ class TestTemplateRendererEvaluateCondition:
         )
         assert result is False
 
-    @pytest.mark.parametrize("value", [None, 0.0])
+    @pytest.mark.parametrize("value", [None, 0.0, -0.0])
     @pytest.mark.parametrize("expression", ["{{ value }}", "  {{ value }}\n"])
     def test_evaluate_condition_null_and_float_zero(
         self, expression: str, value: float | None

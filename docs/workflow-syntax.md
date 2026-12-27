@@ -2507,7 +2507,7 @@ when: "score > 5 and valid"
 ```
 
 A Jinja2 condition is tested as rendered text. It does not match when the text is
-`false` or `no` (in any case), `0`, `0.0`, empty, or `None` (a null value). An empty
+`false` or `no` (in any case), `0`, `0.0`, `-0.0`, empty, or `None` (a null value). An empty
 list or object renders as `[]` or `{}`, which matches, so test its `length` instead.
 
 ### Special Destinations
