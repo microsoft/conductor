@@ -225,7 +225,33 @@ def _dispatch(
         _save(state_path, state)
         print(identifier)
         return 0
-    if argv and argv[0] == "cp":
+    container = None
+    if argv and argv[0] in {"cp", "start", "exec", "inspect"}:
+        if argv[0] == "cp":
+            endpoint = argv[-1] if argv[1] == "-a" else argv[1]
+            reference = endpoint.split(":", 1)[0]
+        else:
+            reference = argv[2] if argv[0] == "exec" else argv[-1]
+        container = next(
+            (
+                item
+                for key, item in state["containers"].items()
+                if key == reference or item.get("Id") == reference
+            ),
+            None,
+        )
+        if container is None:
+            print(f"no such container: {reference}", file=sys.stderr)
+            return 1
+        if argv[0] == "inspect":
+            if "{{json .State}}" in argv:
+                print(json.dumps(container["State"]))
+            elif "{{json .Config.Labels}}" in argv:
+                print(json.dumps(container["Config"]["Labels"]))
+            else:
+                print(json.dumps(container))
+            return 0
+    if container is not None and argv[0] == "cp":
         if scenario == "cpfail":
             print("copy failed", file=sys.stderr)
             return 1
@@ -233,14 +259,11 @@ def _dispatch(
         # (docker cp <scratch>:/workspace/.conductor-staged) sees what was staged.
         marker_path = ":/workspace/.conductor-staged"
         markers = state.setdefault("markers", {})
-        containers = state["containers"].copy()
-        containers.update({c["Id"]: c for c in state["containers"].values() if "Id" in c})
+        volume = container["Volume"]
         workspace_root = os.environ.get("FAKE_DOCKER_WORKSPACE_ROOT")
         if workspace_root and argv[-2].endswith("/."):
             from shutil import copytree
 
-            name = argv[-1].split(":", 1)[0]
-            volume = containers[name]["Volume"]
             copytree(
                 argv[-2][:-2],
                 Path(workspace_root) / volume,
@@ -248,28 +271,24 @@ def _dispatch(
                 symlinks=True,
             )
         if argv[-1].endswith(marker_path):
-            container = containers.get(argv[-1][: -len(marker_path)], {})
-            if container.get("Volume"):
-                markers[container["Volume"]] = Path(argv[-2]).read_text(encoding="utf-8")
-                _save(state_path, state)
+            markers[volume] = Path(argv[-2]).read_text(encoding="utf-8")
+            _save(state_path, state)
         elif argv[1].endswith(marker_path):
-            name = argv[1][: -len(marker_path)]
-            marker = markers.get(containers.get(name, {}).get("Volume"))
+            marker = markers.get(volume)
             if marker is None:
                 print(
-                    f"Could not find the file /workspace/.conductor-staged in container {name}",
+                    f"Could not find the file /workspace/.conductor-staged in {container['Name']}",
                     file=sys.stderr,
                 )
                 return 1
             Path(argv[2]).write_text(marker, encoding="utf-8")
         return 0
-    if argv and argv[0] == "start":
+    if container is not None and argv[0] == "start":
         if scenario == "startfail":
             print("working directory does not exist", file=sys.stderr)
             return 1
         if scenario == "ignores-eof":
-            target = next(item for item in state["containers"].values() if item["Id"] == argv[-1])
-            target["State"]["Status"] = "running"
+            container["State"]["Status"] = "running"
             _save(state_path, state)
         # Canned output goes out as raw UTF-8 bytes, mirroring a real
         # container's byte stream: a text-mode write would translate newlines
@@ -397,26 +416,6 @@ def _dispatch(
         }
         sys.stdout.buffer.write(json.dumps(result).encode() + b"\n")
         sys.stdout.buffer.flush()
-        return 0
-    if argv and argv[0] == "inspect":
-        name = argv[-1]
-        data = next(
-            (
-                item
-                for key, item in state["containers"].items()
-                if key == name or item.get("Id") == name
-            ),
-            None,
-        )
-        if data is None:
-            print(f"no such container: {name}", file=sys.stderr)
-            return 1
-        if "{{json .State}}" in argv:
-            print(json.dumps(data["State"]))
-        elif "{{json .Config.Labels}}" in argv:
-            print(json.dumps(data["Config"]["Labels"]))
-        else:
-            print(json.dumps(data))
         return 0
     if argv[:2] == ["ps", "-aq"]:
         if scenario == "mcp-inventory-fails":

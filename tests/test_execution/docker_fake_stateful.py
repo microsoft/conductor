@@ -135,6 +135,9 @@ def dispatch(store: Path) -> int:
             (volume / relative.removeprefix("/workspace/")).write_bytes(Path(source).read_bytes())
         return 0
     if argv[0] == "start":
+        if names.get(argv[-1], argv[-1]) not in containers:
+            print("no such container", file=sys.stderr)
+            return 1
         print("command output")
         return 0
     if argv[0] == "inspect":

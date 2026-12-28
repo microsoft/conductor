@@ -233,6 +233,15 @@ def _bounded(value: str) -> str:
     return value[-_BOUNDED_OUTPUT_CHARS:]
 
 
+def _cleanup_failure(operation: str, failure: int | Exception) -> str:
+    """Keep Docker stderr and exception messages out of shared cleanup logs."""
+    if isinstance(failure, Exception):
+        return f"{operation}: {type(failure).__name__}"
+    if failure == _CLI_TIMEOUT_RC:
+        return f"{operation}: timed out"
+    return f"{operation}: exit {failure}"
+
+
 def _runner_rebuild_error(image: str, detail: str) -> ConfigurationError:
     return ConfigurationError(
         f"Docker runner image {image!r} {detail}. Protocol 2 is required. "
@@ -1746,9 +1755,9 @@ class DockerRunnerBackend:
                 if rc != 0:
                     absent = rc != _CLI_TIMEOUT_RC and "no such container" in stderr.lower()
                     if not absent:
-                        failures.append(f"{action}: {_bounded(stderr)} (exit {rc})")
+                        failures.append(_cleanup_failure(action, rc))
             except Exception as exc:
-                failures.append(f"{action}: {_bounded(str(exc))}")
+                failures.append(_cleanup_failure(action, exc))
             if graceful and failures:
                 logger.warning(
                     "Docker runner stop %s for run_id=%s container=%s; "
@@ -1767,17 +1776,17 @@ class DockerRunnerBackend:
             )
             removed = rc == 0 or (rc != _CLI_TIMEOUT_RC and missing is not None)
             if not removed:
-                failures.append(f"rm -f: {_bounded(stderr)} (exit {rc})")
+                failures.append(_cleanup_failure("rm -f", rc))
         except Exception as exc:
             removed = False
-            failures.append(f"rm -f: {_bounded(str(exc))}")
+            failures.append(_cleanup_failure("rm -f", exc))
         if not removed and not absent:
             logger.warning(
                 "Docker cleanup unconfirmed for run_id=%s container=%s: %s. "
                 "Only after confirming ownership and that the run has stopped: docker rm -f %s",
                 lease.lease_id,
                 name,
-                _bounded("; ".join(failures)) if kill else "removal not confirmed",
+                "; ".join(failures),
                 name,
             )
         return removed or absent

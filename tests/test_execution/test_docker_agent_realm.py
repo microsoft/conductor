@@ -8,7 +8,7 @@ import errno
 import hashlib
 import json
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -21,11 +21,12 @@ from conductor.exceptions import ConfigurationError, ProviderError
 from conductor.execution import docker_agent
 from conductor.execution.docker import DockerRunnerBackend
 from conductor.execution.docker_paths import map_agent_paths
-from conductor.execution.errors import WorkspaceAttachError
+from conductor.execution.errors import ExecutionSpecError, WorkspaceAttachError
 from conductor.execution.types import (
     AgentResult,
     AgentSpec,
     BundleRef,
+    CommandSpec,
     ResolvedExecutionSpec,
     RunSpec,
     WorkspaceIdentity,
@@ -57,6 +58,89 @@ def _spec(image: str = "runner:2") -> AgentSpec:
 
 def _rows(log: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+
+
+@pytest.mark.parametrize("role", ["scratch", "exec", "runner"])
+@pytest.mark.parametrize("receipt", ["", "a" * 12], ids=["empty", "truncated"])
+async def test_invalid_create_receipt_cannot_authorize_use_or_direct_cleanup(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    role: str,
+    receipt: str,
+) -> None:
+    # Requirement: exit zero without a full ID authorizes neither use nor removal by name.
+    backend, log, store = fake_realm
+    lease = await backend.prepare_run(RunSpec("invalid", bundle=_bundle(tmp_path)))
+    original = backend._run_docker
+
+    async def lose_receipt(argv: Sequence[str], **kwargs: Any) -> tuple[int, str, str]:
+        rc, output, error = await original(argv, **kwargs)
+        if argv[0] == "create" and f"io.conductor.resource={role}" in argv:
+            assert rc == 0
+            return rc, receipt, error
+        return rc, output, error
+
+    monkeypatch.setattr(backend, "_run_docker", lose_receipt)
+    if role == "runner":
+        with pytest.raises(ExecutionSpecError, match="container ID"):
+            await backend.run_agent(_spec(), lease)
+    else:
+        result = await backend.run_command(CommandSpec("true", execution=_spec().execution), lease)
+        assert result.outcome == "start_failed" and "container ID" in result.stderr
+
+    commands = [row["argv"] for row in _rows(log)]
+    create = next(i for i, argv in enumerate(commands) if f"io.conductor.resource={role}" in argv)
+    assert not any(a[0] in {"start", "exec", "cp", "kill", "rm"} for a in commands[create + 1 :])
+    (pending,) = json.loads(store.read_text())["containers"].values()
+    assert pending["Config"]["Labels"]["io.conductor.resource"] == role
+    # Only the later verified sweep can recover the container.
+    await backend.finalize_run(lease, "failed")
+    assert json.loads(store.read_text())["containers"] == {}
+
+
+async def test_reassigned_names_cannot_redirect_staging_or_execution(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Requirement: even before the first copy or start, only create receipts identify our targets.
+    backend, log, store = fake_realm
+    lease = await backend.prepare_run(RunSpec("redirect", bundle=_bundle(tmp_path)))
+    original = backend._run_docker
+    receipts: dict[str, list[str]] = {"scratch": [], "runner": [], "exec": []}
+    replacements = {}
+
+    async def reassign_name(argv: Sequence[str], **kwargs: Any) -> tuple[int, str, str]:
+        result = await original(argv, **kwargs)
+        if argv[0] == "create":
+            state = json.loads(store.read_text())
+            name = argv[argv.index("--name") + 1]
+            owned = state["containers"].pop(name)
+            receipts[owned["Config"]["Labels"]["io.conductor.resource"]].append(result[1].strip())
+            renamed = f"original-{name}"
+            state["containers"][renamed] = {**owned, "Name": f"/{renamed}"}
+            replacements[name] = {**owned, "Id": f"{len(replacements) + 1:064x}", "Volume": "other"}
+            state["containers"][name] = replacements[name]
+            store.write_text(json.dumps(state))
+        return result
+
+    monkeypatch.setattr(backend, "_run_docker", reassign_name)
+    assert (await backend.run_agent(_spec(), lease)).content == {"answer": "agent"}
+    result = await backend.run_command(CommandSpec("true", execution=_spec().execution), lease)
+    assert result.outcome == "completed"
+    await backend.finalize_run(lease, "succeeded")
+
+    stage, probe = receipts["scratch"]
+    (runner,) = receipts["runner"]
+    (script,) = receipts["exec"]
+    commands = [row["argv"] for row in _rows(log)]
+    assert [a[-1] for a in commands if a[0] == "start"] == [runner, script]
+    assert {a[2] for a in commands if a[0] == "exec"} == {runner}
+    copies = [a for a in commands if a[0] == "cp"]
+    assert [a[-1].split(":")[0] for a in copies if a[1] == "-a"] == [stage, stage]
+    assert [a[1].split(":")[0] for a in copies if a[1] != "-a"] == [probe]
+    assert json.loads(store.read_text())["containers"] == replacements
 
 
 @pytest.mark.parametrize("change", ["missing-labels", "retained"])

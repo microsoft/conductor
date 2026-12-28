@@ -686,12 +686,43 @@ async def test_timeout_with_unconfirmed_termination_warns_and_preserves_outcome(
     assert native_start[1] == name
     assert [row["argv"] for row in _records(log) if row["argv"][0] == "kill"] == [["kill", name]]
     assert result.outcome == "timed_out"
-    assert "kill denied" in caplog.text and "remove denied" in caplog.text
+    assert "kill: exit 1" in caplog.text and "rm -f: exit 1" in caplog.text
+    assert "kill denied" not in caplog.text and "remove denied" not in caplog.text
     assert f"container={name}" in caplog.text
     assert f"docker rm -f {name}" in caplog.text
     containers = json.loads(Path(os.environ["FAKE_DOCKER_STATE"]).read_text())["containers"]
     assert [container["Id"] for container in containers.values()] == [name]
     assert sum(row["argv"][:2] == ["rm", "-f"] for row in _records(log)) >= 2
+
+
+@pytest.mark.parametrize(
+    ("failure", "detail"),
+    [(1, "exit 1"), (_CLI_TIMEOUT_RC, "timed out"), (None, "FileNotFoundError")],
+)
+async def test_script_removal_warns_without_disclosing_docker_output(
+    fake_docker: tuple[DockerRunnerBackend, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure: int | None,
+    detail: str,
+) -> None:
+    # Requirement: ordinary removal failures identify the operation and cause without raw text.
+    backend, _ = fake_docker
+    lease = await _lease(backend)
+    original = backend._run_docker
+
+    async def fail_removal(argv: Sequence[str], **kwargs: object) -> tuple[int, str, str]:
+        if argv[0] == "rm":
+            if failure is None:
+                raise FileNotFoundError("PRIVATE_DOCKER_PATH")
+            return failure, "", "PRIVATE_DOCKER_STDERR"
+        return await original(argv)
+
+    monkeypatch.setattr(backend, "_run_docker", fail_removal)
+    result = await backend.run_command(CommandSpec("true", execution=_minimal()), lease)
+    assert result.outcome == "completed"
+    assert f"rm -f: {detail}" in caplog.text
+    assert "PRIVATE_DOCKER" not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -936,6 +967,24 @@ async def test_ephemeral_run_preserves_conflicting_volume(
     await backend.finalize_run(lease, "failed")
     assert await backend._inspect_labels("volume", volume) == labels
     assert not any(row["argv"][:2] == ["volume", "rm"] for row in _records(log))
+
+
+async def test_finalize_preserves_volume_when_only_retention_changes(
+    fake_docker: tuple[DockerRunnerBackend, Path], caplog: pytest.LogCaptureFixture
+) -> None:
+    # Requirement: matching ownership and incarnation do not override a retention conflict.
+    backend, log = fake_docker
+    lease = await _lease(backend)
+    volume = backend._volume_name(lease)
+    labels = backend._labels(lease, "workspace") | {"io.conductor.retention": "durable"}
+    rc, _, _ = await backend._run_docker(("volume", "create", *backend._label_args(labels), volume))
+    assert rc == 0
+
+    await backend.finalize_run(lease, "succeeded", retain=False)
+
+    assert await backend._inspect_labels("volume", volume) == labels
+    assert not any(row["argv"][:2] == ["volume", "rm"] for row in _records(log))
+    assert f"volume {volume} failed label verification" in caplog.text
 
 
 async def test_scratch_name_conflict_preserves_existing_container(
