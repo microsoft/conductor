@@ -25,7 +25,7 @@ async def test_diagnostic_partial_startup_cancel_closes_owned_sink(realm, monkey
     import conductor.mcp.manager as module
     from conductor.execution.types import McpServerSpec, ResolvedExecutionSpec
 
-    spawned = anyio.Event()
+    peer_ready = anyio.Event()
     hold = anyio.Event()
     sinks = []
     descriptors = []
@@ -36,7 +36,12 @@ async def test_diagnostic_partial_startup_cancel_closes_owned_sink(realm, monkey
         sinks.append(errlog)
         descriptors.append(errlog.fileno())
         async with open_stdio(params, errlog=errlog) as transport:
-            spawned.set()
+            # A cold peer can otherwise spend the SDK's entire shutdown grace period
+            # importing modules. Keep the manager suspended before session setup.
+            message = await transport[0].receive()
+            assert not isinstance(message, Exception)
+            assert message.message.method == "notifications/ready"
+            peer_ready.set()
             await hold.wait()
             yield transport
 
@@ -44,7 +49,12 @@ async def test_diagnostic_partial_startup_cancel_closes_owned_sink(realm, monkey
     async with placement_engine(placement_config(), realm) as engine:
         lease = engine._execution_session.leases["docker"]
         target = await realm.backend.open_mcp_stdio(
-            McpServerSpec("srv", ("peer",), {}, execution=ResolvedExecutionSpec("peer:image")),
+            McpServerSpec(
+                "srv",
+                ("peer",),
+                {"PEER_FAILURE": "diagnostic-cancel"},
+                execution=ResolvedExecutionSpec("peer:image"),
+            ),
             lease,
         )
         manager = MCPManager()
@@ -62,7 +72,7 @@ async def test_diagnostic_partial_startup_cancel_closes_owned_sink(realm, monkey
         )
         try:
             with anyio.fail_after(15):
-                await spawned.wait()
+                await peer_ready.wait()
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await task

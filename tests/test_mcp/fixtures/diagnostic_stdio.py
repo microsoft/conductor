@@ -25,6 +25,9 @@ def diagnostic_peer(receipt: Path) -> int:
     }
     receipt.write_text(json.dumps(snapshot), encoding="utf-8")
     try:
+        if mode == "diagnostic-cancel":
+            # Signal that the peer can observe EOF even before the client initializes.
+            print('{"jsonrpc":"2.0","method":"notifications/ready"}', flush=True)
         if mode == "diagnostic-stderr-startup":
             print(canary, file=sys.stderr, flush=True)
             return 23
