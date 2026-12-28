@@ -216,6 +216,33 @@ class TestCopilotSchemaShapeRecovery:
         assert output.content == {"decision": "APPROVE"}
         assert len(prompts) == 2
 
+    @pytest.mark.parametrize(
+        ("response", "reason"),
+        [
+            ('[{"decision": "APPROVE"}, {"decision": "REJECT"}', "syntax"),
+            ('[{"decision": "APPROVE"}, {"decision": "REJECT"}]\nDone.', "schema"),
+        ],
+        ids=["truncated", "trailing-prose"],
+    )
+    def test_array_member_is_not_selected_as_the_response(self, response: str, reason: str) -> None:
+        """An outer array is re-prompted, never reduced to its first object."""
+        provider, prompts = _make_provider([response, '{"decision": "REVISED"}'])
+        events: list[tuple[str, dict[str, Any]]] = []
+
+        output = asyncio.run(
+            provider.execute(
+                _agent(),
+                {},
+                "review it",
+                event_callback=lambda name, data: events.append((name, data)),
+            )
+        )
+
+        assert output.content == {"decision": "REVISED"}
+        assert len(prompts) == 2
+        recovery = [d for name, d in events if name == "agent_parse_recovery"]
+        assert [d["reason"] for d in recovery] == [reason]
+
     def test_zero_budget_makes_exactly_one_attempt(self) -> None:
         """0 is a legal configured value meaning "fail fast", not "unset"."""
         provider, prompts = _make_provider(['{"decision": {"a": 1, "b": 2}}'])

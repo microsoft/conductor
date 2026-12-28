@@ -38,7 +38,7 @@ from conductor.exceptions import (
 )
 from conductor.execution.errors import ExecutionSpecError
 from conductor.execution.types import ManagedWorkspaceContext, ProcessLaunchSpec
-from conductor.executor.output import validate_output
+from conductor.executor.output import scan_json_payload, validate_output
 from conductor.providers._event_format import (
     emit_parse_recovery_event,
     extract_tool_result_text,
@@ -2767,11 +2767,15 @@ class CopilotProvider(AgentProvider):
 
             self._report_model_mismatch(agent_name, agent_model, sdk_response, event_callback)
 
-            content: dict[str, Any]
             try:
-                content = self._extract_json(sdk_response.content)
+                extracted = self._extract_json(sdk_response.content)
             except (json.JSONDecodeError, ValueError):
-                content = {"result": sdk_response.content}
+                extracted = None
+            # As with partial output, nothing validates a follow-up, so a
+            # non-object must not reach the engine as ``AgentOutput.content``.
+            content: dict[str, Any] = (
+                extracted if isinstance(extracted, dict) else {"result": sdk_response.content}
+            )
 
             tokens_used = None
             if sdk_response.input_tokens is not None and sdk_response.output_tokens is not None:
@@ -2807,14 +2811,20 @@ class CopilotProvider(AgentProvider):
         Raises:
             ValueError: If no valid JSON found.
         """
+        import re
+
+        text = re.sub(
+            r"^(?:\s*<think>.*?</think>\s*)+",
+            "",
+            content.strip(),
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+
         # Try direct parse first
         try:
-            return json.loads(content)
+            return json.loads(text)
         except json.JSONDecodeError:
             pass
-
-        # Try to find JSON in code blocks
-        import re
 
         # Two-stage strategy (kept in parity with executor.output.parse_json_output):
         # 1. Non-greedy findall + try-parse each candidate. First valid JSON
@@ -2823,28 +2833,23 @@ class CopilotProvider(AgentProvider):
         # 2. Greedy single capture as fallback. Handles literal ``` inside a
         #    JSON string field, which breaks non-greedy matching at the inner
         #    fence but is recovered by closing at the LAST fence.
-        candidates = re.findall(r"```(?:json)?\s*\n?(.*?)\n?```", content, re.DOTALL)
+        candidates = re.findall(r"```(?:json)?\s*\n?(.*?)\n?```", text, re.DOTALL)
         for candidate in candidates:
             try:
                 return json.loads(candidate.strip())
             except json.JSONDecodeError:
                 continue
-        json_match = re.search(r"```(?:json)?\s*\n?(.*)\n?```", content, re.DOTALL)
+        json_match = re.search(r"```(?:json)?\s*\n?(.*)\n?```", text, re.DOTALL)
         if json_match:
             try:
                 return json.loads(json_match.group(1).strip())
             except json.JSONDecodeError:
                 pass
 
-        # Look for {...} pattern
-        brace_match = re.search(r"\{.*\}", content, re.DOTALL)
-        if brace_match:
-            try:
-                return json.loads(brace_match.group(0))
-            except json.JSONDecodeError:
-                pass
-
-        raise ValueError(f"Could not extract JSON from response: {content[:500]}...")
+        try:
+            return scan_json_payload(text)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"Could not extract JSON from response: {content[:500]}...") from e
 
     def _build_prompt_schema(
         self, schema: dict[str, OutputField], depth: int = 0

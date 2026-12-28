@@ -8,6 +8,7 @@ Tests cover:
 - JSON parsing from raw responses
 """
 
+import json
 import time
 from typing import Any
 
@@ -440,6 +441,71 @@ class TestParseJsonOutput:
         result = parse_json_output(raw)
 
         assert result == {"a": 1}
+
+    def test_parse_json_with_trailing_prose(self) -> None:
+        """Trailing explanation after a valid JSON object must be ignored."""
+        raw = '{"a": 1}\nHope this helps!'
+        assert parse_json_output(raw) == {"a": 1}
+
+    def test_parse_json_with_preceding_braces(self) -> None:
+        """Non-JSON braces in leading prose must not block later valid JSON."""
+        raw = 'The set {x} gives: {"a": 1}'
+        assert parse_json_output(raw) == {"a": 1}
+
+    def test_parse_json_with_preceding_bracket_and_object(self) -> None:
+        """A bracketed citation before a JSON object must not be returned as the payload."""
+        raw = 'Note [1]: {"a": 1}'
+        assert parse_json_output(raw) == {"a": 1}
+
+    def test_parse_json_strips_leading_think_block(self) -> None:
+        """Leading <think>...</think> blocks must be stripped before JSON extraction."""
+        raw = '<think>maybe {"a": 0}</think>\n{"a": 1}'
+        assert parse_json_output(raw) == {"a": 1}
+
+    def test_parse_json_array_with_trailing_prose(self) -> None:
+        """Top-level JSON arrays with surrounding prose still wrap in {'result': ...}."""
+        raw = 'Here is the list: [{"a": 1}, {"b": 2}]\nDone.'
+        assert parse_json_output(raw) == {"result": [{"a": 1}, {"b": 2}]}
+
+    def test_parse_json_truncated_outer_object_does_not_return_nested_object(self) -> None:
+        """A truncated outer JSON object must fail instead of returning a nested object."""
+        raw = '{"person": {"name": "Alice"}, "answer": "trun'
+        with pytest.raises(ValidationError, match="Failed to parse JSON"):
+            parse_json_output(raw)
+
+    def test_parse_json_truncated_outer_object_does_not_return_nested_array(self) -> None:
+        """A truncated outer JSON object must fail instead of returning a nested array."""
+        raw = '{"a": [1, 2], "b": "unterminated'
+        with pytest.raises(ValidationError, match="Failed to parse JSON"):
+            parse_json_output(raw)
+
+    def test_parse_json_malformed_outer_object_does_not_return_nested_object(self) -> None:
+        """A malformed outer JSON object must fail instead of returning a later nested object."""
+        raw = '{"a": invalid, "b": {"c": 1}}'
+        with pytest.raises(ValidationError, match="Failed to parse JSON"):
+            parse_json_output(raw)
+
+    @pytest.mark.parametrize("template", ["{}", "```json\n{}\n```"], ids=["plain", "fenced"])
+    @pytest.mark.parametrize("key", ["person", "'person'"], ids=["unquoted", "single-quoted"])
+    def test_parse_json_malformed_first_key_does_not_return_nested_object(
+        self, template: str, key: str
+    ) -> None:
+        """An outer object that fails at its first key must not yield a nested object."""
+        raw = template.replace("{}", f'{{{key}: {{"name": "Alice"}}}}')
+        with pytest.raises(ValidationError, match="Failed to parse JSON"):
+            parse_json_output(raw)
+
+    def test_parse_json_citation_does_not_override_truncated_object(self) -> None:
+        """A citation must not be returned when the payload after it is truncated."""
+        raw = 'Note [1]: {"result": [2,'
+        with pytest.raises(ValidationError, match="Failed to parse JSON") as exc_info:
+            parse_json_output(raw)
+        assert isinstance(exc_info.value.__cause__, json.JSONDecodeError)
+
+    @pytest.mark.parametrize("fragment", ["{x, y}", "[see docs]", "[the user's note]"])
+    def test_parse_json_skips_bracketed_prose(self, fragment: str) -> None:
+        """Bracketed prose without JSON structure must not block a later object."""
+        assert parse_json_output(f'Given {fragment}: {{"a": 1}}') == {"a": 1}
 
 
 class TestValidateOutputConstraints:

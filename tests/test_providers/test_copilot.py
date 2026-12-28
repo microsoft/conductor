@@ -803,6 +803,55 @@ class TestExtractJson:
 
         assert result == {"a": 1}
 
+    def test_extract_json_with_trailing_prose_containing_braces(self) -> None:
+        """Trailing prose with braces after a JSON object must be ignored."""
+        provider = CopilotProvider(mock_handler=stub_handler)
+
+        assert provider._extract_json('{"a": 1}\nNote: see {x}') == {"a": 1}
+
+    def test_extract_json_with_preceding_braces(self) -> None:
+        """Non-JSON braces in leading prose must not block later valid JSON."""
+        provider = CopilotProvider(mock_handler=stub_handler)
+
+        assert provider._extract_json('The set {x} gives: {"a": 1}') == {"a": 1}
+
+    def test_extract_json_strips_leading_think_block(self) -> None:
+        """Leading <think>...</think> blocks must be stripped before JSON extraction."""
+        provider = CopilotProvider(mock_handler=stub_handler)
+
+        assert provider._extract_json('<think>maybe {"a": 0}</think>\n{"a": 1}') == {"a": 1}
+
+    def test_extract_json_truncated_outer_object_does_not_return_nested_object(self) -> None:
+        """A truncated outer JSON object must fail instead of returning a nested object."""
+        provider = CopilotProvider(mock_handler=stub_handler)
+
+        with pytest.raises(ValueError, match="Could not extract JSON"):
+            provider._extract_json('{"person": {"name": "Alice"}, "answer": "trun')
+
+    def test_extract_json_malformed_outer_object_does_not_return_nested_object(self) -> None:
+        """A malformed outer JSON object must fail instead of returning a later nested object."""
+        provider = CopilotProvider(mock_handler=stub_handler)
+
+        with pytest.raises(ValueError, match="Could not extract JSON"):
+            provider._extract_json('{"a": invalid, "b": {"c": 1}}')
+
+    @pytest.mark.parametrize("template", ["{}", "```json\n{}\n```"], ids=["plain", "fenced"])
+    @pytest.mark.parametrize("key", ["person", "'person'"], ids=["unquoted", "single-quoted"])
+    def test_extract_json_malformed_first_key_does_not_return_nested_object(
+        self, template: str, key: str
+    ) -> None:
+        """An outer object that fails at its first key must not yield a nested object."""
+        provider = CopilotProvider(mock_handler=stub_handler)
+
+        with pytest.raises(ValueError, match="Could not extract JSON"):
+            provider._extract_json(template.replace("{}", f'{{{key}: {{"name": "Alice"}}}}'))
+
+    def test_extract_json_prefers_object_over_preceding_citation(self) -> None:
+        """A bracketed citation before a JSON object must not be returned as the payload."""
+        provider = CopilotProvider(mock_handler=stub_handler)
+
+        assert provider._extract_json('Note [1]: {"a": 1}') == {"a": 1}
+
 
 class TestLogRecoveryAttempt:
     """Tests for idle recovery attempt logging."""
