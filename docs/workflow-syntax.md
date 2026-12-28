@@ -3747,6 +3747,9 @@ window guard fires, it accounts for text removed from the previous request
 and measures new content separately. During a tool loop, if the recent messages
 and original task alone already fill the target, Conductor can use the sliding
 window without spending a request on a summary it would discard.
+If a new summary is unavailable or too large, the sliding window keeps the
+previous summary when it still fits alongside the original task and recent
+messages.
 
 The compacted history replaces the agent's working history. Subsequent tool
 steps start from that history, including any retained summary, rather than
@@ -3779,8 +3782,10 @@ Each model request used to write a summary counts against the agent's
 `max_agent_iterations` budget, even if the summary turns out to be too large
 to keep. When the remaining budget is too small to start a summary and leave
 room for the pending request and another turn, Conductor uses the sliding window
-instead. We recommend setting `max_agent_iterations` to at least 5 when
-expecting heavy compaction.
+instead. The same reserve applies to retries and additional chunks of a long
+transcript. With exactly three requests left, Conductor allows one summary
+request and does not retry an invalid summary. We recommend setting
+`max_agent_iterations` to at least 5 when expecting heavy compaction.
 
 All tokens consumed by summarizing compaction are added to the workflow's total usage and cost metrics.
 

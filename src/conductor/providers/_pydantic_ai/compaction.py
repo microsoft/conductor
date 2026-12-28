@@ -8,10 +8,11 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Never
 
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse
+from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelResponse
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import RunContext
 
+from conductor.exceptions import ConductorError
 from conductor.providers._pydantic_ai.events import (
     EventCallback,
     emit_compaction_complete,
@@ -163,13 +164,45 @@ class _Measurement:
         return max(0, before - removed) + suffix
 
 
+def _previous_summary(messages: list[ModelMessage]) -> CompactionPart | None:
+    """Never revive a summary across a later truncation or provider compaction."""
+    for message in reversed(messages):
+        for part in reversed(message.parts):
+            if isinstance(part, CompactionPart):
+                if isinstance(message, ModelRequest) and part.kind == "summary" and part.content:
+                    return part
+                return None
+    return None
+
+
+def _with_summary(tail: CompactionResult, part: CompactionPart) -> CompactionResult:
+    """Replace the sliding notice, keeping the full first task and tool-safe tail."""
+    head = tail.messages[0]
+    assert isinstance(head, ModelRequest)
+    parts = [part if p is tail.part else p for p in head.parts]
+    return replace(tail, part=part, messages=[replace(head, parts=parts), *tail.messages[1:]])
+
+
+class _SummaryBudgetExhausted(ConductorError):
+    """The next summary chunk would spend a reserved conversation request."""
+
+
 class _SummaryObserver(AbstractCapability[None]):
     """A refused and a failed summary both return None; only failure degrades the tier."""
 
-    failed = False
+    error: BaseException | None = None
+    request_limit: int | None = None
+
+    async def prepare_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        # A long transcript can require several calls even with output retries off.
+        if self.request_limit is not None and ctx.usage.requests >= self.request_limit:
+            raise _SummaryBudgetExhausted("Reserved the remaining requests for the conversation.")
+        return request_context
 
     async def on_run_error(self, ctx: RunContext[None], *, error: BaseException) -> Never:
-        self.failed = True
+        self.error = error
         raise error
 
 
@@ -250,11 +283,28 @@ class _TieredCompaction(AbstractCapability[None]):
         request: CompactionRequest,
     ) -> CompactionResult | None:
         try:
-            return await tier.compact_history(ctx, request)
-        except Exception:
-            logger.warning("Compaction tier %s failed.", tier.strategy_id, exc_info=True)
-            self._degraded.append(tier.strategy_id)
+            result = await tier.compact_history(ctx, request)
+        except _SummaryBudgetExhausted:
             return None
+        except Exception as exc:
+            error = exc
+        else:
+            # Harness converts nested model errors to None, just like budget refusals.
+            if result is not None or self._observer.error is None:
+                return result
+            error = self._observer.error
+        finally:
+            # Don't retain the failed run's traceback and history between attempts.
+            self._observer.error = None
+        logger.warning(
+            "Compaction tier %s failed for agent %r (model %r).",
+            tier.strategy_id,
+            self._config.agent_name,
+            self._config.model_name,
+            exc_info=error,
+        )
+        self._degraded.append(tier.strategy_id)
+        return None
 
     async def _choose(
         self, ctx: RunContext[None], request: CompactionRequest, measurement: _Measurement
@@ -279,28 +329,31 @@ class _TieredCompaction(AbstractCapability[None]):
             # Nothing to drop, or no safe cutoff. A summary alone would not
             # guarantee that the original task survives.
             return cleared
-        if not fits(tail):
-            return tail
+        limit = ctx.usage_limits.request_limit if ctx.usage_limits else None
+        # Reserve the pending turn and a possible tool follow-up across all chunks.
+        self._observer.request_limit = limit - 2 if limit is not None else None
+        summarizer = self._summarize
+        if limit is not None and limit - ctx.usage.requests == 3:
+            # Report invalid output as such, rather than a refusal on the retry.
+            summarizer = replace(summarizer, retries=0)
+        summary = await self._tier(summarizer, ctx, request) if fits(tail) else None
+        if summary is not None:
+            # Core bills the returned result, even if the new summary doesn't fit.
+            tail = replace(tail, usage=summary.usage)
 
-        summary = await self._tier(self._summarize, ctx, request)
-        if summary is None:
-            if self._observer.failed and "summarizing" not in self._degraded:
-                self._degraded.append("summarizing")
-            return tail
-
-        # Keep the sliding window's exact first task and tool-safe tail. Harness's
-        # keep_user_messages would instead keep bounded copies of recent turns.
-        head = tail.messages[0]
-        assert isinstance(head, ModelRequest)
-        parts = [summary.part if p is tail.part else p for p in head.parts]
-        candidate = replace(summary, messages=[replace(head, parts=parts), *tail.messages[1:]])
-        # Even a summary we cannot use consumed tokens. Core bills the returned result.
         try:
-            if fits(candidate):
-                return candidate
+            if summary is not None:
+                candidate = _with_summary(tail, summary.part)
+                if fits(candidate):
+                    return replace(summary, messages=candidate.messages)
+
+            if previous := _previous_summary(original):
+                candidate = _with_summary(tail, previous)
+                if fits(candidate):
+                    return candidate
         except Exception:
             logger.warning("Cannot measure summary; keeping the sliding window.", exc_info=True)
-        return replace(tail, usage=summary.usage)
+        return tail
 
     async def compact_history(
         self, ctx: RunContext[None], request: CompactionRequest
@@ -311,7 +364,6 @@ class _TieredCompaction(AbstractCapability[None]):
             return None
         self._measurement = None
         self._degraded = []
-        self._observer.failed = False
         config = self._config
         emit_compaction_start(
             config.event_callback,
