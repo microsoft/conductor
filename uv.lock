@@ -532,8 +532,8 @@ requires-dist = [
     { name = "packaging", specifier = ">=21.0" },
     { name = "psutil", specifier = ">=6.0.0" },
     { name = "pydantic", specifier = ">=2.0.0" },
-    { name = "pydantic-ai-harness", specifier = ">=0.22.0,<0.25" },
-    { name = "pydantic-ai-slim", extras = ["anthropic"], specifier = ">=2.60.0,<3" },
+    { name = "pydantic-ai-harness", specifier = ">=0.82.0,<1" },
+    { name = "pydantic-ai-slim", extras = ["anthropic"], specifier = ">=2.82.0,<3" },
     { name = "regex", specifier = ">=2024.11.6" },
     { name = "rich", specifier = ">=13.0.0" },
     { name = "ruamel-yaml", specifier = ">=0.18.0" },
@@ -1861,27 +1861,28 @@ wheels = [
 
 [[package]]
 name = "pydantic-ai-harness"
-version = "0.24.0"
+version = "0.82.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "genai-prices" },
-    { name = "httpx" },
+    { name = "httpx2" },
     { name = "pydantic-ai-slim" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/df/bc/6bb9736a8baf129cd5b0f825d7bd66b615407ab8d493222cb5d4f6bb7cea/pydantic_ai_harness-0.24.0.tar.gz", hash = "sha256:6caa05a553b0cef6acc8a63fd1440ce80aaba2709ef02987daaf8ef415c85234", size = 2395965, upload-time = "2026-08-20T02:26:47.299Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c3/7c/86551bb5601aa29ed7cabe2fd4f955967cb30d952b80c956c6b6f64fc0af/pydantic_ai_harness-0.82.0.tar.gz", hash = "sha256:e13acbb58d58815fcc78e3745f8864f703780e20a6428ef02026451ab4577944", size = 2482272, upload-time = "2026-12-16T22:56:26.851Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ba/42/d08d467b6b0cce694eaa71b631dadb524a3a10de51139356afd9e6811338/pydantic_ai_harness-0.24.0-py3-none-any.whl", hash = "sha256:f1b738b788b48a30570d47ea094b0e6cbcb4ff1b3ec5a889d0d37691733178a1", size = 734392, upload-time = "2026-08-20T02:26:45.606Z" },
+    { url = "https://files.pythonhosted.org/packages/ca/66/28660a33e61c041d5b97c8474ce9fad6bcf2767449882412056cd747b2f6/pydantic_ai_harness-0.82.0-py3-none-any.whl", hash = "sha256:5f6d157b5fa68e22214e40f77965c217d235efd05209ecd174a74cd51c0f08da", size = 2943557, upload-time = "2026-12-16T22:56:12.703Z" },
 ]
 
 [[package]]
 name = "pydantic-ai-slim"
-version = "2.80.0"
+version = "2.82.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
     { name = "genai-prices" },
     { name = "griffelib" },
     { name = "httpx2" },
+    { name = "idna" },
     { name = "opentelemetry-api" },
     { name = "pydantic", version = "2.12.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.15'" },
     { name = "pydantic", version = "2.14.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.15'" },
@@ -1890,9 +1891,9 @@ dependencies = [
     { name = "typing-inspection", version = "0.4.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.15'" },
     { name = "typing-inspection", version = "0.4.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.15'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9f/0c/472178103125ced0e16ebbd89a4e384a1dfb6c77579027eae2048080db32/pydantic_ai_slim-2.80.0.tar.gz", hash = "sha256:5f4978cc2d5ff31fa79ae0233067ae6d292b33eab39881ded5d028e6bde7de32", size = 3169152, upload-time = "2026-12-09T01:14:45.387Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c7/7e/dd7b065fd90fd1bf3c2a5a3be1657dfdddadc7dc7822f7ca6eeddff49d09/pydantic_ai_slim-2.82.0.tar.gz", hash = "sha256:be9bc7c12e41fdd7c80e3f2fe97de7a6c808c6d9e8bb4550635f933d1e80a878", size = 3409226, upload-time = "2026-12-16T22:56:30.604Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/01/e2/9936b3a5513f26fda091d7e48029a5f55ad2d87c1091e01b831fe86b527e/pydantic_ai_slim-2.80.0-py3-none-any.whl", hash = "sha256:5489d171e4362585de0662c5056914e08dda0fbd6b35fd48b73fdbace9bb8b48", size = 3609791, upload-time = "2026-12-09T01:14:31.937Z" },
+    { url = "https://files.pythonhosted.org/packages/8b/40/b17e5823ecb6cdc96c40794b5fa6b5f68a0b299c6bfd27db288f0e3c9545/pydantic_ai_slim-2.82.0-py3-none-any.whl", hash = "sha256:7da52411bdeca2100e89c7e2fe2606c34157e3b96ff60eec320f998051b4d6c4", size = 3912538, upload-time = "2026-12-16T22:56:16.743Z" },
 ]
 
 [package.optional-dependencies]
@@ -2094,7 +2095,7 @@ wheels = [
 
 [[package]]
 name = "pydantic-graph"
-version = "2.80.0"
+version = "2.82.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -2104,9 +2105,9 @@ dependencies = [
     { name = "typing-inspection", version = "0.4.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.15'" },
     { name = "typing-inspection", version = "0.4.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.15'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a8/d9/ef25770d8b4b5511ade892e5509d974b823059b83910c61b93915b03f9ad/pydantic_graph-2.80.0.tar.gz", hash = "sha256:61e450faf5f2239ca0bcd2b37a54a4f66d6e0502b36241e955ac2793c3d37333", size = 48466, upload-time = "2026-12-09T01:14:49.043Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/2b/47/8d7d966bf91a081040929e628d4d81738eba392c3ee036ec668d5829ba2f/pydantic_graph-2.82.0.tar.gz", hash = "sha256:6da1233719e07bb2c37f522a3602cc5524d6c7f88d9b4e451b769ece475a8204", size = 49645, upload-time = "2026-12-16T22:56:34.297Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3b/c5/12d34d4b1b1c1186d1de27a8ed8fce5a81fd68245121f0a51872ea0a96b6/pydantic_graph-2.80.0-py3-none-any.whl", hash = "sha256:2c8915fdb3416503296ec1fc65a44e0c704396cbe529ed043ee07dee5b45ac89", size = 55600, upload-time = "2026-12-09T01:14:36.457Z" },
+    { url = "https://files.pythonhosted.org/packages/a4/3f/c04882f1f0d4198259d9226225d89ae498837ae1ef53092fab095aa6bd4a/pydantic_graph-2.82.0-py3-none-any.whl", hash = "sha256:43e3ce7ac122bce5e32448a28f4846a344a51d7cab9eba8cfa991db499712a7b", size = 56777, upload-time = "2026-12-16T22:56:21.598Z" },
 ]
 
 [[package]]

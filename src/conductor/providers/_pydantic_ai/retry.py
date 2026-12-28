@@ -40,14 +40,17 @@ except ImportError:
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelConnectionError,
-    ModelContextWindowExceededError,
     ModelHTTPError,
     ModelQuotaExceededError,
     ModelRateLimitError,
+    ModelRequestRejectedError,
     ModelRequestTimeout,
     ModelServerError,
     ModelTimeoutError,
     ModelUnavailableError,
+    OutputRetriesExceeded,
+    ToolRetriesExceeded,
+    UnexpectedModelBehavior,
 )
 
 from conductor.config.schema import RetryPolicy
@@ -62,15 +65,6 @@ from conductor.providers._failure import api_failure_kind
 logger = logging.getLogger(__name__)
 
 EventCallback = Callable[[str, dict[str, Any]], None]
-
-_request_rejection: type[ModelAPIError]
-try:
-    from pydantic_ai.exceptions import ModelRequestRejectedError
-except ImportError:
-    # At the dependency floor, context-window errors have no rejection superclass.
-    _request_rejection = ModelContextWindowExceededError
-else:
-    _request_rejection = ModelRequestRejectedError
 
 
 class _RetryWaitInterrupted(Exception):
@@ -198,7 +192,7 @@ def _is_retryable_error(exception: Exception) -> bool:
             return False
 
     # Typed categories take precedence over HTTP status (quota can also be 429).
-    if isinstance(exception, (ModelQuotaExceededError, _request_rejection)):
+    if isinstance(exception, (ModelQuotaExceededError, ModelRequestRejectedError)):
         return False
     if isinstance(
         exception,
@@ -242,6 +236,11 @@ def _is_retryable_error(exception: Exception) -> bool:
             return True
         return _has_retryable_stream_marker(payload_type, payload_code)
 
+    # These are now distinct exceptions. Do not retry every subclass of
+    # UnexpectedModelBehavior (e.g. a content filter rejection).
+    if type(exception) in (UnexpectedModelBehavior, OutputRetriesExceeded, ToolRetriesExceeded):
+        return True
+
     error_type_name = type(exception).__name__
 
     retryable_names = {
@@ -251,7 +250,6 @@ def _is_retryable_error(exception: Exception) -> bool:
         "MockAPIConnectionError",
         "MockRateLimitError",
         "MockAPITimeoutError",
-        "UnexpectedModelBehavior",
     }
     if error_type_name in retryable_names:
         return True
@@ -280,11 +278,7 @@ def _is_retryable_error(exception: Exception) -> bool:
     return False
 
 
-# Message pydantic-ai gives the ``UnexpectedModelBehavior`` it raises once the
-# output-retry budget is exhausted (``_agent_graph.consume_output_retry`` and
-# ``_tool_execution``). Other ``UnexpectedModelBehavior`` instances, such as a
-# function tool exceeding its retries, carry different text. Pinned by
-# ``tests/test_providers/test_failure_classification.py``.
+# Retain the legacy signal for callers raising the base exception directly.
 _OUTPUT_EXHAUSTED_PREFIX = "Exceeded maximum output retries ("
 
 
@@ -296,10 +290,10 @@ def _output_exhaustion_kind(exception: BaseException) -> FailureKind | None:
     raised by pydantic-ai does. Its cause then separates malformed JSON (or a
     missing output-tool call) from a schema rejection.
     """
-    if type(exception).__name__ != "UnexpectedModelBehavior":
-        return None
-    message = getattr(exception, "message", None)
-    if not isinstance(message, str) or not message.startswith(_OUTPUT_EXHAUSTED_PREFIX):
+    if not isinstance(exception, OutputRetriesExceeded) and not (
+        type(exception) is UnexpectedModelBehavior
+        and exception.message.startswith(_OUTPUT_EXHAUSTED_PREFIX)
+    ):
         return None
     from pydantic import ValidationError as PydanticValidationError
 
@@ -698,7 +692,7 @@ async def execute_with_retry[T](
                     logger.info("Agent '%s' interrupted while waiting to retry", agent_name)
                     raise _RetryWaitInterrupted from None
 
-    if last_error is not None and type(last_error).__name__ == "UnexpectedModelBehavior":
+    if type(last_error) is UnexpectedModelBehavior or isinstance(last_error, OutputRetriesExceeded):
         # Issue #343 parity contract: once the retry budget is exhausted on a
         # structured-output failure, re-raise the original pydantic
         # ValidationError (it names the field and expected type). pydantic-ai
