@@ -96,6 +96,15 @@ class TestUnreadableContentFailsLoudly:
         with pytest.raises(SkillManifestError, match="reference.*could not be read"):
             load_skill_content([("acme", skill)])
 
+    @pytest.mark.parametrize("prefix", [b"\xef", b"\xef\xbb"], ids=["one-byte", "two-bytes"])
+    def test_truncated_bom_reference_raises(self, tmp_path: Path, prefix: bytes) -> None:
+        """``utf-8-sig`` decodes a partial BOM to ``""``, which would drop the
+        reference as if it were empty; strict UTF-8 rejects it."""
+        skill = self._make_skill(tmp_path / "acme")
+        (skill / "references" / "bad.md").write_bytes(prefix)
+        with pytest.raises(SkillManifestError, match="reference.*could not be read"):
+            load_skill_content([("acme", skill)])
+
     def test_undecodable_manifest_raises(self, tmp_path: Path) -> None:
         skill = self._make_skill(tmp_path / "acme")
         (skill / "SKILL.md").write_bytes(b"\xff\xfe not utf-8")

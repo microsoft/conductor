@@ -201,6 +201,15 @@ class TestReadPluginAgents:
         with pytest.raises(PluginManifestError, match="invalid YAML frontmatter"):
             read_plugin_agents(root, "demo", flavor="claude")
 
+    @pytest.mark.parametrize("prefix", [b"\xef", b"\xef\xbb"], ids=["one-byte", "two-bytes"])
+    def test_truncated_bom_raises_under_claude_flavor(self, tmp_path: Path, prefix: bytes) -> None:
+        # ``utf-8-sig`` decodes a partial BOM to "", which has no frontmatter
+        # and would be skipped as documentation instead of reported unreadable.
+        root = make_plugin(tmp_path / "p", "demo", agents=["real"], agent_suffix=".md")
+        (root / "agents" / "bad.md").write_bytes(prefix)
+        with pytest.raises(PluginManifestError, match="could not be read"):
+            read_plugin_agents(root, "demo", flavor="claude")
+
     def test_missing_name_still_raises_under_both_flavors(self, tmp_path: Path) -> None:
         root = make_plugin(tmp_path / "p", "demo")
         (root / "agents").mkdir(parents=True)
