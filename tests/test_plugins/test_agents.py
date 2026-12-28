@@ -60,6 +60,17 @@ class TestReadPluginAgent:
         path = write_agent(tmp_path / "agents", "review")
         assert "tools" not in read_plugin_agent(path, "p").to_custom_agent_config()
 
+    def test_utf8_bom_agent_definition_parses(self, tmp_path: Path) -> None:
+        """Windows-authored *.agent.md files with a UTF-8 BOM must parse."""
+        path = tmp_path / "bom-agent.agent.md"
+        path.write_bytes(
+            b"\xef\xbb\xbf---\nname: bom-agent\ndescription: Handles BOM.\n---\nYou are helpful.\n"
+        )
+        agent = read_plugin_agent(path, "prs")
+        assert agent.name == "bom-agent"
+        assert agent.description == "Handles BOM."
+        assert agent.prompt == "You are helpful."
+
 
 class TestRejections:
     """Each of these would otherwise register an unusable agent."""
@@ -188,6 +199,15 @@ class TestReadPluginAgents:
             "---\nname: a\ndescription: Does things. Triggers: x, y\n---\nBody\n"
         )
         with pytest.raises(PluginManifestError, match="invalid YAML frontmatter"):
+            read_plugin_agents(root, "demo", flavor="claude")
+
+    @pytest.mark.parametrize("prefix", [b"\xef", b"\xef\xbb"], ids=["one-byte", "two-bytes"])
+    def test_truncated_bom_raises_under_claude_flavor(self, tmp_path: Path, prefix: bytes) -> None:
+        # ``utf-8-sig`` decodes a partial BOM to "", which has no frontmatter
+        # and would be skipped as documentation instead of reported unreadable.
+        root = make_plugin(tmp_path / "p", "demo", agents=["real"], agent_suffix=".md")
+        (root / "agents" / "bad.md").write_bytes(prefix)
+        with pytest.raises(PluginManifestError, match="could not be read"):
             read_plugin_agents(root, "demo", flavor="claude")
 
     def test_missing_name_still_raises_under_both_flavors(self, tmp_path: Path) -> None:

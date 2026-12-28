@@ -57,6 +57,18 @@ class TestLoadSkillContent:
         # No SKILL.md, no references/.
         assert load_skill_content([("empty", tmp_path)]) == ""
 
+    def test_strips_utf8_bom_from_manifest_and_references(self, tmp_path: Path) -> None:
+        skill = tmp_path / "bom-skill"
+        (skill / "references").mkdir(parents=True)
+        (skill / "SKILL.md").write_bytes(
+            b"\xef\xbb\xbf---\nname: bom-skill\ndescription: BOM test.\n---\nBody\n"
+        )
+        (skill / "references" / "ref.md").write_bytes(b"\xef\xbb\xbfReference body\n")
+        content = load_skill_content([("bom-skill", skill)])
+        assert "\ufeff" not in content
+        assert "# SKILL.md\n\n---\nname: bom-skill" in content
+        assert "# references/ref.md\n\nReference body" in content
+
 
 class TestUnreadableContentFailsLoudly:
     """A skill file that cannot be read must raise, not be skipped.
@@ -81,6 +93,15 @@ class TestUnreadableContentFailsLoudly:
     def test_undecodable_reference_raises(self, tmp_path: Path) -> None:
         skill = self._make_skill(tmp_path / "acme")
         (skill / "references" / "bad.md").write_bytes(b"\xff\xfe not utf-8")
+        with pytest.raises(SkillManifestError, match="reference.*could not be read"):
+            load_skill_content([("acme", skill)])
+
+    @pytest.mark.parametrize("prefix", [b"\xef", b"\xef\xbb"], ids=["one-byte", "two-bytes"])
+    def test_truncated_bom_reference_raises(self, tmp_path: Path, prefix: bytes) -> None:
+        """``utf-8-sig`` decodes a partial BOM to ``""``, which would drop the
+        reference as if it were empty; strict UTF-8 rejects it."""
+        skill = self._make_skill(tmp_path / "acme")
+        (skill / "references" / "bad.md").write_bytes(prefix)
         with pytest.raises(SkillManifestError, match="reference.*could not be read"):
             load_skill_content([("acme", skill)])
 

@@ -26,9 +26,10 @@ from typing import Any
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
-# The leading ``---`` fenced block. Anchored at the start of the file:
-# a ``---`` further down is a thematic break in the body, not metadata.
-_FRONTMATTER = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
+# The leading ``---`` fenced block. Anchored at the start of the file
+# (allowing an optional leading UTF-8 BOM): a ``---`` further down is a
+# thematic break in the body, not metadata.
+_FRONTMATTER = re.compile(r"\A\ufeff?---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 
 # Appended to parse failures by callers: the block-scalar form sidesteps
 # the colon-in-a-plain-scalar trap entirely, which is by far the most

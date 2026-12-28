@@ -62,6 +62,25 @@ class TestValidFrontmatter:
         )
         assert read_skill_frontmatter(skill).name == "acme"
 
+    def test_utf8_bom_frontmatter_parses(self, tmp_path: Path) -> None:
+        """Windows-authored SKILL.md files with a UTF-8 BOM must parse."""
+        skill_dir = tmp_path / "s"
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        (skill_dir / "SKILL.md").write_bytes(
+            b"\xef\xbb\xbf---\nname: acme\ndescription: Does acme things.\n---\nBody\n"
+        )
+        assert read_skill_frontmatter(skill_dir) == SkillFrontmatter(
+            name="acme", description="Does acme things."
+        )
+
+    def test_split_frontmatter_strips_utf8_bom(self) -> None:
+        """Direct callers passing BOM-prefixed strings still split frontmatter."""
+        from conductor.frontmatter import split_frontmatter
+
+        parsed, body = split_frontmatter("\ufeff---\nname: acme\n---\nBody\n")
+        assert parsed == {"name": "acme"}
+        assert body == "Body\n"
+
     def test_surrounding_whitespace_is_stripped(self, tmp_path: Path) -> None:
         skill = _write_skill(tmp_path / "s", "---\nname: '  acme  '\ndescription: '  D  '\n---\n")
         assert read_skill_frontmatter(skill) == SkillFrontmatter(name="acme", description="D")
