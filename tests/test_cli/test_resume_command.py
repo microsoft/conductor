@@ -17,7 +17,7 @@ from collections.abc import Callable
 from io import StringIO
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -26,6 +26,9 @@ from typer.testing import CliRunner
 
 from conductor.cli.app import app
 from conductor.engine.checkpoint import CheckpointManager
+
+if TYPE_CHECKING:
+    from conductor.bundle.oci_source import OciWorkflowSource
 
 runner = CliRunner()
 
@@ -55,6 +58,90 @@ def test_oci_resume_hint_prints_a_copyable_powershell_command() -> None:
     assert command.endswith(f"conductor resume --from {expected_path}")
 
 
+@pytest.fixture
+def isolated_oci_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    for key in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(key, str(tmp_path))
+    for key in ("OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("CONDUCTOR_NO_UPDATE_CHECK", "1")
+
+
+def _write_oci_checkpoint(source: OciWorkflowSource, run_id: str = "handoff-test") -> Path:
+    """Save an executable checkpoint for the fixture's provider probe."""
+    from conductor.bundle.oci_source import OciWorkflowFiles
+    from conductor.config.loader import ConfigLoader
+    from conductor.engine.context import WorkflowContext
+    from conductor.engine.limits import LimitEnforcer
+    from conductor.engine.workflow import WorkflowEngine
+
+    files = OciWorkflowFiles(source)
+    config = ConfigLoader(oci_files=files).load(files.entrypoint)
+    engine = WorkflowEngine(config, workflow_path=files.entrypoint, oci_files=files)
+    checkpoint = CheckpointManager.save_checkpoint(
+        files.entrypoint,
+        WorkflowContext(),
+        LimitEnforcer(),
+        "probe",
+        None,
+        {},
+        run_id=run_id,
+        resume_contract=engine._resume_contract(),
+        workflow_source=source.identity,
+    )
+    assert checkpoint is not None
+    return checkpoint
+
+
+@pytest.mark.usefixtures("isolated_oci_resume")
+@pytest.mark.parametrize("background", [False, True])
+def test_oci_resume_selects_latest_run_checkpoint_offline(
+    monkeypatch: pytest.MonkeyPatch, background: bool
+) -> None:
+    # A moved tag and a newer run must not change the selected file or executed pin.
+    from conductor.cli import bg_runner
+    from conductor.providers.copilot import CopilotProvider
+    from conductor.web.server import WebDashboard
+    from tests.oci_handoff_fixture import TAG, publish_artifact
+
+    selected = publish_artifact("selected", provider_probe=True).select()
+    latest = _write_oci_checkpoint(selected)
+    moved = publish_artifact("moved", provider_probe=True).select()
+    assert selected.identity.pinned_ref != moved.identity.pinned_ref
+    other = _write_oci_checkpoint(moved, "other")
+    older = latest.with_name("older.json")
+    _ = older.write_bytes(latest.read_bytes())
+    for minute, path in enumerate((older, latest, other)):
+        data: dict[str, JsonValue] = json.loads(path.read_text())
+        data["created_at"] = f"2026-02-24T15:0{minute}:00+00:00"
+        _ = path.write_text(json.dumps(data))
+
+    args = ["resume", TAG, "--run-id", "handoff-test", "--no-interactive"]
+    provider = CopilotProvider(mock_handler=MagicMock(return_value={"result": "offline"}))
+    with (
+        patch("conductor.bundle.oci_remote.OciRemote", side_effect=AssertionError) as transport,
+        patch("conductor.providers.registry.create_provider", return_value=provider),
+        patch.object(WebDashboard, "start"),
+        patch.object(WebDashboard, "wait_for_clients_disconnect"),
+    ):
+        if background:
+            # Run the actual child command in process without starting a detached server.
+            launch = MagicMock(url="http://127.0.0.1:9401")
+            with patch.object(bg_runner, "_spawn_bg_child", return_value=launch) as spawn:
+                parent = runner.invoke(app, [*args, "--web-bg", "--web-port", "9401"])
+            assert parent.exit_code == 0, parent.output
+            args = spawn.call_args.kwargs["cmd"][4:]
+            monkeypatch.setenv("CONDUCTOR_WEB_PORT", "9401")
+            monkeypatch.setenv("CONDUCTOR_WEB_BG", "1")
+        result = runner.invoke(app, args)
+    transport.assert_not_called()
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"branch": "selected"}
+    assert not latest.exists() and older.exists() and other.exists()
+
+
+@pytest.mark.usefixtures("isolated_oci_resume")
 @pytest.mark.parametrize(
     ("case", "error"),
     [
@@ -68,51 +155,22 @@ def test_oci_resume_hint_prints_a_copyable_powershell_command() -> None:
     ],
 )
 def test_oci_background_resume_checks_identity_before_dispatch(
-    case: str, error: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    case: str, error: str | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Requirement: the worker resumes the launched version offline, or rejects an invalid
     # launcher/checkpoint pair before dispatching any agent.
-    from conductor.bundle.oci_source import OciWorkflowFiles, OciWorkflowSource
     from conductor.cli import bg_runner
-    from conductor.config.loader import ConfigLoader
-    from conductor.engine.context import WorkflowContext
-    from conductor.engine.limits import LimitEnforcer
     from conductor.engine.workflow import WorkflowEngine
     from conductor.providers.copilot import CopilotProvider
     from conductor.web.server import WebDashboard
     from tests.oci_handoff_fixture import publish_artifact
-
-    def checkpoint_for(source: OciWorkflowSource) -> Path:
-        files = OciWorkflowFiles(source)
-        config = ConfigLoader(oci_files=files).load(files.entrypoint)
-        engine = WorkflowEngine(config, workflow_path=files.entrypoint, oci_files=files)
-        checkpoint = CheckpointManager.save_checkpoint(
-            files.entrypoint,
-            WorkflowContext(),
-            LimitEnforcer(),
-            "probe",
-            None,
-            {},
-            run_id="handoff-test",
-            resume_contract=engine._resume_contract(),
-            workflow_source=source.identity,
-        )
-        assert checkpoint is not None
-        return checkpoint
-
-    monkeypatch.chdir(tmp_path)
-    for key in ("HOME", "USERPROFILE"):
-        monkeypatch.setenv(key, str(tmp_path))
-    for key in ("OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"):
-        monkeypatch.delenv(key, raising=False)
-    monkeypatch.setenv("CONDUCTOR_NO_UPDATE_CHECK", "1")
 
     with patch(
         "conductor.bundle.oci_remote.OciRemote",
         side_effect=AssertionError("OCI transport forbidden"),
     ) as transport:
         selected = publish_artifact("selected-a", provider_probe=True).select()
-        checkpoint = checkpoint_for(selected)
+        checkpoint = _write_oci_checkpoint(selected)
         if case in {"latest-v1", "other-run"}:
             # A matching OCI reference alone must not select a different run's checkpoint.
             selector = ["--run-id", "absent"] if case == "other-run" else []
@@ -145,7 +203,7 @@ def test_oci_background_resume_checks_identity_before_dispatch(
         moved = publish_artifact("moved-b", provider_probe=True).select()
         assert moved.identity.pinned_ref != selected.identity.pinned_ref
         if case == "different-checkpoint":
-            checkpoint.write_bytes(checkpoint_for(moved).read_bytes())
+            checkpoint.write_bytes(_write_oci_checkpoint(moved).read_bytes())
         if case == "missing-identity":
             del args[1 : args.index("--oci-handoff") + 2]
         if case == "run-instead-of-file":
@@ -509,6 +567,52 @@ def test_list_run_checkpoints_as_json(concurrent_runs: tuple[Path, Path, Path]) 
         {**metadata, "created_at": "2026-02-24T15:31:00+00:00", "file_path": str(latest)},
         {**metadata, "created_at": "2026-02-24T15:30:00+00:00", "file_path": str(first)},
     ]
+
+
+@pytest.mark.usefixtures("isolated_oci_resume")
+def test_unfiltered_checkpoint_json_includes_oci_and_legacy_metadata(tmp_path: Path) -> None:
+    # Scripts need full paths, pinned OCI references and explicit nulls across formats.
+    from tests.oci_handoff_fixture import publish_artifact, save_checkpoint
+
+    workflow = _write_workflow(tmp_path)
+    legacy = _write_discoverable_checkpoint(workflow)
+    data: dict[str, JsonValue] = json.loads(legacy.read_text())
+    data["version"] = 1
+    del data["working_dir_base"], data["run_id"]
+    _ = legacy.write_text(json.dumps(data))
+
+    source = publish_artifact("poller").select()
+    current = save_checkpoint(source, tmp_path / "events.jsonl", "poll")
+    data = json.loads(current.read_text())
+    data.update(trigger="continuation", generation=3, created_at="2026-02-25T00:00:00+00:00")
+    _ = current.write_text(json.dumps(data))
+
+    result = runner.invoke(app, ["checkpoint", "list", "--json"])
+    assert result.exit_code == 0, result.output
+    rows: list[dict[str, JsonValue]] = json.loads(result.stdout)
+    continuation, failure = rows
+    assert continuation["file_path"] == str(current)
+    assert continuation["workflow"] == source.identity.pinned_ref
+    assert continuation["trigger"] == "continuation"
+    assert continuation["generation"] == 3
+    assert continuation["error_type"] is None
+    assert failure["file_path"] == str(legacy)
+    assert failure["workflow"] == str(workflow)
+    assert failure["run_id"] is None
+
+
+@pytest.mark.parametrize("oci", [False, True])
+def test_resume_run_id_reports_checkpoint_directory_error(tmp_path: Path, oci: bool) -> None:
+    # Early discovery must report the OS reason and path instead of leaking a traceback.
+    selector = "oci://registry.example/review:live" if oci else str(_write_workflow(tmp_path))
+    denied = PermissionError(13, "Permission denied", "blocked/checkpoints")
+    with patch.object(CheckpointManager, "get_checkpoints_dir", side_effect=denied):
+        result = runner.invoke(app, ["resume", selector, "--run-id", "Run-A"])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert "Permission denied" in result.stderr
+    assert "blocked/checkpoints" in result.stderr
 
 
 @pytest.mark.parametrize("background", [False, True])

@@ -1516,7 +1516,7 @@ def resume(
                 checkpoint_identity.pinned_ref,
             ):
                 raise CheckpointError("Workflow selector does not match the OCI checkpoint.")
-    except ConductorError as e:
+    except (ConductorError, OSError) as e:
         print_error(e)
         raise typer.Exit(code=1) from None
 
@@ -1557,7 +1557,7 @@ def resume(
                 background_checkpoint = CheckpointManager.load_checkpoint(resolved_checkpoint)
         if web_bg:
             _parse_oci_handoff(workflow, oci_handoff, web=web, web_port=web_port)
-    except ConductorError as e:
+    except (ConductorError, OSError) as e:
         print_error(e)
         raise typer.Exit(code=1) from None
 
