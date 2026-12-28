@@ -2506,6 +2506,10 @@ when: "status == 'success'"
 when: "score > 5 and valid"
 ```
 
+A Jinja2 condition is tested as rendered text. It does not match when the text is
+`false` or `no` (in any case), `0`, `0.0`, `-0.0`, empty, or `None` (a null value). An empty
+list or object renders as `[]` or `{}`, which matches, so test its `length` instead.
+
 ### Special Destinations
 
 Routes are evaluated only after an agent succeeds. To handle an agent's failure, see
