@@ -117,6 +117,13 @@ def peer(receipt: Path, *, system_root_carrier: bool = False) -> int:
     return 0
 
 
+def _publish_launch(path: Path, snapshot: dict[str, object]) -> None:
+    """Keep the previous receipt readable until the new snapshot is complete."""
+    pending = path.with_suffix(".tmp")
+    pending.write_text(json.dumps(snapshot), encoding="utf-8")
+    pending.replace(path)
+
+
 def main() -> int:
     """Keep Docker control traffic out of the SDK's protocol channel."""
     argv = sys.argv[1:]
@@ -211,7 +218,7 @@ def main() -> int:
             "mode": mode,
             "joined": False,
         }
-        launcher.write_text(json.dumps(launch), encoding="utf-8")
+        _publish_launch(launcher, launch)
         try:
             code = child.wait(timeout=20)
         except subprocess.TimeoutExpired:
@@ -220,7 +227,7 @@ def main() -> int:
             raise
         launch["joined"] = True
         launch["exit_code"] = code
-        launcher.write_text(json.dumps(launch), encoding="utf-8")
+        _publish_launch(launcher, launch)
         return code
 
 

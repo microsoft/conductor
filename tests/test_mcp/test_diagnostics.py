@@ -138,7 +138,9 @@ async def test_diagnostic_caller_child_and_concurrent_local_context(
     realm, outcome, monkeypatch, caplog
 ):
     # Requirement: caller/child SDK records are private; overlapping ordinary calls stay visible.
-    config = placement_config()
+    # Use the same lightweight JSON-RPC peer on both sides. The SDK's shutdown
+    # grace period must not have to cover teardown of a full Python server stack.
+    config = placement_config(failure="diagnostic-root")
     caplog.set_level(logging.DEBUG)
     entered = anyio.Event()
     local_finished = anyio.Event()
