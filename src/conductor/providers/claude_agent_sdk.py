@@ -670,27 +670,14 @@ def _find_claude_cli() -> Path | None:
     except Exception:
         logger.debug("Bundled CLI probe failed", exc_info=True)
 
-    path_hit = shutil.which("claude")
-    if path_hit:
-        return Path(path_hit)
+    # An earlier npm shim can hide claude.exe later on PATH. Check both hits:
+    # PATHEXT can even resolve "claude.exe" to "claude.exe.cmd". Unlike the SDK
+    # we also run an auth probe, so never return a batch script for it to launch.
+    for name in ("claude", "claude.exe") if is_windows else ("claude",):
+        path_hit = shutil.which(name)
+        if path_hit and (not is_windows or Path(path_hit).suffix.lower() in {".exe", ".com"}):
+            return Path(path_hit)
 
-    # SDK's hardcoded fallback locations — keep in sync with
-    # claude_agent_sdk._internal.transport.subprocess_cli._find_cli.
-    #
-    # Audited against claude-agent-sdk 0.2.87, the version uv.lock pins. That
-    # version has *no* platform branch in _find_cli: it probes all six of these
-    # on every OS, Windows included. So this narrows conductor's *report* only —
-    # the SDK will still spawn a planted binary even when this returns None.
-    # Later SDKs (>= 0.2.13x) refuse the driveless entry; this matches that
-    # behaviour ahead of the pin.
-    #
-    # Only "/usr/local/bin/claude" is driveless, so only it is dropped on
-    # Windows: a rooted but driveless path resolves against the current drive
-    # (C:\usr\local\bin\claude), which any unprivileged local user can create.
-    # The other five are Path.home()-anchored and carry no such risk — dropping
-    # those would report "no CLI" for a Windows user whose CLI sits at
-    # ~/.claude/local/claude, where Claude Code's own local installer puts it,
-    # and the SDK would find and run it.
     # ``Path.home()`` raises when no home can be resolved — ``RuntimeError``
     # when every source is missing (Windows with no ``USERPROFILE`` /
     # ``HOMEDRIVE``, as under a cleared test environment), ``OSError`` from the
@@ -704,6 +691,13 @@ def _find_claude_cli() -> Path | None:
         logger.debug("Home directory unavailable; skipping home-anchored CLI paths")
         home = None
 
+    if is_windows:
+        # SDK 0.2.140 skips POSIX wrappers and the current-drive /usr/local path.
+        if home is None:
+            return None
+        native = home / ".local/bin/claude.exe"
+        return native if native.exists() and native.is_file() else None
+
     def _under_home(relative: str) -> Path | None:
         return None if home is None else home / relative
 
@@ -711,7 +705,7 @@ def _find_claude_cli() -> Path | None:
     # platform or this process cannot have, and is dropped rather than probed.
     candidates: tuple[Path | None, ...] = (
         _under_home(".npm-global/bin/claude"),
-        None if is_windows else Path("/usr/local/bin/claude"),
+        Path("/usr/local/bin/claude"),
         _under_home(".local/bin/claude"),
         _under_home("node_modules/.bin/claude"),
         _under_home(".yarn/bin/claude"),
@@ -2027,6 +2021,11 @@ class ClaudeAgentSdkProvider(AgentProvider):
         if context is None:
             context = self._capture_auth_context(os.getcwd())
         mode = context.auth_mode
+        install_hint = (
+            "Install the native Claude Code CLI (claude.exe) or use the bundled Windows wheel."
+            if sys.platform == "win32"
+            else "Install with: npm install -g @anthropic-ai/claude-code"
+        )
 
         api_key = context.finalized_child_env.get("ANTHROPIC_API_KEY", "")
         api_key_present = bool(api_key.strip())
@@ -2074,10 +2073,7 @@ class ClaudeAgentSdkProvider(AgentProvider):
                     requested_mode="api_key",
                     inferred_mode="api_key",
                     ready=False,
-                    error=(
-                        "Claude CLI not found (required for api_key mode). "
-                        "Install with: npm install -g @anthropic-ai/claude-code"
-                    ),
+                    error=f"Claude CLI not found (required for api_key mode). {install_hint}",
                 )
             if api_key_present:
                 return ClaudeAuthStatus(
@@ -2100,10 +2096,7 @@ class ClaudeAgentSdkProvider(AgentProvider):
                     requested_mode="auto",
                     inferred_mode="api_key",
                     ready=False,
-                    error=(
-                        "Claude CLI not found. "
-                        "Install with: npm install -g @anthropic-ai/claude-code"
-                    ),
+                    error=f"Claude CLI not found. {install_hint}",
                 )
             return ClaudeAuthStatus(
                 requested_mode="auto",
@@ -2119,9 +2112,7 @@ class ClaudeAgentSdkProvider(AgentProvider):
                 requested_mode=mode,
                 inferred_mode="subscription",
                 ready=False,
-                error=(
-                    "Claude CLI not found. Install with: npm install -g @anthropic-ai/claude-code"
-                ),
+                error=f"Claude CLI not found. {install_hint}",
             )
 
         try:
