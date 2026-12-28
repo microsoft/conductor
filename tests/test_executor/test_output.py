@@ -543,6 +543,13 @@ class TestValidateOutputConstraints:
         with pytest.raises(ValidationError, match="errors.*maxItems 0.*got 2"):
             validate_output({"sources": [1], "errors": ["a", "b"]}, schema)
 
+    def test_exact_zero_items(self) -> None:
+        # Equal zero bounds require an empty array, not an unbounded one.
+        schema = {"errors": OutputField(type="array", minItems=0, maxItems=0)}
+        validate_output({"errors": []}, schema)
+        with pytest.raises(ValidationError, match="errors.*maxItems 0.*got 1"):
+            validate_output({"errors": ["unexpected"]}, schema)
+
     def test_minimum_passes(self) -> None:
         """A number meeting minimum must pass."""
         schema = {"value": OutputField(type="number", minimum=0)}

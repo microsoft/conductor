@@ -409,9 +409,11 @@ Output field definitions support optional validation constraints to enforce valu
 
 - **Inclusive Bounds**: `minimum`, `maximum`, `minLength`, and `maxLength` represent inclusive bounds.
 - **Array Length**: Set either `minItems` or `maxItems`, or both, to non-negative
-  integers. Omit a bound instead of setting it to `null`. Equal bounds
-  require an exact count. `minItems` cannot exceed
-  `maxItems`. Bounds apply to the array where you declare them, even without
+  integers. Each bound must fit in a native unsigned integer (`usize`):
+  at most 18,446,744,073,709,551,615 on 64-bit Python or 4,294,967,295 on
+  32-bit Python. Omit a bound instead of setting it to `null`. Equal bounds
+  require an exact count. `minItems` cannot exceed `maxItems`.
+  Bounds apply to the array where you declare them, even without
   an `items` schema. A nullable array can still be `null`; a `null` element
   counts as one item. Conductor rejects an out-of-range array rather than
   truncating it. Providers that support output recovery can ask the model to

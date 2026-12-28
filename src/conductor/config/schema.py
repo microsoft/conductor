@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import functools
 import math
+import sys
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Annotated, Any, Literal, get_args
 from urllib.parse import urlparse
@@ -224,7 +225,8 @@ class BundleConfig(BaseModel):
         return v
 
 
-_ItemCount = Annotated[int, Field(strict=True, ge=0)]
+# Pydantic Core stores list bounds as Rust usize, the unsigned counterpart of Py_ssize_t.
+_ItemCount = Annotated[int, Field(strict=True, ge=0, le=2 * sys.maxsize + 1)]
 
 
 class OutputField(BaseModel):

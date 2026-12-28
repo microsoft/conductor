@@ -728,7 +728,7 @@ Constraints apply recursively inside object properties and array items.
 | `pattern` | `string` | Regex, Python `re.search` semantics on every provider. Unanchored unless you write `^`/`$`. Bounded to 1 second, so a backtracking pattern fails validation instead of hanging the run. |
 | `minimum` / `maximum` | `number` | Inclusive numeric bounds. |
 | `minLength` / `maxLength` | `string` | Inclusive length bounds. |
-| `minItems` / `maxItems` | `array` | Inclusive, non-negative integer counts. Either bound works without `items`. |
+| `minItems` / `maxItems` | `array` | Inclusive integer counts from 0 to `2^64 - 1` on 64-bit Python (`2^32 - 1` on 32-bit Python). Either bound works without `items`. |
 | `nullable` | any | Permit null. Default `false`. |
 | `required` | object properties | Default `true`. Rejected on a root-level output field — valid only inside `properties`. |
 
