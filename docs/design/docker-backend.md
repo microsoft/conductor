@@ -262,6 +262,7 @@ All Docker resources created by Conductor use predictable naming patterns and me
 
 * **Named volume**: `conductor-ws-<run_id>`
 * **Execution container** (scripts and direct MCP): `conductor-<run_id[:8]>-<sha1(step name or command)[:8]>-<attempt>`
+* **Agent runner**: `conductor-<run_id[:8]>-runner-<uuid8>`
 * **Scratch container**: `conductor-stage-<run_id[:8]>-<uuid6>`
 
 The run incarnation is carried as a label rather than a name segment, and the
@@ -270,7 +271,7 @@ into a container name. Every resource carries tracking labels:
 * `io.conductor.managed = "true"`
 * `io.conductor.run_id = "<run_id>"`
 * `io.conductor.workspace = "<run_id>"`
-* `io.conductor.resource = "exec" | "scratch" | "workspace"`
+* `io.conductor.resource = "exec" | "runner" | "scratch" | "workspace"`
 * `io.conductor.incarnation = "<incarnation>"`
 
 Execution containers additionally carry:
@@ -279,12 +280,22 @@ Execution containers additionally carry:
 
 For direct MCP, the server name is the step identity.
 
+Names help operators find resources; they are not proof of ownership.
+Conductor uses the full container ID returned by `docker create` for subsequent
+operations, including staging copies, agent calls and cleanup. It checks the
+volume labels after creating a container and before starting it or copying
+workspace files. A failed create does not authorize removal by name.
+
+An ephemeral run may replace a stale volume only when the ownership labels
+identify an older ephemeral workspace of the same run. A conflicting volume
+with missing ownership information or a retention label is not replaced.
+
 ### Finalization Protocol
 
 When a workflow run concludes (whether successfully, on failure, or upon cancellation):
 
 1. The engine invokes `DockerRunnerBackend.finalize_run()` after registered lease resources have been released.
-2. Conductor inspects containers associated with the lease and attempts to remove those whose ownership labels and names match. If it recorded a full container ID for a name, it also checks that ID and leaves a same-name replacement alone.
+2. Conductor inspects containers associated with the lease and attempts removal by full ID only when ownership labels and names match. If it recorded a full container ID for a name, it also checks that ID and leaves a same-name replacement alone.
 3. If the workspace is not retained, Conductor attempts to remove the named volume `conductor-ws-<run_id>` after verifying its ownership labels.
 
 For direct MCP, the engine first attempts to close the SDK connection, then
@@ -388,6 +399,11 @@ dedicated, disposable CI daemon with no workspace to retain.
 
 ## Resume Semantics and Seeding Asymmetry
 
+For a retained workspace, surviving script, direct MCP or agent runner
+containers block attachment, even if stopped. Conductor does not remove or
+adopt them during attachment. Follow the [manual recovery guidance](#orphaned-resource-cleanup)
+before retrying. Stopped scratch containers are used only for copying files.
+
 When a workflow is resumed using `conductor resume`:
 
 1. **Workspace attachment or fresh materialization**: If the workflow configured a retained workspace policy (`persistence: durable` or `on-failure`), the Docker backend verifies and re-attaches the existing volume using `attach_run` without re-staging files. If the policy is `ephemeral`, Conductor provisions a fresh workspace lease and stages the bundle into a new volume. Full details live in [Retained Workspace Lifecycle](./workspace-lifecycle.md).
@@ -404,8 +420,7 @@ Workflows can combine local and Docker script steps across different profiles:
 
 The following capabilities are deferred to future architecture milestones:
 
-1. **Agent execution realms (Step 7)**: Running LLM agent tool loops and MCP servers inside container sandboxes.
-2. **Local bind-mount optimization**: Mounting local workspace directories directly for local development.
-3. **Read-only `/workspace/source` mount**: Providing a separate immutable view of workflow source files alongside a writable output directory.
-4. **Volume snapshot resumption and quotas (Step 8)**: Checkpointing volume states between steps and enforcing volume size limits.
-5. **Configurable pull policy**: Explicit `pull_policy` settings (`always`, `missing`, `never`).
+1. **Local bind-mount optimization**: Mounting local workspace directories directly for local development.
+2. **Read-only `/workspace/source` mount**: Providing a separate immutable view of workflow source files alongside a writable output directory.
+3. **Volume snapshot resumption and quotas (Step 8)**: Checkpointing volume states between steps and enforcing volume size limits.
+4. **Configurable pull policy**: Explicit `pull_policy` settings (`always`, `missing`, `never`).
