@@ -6,6 +6,7 @@ declared output schemas.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from typing import Any
@@ -14,6 +15,12 @@ from conductor.config.schema import PATTERN_MATCH_TIMEOUT_SECONDS, OutputField
 from conductor.exceptions import ValidationError
 
 logger = logging.getLogger(__name__)
+
+_CONTAINER_START = re.compile(r"[{\[]")
+
+# A bracketed run that closes without any JSON structure, such as ``{x}`` or
+# ``[see docs]``. Anything else that fails to decode is a malformed payload.
+_PROSE_FRAGMENT = re.compile(r"""\{[^{}\[\]:'"]*\}|\[(?!\s*['"])[^{}\[\]]*\]""")
 
 
 def validate_output(
@@ -256,6 +263,47 @@ def check_type(value: Any, expected: str) -> bool:
     return isinstance(value, expected_types)
 
 
+def scan_json_payload(text: str) -> Any:
+    """Decode the JSON payload in text that may have prose around it.
+
+    Containers are decoded whole, outermost first, so a member of a malformed
+    or truncated payload is never returned in its place. The first object wins.
+    An array is returned only when no object follows it, because prose can
+    contain citations such as ``[1]``.
+
+    Args:
+        text: Response text, already stripped of code fences if it had any.
+
+    Returns:
+        The decoded object or array, or a scalar if that is the whole text.
+
+    Raises:
+        json.JSONDecodeError: If a payload is malformed or there is none.
+    """
+    decoder = json.JSONDecoder()
+    first_array: list[Any] | None = None
+    pos = 0
+    while (opener := _CONTAINER_START.search(text, pos)) is not None:
+        start = opener.start()
+        try:
+            value, pos = decoder.raw_decode(text, start)
+        except json.JSONDecodeError as e:
+            prose = _PROSE_FRAGMENT.match(text, start)
+            # Text before the error position means part of a payload decoded.
+            if prose is None or text[start + 1 : e.pos].strip():
+                raise
+            pos = prose.end()
+            continue
+        if isinstance(value, dict):
+            return value
+        if first_array is None:
+            first_array = value
+
+    if first_array is not None:
+        return first_array
+    return json.loads(text)
+
+
 def parse_json_output(raw_response: str) -> dict[str, Any]:
     """Parse JSON from an agent's raw response.
 
@@ -271,8 +319,6 @@ def parse_json_output(raw_response: str) -> dict[str, Any]:
     Raises:
         ValidationError: If JSON parsing fails.
     """
-    import json
-
     text = re.sub(
         r"^(?:\s*<think>.*?</think>\s*)+",
         "",
@@ -303,52 +349,14 @@ def parse_json_output(raw_response: str) -> dict[str, Any]:
     if greedy:
         text = greedy.group(1).strip()
 
-    # Scan for the first valid JSON object (or array fallback) using raw_decode
-    # so trailing prose and earlier non-JSON braces/brackets do not break parsing.
-    decoder = json.JSONDecoder()
-    first_non_dict: Any = None
-    has_non_dict = False
-    last_error: json.JSONDecodeError | None = None
-    pos = 0
-    while pos < len(text):
-        obj_start = text.find("{", pos)
-        arr_start = text.find("[", pos)
-        if obj_start < 0 and arr_start < 0:
-            break
-        if obj_start >= 0 and (arr_start < 0 or obj_start < arr_start):
-            idx = obj_start
-        else:
-            idx = arr_start
-        try:
-            result, end = decoder.raw_decode(text, idx)
-            if isinstance(result, dict):
-                return result
-            if not has_non_dict:
-                first_non_dict = result
-                has_non_dict = True
-            pos = end
-        except json.JSONDecodeError as e:
-            last_error = e
-            if text[idx + 1 : e.pos].strip():
-                # Partial JSON structure was already parsed before failing;
-                # do not descend into nested objects/arrays of a truncated or
-                # malformed outer payload.
-                break
-            pos = max(idx + 1, e.pos)
-
-    if has_non_dict:
-        return {"result": first_non_dict}
-
-    if last_error is None:
-        try:
-            result = json.loads(text)
-            if isinstance(result, dict):
-                return result
-            return {"result": result}
-        except json.JSONDecodeError as e:
-            last_error = e
-
-    raise ValidationError(
-        f"Failed to parse JSON from agent response: {last_error}",
-        suggestion="Ensure agent outputs valid JSON format",
-    ) from last_error
+    try:
+        result = scan_json_payload(text)
+    except json.JSONDecodeError as e:
+        raise ValidationError(
+            f"Failed to parse JSON from agent response: {e}",
+            suggestion="Ensure agent outputs valid JSON format",
+        ) from e
+    if isinstance(result, dict):
+        return result
+    # If result is not a dict, wrap it
+    return {"result": result}

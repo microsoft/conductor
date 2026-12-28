@@ -835,6 +835,23 @@ class TestExtractJson:
         with pytest.raises(ValueError, match="Could not extract JSON"):
             provider._extract_json('{"a": invalid, "b": {"c": 1}}')
 
+    @pytest.mark.parametrize("template", ["{}", "```json\n{}\n```"], ids=["plain", "fenced"])
+    @pytest.mark.parametrize("key", ["person", "'person'"], ids=["unquoted", "single-quoted"])
+    def test_extract_json_malformed_first_key_does_not_return_nested_object(
+        self, template: str, key: str
+    ) -> None:
+        """An outer object that fails at its first key must not yield a nested object."""
+        provider = CopilotProvider(mock_handler=stub_handler)
+
+        with pytest.raises(ValueError, match="Could not extract JSON"):
+            provider._extract_json(template.replace("{}", f'{{{key}: {{"name": "Alice"}}}}'))
+
+    def test_extract_json_prefers_object_over_preceding_citation(self) -> None:
+        """A bracketed citation before a JSON object must not be returned as the payload."""
+        provider = CopilotProvider(mock_handler=stub_handler)
+
+        assert provider._extract_json('Note [1]: {"a": 1}') == {"a": 1}
+
 
 class TestLogRecoveryAttempt:
     """Tests for idle recovery attempt logging."""

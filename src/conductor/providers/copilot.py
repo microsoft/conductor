@@ -38,7 +38,7 @@ from conductor.exceptions import (
 )
 from conductor.execution.errors import ExecutionSpecError
 from conductor.execution.types import ManagedWorkspaceContext, ProcessLaunchSpec
-from conductor.executor.output import validate_output
+from conductor.executor.output import scan_json_payload, validate_output
 from conductor.providers._event_format import (
     emit_parse_recovery_event,
     extract_tool_result_text,
@@ -2767,11 +2767,15 @@ class CopilotProvider(AgentProvider):
 
             self._report_model_mismatch(agent_name, agent_model, sdk_response, event_callback)
 
-            content: dict[str, Any]
             try:
-                content = self._extract_json(sdk_response.content)
+                extracted = self._extract_json(sdk_response.content)
             except (json.JSONDecodeError, ValueError):
-                content = {"result": sdk_response.content}
+                extracted = None
+            # As with partial output, nothing validates a follow-up, so a
+            # non-object must not reach the engine as ``AgentOutput.content``.
+            content: dict[str, Any] = (
+                extracted if isinstance(extracted, dict) else {"result": sdk_response.content}
+            )
 
             tokens_used = None
             if sdk_response.input_tokens is not None and sdk_response.output_tokens is not None:
@@ -2842,29 +2846,10 @@ class CopilotProvider(AgentProvider):
             except json.JSONDecodeError:
                 pass
 
-        # Scan for the first valid JSON object using raw_decode so trailing
-        # prose and earlier non-JSON braces do not break extraction.
-        decoder = json.JSONDecoder()
-        pos = 0
-        while pos < len(text):
-            idx = text.find("{", pos)
-            if idx < 0:
-                break
-            try:
-                result, _ = decoder.raw_decode(text, idx)
-                if isinstance(result, dict):
-                    return result
-            except json.JSONDecodeError as e:
-                if text[idx + 1 : e.pos].strip():
-                    # Partial JSON structure was already parsed before failing;
-                    # do not descend into nested objects of a truncated or
-                    # malformed outer payload.
-                    break
-                pos = max(idx + 1, e.pos)
-                continue
-            pos = idx + 1
-
-        raise ValueError(f"Could not extract JSON from response: {content[:500]}...")
+        try:
+            return scan_json_payload(text)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"Could not extract JSON from response: {content[:500]}...") from e
 
     def _build_prompt_schema(
         self, schema: dict[str, OutputField], depth: int = 0

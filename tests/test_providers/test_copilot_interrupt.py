@@ -392,6 +392,23 @@ class TestSendFollowup:
         assert session._disconnected is True
 
     @pytest.mark.asyncio
+    async def test_send_followup_keeps_prose_with_citation_as_text(self) -> None:
+        """A bracketed citation in a prose reply must not become the content."""
+        provider = CopilotProvider(mock_handler=lambda a, p, c: {})
+        reply = "Python 3 is covered in [1]."
+
+        with (
+            patch.object(
+                provider, "_send_and_wait", AsyncMock(return_value=SDKResponse(content=reply))
+            ),
+            patch("conductor.cli.app.is_verbose", return_value=False),
+            patch("conductor.cli.app.is_full", return_value=False),
+        ):
+            result = await provider.send_followup(FakeSession(), "Focus on Python 3")
+
+        assert result.content == {"result": reply}
+
+    @pytest.mark.asyncio
     async def test_send_followup_disconnects_session(self) -> None:
         """send_followup always disconnects the session, even on error."""
         provider = CopilotProvider(mock_handler=lambda a, p, c: {})

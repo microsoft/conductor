@@ -8,6 +8,7 @@ Tests cover:
 - JSON parsing from raw responses
 """
 
+import json
 import time
 from typing import Any
 
@@ -483,6 +484,28 @@ class TestParseJsonOutput:
         raw = '{"a": invalid, "b": {"c": 1}}'
         with pytest.raises(ValidationError, match="Failed to parse JSON"):
             parse_json_output(raw)
+
+    @pytest.mark.parametrize("template", ["{}", "```json\n{}\n```"], ids=["plain", "fenced"])
+    @pytest.mark.parametrize("key", ["person", "'person'"], ids=["unquoted", "single-quoted"])
+    def test_parse_json_malformed_first_key_does_not_return_nested_object(
+        self, template: str, key: str
+    ) -> None:
+        """An outer object that fails at its first key must not yield a nested object."""
+        raw = template.replace("{}", f'{{{key}: {{"name": "Alice"}}}}')
+        with pytest.raises(ValidationError, match="Failed to parse JSON"):
+            parse_json_output(raw)
+
+    def test_parse_json_citation_does_not_override_truncated_object(self) -> None:
+        """A citation must not be returned when the payload after it is truncated."""
+        raw = 'Note [1]: {"result": [2,'
+        with pytest.raises(ValidationError, match="Failed to parse JSON") as exc_info:
+            parse_json_output(raw)
+        assert isinstance(exc_info.value.__cause__, json.JSONDecodeError)
+
+    @pytest.mark.parametrize("fragment", ["{x, y}", "[see docs]", "[the user's note]"])
+    def test_parse_json_skips_bracketed_prose(self, fragment: str) -> None:
+        """Bracketed prose without JSON structure must not block a later object."""
+        assert parse_json_output(f'Given {fragment}: {{"a": 1}}') == {"a": 1}
 
 
 class TestValidateOutputConstraints:
