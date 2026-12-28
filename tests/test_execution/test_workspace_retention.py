@@ -187,7 +187,8 @@ async def test_attach_refuses_surviving_owner_execution_container(
         await DockerRunnerBackend(binary).attach_run(
             run, WorkspaceIdentity("docker", lease.lease_id, lease.incarnation)
         )
-    assert "docker rm -f" in str(rejected.value)
+    # Requirement: refusal must not advise removal by a reusable container name.
+    assert "docker rm -f" not in str(rejected.value)
     later = commands(log)[start:]
     assert not any(argv[0] in {"rm", "kill", "cp", "start"} for argv in later)
     assert name in json.loads((store / "containers.json").read_text(encoding="utf-8"))
@@ -396,7 +397,8 @@ async def test_attached_volume_race_fails_closed(
         assert json.loads((volume / "labels.json").read_text(encoding="utf-8")) == {}
         create = next(argv for argv in later if argv[0] == "create" and "--env-file" in argv)
         container_name = create[create.index("--name") + 1]
-        assert ["rm", "-f", container_name] in later
+        (removed,) = [argv[-1] for argv in later if argv[:2] == ["rm", "-f"]]
+        assert len(removed) == 64 and removed != container_name
         containers = json.loads((store / "containers.json").read_text(encoding="utf-8"))
         assert container_name not in containers
     else:

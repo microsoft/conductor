@@ -543,6 +543,21 @@ class TestRouterEdgeCases:
         result = router.evaluate(routes, {"value": ""}, {})
         assert result.target == "empty"
 
+    @pytest.mark.parametrize("when", ["{{ output.blocker }}", "blocker"])
+    def test_null_is_falsy_in_both_syntaxes(self, when: str) -> None:
+        """Test that a null field does not match in Jinja2 or simpleeval conditions."""
+        router = Router()
+        routes = [
+            RouteDef(to="escalate", when=when),
+            RouteDef(to="publish"),
+        ]
+
+        result = router.evaluate(routes, {"blocker": "failing check"}, {})
+        assert result.target == "escalate"
+
+        result = router.evaluate(routes, {"blocker": None}, {})
+        assert result.target == "publish"
+
 
 class TestContinuationCarries:
     """``$continue`` routes render ``with:`` only when selected (issue #669)."""

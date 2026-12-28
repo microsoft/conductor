@@ -699,6 +699,20 @@ class TestTemplateRendererEvaluateCondition:
         )
         assert result is False
 
+    @pytest.mark.parametrize("value", [None, 0.0, -0.0])
+    @pytest.mark.parametrize("expression", ["{{ value }}", "  {{ value }}\n"])
+    def test_evaluate_condition_null_and_float_zero(
+        self, expression: str, value: float | None
+    ) -> None:
+        """Test that null and float zero evaluate to False."""
+        renderer = TemplateRenderer()
+        assert renderer.evaluate_condition(expression, {"value": value}) is False
+
+    def test_evaluate_condition_none_text_is_truthy(self) -> None:
+        """Test that the ordinary text "none" is not read as a null value."""
+        renderer = TemplateRenderer()
+        assert renderer.evaluate_condition("{{ value }}", {"value": "none"}) is True
+
     def test_evaluate_condition_truthy_string(self) -> None:
         """Test that non-empty, non-boolean string evaluates to True."""
         renderer = TemplateRenderer()

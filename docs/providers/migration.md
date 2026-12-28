@@ -27,7 +27,7 @@ This guide provides a step-by-step path to migrate workflows from GitHub Copilot
 - Understanding of your workflow behavior/output expectations
 - Time to test and validate (plan 30-60 minutes per workflow)
 
-Conductor's Claude provider also requires `pydantic-ai-slim[anthropic]>=2.60.0,<3`
+Conductor's Claude provider also requires `pydantic-ai-slim[anthropic]>=2.82.0,<3`
 and `httpx2>=2.12.0,<3`. Installing Conductor with its lockfile provides the compatible
 set; these SDK changes do not alter the workflow YAML migration steps below.
 

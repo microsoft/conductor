@@ -8,12 +8,16 @@ deterministic agent runs.
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import CompactionModelRequest, CompactionRequest
+from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import (
+    CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -23,18 +27,18 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.usage import RequestUsage
+from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
+from pydantic_ai_harness import compaction as sdk
 
-from conductor.config.schema import AgentDef
+from conductor.config.schema import AgentDef, ToolOutputConfig
 from conductor.providers._pydantic_ai.agent_builder import build_agent
 from conductor.providers._pydantic_ai.compaction import (
     CompactionConfig,
     _density_text_token_bound,
-    _estimate_context_tokens,
-    _estimate_context_tokens_density,
-    _FailOpenCompactionWrapper,
-    _TierWrapper,
+    _TieredCompaction,
     build_tiered_compaction,
 )
 from conductor.providers._pydantic_ai.compaction_window import resolve_compaction_plan
@@ -121,221 +125,112 @@ def _build_agent_fn_for_test(
 
 
 def _streaming_function_model(
-    function: Any,
-) -> Any:
-    """Wrap a synchronous/async model function for both request and stream paths.
+    function: Callable[[list[ModelMessage], AgentInfo], Awaitable[ModelResponse]],
+) -> FunctionModel:
+    """Use the same model for streamed conversation calls and non-streamed summaries."""
 
-    Pydantic AI's ``Agent.run`` may call ``request_stream`` depending on build
-    options, so a ``FunctionModel`` needs a ``stream_function`` that yields the
-    same content as deltas.
-    """
-    from collections.abc import AsyncIterator
-
-    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
-    from pydantic_ai.models.function import DeltaToolCall, FunctionModel
-
-    async def _stream_function(messages: list[Any], info: Any) -> AsyncIterator[Any]:  # type: ignore[return-type]
-        if asyncio.iscoroutinefunction(function):
-            response = await function(messages, info)
-        else:
-            response = function(messages, info)
-        if isinstance(response, ModelResponse):
-            for part in response.parts:
-                if isinstance(part, TextPart):
-                    yield part.content
-                elif isinstance(part, ToolCallPart):
-                    yield DeltaToolCall(
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        response = await function(messages, info)
+        for part in response.parts:
+            if isinstance(part, TextPart):
+                yield part.content
+            else:
+                assert isinstance(part, ToolCallPart)
+                yield {
+                    0: DeltaToolCall(
                         name=part.tool_name,
                         json_args=part.args_as_json_str(),
                         tool_call_id=part.tool_call_id,
                     )
-                else:
-                    yield part
-        else:
-            yield response
+                }
 
-    return FunctionModel(function=function, stream_function=_stream_function)
+    return FunctionModel(function=function, stream_function=stream)
 
 
-def _build_agent_fn_with_tool_call(
-    *,
-    output_type: type | None = None,
-    summarizer_keep_messages: int | None = None,
-) -> Any:
-    """Return a build_agent_fn closure that returns a FunctionModel-backed agent.
-
-    The model returns a tool call on its first request and a text answer on the
-    second. This lets tests exercise multi-request runs and usage-limit
-    accounting without calling a real API.
-
-    Args:
-        output_type: Optional output type for the agent.
-        summarizer_keep_messages: When set, overrides the default
-            ``keep_messages=20`` on the summarizing compaction tier so
-            summarization fires even on a short message history.
-    """
-    from pydantic_ai.tools import Tool
-
-    def noop_tool() -> str:
-        return "ok"
-
-    call_count: list[int] = [0]
-
-    async def _model_func(messages: list[Any], info: Any) -> Any:
-        from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
-
-        call_count[0] += 1
-        has_tools = bool(getattr(info, "function_tools", None))
-        if call_count[0] == 1 and has_tools:
-            return ModelResponse(parts=[ToolCallPart(tool_name="noop_tool", args={})])
-        return ModelResponse(parts=[TextPart(content="done")])
-
-    def build_agent_fn(
-        toolsets: list[Any], *, max_parse_recovery_attempts: int, compaction: Any = None
-    ) -> Any:
-        capabilities: list[Any] = []
-        if compaction is not None:
-            if summarizer_keep_messages is not None:
-                # Rebuild the tiered stack with a low keep_messages so the
-                # summarizer fires on the short test history.
-                capabilities.append(
-                    _build_tiered_compaction_with_keep(compaction, summarizer_keep_messages)
-                )
-            else:
-                capabilities.append(build_tiered_compaction(compaction))
-        agent = Agent(
-            model=_streaming_function_model(_model_func),
-            output_type=output_type or str,
-            system_prompt="",
-            name="test-agent",
-            tools=[Tool(noop_tool)],
-            capabilities=capabilities,
-        )
-        return agent
-
-    return build_agent_fn
+def _history() -> list[ModelMessage]:
+    """Leave a removable prefix before the protected twenty-message tail."""
+    return [
+        ModelRequest(parts=[UserPromptPart("original task")]),
+        ModelResponse(parts=[TextPart("old " * 8_000)]),
+        ModelRequest(parts=[UserPromptPart("earlier")]),
+        ModelResponse(parts=[TextPart("ok")]),
+        *[
+            message
+            for i in range(10)
+            for message in (
+                ModelRequest(parts=[UserPromptPart(f"turn {i}")]),
+                ModelResponse(parts=[TextPart("ok")]),
+            )
+        ],
+    ]
 
 
-def _build_tiered_compaction_with_keep(config: Any, keep_messages: int) -> Any:
-    """Build the tiered compaction stack with a custom summarizer keep_messages."""
-    from pydantic_ai_harness.compaction import (  # type: ignore[import-not-found]
-        ClearToolResults,
-        SlidingWindowCompaction,
-        SummarizingCompaction,
-        TieredCompaction,
+def _summaries(messages: list[ModelMessage]) -> list[str | None]:
+    return [p.content for m in messages for p in m.parts if isinstance(p, CompactionPart)]
+
+
+async def _compact(
+    capability: _TieredCompaction, messages: list[ModelMessage], ctx: RunContext[None] | None = None
+) -> list[ModelMessage]:
+    """Drive the public hooks without running the conversation model."""
+    model = TestModel(custom_output_text="summary")
+    ctx = ctx or RunContext(deps=None, model=model, usage=RunUsage(), messages=messages)
+    params = ModelRequestParameters()
+    context = ModelRequestContext(
+        model=model, model_settings=None, messages=messages, model_request_parameters=params
     )
-
-    clear_tier = _TierWrapper(
-        ClearToolResults(max_messages=1, keep_pairs=3),
-        tier_name="clear_tool_results",
+    with patch.object(ctx, "request_compaction") as requested:
+        prepared = await capability.prepare_model_request(ctx, context)
+    assert prepared is context
+    if not requested.called:
+        return prepared.messages
+    requested.assert_called_once_with(reason="threshold")
+    request = CompactionRequest(
+        reason="threshold",
+        messages=prepared.messages,
+        conversation_request=CompactionModelRequest(model=model, settings=None, parameters=params),
     )
-    summarize_tier = _TierWrapper(
-        SummarizingCompaction(max_messages=1, keep_messages=keep_messages, model=None),
-        tier_name="summarizing",
-    )
-    slide_tier = _TierWrapper(
-        SlidingWindowCompaction(max_messages=1, keep_messages=20),
-        tier_name="sliding_window",
-    )
-
-    tiered = TieredCompaction(
-        tiers=[clear_tier, summarize_tier, slide_tier],
-        target_tokens=config.target_tokens,
-        tokenizer=None,
-    )
-
-    return _FailOpenCompactionWrapper(
-        tiered,
-        config=config,
-        tier_wrappers=[clear_tier, summarize_tier, slide_tier],
-    )
-
-
-def _request_context_with_messages(messages: Any) -> Any:
-    """Build a minimal ModelRequestContext around ``messages``."""
-    from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
-
-    return ModelRequestContext(
-        model=None,  # type: ignore[arg-type]
-        model_settings=None,
-        messages=messages,
-        model_request_parameters=ModelRequestParameters(),
-    )
-
-
-def _make_run_context() -> Any:
-    """Return a minimal RunContext usable by harness compaction tiers."""
-    from pydantic_ai._run_context import RunContext
-    from pydantic_ai.models.test import TestModel
-    from pydantic_ai.usage import RunUsage
-
-    return RunContext(
-        deps=None,
-        model=TestModel(),
-        usage=RunUsage(),
-        messages=[],
-    )
+    result = await capability.compact_history(ctx, request)
+    return result.messages if result else prepared.messages
 
 
 class TestThresholdGating:
-    """Requirement: the wrapper gate compacts only above the trigger."""
-
-    @pytest.mark.asyncio
     async def test_below_trigger_skips_compaction(self) -> None:
-        # Requirement: a below-trigger estimate returns the request context
-        # unchanged and never delegates to the inner strategy.
-        inner = AsyncMock()
-        cfg = _make_config(trigger_tokens=10_000, target_tokens=5_000)
-        capability = _FailOpenCompactionWrapper(inner, config=cfg)
+        # A small request must pass through without requesting a rewrite.
+        capability = build_tiered_compaction(_make_config(trigger_tokens=10_000, target_tokens=500))
+        messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart("hello")])]
+        with patch.object(capability, "compact_history") as compact:
+            assert await _compact(capability, messages) is messages
+        compact.assert_not_called()
 
-        request_context = _request_context_with_messages(
-            [ModelRequest(parts=[UserPromptPart(content="hello")])]
-        )
-        result = await capability.before_model_request(_make_run_context(), request_context)  # type: ignore[arg-type]
-
-        assert result is request_context
-        assert len(result.messages) == 1
-        inner.before_model_request.assert_not_called()
-
-    @pytest.mark.asyncio
     async def test_above_trigger_invokes_inner(self) -> None:
-        # Requirement: an above-trigger estimate delegates to the inner
-        # compaction strategy exactly once.
-        inner = AsyncMock()
-        compacted_messages = [ModelRequest(parts=[UserPromptPart(content="compacted")])]
-        compacted_context = _request_context_with_messages(compacted_messages)
-        inner.before_model_request = AsyncMock(return_value=compacted_context)
+        # Crossing the threshold requests one rewrite, keeping the task and last 20 messages.
+        capability = build_tiered_compaction(_make_config(trigger_tokens=1_000, target_tokens=500))
+        messages = _history()
+        result = await _compact(capability, messages)
+        assert _summaries(result) == ["summary"]
+        assert result[1:] == [messages[0], *messages[-20:]]
 
-        cfg = _make_config(trigger_tokens=10, target_tokens=5)
-        capability = _FailOpenCompactionWrapper(inner, config=cfg)
-
-        request_context = _request_context_with_messages(
-            [ModelRequest(parts=[UserPromptPart(content="x" * 50_000)])]
-        )
-        result = await capability.before_model_request(_make_run_context(), request_context)  # type: ignore[arg-type]
-
-        inner.before_model_request.assert_called_once()
-        assert result.messages == compacted_messages
-
-    @pytest.mark.asyncio
-    async def test_gate_measures_once_via_wrapper_estimate(self) -> None:
-        # Requirement: the gate decision is driven by the wrapper's own
-        # token estimate — patching it below the trigger must skip the inner
-        # strategy (a removed gate fails this test).
-        cfg = _make_config(trigger_tokens=10, target_tokens=5)
-        capability = build_tiered_compaction(cfg)
-
-        request_context = _request_context_with_messages(
-            [ModelRequest(parts=[UserPromptPart(content="x" * 50_000)])]
-        )
-        with patch(
-            "conductor.providers._pydantic_ai.compaction._estimate_context_tokens",
-            new=AsyncMock(return_value=5),
-        ):
-            result = await capability.before_model_request(_make_run_context(), request_context)  # type: ignore[arg-type]
-
-        assert result is request_context
-        assert len(result.messages) == 1
+    async def test_gate_measures_once_per_estimator(self) -> None:
+        # Equality at the reserve trigger is safe; measure both scales with request parameters.
+        cfg = _make_config(trigger_tokens=100, target_tokens=50)
+        messages = _history()
+        with patch.object(sdk, "estimate_context_tokens", return_value=100) as estimate:
+            with patch.object(RunContext, "request_compaction") as requested:
+                ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+                request = ModelRequestContext(
+                    model=TestModel(),
+                    model_settings=None,
+                    messages=messages,
+                    model_request_parameters=ModelRequestParameters(),
+                )
+                await build_tiered_compaction(cfg).prepare_model_request(ctx, request)
+            requested.assert_not_called()
+        assert estimate.call_count == 2
+        for call in estimate.call_args_list:
+            assert call.kwargs["model_request_parameters"] is request.model_request_parameters
 
 
 class TestKnownWindowSafety:
@@ -369,23 +264,16 @@ class TestKnownWindowSafety:
             messages.append(
                 ModelRequest(parts=[UserPromptPart(content=f"turn-{index}-" + "日本" * 2_098)])
             )
-        request_context = _request_context_with_messages(messages)
-
-        from pydantic_ai.models import ModelRequestParameters
-
-        primary_before = await _estimate_context_tokens(messages, ModelRequestParameters())
-        density_before = await _estimate_context_tokens_density(messages, ModelRequestParameters())
+        primary_before = sdk.estimate_context_tokens(messages, lambda text: len(text) // 4)
+        density_before = sdk.estimate_context_tokens(messages, _density_text_token_bound)
         # The scenario must isolate the window guard: primary below the trigger,
         # density-calibrated estimate at or above the window.
         assert primary_before <= plan.trigger_tokens < density_before
         assert density_before >= cfg.window_tokens
 
-        result = await capability.before_model_request(_make_run_context(), request_context)
-
-        assert len(result.messages) < len(messages)
-        density_after = await _estimate_context_tokens_density(
-            list(result.messages), ModelRequestParameters()
-        )
+        result = await _compact(capability, messages)
+        assert len(result) < len(messages)
+        density_after = sdk.estimate_context_tokens(result, _density_text_token_bound)
         assert density_after < cfg.window_tokens, (
             "compaction must bring the density-calibrated estimate back under the known window"
         )
@@ -398,78 +286,32 @@ class TestKnownWindowSafety:
         # tokens_before stays on the primary token scale — the density value is
         # a gate input, never token telemetry.
         assert start[0]["tokens_before"] == primary_before
-        # The summarizing tier has no model in this harness, so it degrades and
-        # the sliding-window fallback produces the compacted history.
-        assert complete[0]["degraded_tiers"] == ["summarizing"]
+        # A healthy summary or a deliberate trim is not a failed tier.
+        assert complete[0]["degraded_tiers"] == []
         assert complete[0]["degraded_estimators"] == []
         assert complete[0]["still_over_window"] is False
 
-    @pytest.mark.asyncio
-    async def test_estimator_failure_uses_safe_fallback_before_large_request(self) -> None:
-        # Requirement: a failed primary estimate must not bypass compaction when an
-        # independent density-calibrated estimate shows the request can exceed the
-        # known window.
+    @pytest.mark.parametrize("payload", ["日本" * 100_001, "x" * 80_000], ids=["dense", "ascii"])
+    async def test_estimator_failure_skips_only_this_request(
+        self, payload: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # An unavailable primary estimate must never authorize a density-only rewrite.
         events: list[tuple[str, dict[str, Any]]] = []
-        inner = AsyncMock()
-        compacted = _request_context_with_messages(
-            [ModelRequest(parts=[UserPromptPart(content="compacted")])]
+        cfg = _make_config(
+            trigger_tokens=121_000,
+            target_tokens=110_000,
+            event_callback=lambda t, d: events.append((t, d)),
         )
-        inner.before_model_request = AsyncMock(return_value=compacted)
-        capability = _FailOpenCompactionWrapper(
-            inner,
-            config=_make_config(
-                trigger_tokens=121_000,
-                target_tokens=110_000,
-                event_callback=lambda t, d: events.append((t, d)),
-            ),
-        )
-        # A single token-dense message: the independent fallback measures ~1 token
-        # per CJK character and trips the window guard without the primary estimate.
-        request_context = _request_context_with_messages(
-            [ModelRequest(parts=[UserPromptPart(content="日本" * 100_001)])]
-        )
-
-        with patch(
-            "conductor.providers._pydantic_ai.compaction._estimate_context_tokens",
-            new=AsyncMock(side_effect=RuntimeError("estimator exploded")),
-        ):
-            result = await capability.before_model_request(_make_run_context(), request_context)
-
-        inner.before_model_request.assert_called_once()
-        assert result is compacted
-        start = [d for t, d in events if t == "agent_compaction_start"]
-        complete = [d for t, d in events if t == "agent_compaction_complete"]
-        assert len(start) == 1 and len(complete) == 1
-        assert start[0]["trigger_reason"] == "window_guard"
-        assert start[0]["tokens_before"] == 200_002
-        assert complete[0]["degraded_estimators"] == ["primary"]
-
-    @pytest.mark.asyncio
-    async def test_shared_harness_failure_still_compacts_via_independent_fallback(self) -> None:
-        # Requirement: a failure inside the shared harness estimator must not take
-        # the fallback down with it — the independent estimate walks the messages
-        # directly, so a real estimator bug still compacts before a large request.
-        inner = AsyncMock()
-        compacted = _request_context_with_messages(
-            [ModelRequest(parts=[UserPromptPart(content="compacted")])]
-        )
-        inner.before_model_request = AsyncMock(return_value=compacted)
-        capability = _FailOpenCompactionWrapper(
-            inner,
-            config=_make_config(trigger_tokens=121_000, target_tokens=110_000),
-        )
-        request_context = _request_context_with_messages(
-            [ModelRequest(parts=[UserPromptPart(content="日本" * 100_001)])]
-        )
-
-        with patch(
-            "pydantic_ai_harness.compaction.estimate_context_tokens",
-            side_effect=RuntimeError("harness estimator bug"),
-        ):
-            result = await capability.before_model_request(_make_run_context(), request_context)
-
-        inner.before_model_request.assert_called_once()
-        assert result is compacted
+        capability = build_tiered_compaction(cfg)
+        messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(payload)])]
+        with patch.object(sdk, "estimate_context_tokens", side_effect=RuntimeError("primary lost")):
+            assert await _compact(capability, messages) is messages
+        assert "primary lost" in caplog.text
+        assert [t for t, _ in events] == ["agent_compaction_skipped"]
+        assert events[0][1]["reason"] == "estimate_unavailable"
+        await _compact(capability, [ModelRequest(parts=[UserPromptPart("日本" * 100_001)])])
+        assert events[1][1]["trigger_reason"] == "window_guard"
+        assert events[2][1]["still_over_window"] is True
 
     @pytest.mark.asyncio
     async def test_ordinary_prose_below_trigger_is_not_compacted(self) -> None:
@@ -486,14 +328,10 @@ class TestKnownWindowSafety:
         )
         capability = build_tiered_compaction(cfg)
         prose = "The quick brown fox jumps over the lazy dog and then writes a "
-        messages = [
+        messages: list[ModelMessage] = [
             ModelRequest(parts=[UserPromptPart(content=(prose * 70)[:4_000])]) for _ in range(50)
         ]  # 200,000 characters ~= 50,000 real tokens
-        request_context = _request_context_with_messages(messages)
-
-        result = await capability.before_model_request(_make_run_context(), request_context)
-
-        assert len(result.messages) == len(messages)
+        assert await _compact(capability, messages) is messages
         assert not events
 
     @pytest.mark.asyncio
@@ -507,24 +345,18 @@ class TestKnownWindowSafety:
             event_callback=lambda t, d: events.append((t, d)),
         )
         capability = build_tiered_compaction(cfg)
-        exact = _request_context_with_messages(
-            [ModelRequest(parts=[UserPromptPart(content="日本" * 100_000)])]
-        )  # density estimate == window_tokens exactly
-
-        result = await capability.before_model_request(_make_run_context(), exact)
+        exact: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart("日本" * 100_000)])]
+        result = await _compact(capability, exact)
 
         start = [d for t, d in events if t == "agent_compaction_start"]
         assert len(start) == 1
         assert start[0]["trigger_reason"] == "window_guard"
         assert start[0]["density_tokens"] == 200_000
-        assert len(result.messages) <= 1
+        assert result == exact
 
         events.clear()
-        below = _request_context_with_messages(
-            [ModelRequest(parts=[UserPromptPart(content="日" * 199_999)])]
-        )
-        result_below = await capability.before_model_request(_make_run_context(), below)
-        assert len(result_below.messages) == 1
+        below: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart("日" * 199_999)])]
+        assert await _compact(capability, below) is below
         assert not events
 
 
@@ -553,437 +385,229 @@ class TestDensityTextTokenBound:
     async def test_density_estimate_counts_cjk_characters_not_heuristic(self) -> None:
         # The harness-anchored density estimate must apply the density bound to
         # message text, not the ~4-chars heuristic.
-        from pydantic_ai.models import ModelRequestParameters
-
-        messages = [ModelRequest(parts=[UserPromptPart(content="日本語" * 1_000)])]
-        assert await _estimate_context_tokens_density(messages, ModelRequestParameters()) == 3_000
+        events: list[tuple[str, dict[str, Any]]] = []
+        cfg = _make_config(
+            trigger_tokens=2_000,
+            target_tokens=500,
+            window_tokens=3_000,
+            event_callback=lambda t, d: events.append((t, d)),
+        )
+        messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart("日本語" * 1_000)])]
+        await _compact(build_tiered_compaction(cfg), messages)
+        assert events[0][1]["density_tokens"] == 3_000
+        assert events[0][1]["tokens_before"] == 750
 
 
 class TestEstimatorFailureBranches:
-    """Requirement: estimator degradations are visible and never latch."""
-
-    @pytest.mark.asyncio
-    async def test_double_estimator_failure_emits_skipped_event_without_latch(self) -> None:
-        # Requirement: when both the primary and the fallback measurement fail,
-        # the request context is returned unchanged with an
-        # agent_compaction_skipped event and the disable latch stays off.
+    async def test_shared_estimator_failure_emits_skipped_event_without_latch(self) -> None:
+        # Both public estimates can lose the same text collector. Retry on the next request.
         events: list[tuple[str, dict[str, Any]]] = []
         cfg = _make_config(
-            trigger_tokens=10,
-            target_tokens=5,
+            trigger_tokens=1_000,
+            target_tokens=500,
             event_callback=lambda t, d: events.append((t, d)),
         )
         capability = build_tiered_compaction(cfg)
-        request_context = _request_context_with_messages(
-            [ModelRequest(parts=[UserPromptPart(content="x" * 80_000)])]
-        )
+        messages = _history()
+        error = RuntimeError("collector unavailable")
         with (
-            patch(
-                "conductor.providers._pydantic_ai.compaction._estimate_context_tokens",
-                new=AsyncMock(side_effect=RuntimeError("primary exploded")),
-            ),
-            patch(
-                "conductor.providers._pydantic_ai.compaction._estimate_context_tokens_independent",
-                new=AsyncMock(side_effect=RuntimeError("fallback exploded")),
-            ),
+            patch.object(sdk, "estimate_context_tokens", side_effect=error),
+            patch.object(sdk, "estimate_token_count", side_effect=error),
         ):
-            result = await capability.before_model_request(_make_run_context(), request_context)
-
-        assert result is request_context
-        assert capability._disabled is False  # type: ignore[attr-defined]
+            assert await _compact(capability, messages) is messages
         assert [t for t, _ in events] == ["agent_compaction_skipped"]
         assert events[0][1]["reason"] == "estimate_unavailable"
+        assert _summaries(await _compact(capability, messages)) == ["summary"]
+        assert events[-1][1]["degraded_estimators"] == []
 
-    @pytest.mark.asyncio
     async def test_density_failure_compacts_on_primary_and_reports_degradation(self) -> None:
-        # Requirement: when the density-calibrated measurement fails but the
-        # primary succeeds, compaction proceeds on the primary alone, the
-        # complete event names the lost measurement in degraded_estimators,
-        # and the latch stays off.
+        # Losing density alone leaves the primary gate armed, without latching degradation.
         events: list[tuple[str, dict[str, Any]]] = []
         cfg = _make_config(
-            trigger_tokens=10,
-            target_tokens=5,
+            trigger_tokens=1_000,
+            target_tokens=500,
             event_callback=lambda t, d: events.append((t, d)),
         )
         capability = build_tiered_compaction(cfg)
-        messages: list[Any] = []
-        for i in range(40):
-            messages.append(ModelRequest(parts=[UserPromptPart(content=f"old {i:03d}")]))
-        messages.append(ModelRequest(parts=[UserPromptPart(content="x" * 80_000)]))
-        request_context = _request_context_with_messages(messages)
-        with patch(
-            "conductor.providers._pydantic_ai.compaction._estimate_context_tokens_density",
-            new=AsyncMock(side_effect=RuntimeError("density exploded")),
+        messages = _history()
+        with patch.object(
+            sdk, "estimate_context_tokens", side_effect=[8_100, RuntimeError("dense")]
         ):
-            result = await capability.before_model_request(_make_run_context(), request_context)
-
-        assert len(result.messages) < len(messages)
+            result = await _compact(capability, messages)
+        assert len(result) < len(messages)
+        assert events[0][1]["tokens_before"] == 8_100
         complete = [d for t, d in events if t == "agent_compaction_complete"]
         assert len(complete) == 1
         assert complete[0]["errored"] is False
         assert complete[0]["degraded_estimators"] == ["density"]
-        assert capability._disabled is False  # type: ignore[attr-defined]
+        events.clear()
+        assert _summaries(await _compact(capability, messages)) == ["summary"]
+        assert events[-1][1]["degraded_estimators"] == []
 
 
 class TestTierFallback:
-    """Requirement: a failing non-final tier still yields to the final tier."""
+    async def test_clear_failure_still_reaches_summarizer(self) -> None:
+        # A failed cleanup must leave the original prefix available to the next tier.
+        events: list[tuple[str, dict[str, Any]]] = []
+        cfg = _make_config(
+            trigger_tokens=1_000,
+            target_tokens=500,
+            event_callback=lambda t, d: events.append((t, d)),
+        )
+        with patch.object(
+            sdk.ClearToolResults, "compact_history", side_effect=RuntimeError("boom")
+        ):
+            result = await _compact(build_tiered_compaction(cfg), _history())
+        assert _summaries(result) == ["summary"]
+        assert events[-1][1]["degraded_tiers"] == ["clear_tool_results"]
 
-    @pytest.mark.asyncio
-    async def test_tier_wrapper_catches_and_continues(self) -> None:
-        """``_TierWrapper.compact`` must catch an exception from its inner
-        tier and return the original messages so the next tier can run."""
-        failing_inner = AsyncMock()
-        failing_inner.compact = AsyncMock(side_effect=RuntimeError("summarizer failed"))
-        wrapper = _TierWrapper(failing_inner, tier_name="failing")
-
-        messages = [ModelRequest(parts=[UserPromptPart(content="keep")])]
-        result = await wrapper.compact(messages, _make_run_context())  # type: ignore[arg-type]
-
-        assert result is messages
-        failing_inner.compact.assert_called_once()
-
-    @pytest.mark.asyncio
     async def test_summarizer_failure_still_reaches_sliding_window(self) -> None:
-        """When the summarizing tier raises, the deterministic sliding-window
-        tier must still run and shorten the history below target."""
-        cfg = _make_config(trigger_tokens=10, target_tokens=5)
-        capability = build_tiered_compaction(cfg)
-
-        summarizer = capability._inner.tiers[1]  # type: ignore[attr-defined]
-        original_compact = summarizer._inner.compact
-        summarizer._inner.compact = AsyncMock(side_effect=RuntimeError("boom"))
-
-        messages: list[Any] = []
-        for i in range(50):
-            messages.append(ModelRequest(parts=[UserPromptPart(content=f"old {i:03d}")]))
-        messages.append(ModelRequest(parts=[UserPromptPart(content="x" * 80_000)]))
-        request_context = _request_context_with_messages(messages)
-
-        sliding = capability._inner.tiers[2]  # type: ignore[attr-defined]
-        original_sliding_compact = sliding._inner.compact
-        sliding_calls: list[list[Any]] = []
-
-        async def _capture_and_call(msgs: list[Any], ctx: Any) -> list[Any]:
-            sliding_calls.append(list(msgs))
-            return await original_sliding_compact(msgs, ctx)
-
-        sliding._inner.compact = _capture_and_call
-
-        try:
-            result = await capability.before_model_request(_make_run_context(), request_context)  # type: ignore[arg-type]
-        finally:
-            summarizer._inner.compact = original_compact
-            sliding._inner.compact = original_sliding_compact
-
-        assert sliding_calls, "sliding-window tier was never reached"
-        assert len(result.messages) <= 22
-        assert len(result.messages) < len(messages)
+        # A raised handler error must leave the full task and exactly the protected tail.
+        cfg = _make_config(trigger_tokens=1_000, target_tokens=500)
+        messages = _history()
+        with patch.object(
+            sdk.SummarizingCompaction, "compact_history", side_effect=RuntimeError("boom")
+        ) as summary:
+            result = await _compact(build_tiered_compaction(cfg), messages)
+        summary.assert_awaited_once()
+        assert result[1:] == [messages[0], *messages[-20:]]
+        assert len(result) < len(messages)
 
 
 class TestSummarizerUsageLimits:
     """Requirement: the summarizer's nested run lives under the parent run's limits."""
 
-    @pytest.mark.asyncio
     async def test_summarizer_runs_after_fifty_parent_requests(self) -> None:
-        # Requirement: a summarizer invoked after 50 parent requests must
-        # inherit the parent's request limit instead of applying Pydantic AI's
-        # default of 50. pydantic-ai-harness 0.24.0 passed no usage_limits to
-        # the nested run, so the default limit was checked against the shared
-        # usage and the summarizing tier always degraded on long runs.
-        from pydantic_ai._run_context import RunContext
-        from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
-        from pydantic_ai.usage import RunUsage, UsageLimits
+        # The nested run inherits the 200-request limit rather than stopping at 50.
+        cfg = _make_config(trigger_tokens=1_000, target_tokens=500)
+        agent = Agent(
+            TestModel(custom_output_text="done"),
+            deps_type=type(None),
+            capabilities=[build_tiered_compaction(cfg)],
+        )
+        run = await agent.run(
+            "continue",
+            message_history=_history(),
+            usage=RunUsage(requests=50),
+            usage_limits=UsageLimits(request_limit=200),
+        )
+        assert run.usage.requests == 52  # One summary and one conversation request.
+        assert _summaries(run.all_messages()) == ["done"]
+        assert len(run.all_messages()) < len(_history()) + 2
 
-        cfg = _make_config(trigger_tokens=10, target_tokens=5)
-        capability = build_tiered_compaction(cfg)
-        summarize_wrapper = capability._tier_wrappers[1]
-
-        model = TestModel(custom_output_text="compacted summary")
-        usage = RunUsage(requests=50)
+    @pytest.mark.parametrize("spent", [198, 200])
+    async def test_summarizer_refused_when_parent_budget_is_exhausted(self, spent: int) -> None:
+        # Reserve the pending turn and follow-up. Declining is not a failed summary.
+        events: list[tuple[str, dict[str, Any]]] = []
+        cfg = _make_config(
+            trigger_tokens=1_000,
+            target_tokens=500,
+            event_callback=lambda t, d: events.append((t, d)),
+        )
         ctx = RunContext(
             deps=None,
-            model=model,
-            usage=usage,
+            model=TestModel(),
+            usage=RunUsage(requests=spent),
             usage_limits=UsageLimits(request_limit=200),
-            messages=[],
         )
-        messages: list[Any] = []
-        for i in range(50):
-            messages.append(ModelRequest(parts=[UserPromptPart(content=f"old {i:03d}")]))
-        messages.append(ModelRequest(parts=[UserPromptPart(content="x" * 80_000)]))
-        request_context = ModelRequestContext(
-            model=model,
-            model_settings=None,
-            messages=messages,
-            model_request_parameters=ModelRequestParameters(),
-        )
+        messages = _history()
+        result = await _compact(build_tiered_compaction(cfg), messages, ctx)
+        assert ctx.usage.requests == spent
+        assert result[1:] == [messages[0], *messages[-20:]]
+        assert events[-1][1]["degraded_tiers"] == []
+        assert events[-1][1]["errored"] is False
 
-        result = await capability.before_model_request(ctx, request_context)  # type: ignore[arg-type]
-
-        assert summarize_wrapper.failed is False, (
-            "summarizing tier must not degrade while the parent run still has budget"
-        )
-        assert usage.requests == 51, "the summary call must consume one shared request slot"
-        assert len(result.messages) < len(messages)
-
-    @pytest.mark.asyncio
-    async def test_summarizer_refused_when_parent_budget_is_exhausted(self) -> None:
-        # Requirement: with usage already at the parent's request limit, the
-        # summarizer must be refused by that same inherited limit and degrade
-        # to the sliding-window fallback — the fix inherits the parent's
-        # budget, it does not grant the summarizer an uncapped one.
-        from pydantic_ai._run_context import RunContext
-        from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
-        from pydantic_ai.usage import RunUsage, UsageLimits
-
-        cfg = _make_config(trigger_tokens=10, target_tokens=5)
-        capability = build_tiered_compaction(cfg)
-        summarize_wrapper = capability._tier_wrappers[1]
-
-        model = TestModel(custom_output_text="compacted summary")
-        usage = RunUsage(requests=200)
-        ctx = RunContext(
-            deps=None,
-            model=model,
-            usage=usage,
-            usage_limits=UsageLimits(request_limit=200),
-            messages=[],
-        )
-        messages: list[Any] = []
-        for i in range(50):
-            messages.append(ModelRequest(parts=[UserPromptPart(content=f"old {i:03d}")]))
-        messages.append(ModelRequest(parts=[UserPromptPart(content="x" * 80_000)]))
-        request_context = ModelRequestContext(
-            model=model,
-            model_settings=None,
-            messages=messages,
-            model_request_parameters=ModelRequestParameters(),
-        )
-
-        result = await capability.before_model_request(ctx, request_context)  # type: ignore[arg-type]
-
-        assert summarize_wrapper.failed is True, (
-            "summarizing tier must degrade once the parent run's own limit is reached"
-        )
-        assert usage.requests == 200, "a refused summary must not consume a request slot"
-        assert len(result.messages) < len(messages), (
-            "the sliding-window fallback must still compact the history"
-        )
-
-    @pytest.mark.asyncio
     async def test_second_summarization_receives_previous_summary_once(self) -> None:
-        # Requirement: a second compaction must carry the first compaction's
-        # summary into the next summarization prompt exactly once — inside a
-        # `<previous-summary>` anchor block — alongside the turns summarized in
-        # that cycle. The `_RunLimitsInheritingSummarizingCompaction` override
-        # owns that prompt construction while the harness workaround lives, and
-        # anchored incremental summarization is the harness default
-        # (`incremental=True`), so this drives two full cycles through the
-        # assembled `build_tiered_compaction` stack with a recording
-        # FunctionModel. target_tokens is sized so the summarizing tier alone
-        # brings the history under target: the sliding-window tier never runs,
-        # and therefore cannot discard the summary before cycle two reads it.
-        from pydantic_ai._run_context import RunContext
-        from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
-        from pydantic_ai.models.function import FunctionModel
-        from pydantic_ai.usage import RunUsage, UsageLimits
-
+        # Incremental summaries replace their predecessor and use it as a single anchor.
         recorded_prompts: list[str] = []
-        summaries = [
-            "ANCHOR-SUMMARY-ALPHA cycle one decisions",
-            "BRAVO-SUMMARY cycle two updated state",
-        ]
+        summaries = ["ANCHOR-SUMMARY-ALPHA cycle one decisions", "BRAVO-SUMMARY updated state"]
 
-        def _model_function(messages: list[Any], info: Any) -> ModelResponse:
-            recorded_prompts.append(str(messages[-1].parts[-1].content))
-            return ModelResponse(parts=[TextPart(content=summaries[len(recorded_prompts) - 1])])
+        def lookup() -> str:
+            return "unused"
 
-        model = FunctionModel(function=_model_function)
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if info.function_tools:
+                return ModelResponse(parts=[TextPart("done")])
+            prompt = messages[-1].parts[-1]
+            assert isinstance(prompt, UserPromptPart) and isinstance(prompt.content, str)
+            recorded_prompts.append(prompt.content)
+            return ModelResponse(parts=[TextPart(summaries[len(recorded_prompts) - 1])])
 
-        def _request_context(messages: list[Any]) -> ModelRequestContext:
-            return ModelRequestContext(
-                model=model,
-                model_settings=None,
-                messages=messages,
-                model_request_parameters=ModelRequestParameters(),
-            )
-
-        cfg = _make_config(trigger_tokens=100, target_tokens=150)
-        capability = build_tiered_compaction(cfg)
-        summarize_wrapper = capability._tier_wrappers[1]
-
-        usage = RunUsage(requests=10)
-        ctx = RunContext(
-            deps=None,
-            model=model,
-            usage=usage,
-            usage_limits=UsageLimits(request_limit=200),
-            messages=[],
+        cfg = _make_config(trigger_tokens=1_000, target_tokens=500)
+        agent = Agent(
+            FunctionModel(respond),
+            deps_type=type(None),
+            tools=[lookup],
+            capabilities=[build_tiered_compaction(cfg)],
         )
+        first = await agent.run("continue", message_history=_history())
+        assert first.usage.requests == 2
+        assert _summaries(first.all_messages()) == [summaries[0]]
+        assert "<previous-summary>" not in recorded_prompts[0]
 
-        # Cycle one: a small first turn, ten large turns that fall inside the
-        # summarized prefix, and a small 20-message tail the tier keeps.
-        cycle1: list[Any] = [ModelRequest(parts=[UserPromptPart(content="the original task")])]
+        history = first.all_messages()
         for i in range(10):
-            cycle1.append(
-                ModelRequest(parts=[UserPromptPart(content=f"cycle one turn {i} " + "x" * 400)])
-            )
-        for i in range(20):
-            cycle1.append(ModelRequest(parts=[UserPromptPart(content=f"tail {i:02d}")]))
-
-        result1 = await capability.before_model_request(ctx, _request_context(cycle1))  # type: ignore[arg-type]
-
-        assert summarize_wrapper.failed is False
-        assert usage.requests == 11, "the first summary must consume one shared request slot"
-        assert len(recorded_prompts) == 1
-        assert "<previous-summary>" not in recorded_prompts[0], (
-            "the first cycle has no earlier summary to anchor on"
-        )
-        summary_texts = [
-            part.content
-            for message in result1.messages
-            for part in message.parts
-            if isinstance(part, SystemPromptPart)
-        ]
-        assert summary_texts == [
-            "Summary of previous conversation:\n\nANCHOR-SUMMARY-ALPHA cycle one decisions"
-        ], "the first summary must survive the tier chain into the compacted history"
-
-        # Cycle two: ten more large turns plus a fresh small tail, so the new
-        # turns land inside the summarized prefix next to the anchor summary.
-        cycle2 = list(result1.messages)
-        for i in range(10):
-            cycle2.append(
-                ModelRequest(parts=[UserPromptPart(content=f"cycle two turn {i} " + "y" * 400)])
-            )
-        for i in range(20):
-            cycle2.append(ModelRequest(parts=[UserPromptPart(content=f"more {i:02d}")]))
-
-        result2 = await capability.before_model_request(ctx, _request_context(cycle2))  # type: ignore[arg-type]
-
-        assert summarize_wrapper.failed is False
-        assert usage.requests == 12, "the second summary must consume one more shared slot"
+            history.append(ModelRequest(parts=[UserPromptPart(f"cycle two turn {i} " + "x" * 800)]))
+        history.extend(_history()[-20:])
+        second = await agent.run("continue", message_history=history)
+        assert second.usage.requests == 2
         assert len(recorded_prompts) == 2
         second_prompt = recorded_prompts[1]
-        assert second_prompt.count(summaries[0]) == 1, (
-            "the previous summary must reach the second prompt exactly once, "
-            "not duplicated into the formatted messages as well"
-        )
-        assert f"<previous-summary>\n{summaries[0]}\n</previous-summary>" in second_prompt, (
-            "the previous summary must arrive inside the anchor block"
-        )
-        assert "cycle two turn 0" in second_prompt, (
-            "the turns summarized in the second cycle must be in its prompt"
-        )
+        assert second_prompt.count(summaries[0]) == 1
+        assert f"<previous-summary>\n{summaries[0]}\n</previous-summary>" in second_prompt
+        assert "cycle two turn 0" in second_prompt
         assert "cycle two turn 9" in second_prompt
-        summary_texts = [
-            part.content
-            for message in result2.messages
-            for part in message.parts
-            if isinstance(part, SystemPromptPart)
-        ]
-        assert summary_texts == [
-            "Summary of previous conversation:\n\nBRAVO-SUMMARY cycle two updated state"
-        ], "the second summary must replace the first in the compacted history"
+        assert _summaries(second.all_messages()) == [summaries[1]]
 
 
 class TestFailOpen:
-    """Requirement: an unexpected outer compaction error returns original context."""
-
-    @pytest.mark.asyncio
-    async def test_outer_failure_returns_request_context(self) -> None:
-        """If the inner gate raises unexpectedly, the fail-open wrapper must
-        log a warning and return the original request context unchanged."""
-        cfg = _make_config(trigger_tokens=10, target_tokens=5)
-        capability = build_tiered_compaction(cfg)
-
-        gate = capability._inner  # type: ignore[attr-defined]
-        original = gate.before_model_request
-        gate.before_model_request = AsyncMock(side_effect=RuntimeError("estimator bug"))
-
-        messages = [ModelRequest(parts=[UserPromptPart(content="keep")])]
-        request_context = _request_context_with_messages(messages)
-
-        try:
-            result = await capability.before_model_request(_make_run_context(), request_context)  # type: ignore[arg-type]
-        finally:
-            gate.before_model_request = original
-
-        assert result is request_context
-        assert len(result.messages) == len(messages)
+    async def test_outer_failure_returns_request_context(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # Unexpected strategy failures must be logged and preserve the original history.
+        capability = build_tiered_compaction(_make_config(trigger_tokens=100, target_tokens=50))
+        messages = _history()
+        with patch.object(capability, "_choose", side_effect=RuntimeError("strategy bug")):
+            assert await _compact(capability, messages) is messages
+        assert "strategy bug" in caplog.text
 
 
 class TestToolCallPairing:
-    """Requirement: ClearToolResults preserves tool-call/return pairing."""
-
-    @pytest.mark.asyncio
     async def test_clear_tool_results_keeps_recent_pairs(self) -> None:
-        """After compaction, the most recent tool-call/return pairs must
-        remain paired; unpaired calls must not be produced."""
-        cfg = _make_config(trigger_tokens=10, target_tokens=5)
-        capability = build_tiered_compaction(cfg)
-
-        messages: list[Any] = []
-        for i in range(5):
-            messages.append(
-                ModelResponse(
-                    parts=[ToolCallPart(tool_name=f"tool_{i}", args={"i": i})],
-                    usage=RequestUsage(input_tokens=10, output_tokens=5),
-                )
+        # Clear old results only; retain all pair IDs and the last three results verbatim.
+        cfg = _make_config(trigger_tokens=1_000, target_tokens=500)
+        messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart("task")])]
+        calls = [ToolCallPart(f"tool_{i}", {"i": i}) for i in range(5)]
+        for i, call in enumerate(calls):
+            text = "old " * 2_000 if i < 2 else f"result {i}"
+            messages.extend(
+                [
+                    ModelResponse(parts=[call]),
+                    ModelRequest(parts=[ToolReturnPart(call.tool_name, text, call.tool_call_id)]),
+                ]
             )
-            messages.append(
-                ModelRequest(parts=[ToolReturnPart(tool_name=f"tool_{i}", content=f"result {i}")])
-            )
-        messages.append(ModelRequest(parts=[UserPromptPart(content="x" * 80_000)]))
-
-        request_context = _request_context_with_messages(messages)
-        result = await capability.before_model_request(_make_run_context(), request_context)  # type: ignore[arg-type]
-
-        calls: list[str] = []
-        returns: list[str] = []
-        for msg in result.messages:
-            if isinstance(msg, ModelResponse):
-                for part in msg.parts:
-                    if isinstance(part, ToolCallPart):
-                        calls.append(part.tool_name)
-            elif isinstance(msg, ModelRequest):
-                for part in msg.parts:
-                    if isinstance(part, ToolReturnPart):
-                        returns.append(part.tool_name)
-
-        assert set(returns).issubset(set(calls))
-        for call, ret in zip(calls, returns, strict=False):
-            assert call == ret
+        result = await _compact(build_tiered_compaction(cfg), messages)
+        parts = [p for m in result for p in m.parts]
+        assert [p for p in parts if isinstance(p, ToolCallPart)] == calls
+        returns = [p for p in parts if isinstance(p, ToolReturnPart)]
+        assert [p.tool_call_id for p in returns] == [c.tool_call_id for c in calls]
+        assert [p.tool_name for p in returns] == [c.tool_name for c in calls]
+        assert all(p.content != "old " * 2_000 for p in returns[:2])
+        assert [p.content for p in returns[2:]] == ["result 2", "result 3", "result 4"]
 
 
 class TestHysteresis:
-    """Requirement: after compaction, the next request should not compact again."""
-
-    @pytest.mark.asyncio
     async def test_no_immediate_re_compaction(self) -> None:
-        # Requirement: once compaction shortens the history below target, the
-        # next gate evaluation on the compacted history stays below the trigger.
-        cfg = _make_config(trigger_tokens=100, target_tokens=50)
+        # A successful rewrite below target must not retrigger on the next request.
+        events: list[str] = []
+        cfg = _make_config(
+            trigger_tokens=1_000, target_tokens=500, event_callback=lambda t, d: events.append(t)
+        )
         capability = build_tiered_compaction(cfg)
-
-        inner = AsyncMock()
-        compacted_messages = [ModelRequest(parts=[UserPromptPart(content="small")])]
-        compacted_context = _request_context_with_messages(compacted_messages)
-        inner.before_model_request = AsyncMock(return_value=compacted_context)
-
-        capability._inner = inner  # type: ignore[attr-defined]
-
-        big_messages = [ModelRequest(parts=[UserPromptPart(content="x" * 80_000)])]
-        request_context = _request_context_with_messages(big_messages)
-
-        ctx = _make_run_context()
-        result1 = await capability.before_model_request(ctx, request_context)
-        assert inner.before_model_request.call_count == 1
-
-        result2 = await capability.before_model_request(ctx, result1)
-        assert inner.before_model_request.call_count == 1
-        assert result2 is result1
+        result = await _compact(capability, _history())
+        assert _summaries(result) == ["summary"]
+        assert await _compact(capability, result) is result
+        assert events == ["agent_compaction_start", "agent_compaction_complete"]
 
 
 class TestBuildAgentWiring:
@@ -991,7 +615,7 @@ class TestBuildAgentWiring:
 
     def test_build_agent_attaches_capability(self) -> None:
         """When ``compaction`` is passed, ``build_agent`` should construct an
-        Agent whose root capability contains the wrapper."""
+        Agent whose root capability contains the compaction handler."""
         agent_def = AgentDef(
             name="wired",
             prompt="hello",
@@ -1000,7 +624,7 @@ class TestBuildAgentWiring:
             max_agent_iterations=None,
         )
         cfg = _make_config(trigger_tokens=10, target_tokens=5)
-        wrapper_class = type(build_tiered_compaction(cfg))
+        capability_class = type(build_tiered_compaction(cfg))
 
         pydantic_agent = build_agent(
             agent=agent_def,
@@ -1011,7 +635,7 @@ class TestBuildAgentWiring:
         )
 
         root = pydantic_agent.root_capability
-        assert any(isinstance(c, wrapper_class) for c in root.capabilities)
+        assert any(isinstance(c, capability_class) for c in root.capabilities)
 
     def test_build_agent_tiered_compaction_construction_failure_fails_open(
         self, caplog: pytest.LogCaptureFixture
@@ -1025,7 +649,13 @@ class TestBuildAgentWiring:
             events.append((event_type, data))
 
         cfg = _make_config(trigger_tokens=10, target_tokens=5, event_callback=callback)
-        agent_def = AgentDef(name="fails-open", prompt="hi")
+        agent_def = AgentDef(
+            name="fails-open",
+            prompt="hi",
+            timeout_seconds=None,
+            max_session_seconds=None,
+            max_agent_iterations=None,
+        )
 
         with (
             caplog.at_level("WARNING", logger="conductor.providers._pydantic_ai.agent_builder"),
@@ -1044,11 +674,11 @@ class TestBuildAgentWiring:
             mock_build.assert_called_once_with(cfg)
 
         assert pydantic_agent.root_capability is not None
-        wrapper_class = type(
+        capability_class = type(
             build_tiered_compaction(_make_config(trigger_tokens=1, target_tokens=1))
         )
         assert not any(
-            isinstance(c, wrapper_class) for c in pydantic_agent.root_capability.capabilities
+            isinstance(c, capability_class) for c in pydantic_agent.root_capability.capabilities
         )
 
         complete_events = [e for e in events if e[0] == "agent_compaction_complete"]
@@ -1074,7 +704,7 @@ class TestBuildAgentWiring:
             max_agent_iterations=None,
         )
         cfg = _make_config(trigger_tokens=10, target_tokens=5)
-        wrapper_class = type(build_tiered_compaction(cfg))
+        capability_class = type(build_tiered_compaction(cfg))
 
         pydantic_agent = build_agent(
             agent=agent_def,
@@ -1084,7 +714,7 @@ class TestBuildAgentWiring:
         )
 
         assert not any(
-            isinstance(c, wrapper_class) for c in pydantic_agent.root_capability.capabilities
+            isinstance(c, capability_class) for c in pydantic_agent.root_capability.capabilities
         )
 
 
@@ -1094,7 +724,7 @@ class TestRunnerCallbackClosure:
     @pytest.mark.asyncio
     async def test_callback_reaches_compaction_config(self) -> None:
         """``run_agent_pipeline`` must pass the per-execute callback through to
-        ``build_agent_fn`` so the compaction wrapper can close over it."""
+        ``build_agent_fn`` so the compaction handler can close over it."""
         from conductor.providers._pydantic_ai.retry import RetryConfig
         from conductor.providers._pydantic_ai.runner import run_agent_pipeline
 
@@ -1133,7 +763,7 @@ class TestRunnerCallbackClosure:
             rendered_prompt="hi",
             mcp_manager=None,
             tools=None,
-            tool_output_config=None,  # type: ignore[arg-type]
+            tool_output_config=ToolOutputConfig(),
             retry_config=retry_cfg,
             interrupt_signal=None,
             event_callback=fake_event_callback,
@@ -1141,7 +771,7 @@ class TestRunnerCallbackClosure:
             max_session_seconds=None,
             default_model="claude-3-5-sonnet-latest",
             retry_history=[],
-            build_agent_fn=fake_build_agent_fn,  # type: ignore[arg-type]
+            build_agent_fn=fake_build_agent_fn,
             compaction=cfg,
         )
 
@@ -1162,23 +792,17 @@ class TestEventEmission:
             events.append((event_type, data))
 
         cfg = _make_config(
-            trigger_tokens=10,
-            target_tokens=5,
+            trigger_tokens=1_000,
+            target_tokens=500,
             event_callback=callback,
             window_tokens=200_000,
             output_limit_tokens=32_000,
         )
         capability = build_tiered_compaction(cfg)
 
-        messages: list[Any] = []
-        for i in range(30):
-            messages.append(ModelRequest(parts=[UserPromptPart(content=f"old {i:03d}")]))
-        messages.append(ModelRequest(parts=[UserPromptPart(content="x" * 80_000)]))
-        request_context = _request_context_with_messages(messages)
-
-        result = await capability.before_model_request(_make_run_context(), request_context)  # type: ignore[arg-type]
-
-        assert len(result.messages) < len(messages)
+        messages = _history()
+        result = await _compact(capability, messages)
+        assert len(result) < len(messages)
         types = [e[0] for e in events]
         assert "agent_compaction_start" in types
         assert "agent_compaction_complete" in types
@@ -1236,9 +860,8 @@ class TestEventEmission:
         }
         assert set(complete.keys()) == expected_complete_keys
         assert complete["errored"] is False
-        # The summarizing tier has no model outside a real run, so it degrades
-        # and the sliding-window fallback produces the compacted history.
-        assert complete["degraded_tiers"] == ["summarizing"]
+        assert complete["degraded_tiers"] == []
+        assert complete["messages_after"] == len(result)
         assert complete["degraded_estimators"] == []
         assert complete["still_over_window"] is False
         assert complete["agent_name"] == cfg.agent_name
@@ -1261,38 +884,21 @@ class TestEventEmission:
         def callback(event_type: str, data: dict[str, Any]) -> None:
             events.append((event_type, data))
 
-        cfg = _make_config(trigger_tokens=10, target_tokens=5, event_callback=callback)
+        cfg = _make_config(trigger_tokens=1_000, target_tokens=500, event_callback=callback)
         capability = build_tiered_compaction(cfg)
 
-        call_order: list[str] = []
-        gate = capability._inner  # type: ignore[attr-defined]
-        original = gate.before_model_request
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            events.append(("summary", {}))
+            return ModelResponse(parts=[TextPart("summary")])
 
-        async def _slow_inner(ctx: Any, request_context: Any) -> Any:
-            call_order.append("inner")
-            assert any(e[0] == "agent_compaction_start" for e in events), (
-                "agent_compaction_start must be emitted before the inner strategy runs"
-            )
-            await asyncio.sleep(0.01)
-            return await original(ctx, request_context)
-
-        gate.before_model_request = _slow_inner
-
-        try:
-            await capability.before_model_request(  # type: ignore[arg-type]
-                _make_run_context(),
-                _request_context_with_messages(
-                    [ModelRequest(parts=[UserPromptPart(content="x" * 80_000)])]
-                ),
-            )
-        finally:
-            gate.before_model_request = original
+        agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[capability])
+        await agent.run("continue", message_history=_history())
 
         types = [e[0] for e in events]
         start_index = types.index("agent_compaction_start")
         complete_index = types.index("agent_compaction_complete")
         assert start_index < complete_index
-        assert call_order == ["inner"]
+        assert start_index < types.index("summary") < complete_index
         complete = events[complete_index][1]
         assert complete["elapsed"] > 0
 
@@ -1308,12 +914,8 @@ class TestEventEmission:
         cfg = _make_config(trigger_tokens=10_000, target_tokens=5_000, event_callback=callback)
         capability = build_tiered_compaction(cfg)
 
-        request_context = _request_context_with_messages(
-            [ModelRequest(parts=[UserPromptPart(content="hi")])]
-        )
-        result = await capability.before_model_request(_make_run_context(), request_context)  # type: ignore[arg-type]
-
-        assert result is request_context
+        messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart("hi")])]
+        assert await _compact(capability, messages) is messages
         assert not events
 
     @pytest.mark.asyncio
@@ -1334,26 +936,11 @@ class TestEventEmission:
         )
         capability = build_tiered_compaction(cfg)
 
-        gate = capability._inner  # type: ignore[attr-defined]
-        original = gate.before_model_request
-        mock_before = AsyncMock(side_effect=RuntimeError("boom"))
-        gate.before_model_request = mock_before
-
-        try:
-            result1 = await capability.before_model_request(
-                _make_run_context(),
-                _request_context_with_messages(
-                    [ModelRequest(parts=[UserPromptPart(content="x" * 80_000)])]
-                ),  # type: ignore[arg-type]
-            )
-            result2 = await capability.before_model_request(
-                _make_run_context(),
-                _request_context_with_messages(
-                    [ModelRequest(parts=[UserPromptPart(content="y" * 80_000)])]
-                ),  # type: ignore[arg-type]
-            )
-        finally:
-            gate.before_model_request = original
+        messages = _history()
+        with patch.object(capability, "_choose", side_effect=RuntimeError("boom")) as choose:
+            assert await _compact(capability, messages) is messages
+            assert await _compact(capability, messages) is messages
+        choose.assert_awaited_once()
 
         complete = [e[1] for e in events if e[0] == "agent_compaction_complete"]
         assert len(complete) == 1, "expected exactly one errored complete event"
@@ -1376,9 +963,7 @@ class TestEventEmission:
         assert errored["model"] == cfg.model_name
         assert errored["context_window"] == cfg.window_tokens
         assert errored["context_window_source"] == cfg.window_source
-        assert result1 is not None
-        assert result2 is not None
-        assert mock_before.call_count == 1, "latch should short-circuit second call"
+        assert errored["message"] == "boom"
 
     @pytest.mark.asyncio
     async def test_non_final_tier_failure_emits_success_complete_no_latch(self) -> None:
@@ -1390,25 +975,23 @@ class TestEventEmission:
         def callback(event_type: str, data: dict[str, Any]) -> None:
             events.append((event_type, data))
 
-        cfg = _make_config(trigger_tokens=10, target_tokens=5, event_callback=callback)
+        cfg = _make_config(trigger_tokens=1_000, target_tokens=500, event_callback=callback)
         capability = build_tiered_compaction(cfg)
 
-        summarizer = capability._inner.tiers[1]  # type: ignore[attr-defined]
-        original_compact = summarizer._inner.compact
-        summarizer._inner.compact = AsyncMock(side_effect=RuntimeError("summarizer boom"))
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not info.function_tools:
+                raise UnexpectedModelBehavior("summary unavailable")
+            return ModelResponse(parts=[TextPart("done")])
 
-        messages: list[Any] = []
-        for i in range(40):
-            messages.append(ModelRequest(parts=[UserPromptPart(content=f"old {i:03d}")]))
-        messages.append(ModelRequest(parts=[UserPromptPart(content="x" * 80_000)]))
-        request_context = _request_context_with_messages(messages)
+        def lookup() -> str:
+            return "unused"
 
-        try:
-            result = await capability.before_model_request(_make_run_context(), request_context)  # type: ignore[arg-type]
-        finally:
-            summarizer._inner.compact = original_compact
-
-        assert len(result.messages) < len(messages)
+        agent = Agent(
+            FunctionModel(respond), deps_type=type(None), tools=[lookup], capabilities=[capability]
+        )
+        run = await agent.run("continue", message_history=_history())
+        assert run.output == "done"
+        assert len(run.all_messages()) < len(_history())
         complete = [e[1] for e in events if e[0] == "agent_compaction_complete"]
         assert len(complete) == 1
         assert complete[0]["errored"] is False
@@ -1418,50 +1001,8 @@ class TestEventEmission:
 
         # A subsequent request above the trigger should still compact (latch off).
         events.clear()
-        messages2: list[Any] = []
-        for i in range(40):
-            messages2.append(ModelRequest(parts=[UserPromptPart(content=f"old {i:03d}")]))
-        messages2.append(ModelRequest(parts=[UserPromptPart(content="y" * 80_000)]))
-        request_context2 = _request_context_with_messages(messages2)
-        result2 = await capability.before_model_request(_make_run_context(), request_context2)  # type: ignore[arg-type]
-        assert len(result2.messages) < len(messages2)
-        assert any(e[0] == "agent_compaction_complete" for e in events)
-
-    @pytest.mark.asyncio
-    async def test_gate_measurement_failure_uses_fallback_without_latch(self) -> None:
-        # Requirement: a failed primary estimate uses the density-calibrated
-        # fallback without disabling compaction for later requests.
-        events: list[tuple[str, dict[str, Any]]] = []
-
-        def callback(event_type: str, data: dict[str, Any]) -> None:
-            events.append((event_type, data))
-
-        cfg = _make_config(trigger_tokens=10, target_tokens=5, event_callback=callback)
-        capability = build_tiered_compaction(cfg)
-
-        request_context = _request_context_with_messages(
-            [ModelRequest(parts=[UserPromptPart(content="x" * 80_000)])]
-        )
-        with patch(
-            "conductor.providers._pydantic_ai.compaction._estimate_context_tokens",
-            new=AsyncMock(side_effect=RuntimeError("estimator exploded")),
-        ):
-            result = await capability.before_model_request(_make_run_context(), request_context)  # type: ignore[arg-type]
-
-        assert result is request_context
-        assert capability._disabled is False  # type: ignore[attr-defined]
-        assert [event_type for event_type, _ in events] == [
-            "agent_compaction_start",
-            "agent_compaction_complete",
-        ]
-        start = events[0][1]
-        complete = events[1][1]
-        # The whitespace-poor payload measures ~2 chars/token under the density
-        # bound, which drives the trigger when the primary estimate is lost.
-        assert start["tokens_before"] == 40_001
-        assert start["density_tokens"] == 40_001
-        assert start["trigger_reason"] == "trigger"
-        assert complete["degraded_estimators"] == ["primary"]
+        assert _summaries(await _compact(capability, _history())) == ["summary"]
+        assert events[-1][1]["degraded_tiers"] == []
 
     @pytest.mark.asyncio
     async def test_telemetry_failure_keeps_compacted_result_without_latch(self) -> None:
@@ -1473,36 +1014,26 @@ class TestEventEmission:
         def callback(event_type: str, data: dict[str, Any]) -> None:
             events.append((event_type, data))
 
-        cfg = _make_config(trigger_tokens=10, target_tokens=5, event_callback=callback)
+        cfg = _make_config(trigger_tokens=1_000, target_tokens=500, event_callback=callback)
         capability = build_tiered_compaction(cfg)
 
-        messages: list[Any] = []
-        for i in range(40):
-            messages.append(ModelRequest(parts=[UserPromptPart(content=f"old {i:03d}")]))
-        messages.append(ModelRequest(parts=[UserPromptPart(content="x" * 80_000)]))
-        request_context = _request_context_with_messages(messages)
+        # Fail only the post-rewrite measurement, after the strategy has chosen a result.
+        choose = capability._choose
+        with patch.object(sdk, "estimate_token_count", wraps=sdk.estimate_token_count) as count:
 
-        with patch(
-            "conductor.providers._pydantic_ai.compaction._estimate_after_compaction_tokens",
-            side_effect=RuntimeError("telemetry exploded"),
-        ):
-            result = await capability.before_model_request(_make_run_context(), request_context)  # type: ignore[arg-type]
+            async def fail_after_choice(*args: Any) -> Any:
+                result = await choose(*args)
+                count.side_effect = RuntimeError("telemetry exploded")
+                return result
 
-        assert len(result.messages) < len(messages)
-        complete = [e[1] for e in events if e[0] == "agent_compaction_complete"]
-        assert not any(e.get("errored") for e in complete)
-        assert capability._disabled is False  # type: ignore[attr-defined]
-
-        # A subsequent above-trigger request still compacts.
+            with patch.object(capability, "_choose", side_effect=fail_after_choice):
+                result = await _compact(capability, _history())
+            assert count.call_count > 0
+        assert _summaries(result) == ["summary"]
+        assert not any(d.get("errored") for _, d in events)
         events.clear()
-        messages2: list[Any] = []
-        for i in range(40):
-            messages2.append(ModelRequest(parts=[UserPromptPart(content=f"old {i:03d}")]))
-        messages2.append(ModelRequest(parts=[UserPromptPart(content="y" * 80_000)]))
-        request_context2 = _request_context_with_messages(messages2)
-        result2 = await capability.before_model_request(_make_run_context(), request_context2)  # type: ignore[arg-type]
-        assert len(result2.messages) < len(messages2)
-        assert any(e[0] == "agent_compaction_complete" for e in events)
+        assert _summaries(await _compact(capability, _history())) == ["summary"]
+        assert events[-1][0] == "agent_compaction_complete"
 
     @pytest.mark.asyncio
     async def test_tokens_saved_positive_with_surviving_usage_anchor(self) -> None:
@@ -1527,13 +1058,16 @@ class TestEventEmission:
         )
         filler = [ModelRequest(parts=[UserPromptPart(content=f"turn {i:03d}")]) for i in range(30)]
         recent_request = ModelRequest(parts=[UserPromptPart(content="latest")])
-        request_context = _request_context_with_messages(
-            [old_large, anchor_response, *filler, recent_request]
-        )
-
-        result = await capability.before_model_request(_make_run_context(), request_context)  # type: ignore[arg-type]
-
-        assert len(result.messages) < len(filler) + 3
+        messages: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart("task")]),
+            old_large,
+            *filler,
+            anchor_response,
+            recent_request,
+        ]
+        result = await _compact(capability, messages)
+        assert len(result) < len(messages)
+        assert anchor_response in result
         complete = [e[1] for e in events if e[0] == "agent_compaction_complete"]
         assert len(complete) == 1
         assert complete[0]["errored"] is False
@@ -1542,7 +1076,7 @@ class TestEventEmission:
 
     @pytest.mark.asyncio
     async def test_still_over_trigger_flagged_when_compaction_cannot_reach(self) -> None:
-        # When every tier is degraded and the estimate stays
+        # When all applicable tiers fail and the estimate stays
         # above the trigger, the complete event flags still_over_trigger.
         events: list[tuple[str, dict[str, Any]]] = []
 
@@ -1552,49 +1086,46 @@ class TestEventEmission:
         cfg = _make_config(trigger_tokens=100, target_tokens=50, event_callback=callback)
         capability = build_tiered_compaction(cfg)
 
-        # Force every tier to fail so the history is returned unchanged.
-        for tier in capability._inner.tiers:  # type: ignore[attr-defined]
-            tier._inner.compact = AsyncMock(side_effect=RuntimeError("tier boom"))
-
-        request_context = _request_context_with_messages(
-            [ModelRequest(parts=[UserPromptPart(content="x" * 80_000)])]
-        )
-        result = await capability.before_model_request(_make_run_context(), request_context)  # type: ignore[arg-type]
-
-        assert len(result.messages) == 1
+        # Without a safe cutoff, summarizing could lose the task and must not run.
+        messages = _history()
+        error = RuntimeError("tier boom")
+        with (
+            patch.object(sdk.ClearToolResults, "compact_history", side_effect=error),
+            patch.object(sdk.SlidingWindowCompaction, "compact_history", side_effect=error),
+            patch.object(sdk.SummarizingCompaction, "compact_history") as summary,
+        ):
+            assert await _compact(capability, messages) is messages
         complete = [e[1] for e in events if e[0] == "agent_compaction_complete"]
         assert len(complete) == 1
         assert complete[0]["errored"] is False
         assert complete[0]["still_over_trigger"] is True
-        assert set(complete[0]["degraded_tiers"]) == {
-            "clear_tool_results",
-            "summarizing",
-            "sliding_window",
-        }
+        summary.assert_not_called()
+        assert complete[0]["degraded_tiers"] == ["clear_tool_results", "sliding_window"]
 
     @pytest.mark.asyncio
     async def test_concurrent_stacks_share_no_state(self) -> None:
         # Two concurrently built stacks share neither the
         # disable latch nor the event callback.
-        cfg_a = _make_config(
-            trigger_tokens=10,
-            target_tokens=5,
-            agent_name="a",
-            event_callback=lambda event_type, data: None,
-        )
-        cfg_b = _make_config(
-            trigger_tokens=10,
-            target_tokens=5,
-            agent_name="b",
-            event_callback=lambda event_type, data: None,
-        )
-        stack_a = build_tiered_compaction(cfg_a)
-        stack_b = build_tiered_compaction(cfg_b)
-
-        stack_a._disabled = True  # type: ignore[attr-defined]
-
-        assert stack_b._disabled is False  # type: ignore[attr-defined]
-        assert stack_a._config.event_callback is not stack_b._config.event_callback  # type: ignore[attr-defined]
+        events_a: list[str] = []
+        events_b: list[str] = []
+        stack_a, stack_b = [
+            build_tiered_compaction(
+                _make_config(
+                    trigger_tokens=1_000,
+                    target_tokens=500,
+                    agent_name=name,
+                    event_callback=lambda t, d, log=log: log.append(d["agent_name"]),
+                )
+            )
+            for name, log in (("a", events_a), ("b", events_b))
+        ]
+        messages = _history()
+        with patch.object(stack_a, "_choose", side_effect=RuntimeError("boom")):
+            assert await _compact(stack_a, messages) is messages
+        assert await _compact(stack_a, messages) is messages
+        assert _summaries(await _compact(stack_b, messages)) == ["summary"]
+        assert events_a == ["a", "a"]
+        assert events_b == ["b", "b"]
 
 
 class TestProviderIntegration:
@@ -1741,7 +1272,6 @@ class TestMultiTurnCompaction:
     async def test_continuation_replaces_the_previous_summary(self) -> None:
         # A continuation can merge the summary and task. Only the latest decision
         # must survive and become the next incremental summarization input.
-        from pydantic_ai.models.function import AgentInfo, FunctionModel
 
         prompts: list[str] = []
         decisions = ["decision-1 " + "old " * 3_200, "decision-2", "decision-3"]
@@ -1769,7 +1299,10 @@ class TestMultiTurnCompaction:
                     response.usage = RequestUsage(input_tokens=9_500)
                 history.extend([ModelRequest(parts=[UserPromptPart(f"turn {i}")]), response])
             agent = Agent(
-                FunctionModel(respond), tools=[lookup], capabilities=[build_tiered_compaction(cfg)]
+                FunctionModel(respond),
+                deps_type=type(None),
+                tools=[lookup],
+                capabilities=[build_tiered_compaction(cfg)],
             )
             run = await agent.run("continue", message_history=history)
             history = run.all_messages()
@@ -1780,8 +1313,8 @@ class TestMultiTurnCompaction:
                 sum(isinstance(p, UserPromptPart) and p.content == "original task" for p in parts)
                 == 1
             )
-            assert len(systems) == 2
-            assert any(s.endswith(decision.strip()) for s in systems)
+            assert systems == ["rules"]
+            assert _summaries(history) == [decision.strip()]
         assert len(prompts) == 3
         assert prompts[2].count("decision-2") == 1
         assert "decision-1" not in prompts[2]
@@ -1796,6 +1329,7 @@ class TestMultiTurnCompaction:
             ("summary", 10_000, True),
             ("compressed", 10_000, False),
             ("compressed", 12_000, False),
+            ("dense-prefix", 10_000, False),
             ("unmeasured", 10_000, False),
             ("parallel", 10_000, False),
         ],
@@ -1805,7 +1339,6 @@ class TestMultiTurnCompaction:
     ) -> None:
         # A retained usage anchor must not force another tier after sufficient cleanup
         # or summarization. The next tool step and continuation must see the same rewrite.
-        from pydantic_ai.models.function import AgentInfo, FunctionModel
 
         requests: list[list[ModelMessage]] = []
         large_tool_result = scenario == "cleanup"
@@ -1828,6 +1361,8 @@ class TestMultiTurnCompaction:
             response = ModelResponse(
                 parts=[ToolCallPart("lookup", {}) if len(requests) == 1 else TextPart("done")]
             )
+            if estimator_failure and len(requests) == 1:
+                response.usage = RequestUsage(input_tokens=9_500)
             if scenario == "unmeasured":
                 response.usage = RequestUsage(unmeasured_requests=1)
             return response
@@ -1835,13 +1370,17 @@ class TestMultiTurnCompaction:
         history: list[ModelMessage] = [
             ModelRequest(parts=[SystemPromptPart("rules"), UserPromptPart("original task")])
         ]
-        large = "old " * 8_000
+        large = "old " * (4_000 if scenario == "dense-prefix" else 8_000)
         for i in range(14):
             call = ToolCallPart("lookup", {})
             response = ModelResponse(
                 parts=[TextPart(large), call] if i == 0 and not large_tool_result else [call]
             )
             result = large if i == 0 and large_tool_result else "small"
+            if i == 0 and scenario == "dense-prefix":
+                # The reported prefix already includes this result. Crediting its removal
+                # at the dense suffix rate would stop after cleanup and lose the summary.
+                result = "日" * 6_000
             if i == 10 and scenario == "compressed":
                 # The raw retained text exceeds target, but the measured prefix
                 # minus the discarded text leaves enough room for the summary.
@@ -1872,25 +1411,47 @@ class TestMultiTurnCompaction:
         )
 
         agent = Agent(
-            FunctionModel(respond), tools=[lookup], capabilities=[build_tiered_compaction(cfg)]
+            FunctionModel(respond),
+            deps_type=type(None),
+            tools=[lookup],
+            capabilities=[build_tiered_compaction(cfg)],
         )
         if estimator_failure:
-            # A broken harness text collector must not break fallback remeasurement.
-            with patch(
-                "pydantic_ai_harness.compaction._shared._collect_message_text",
-                side_effect=RuntimeError("text collection failed"),
-            ):
+            # #745: skip only the failed step. The next tool result must trigger a fresh
+            # measurement and commit the rewrite to both the request and continuation.
+            estimate = sdk.estimate_context_tokens
+
+            prepared: list[ModelMessage] = []
+
+            def fail_first(messages: list[ModelMessage], *args: Any, **kwargs: Any) -> int:
+                if not requests:
+                    prepared.extend(messages)
+                    raise RuntimeError("text collection failed")
+                return estimate(messages, *args, **kwargs)
+
+            with patch.object(sdk, "estimate_context_tokens", side_effect=fail_first):
                 run = await agent.run(None, message_history=history)
+            assert [t for t, _ in events] == [
+                "agent_compaction_skipped",
+                "agent_compaction_start",
+                "agent_compaction_complete",
+            ]
+            assert events[0][1]["reason"] == "estimate_unavailable"
+            assert requests[0] == prepared
+            assert [m.parts for m in prepared] == [m.parts for m in history]
         else:
             run = await agent.run(None, message_history=history)
 
         assert run.usage.requests == (2 if large_tool_result else 3)
         assert len(requests) == 2
         if scenario == "unmeasured":
-            # A new capability using all_messages() must keep the correction
+            # A new capability using all_messages() must ignore stale usage
             # without changing the last measured response's billing counters.
             resumed = Agent(
-                FunctionModel(respond), tools=[lookup], capabilities=[build_tiered_compaction(cfg)]
+                FunctionModel(respond),
+                deps_type=type(None),
+                tools=[lookup],
+                capabilities=[build_tiered_compaction(cfg)],
             )
             await resumed.run("continue", message_history=run.all_messages())
             assert len(requests) == 3
@@ -1899,7 +1460,7 @@ class TestMultiTurnCompaction:
                 for m in requests[-1]
                 if isinstance(m, ModelResponse) and m.usage.input_tokens
             ] == [9_500]
-        for messages in [*requests, run.all_messages()]:
+        for messages in [*requests[int(estimator_failure) :], run.all_messages()]:
             parts = [part for message in messages for part in message.parts]
             assert sum(isinstance(p, SystemPromptPart) and p.content == "rules" for p in parts) == 1
             assert any(
@@ -1909,35 +1470,29 @@ class TestMultiTurnCompaction:
                 isinstance(p, (TextPart, ToolReturnPart)) and p.content == large for p in parts
             )
             if not large_tool_result:
-                assert any(
-                    isinstance(p, SystemPromptPart) and "saved decision" in p.content for p in parts
-                )
+                assert _summaries(messages) == ["saved decision"]
             if scenario == "parallel":
                 results = [p.content for p in parts if isinstance(p, ToolReturnPart)]
                 assert "日" * 2_000 in results
                 assert "drop " * 5_600 not in results
         complete = [d for t, d in events if t == "agent_compaction_complete"]
         assert [d["still_over_window"] for d in complete] == [False]
-        assert complete[0]["degraded_estimators"] == (["primary"] if estimator_failure else [])
+        assert complete[0]["degraded_estimators"] == []
 
     async def test_preserved_task_alone_is_not_summarized(self) -> None:
         # With only the retained task before the protected tail, a summary cannot
         # remove any history and must not consume another request slot.
-        ctx = _make_run_context()
+        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
         cfg = _make_config(trigger_tokens=100, target_tokens=50)
-        messages = [ModelRequest(parts=[UserPromptPart("keep " * 500)])]
+        messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart("keep " * 500)])]
         messages.extend(ModelRequest(parts=[UserPromptPart(f"turn {i}")]) for i in range(20))
-        request = _request_context_with_messages(messages)
-        request.model = ctx.model
-        await build_tiered_compaction(cfg).before_model_request(ctx, request)
+        assert await _compact(build_tiered_compaction(cfg), messages, ctx) is messages
         assert ctx.usage.requests == 0
 
     @pytest.mark.parametrize("large_task", [True, False], ids=["large-task", "large-results"])
     async def test_reserve_pressure_preserves_tool_budget(self, large_task: bool) -> None:
         # The retained task or recent results exceed the target. After the tail
         # fills up, discarded summaries must not displace any of the 15 requests.
-        from pydantic_ai.models.function import AgentInfo, FunctionModel
-        from pydantic_ai.usage import UsageLimits
 
         cfg = _make_config(
             window_tokens=20_000,
@@ -1961,7 +1516,10 @@ class TestMultiTurnCompaction:
             )
 
         agent = Agent(
-            FunctionModel(respond), tools=[lookup], capabilities=[build_tiered_compaction(cfg)]
+            FunctionModel(respond),
+            deps_type=type(None),
+            tools=[lookup],
+            capabilities=[build_tiered_compaction(cfg)],
         )
         task = "task " * 9_600 if large_task else "task"
         result = await agent.run(task, usage_limits=UsageLimits(request_limit=15))
@@ -1971,20 +1529,21 @@ class TestMultiTurnCompaction:
     async def test_guard_does_not_pay_for_a_summary_that_cannot_fit(self) -> None:
         # A dense result in the protected tail can exceed the target by itself.
         # Keep the task and tool pair, but do not spend a request on a doomed summary.
-        ctx = _make_run_context()
+        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
         cfg = _make_config(window_tokens=10_000, trigger_tokens=8_000, target_tokens=5_000)
         task = ModelRequest(parts=[UserPromptPart("original task")])
         call = ToolCallPart("lookup", {})
         response = ModelResponse(parts=[call], usage=RequestUsage(input_tokens=4_000))
         latest = ModelRequest(parts=[ToolReturnPart("lookup", "日" * 6_000, call.tool_call_id)])
-        history = [task, *[ModelRequest(parts=[UserPromptPart("old " * 120)]) for _ in range(30)]]
-        request = _request_context_with_messages([*history, response, latest])
-        request.model = ctx.model
-        result = await build_tiered_compaction(cfg).before_model_request(ctx, request)
+        history: list[ModelMessage] = [
+            task,
+            *[ModelRequest(parts=[UserPromptPart("old " * 120)]) for _ in range(30)],
+        ]
+        result = await _compact(build_tiered_compaction(cfg), [*history, response, latest], ctx)
         assert ctx.usage.requests == 0
-        assert result.messages[0] == task
-        assert result.messages[-2:] == [response, latest]
-        assert len(result.messages) < len(history)
+        assert task in result
+        assert result[-2:] == [response, latest]
+        assert len(result) < len(history)
 
     @pytest.mark.asyncio
     async def test_multi_turn_run_compacts_and_completes(self) -> None:
@@ -2027,7 +1586,7 @@ class TestMultiTurnCompaction:
             rendered_prompt=large_prompt,
             mcp_manager=None,
             tools=None,
-            tool_output_config=None,  # type: ignore[arg-type]
+            tool_output_config=ToolOutputConfig(),
             retry_config=retry_cfg,
             interrupt_signal=None,
             event_callback=callback,
@@ -2082,7 +1641,7 @@ class TestMultiTurnCompaction:
             rendered_prompt="go",
             mcp_manager=None,
             tools=None,
-            tool_output_config=None,  # type: ignore[arg-type]
+            tool_output_config=ToolOutputConfig(),
             retry_config=retry_cfg,
             interrupt_signal=interrupt,
             event_callback=None,
@@ -2165,7 +1724,7 @@ class TestMultiTurnCompaction:
             rendered_prompt=large_prompt,
             mcp_manager=None,
             tools=None,
-            tool_output_config=None,  # type: ignore[arg-type]
+            tool_output_config=ToolOutputConfig(),
             retry_config=retry_cfg,
             interrupt_signal=None,
             event_callback=None,
@@ -2173,14 +1732,15 @@ class TestMultiTurnCompaction:
             max_session_seconds=None,
             default_model="test",
             retry_history=[],
-            build_agent_fn=build_agent_fn,  # type: ignore[arg-type]
+            build_agent_fn=build_agent_fn,
             compaction=cfg,
         )
 
         assert output.content == {"answer": "Paris"}
 
     @pytest.mark.asyncio
-    async def test_usage_limits_interaction(self) -> None:
+    @pytest.mark.parametrize("oversized", [False, True])
+    async def test_usage_limits_interaction(self, oversized: bool) -> None:
         """A compaction summary consumes one request-limit slot.
 
         A run whose normal agentic loop needs two model requests (tool call,
@@ -2208,15 +1768,42 @@ class TestMultiTurnCompaction:
             retry_on=None,
             max_parse_recovery_attempts=0,
         )
-        cfg = _make_config(trigger_tokens=10, target_tokens=5)
-        large_prompt = "x" * 40_000
+        cfg = _make_config(trigger_tokens=1_000, target_tokens=500)
+        steps = 0
+
+        def lookup() -> str:
+            nonlocal steps
+            steps += 1
+            return "ok"
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not info.function_tools:
+                # Even a summary that exceeds the target must be billed exactly once.
+                return ModelResponse(
+                    parts=[TextPart("summary " * 500 if oversized else "summary")],
+                    usage=RequestUsage(input_tokens=8100, output_tokens=1000 if oversized else 2),
+                )
+            return ModelResponse(
+                parts=[ToolCallPart("lookup", {}) if not steps else TextPart("done")]
+            )
+
+        def build_agent_fn(
+            toolsets: list[Any], *, max_parse_recovery_attempts: int, compaction: CompactionConfig
+        ) -> Agent[None, str]:
+            return Agent(
+                _streaming_function_model(respond),
+                tools=[lookup],
+                deps_type=type(None),
+                capabilities=[build_tiered_compaction(compaction)],
+            )
 
         output = await run_agent_pipeline(
             agent=agent_def,
-            rendered_prompt=large_prompt,
+            rendered_prompt="continue",
+            message_history=_history(),
             mcp_manager=None,
             tools=None,
-            tool_output_config=None,  # type: ignore[arg-type]
+            tool_output_config=ToolOutputConfig(),
             retry_config=retry_cfg,
             interrupt_signal=None,
             event_callback=None,
@@ -2224,14 +1811,26 @@ class TestMultiTurnCompaction:
             max_session_seconds=None,
             default_model="test",
             retry_history=[],
-            build_agent_fn=_build_agent_fn_with_tool_call(summarizer_keep_messages=1),
+            build_agent_fn=build_agent_fn,
             compaction=cfg,
         )
 
         assert output.content == {"result": "done"}
+        assert steps == 1
+        history = output.raw_response.all_messages()
+        if oversized:
+            assert [p.kind for m in history for p in m.parts if isinstance(p, CompactionPart)] == [
+                "truncation"
+            ]
+        else:
+            assert _summaries(history) == ["summary"]
+        # FunctionModel estimates streamed usage itself. Only the two conversation
+        # responses appear in history; the summary is billed separately.
+        tool, answer = [m.usage for m in history if isinstance(m, ModelResponse)][-2:]
+        assert output.input_tokens == tool.input_tokens + answer.input_tokens + 8100
+        summary_tokens = 1000 if oversized else 2
+        assert output.output_tokens == tool.output_tokens + answer.output_tokens + summary_tokens
+        assert output.last_call_input_tokens == answer.input_tokens
         assert output.raw_response.usage.requests == 3, (
             "compaction summary must consume one request"
         )
-
-
-import asyncio  # noqa: E402

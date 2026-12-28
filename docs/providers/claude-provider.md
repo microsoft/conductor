@@ -82,7 +82,7 @@ The Claude provider delegates its agentic loop, tool execution, and structured o
 
 There are no user-facing breaking changes. Workflow YAML syntax, `runtime.provider: claude` configuration, provider contracts, and CLI commands remain completely unchanged.
 
-The provider requires `pydantic-ai-slim[anthropic]>=2.60.0,<3` and
+The provider requires `pydantic-ai-slim[anthropic]>=2.82.0,<3` and
 `anthropic>=1.12.1,<3`. These SDK versions use HTTPX2 internally; no workflow
 configuration change is needed. Structured output continues to use Conductor's
 explicit `ToolOutput`. Pydantic AI's upstream model profiles select automatic tool

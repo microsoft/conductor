@@ -47,13 +47,10 @@ dependencies = [
     # No `[openai]` extra: the direct `openai` dependency below is all OpenAI
     # chat needs, and the extra also pulls in tiktoken, an unused tokenizer
     # without Windows ARM64 wheels (issue #716).
-    "pydantic-ai-slim[anthropic]>=2.60.0,<3",
-    # Upper-bounded below 0.25: the compaction wrapper relies on harness
-    # internals that are private contract, not public API — `TieredCompaction.
-    # _escalate` calls each tier's compact directly without catching
-    # exceptions, the `max_messages=1` placeholder is used for outer-gated
-    # tiers, and `estimate_context_tokens` anchoring semantics are load-bearing.
-    "pydantic-ai-harness>=0.22.0,<0.25",
+    # Public compact_history handlers and persistent CompactionPart history.
+    # Harness selects the matching version of pydantic-ai-slim.
+    "pydantic-ai-slim[anthropic]>=2.82.0,<3",
+    "pydantic-ai-harness>=0.82.0,<1",
     # Direct dependency: imported at runtime by
     # `providers/_pydantic_ai/compaction_window.py` but previously arrived only
     # transitively via pydantic-ai-harness.
