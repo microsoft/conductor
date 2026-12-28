@@ -396,11 +396,18 @@ Line 3"
 Resume a failed or interrupted workflow run from a saved checkpoint.
 
 ```bash
-conductor resume [WORKFLOW] [OPTIONS]
+conductor resume WORKFLOW [--run-id ID] [OPTIONS]
 conductor resume --from <CHECKPOINT_PATH> [OPTIONS]
 ```
 
-When called with a workflow file (`conductor resume workflow.yaml`) or without arguments, Conductor resolves the latest checkpoint for that workflow. Pass `--from` to resume from a specific checkpoint file path.
+`conductor resume workflow.yaml` selects the newest checkpoint for that
+workflow across all runs. If two workers use the same workflow, pass
+`--run-id ID` to select the newest checkpoint for just one run. The ID
+must match exactly, including case. If nothing matches, the command fails
+instead of resuming another run. This also applies to `--web-bg`.
+
+Use [`checkpoint list --json`](#conductor-checkpoint-list) to look up IDs
+and paths. To resume a specific file, pass `--from` instead of `--run-id`.
 
 Checkpoint v2 records the ordinary Local working-directory base, so resuming
 from a different directory does not change that base. Existing v1 checkpoints
@@ -439,6 +446,7 @@ the environment configuration, start a fresh run with `conductor run`.
 | Option | Short | Description |
 |--------|-------|-------------|
 | `--from PATH` | | Explicit path to a checkpoint JSON file to resume from |
+| `--run-id ID` | | Restrict checkpoint selection to this run of `WORKFLOW`. Cannot be combined with `--from`. |
 | `--provider PROVIDER` | `-p` | Override provider (copilot, claude, claude-agent-sdk, hermes) |
 | `--metadata KEY=VALUE` | `-m` | Workflow metadata (repeatable). Merged on top of checkpoint metadata. |
 | `--environment <name\|PATH>` | | Execution environment: a name resolved via `.conductor/environments/` (project then user level) or a path to an environment document. |
@@ -571,6 +579,9 @@ selected checkpoint too, even if it is a failure checkpoint.
 ```bash
 # Resume latest checkpoint for a workflow
 conductor resume workflow.yaml
+
+# Resume only the latest checkpoint belonging to this run
+conductor resume workflow.yaml --run-id abc123
 
 # Resume with a specific execution environment
 conductor resume workflow.yaml --environment demo
@@ -1403,7 +1414,7 @@ CONDUCTOR_GATE_TOKEN=my-secret conductor guide --text "Use the staging endpoint"
 List saved workflow checkpoints (failure, periodic, and continuation), newest first. Each row shows the workflow name, timestamp, trigger, the agent that was running (or about to run), the error type for failure checkpoints, and the checkpoint file path. For a [continue-as-new](workflow-syntax.md#continue-as-new) run past its first generation, the Trigger column includes the generation, for example `continuation (gen 3)` or `failure (gen 3)`.
 
 ```bash
-conductor checkpoint list [WORKFLOW]
+conductor checkpoint list [WORKFLOW] [--run-id ID] [--json]
 ```
 
 ### Arguments
@@ -1411,6 +1422,18 @@ conductor checkpoint list [WORKFLOW]
 | Argument | Description |
 |----------|-------------|
 | `WORKFLOW` | Optional workflow YAML path; filters the list to that workflow only |
+
+### Options
+
+`--run-id ID` filters by exact, case-sensitive run ID, with or without a
+workflow path. Checkpoints without an ID never match this filter.
+
+`--json` writes an array to stdout, newest first, or `[]` if nothing matches.
+Each entry includes `workflow` (absolute path or pinned OCI reference),
+`run_id` (`null` if absent), `created_at`, `trigger`, `generation`,
+`current_agent`, `error_type`, and `file_path`. Use `file_path` with
+`resume --from` to select that exact checkpoint. A listing can include
+legacy v1 checkpoints that `resume` cannot execute.
 
 ### Examples
 
@@ -1420,6 +1443,9 @@ conductor checkpoint list
 
 # List checkpoints for a single workflow
 conductor checkpoint list workflow.yaml
+
+# Read checkpoint metadata for one run without parsing the table
+conductor checkpoint list workflow.yaml --run-id abc123 --json
 ```
 
 Resume a failed run from its latest checkpoint with `conductor resume`. Pass
