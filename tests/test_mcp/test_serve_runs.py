@@ -5,14 +5,17 @@ and ``conductor_list_runs`` (FR6, FR7, DD11, E10).
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import os
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import patch
 
 import pytest
+from mcp import Client, ProgressNotification
+from mcp.client import IncomingMessage
 
 from conductor.cli.app import StopOutcome
 from conductor.fleet.records import (
@@ -520,6 +523,71 @@ class TestConductorAwaitRun:
             "conductor_await_run",
             {"run_id": "await005", "wait_seconds": 0.1},
         )
+
+    @pytest.mark.parametrize("mode", ["legacy", "auto"])
+    async def test_overlapping_waits_isolate_progress(
+        self, conductor_home: Path, monkeypatch: pytest.MonkeyPatch, mode: Literal["legacy", "auto"]
+    ) -> None:
+        # Two SDK-assigned progress tokens and one silent wait share the same connection.
+        polls: dict[str, int] = {"await001": 0, "await002": 0, "silent03": 0}
+        barrier = asyncio.Barrier(len(polls))
+        for run_id in polls:
+            write_run_record(_live_record(run_id))
+
+        def summary(record: RunRecord) -> RunSummary:
+            polls[record.run_id] += 1
+            return _summary(
+                record.run_id, status="running" if polls[record.run_id] <= 2 else "completed"
+            )
+
+        async def next_poll(seconds: float) -> None:
+            # All three requests must be active before any can send its second update.
+            await barrier.wait()
+
+        monkeypatch.setattr("conductor.mcp.serve.runs.derive_run_summary", summary)
+        monkeypatch.setattr("conductor.mcp.serve.runs._sleep", next_poll)
+        options = ServeOptions()
+        catalogue = build_catalogue(
+            options, registries_config=RegistriesConfig(), allow_network=False
+        )
+        notifications: list[ProgressNotification] = []
+
+        async def record(message: IncomingMessage) -> None:
+            if isinstance(message, ProgressNotification):
+                notifications.append(message)
+
+        async def wait(run_id: str) -> list[tuple[float, str | None]]:
+            updates: list[tuple[float, str | None]] = []
+
+            async def report(progress: float, total: float | None, message: str | None) -> None:
+                updates.append((progress, message))
+
+            result = await client.call_tool(
+                "conductor_await_run",
+                {"run_id": run_id},
+                progress_callback=None if run_id == "silent03" else report,
+            )
+            assert result.structured_content and result.structured_content["status"] == "completed"
+            return updates
+
+        async with (
+            asyncio.timeout(10),
+            Client(build_server(catalogue, options), mode=mode, message_handler=record) as client,
+        ):
+            await client.list_tools()
+            async with asyncio.TaskGroup() as group:
+                waits = {run_id: group.create_task(wait(run_id)) for run_id in polls}
+        # Legacy also delivers the wire notifications to the generic handler.
+        # The direct dispatcher in auto mode calls only the request callback.
+        if mode == "legacy":
+            assert len(notifications) == 4
+            assert len({n.params.progress_token for n in notifications}) == 2
+        else:
+            assert not notifications
+        for run_id in ("await001", "await002"):
+            assert sorted(waits[run_id].result()) == [
+                (step, f"Waiting for run {run_id} (running)...") for step in (1, 2)
+            ]
 
 
 # ---------------------------------------------------------------------------
