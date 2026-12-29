@@ -325,7 +325,7 @@ def test_end_to_end_with_real_manager_truncate(
     class _FakeSession:
         async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
             return SimpleNamespace(
-                content=[SimpleNamespace(text="x" * 5000)], structuredContent=None
+                content=[SimpleNamespace(text="x" * 5000)], structured_content=None
             )
 
     manager.sessions["big"] = _FakeSession()
@@ -381,7 +381,7 @@ def test_end_to_end_with_real_manager_explicit_spill_dir(tmp_path: Any) -> None:
     class _FakeSession:
         async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
             return SimpleNamespace(
-                content=[SimpleNamespace(text="x" * 5000)], structuredContent=None
+                content=[SimpleNamespace(text="x" * 5000)], structured_content=None
             )
 
     manager.sessions["big"] = _FakeSession()

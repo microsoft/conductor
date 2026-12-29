@@ -128,8 +128,8 @@ async def main() -> None:
         await session.initialize()
         result = await session.call_tool(config["tool"], {"_wait_seconds": 0})
         payload = {
-            "is_error": bool(result.isError),
-            "structured": result.structuredContent,
+            "is_error": bool(result.is_error),
+            "structured": result.structured_content,
             "text": [getattr(item, "text", "") for item in result.content],
         }
         tmp = handle_path.with_name(handle_path.name + ".tmp")
@@ -325,6 +325,7 @@ class TestMcpLaunchedRunSurvivesHostTreeTeardown:
             host.wait(timeout=_TEARDOWN_TIMEOUT_SECONDS)
 
             assert workflow_pid not in descendant_pids
+            assert script_pid is not None
             assert script_pid not in descendant_pids
             assert is_process_alive(workflow_pid)
             assert is_process_alive(script_pid)

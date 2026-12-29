@@ -146,10 +146,15 @@ user sees them, read the [MCP server user guide](../mcp-server.md). The MCP *cli
 
 ### Dependency bound
 
-- `pyproject.toml` pins `mcp>=1.28.1,<2`. The bound also protects the MCP client in
-  `src/conductor/mcp/manager.py`: `mcp` 2.0 renames camelCase attributes (for example
-  `Tool.inputSchema`), which would become runtime `AttributeError`s with no import error.
-  Pinned by `tests/test_mcp/test_sdk_bound.py`.
+- The server and client share `mcp>=2.4.0,<3`. Use snake_case attributes in Python and
+  preserve wire aliases when serializing MCP content for workflow output. The client
+  treats `ConnectionClosedError` as transport loss, not an ordinary `MCPError` with the
+  same numeric code. See `tests/test_mcp/test_sdk_bound.py` and `test_manager_stdio_eof.py`.
+- The low-level SDK v2 handlers in `serve/protocol.py` replace the v1 decorators.
+  Validate arguments against the published tool schema before dispatch, including when
+  a client skips `tools/list`. Return explicit `CallToolResult` values: preserve both
+  text and structured output, resource links, and tool errors (`isError`) distinct from
+  JSON-RPC errors. See `tests/test_mcp/test_serve_protocol.py`.
 
 ### R1: completed runs are a CLI-wide scope change
 

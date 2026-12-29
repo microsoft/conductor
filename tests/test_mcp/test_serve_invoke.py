@@ -10,9 +10,12 @@ import os
 import textwrap
 import time
 from pathlib import Path
+from types import FunctionType
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
+from mcp.types import TextContent
 
 from conductor.cli.bg_runner import BackgroundLaunch
 from conductor.exceptions import BackgroundLaunchUnconfirmedError
@@ -24,7 +27,7 @@ from conductor.fleet.records import (
     write_run_record,
     write_terminal_record,
 )
-from conductor.fleet.summary import GateInfo, RunSummary
+from conductor.fleet.summary import GateInfo, RunStatus, RunSummary
 from conductor.mcp.serve.catalogue import build_catalogue
 from conductor.mcp.serve.invoke import (
     ConcurrentRunLimitError,
@@ -35,8 +38,10 @@ from conductor.mcp.serve.invoke import (
     resolve_wait_seconds,
 )
 from conductor.mcp.serve.options import ServeOptions
+from conductor.mcp.serve.server import build_server
 from conductor.registry.config import RegistriesConfig
 from tests.test_mcp.conftest import write_path_registry
+from tests.test_mcp.serve_progress import check_progress_delivery
 
 _REVIEW_PR_YAML = """\
 workflow:
@@ -319,7 +324,8 @@ class TestAlwaysDetached:
         assert set(structured["logs"]) == {"stderr", "stdout"}
         # The human-readable block names the port and the watch command too,
         # since that is the text a calling agent echoes back verbatim.
-        text = content[0].text  # type: ignore[union-attr]
+        assert isinstance(content[0], TextContent)
+        text = content[0].text
         assert f"port {port}" in text
         assert "conductor fleet" in text
         assert "background" in text
@@ -460,14 +466,14 @@ class TestResolveWaitSeconds:
 # ---------------------------------------------------------------------------
 
 
-def _summary(run_id: str, *, status: str, gate: GateInfo | None = None) -> RunSummary:
+def _summary(run_id: str, *, status: RunStatus, gate: GateInfo | None = None) -> RunSummary:
     return RunSummary(
         run_id=run_id,
         workflow_name="review-pr",
         mode="bg",
         port=9001,
         started_at="2026-01-01T00:00:00+00:00",
-        status=status,  # type: ignore[arg-type]
+        status=status,
         current_step="worker",
         current_step_type="agent",
         current_step_started_at=time.time(),
@@ -509,7 +515,6 @@ class TestBoundedWait:
         summary, terminal = await _await_terminal_or_gate(
             "atgate01",
             deadline=time.monotonic() + 100.0,  # would hang for 100s if not short-circuited
-            progress_token=None,
             send_progress=None,
         )
         elapsed = time.monotonic() - start
@@ -546,7 +551,6 @@ class TestBoundedWait:
         summary, terminal = await _await_terminal_or_gate(
             "stillrun",
             deadline=time.monotonic() + 0.1,
-            progress_token=None,
             send_progress=None,
         )
         elapsed = time.monotonic() - start
@@ -559,50 +563,22 @@ class TestBoundedWait:
     async def test_progress_emitted_only_when_token_supplied(
         self, conductor_home: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        write_run_record(
-            RunRecord(
-                run_id="progress1",
-                pid=os.getpid(),
-                workflow_path="wf.yaml",
-                workflow_name="wf",
-                started_at="2026-01-01T00:00:00+00:00",
-                event_log_path="",
-                port=9012,
-                mode="bg",
-                checkpoint_dir=None,
-            )
+        # A direct workflow wait must honor the request's progress token.
+        config, catalogue = _build_catalogue(conductor_home)
+        monkeypatch.setattr("conductor.mcp.serve.invoke.load_registries_config", lambda: config)
+        monkeypatch.setattr(
+            "conductor.mcp.serve.invoke.launch_background", _make_fake_launch_background([])
         )
         monkeypatch.setattr(
             "conductor.mcp.serve.invoke.derive_run_summary",
             lambda record: _summary(record.run_id, status="running"),
         )
 
-        progress_calls: list[tuple[Any, ...]] = []
-
-        async def _record_progress(
-            token: Any, progress: float, total: float | None, message: str | None
-        ) -> None:
-            progress_calls.append((token, progress, total, message))
-
-        # With a token + sender: progress is emitted.
-        await _await_terminal_or_gate(
-            "progress1",
-            deadline=time.monotonic() + 0.1,
-            progress_token="tok-1",
-            send_progress=_record_progress,
+        await check_progress_delivery(
+            build_server(catalogue, ServeOptions()),
+            "review_pr",
+            {"pr_number": 42, "depth": "standard", "_wait_seconds": 0.1},
         )
-        assert len(progress_calls) >= 1
-        assert progress_calls[0][0] == "tok-1"
-
-        # Without a token: silently skipped, even with a sender available.
-        progress_calls.clear()
-        await _await_terminal_or_gate(
-            "progress1",
-            deadline=time.monotonic() + 0.1,
-            progress_token=None,
-            send_progress=_record_progress,
-        )
-        assert progress_calls == []
 
 
 # ---------------------------------------------------------------------------
@@ -1054,12 +1030,14 @@ class TestInvokeAcquiresDeclaredRequirements:
         )
         urls: list[str] = []
         state = {"moved": False}
+        assert isinstance(pinned_get, FunctionType)
 
         def _get(url: str, *args: object, **kwargs: object) -> object:
             urls.append(url)
             response = pinned_get(url, *args, **kwargs)
             if state["moved"] and url.endswith("/commits/main"):
-                response.json.return_value = {"sha": self._MOVED_SHA}  # type: ignore[attr-defined]
+                assert isinstance(response, Mock)
+                response.json.return_value = {"sha": self._MOVED_SHA}
             return response
 
         return _get, downloaded, urls, state

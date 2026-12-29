@@ -25,6 +25,9 @@ def diagnostic_peer(receipt: Path) -> int:
     }
     receipt.write_text(json.dumps(snapshot), encoding="utf-8")
     try:
+        if mode == "diagnostic-cancel":
+            # Signal that the peer can observe EOF even before the client initializes.
+            print('{"jsonrpc":"2.0","method":"notifications/ready"}', flush=True)
         if mode == "diagnostic-stderr-startup":
             print(canary, file=sys.stderr, flush=True)
             return 23
@@ -36,13 +39,13 @@ def diagnostic_peer(receipt: Path) -> int:
             method = request.get("method")
             if method == "initialize":
                 if mode == "diagnostic-root":
+                    # SDK 2 logs an unmatched response ID, not an unknown server request.
                     print(
                         json.dumps(
                             {
                                 "jsonrpc": "2.0",
-                                "id": "server-request",
-                                "method": "unrecognized-" + canary,
-                                "params": {"payload": canary},
+                                "id": "unrecognized-" + canary,
+                                "result": {},
                             }
                         ),
                         flush=True,

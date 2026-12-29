@@ -123,7 +123,7 @@ def agent_started(state: SpanState, event: WorkflowEvent) -> None:
     """Start an ordinary sequential agent span."""
     path = event_path(event, "subworkflow_path")
     agent = event_text(event, "agent_name")
-    if agent is None:
+    if agent is None or event.data.get("agent_type") == "mcp":
         return
     key = state.start(
         event,
@@ -200,7 +200,7 @@ def mcp_started(state: SpanState, event: WorkflowEvent) -> None:
     item = event_text(event, "item_key")
     if item is not None:
         attributes[CONDUCTOR_ITEM_KEY] = item
-    key = state.start(event, f"{EXECUTE_TOOL} {tool}", parent, attributes, attach=False)
+    key = state.start(event, f"{EXECUTE_TOOL} {tool}", parent, attributes, attach=True)
     state.mcp_queues.setdefault((path, parent, agent, server, tool), deque()).append(key)
     state.mcp_agent_queues.setdefault((path, agent), deque()).append(key)
 

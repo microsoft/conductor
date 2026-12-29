@@ -7,6 +7,7 @@ import dataclasses
 import json
 import logging
 import os
+import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
@@ -58,9 +59,46 @@ class TestFindClaudeCli:
             assert result is None
 
     def test_returns_path_when_on_path(self) -> None:
-        with patch("shutil.which", return_value="/usr/local/bin/claude"):
-            result = _find_claude_cli()
-            assert result is not None
+        # A bundled executable must not mask a broken PATH lookup in this test.
+        native = Path("/bin/claude.exe" if sys.platform == "win32" else "/usr/local/bin/claude")
+        with (
+            patch("pathlib.Path.exists", return_value=False),
+            patch("shutil.which", return_value=str(native)),
+        ):
+            assert _find_claude_cli() == native
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Requires Windows PATHEXT resolution")
+    def test_windows_native_cli_after_npm_shim(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Without a bundled CLI, an earlier npm shim must not hide a later native install.
+        shim, native = tmp_path / "npm", tmp_path / "native"
+        shim.mkdir()
+        native.mkdir()
+        (shim / "claude.cmd").touch()
+        (native / "claude.exe").touch()
+        monkeypatch.setattr("claude_agent_sdk.__file__", str(tmp_path / "__init__.py"))
+        monkeypatch.setenv("PATH", os.pathsep.join(map(str, (shim, native))))
+        monkeypatch.setenv("PATHEXT", ".EXE;.CMD")
+        assert _find_claude_cli() == native / "claude.exe"
+
+    @pytest.mark.parametrize("shim", ["claude.cmd", "claude.BAT", "claude"])
+    def test_windows_skips_wrappers(self, tmp_path: Path, shim: str) -> None:
+        # A shim-only PATH must never feed a script to the auth probe or the SDK.
+        hits = {"claude": shim, "claude.exe": "claude.exe.cmd"}
+        with (
+            patch("sys.platform", "win32"),
+            patch("claude_agent_sdk.__file__", str(tmp_path / "__init__.py")),
+            patch("pathlib.Path.home", return_value=tmp_path),
+            patch("shutil.which", side_effect=hits.get),
+        ):
+            assert _find_claude_cli() is None
+            native = tmp_path / ".local/bin/claude.exe"
+            native.parent.mkdir(parents=True)
+            native.touch()
+            assert _find_claude_cli() == native
+            hits["claude.exe"] = "other/claude.EXE"
+            assert _find_claude_cli() == Path("other/claude.EXE")
 
     @pytest.mark.parametrize(
         "error",
@@ -128,7 +166,10 @@ class TestClaudeAuthStatusAutoMode:
         assert status.ready is False
         assert status.error is not None
         assert "Claude CLI not found" in status.error
-        assert "npm install -g @anthropic-ai/claude-code" in status.error
+        if sys.platform == "win32":
+            assert "claude.exe" in status.error and "npm install" not in status.error
+        else:
+            assert "npm install -g @anthropic-ai/claude-code" in status.error
         assert connected is False
         assert provider._last_validation_error == status.error
         assert "sk-ant-fake" not in str(dataclasses.asdict(status))

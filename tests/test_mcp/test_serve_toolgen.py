@@ -6,6 +6,8 @@ itself (FR3, FR5, DD5, E7-T4, E7-T8).
 
 from __future__ import annotations
 
+from typing import Literal
+
 import pytest
 from mcp.types import Tool
 
@@ -21,7 +23,9 @@ from conductor.mcp.serve.toolgen import (
 
 class TestInputDefToProperty:
     @pytest.mark.parametrize("input_type", ["string", "number", "boolean", "array", "object"])
-    def test_all_five_types_map_directly(self, input_type: str) -> None:
+    def test_all_five_types_map_directly(
+        self, input_type: Literal["string", "number", "boolean", "array", "object"]
+    ) -> None:
         input_def = InputDef(type=input_type, required=True)
         prop = input_def_to_property(input_def)
         assert prop["type"] == input_type
@@ -136,7 +140,7 @@ class TestWaitSecondsSteersTowardBackground:
         from conductor.mcp.serve.server import _DISCOVERY_TOOLS
 
         run_workflow = next(t for t in _DISCOVERY_TOOLS if t.name == "conductor_run_workflow")
-        description = run_workflow.inputSchema["properties"][WAIT_SECONDS_PARAM]["description"]
+        description = run_workflow.input_schema["properties"][WAIT_SECONDS_PARAM]["description"]
         assert "Leave this unset" in description
         assert "detached in the background either way" in description
 
@@ -176,7 +180,7 @@ class TestBuildTool:
         tool = build_tool(
             "review_pr", description="Reviews a pull request.", inputs={}, mcp=McpConfig()
         )
-        assert tool.outputSchema is None
+        assert tool.output_schema is None
 
     def test_annotations_reflect_read_only_and_destructive(self) -> None:
         tool = build_tool(
@@ -186,19 +190,19 @@ class TestBuildTool:
             mcp=McpConfig(read_only=False, destructive=True),
         )
         assert tool.annotations is not None
-        assert tool.annotations.readOnlyHint is False
-        assert tool.annotations.destructiveHint is True
+        assert tool.annotations.read_only_hint is False
+        assert tool.annotations.destructive_hint is True
 
     def test_read_only_annotation(self) -> None:
         tool = build_tool(
             "list_things", description="Lists things.", inputs={}, mcp=McpConfig(read_only=True)
         )
         assert tool.annotations is not None
-        assert tool.annotations.readOnlyHint is True
+        assert tool.annotations.read_only_hint is True
 
     def test_input_schema_includes_wait_seconds(self) -> None:
         tool = build_tool("review_pr", description="Reviews a PR.", inputs={}, mcp=McpConfig())
-        assert WAIT_SECONDS_PARAM in tool.inputSchema["properties"]
+        assert WAIT_SECONDS_PARAM in tool.input_schema["properties"]
 
     def test_description_includes_mode_suffix(self) -> None:
         tool = build_tool(

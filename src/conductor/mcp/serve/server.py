@@ -46,11 +46,11 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from mcp.server import ServerRequestContext
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import ResourceLink, TextContent, Tool
 
-from conductor import __version__
 from conductor.console import make_console, styled
 from conductor.mcp.serve.catalogue import Catalogue
 from conductor.mcp.serve.diagnose import conductor_doctor, conductor_run_logs
@@ -63,6 +63,7 @@ from conductor.mcp.serve.introspect import conductor_plan_tree as _plan_tree
 from conductor.mcp.serve.introspect import conductor_run_events as _run_events
 from conductor.mcp.serve.invoke import LaunchTracker, invoke_workflow_tool
 from conductor.mcp.serve.options import ServeOptions, is_toolset_enabled
+from conductor.mcp.serve.protocol import ProgressSender, ToolResult, tool_server
 from conductor.mcp.serve.runs import conductor_await_run as _await_run
 from conductor.mcp.serve.runs import conductor_cancel_run as _cancel_run
 from conductor.mcp.serve.runs import conductor_list_runs as _list_runs
@@ -93,7 +94,7 @@ _INTROSPECT_TOOLS: tuple[Tool, ...] = (
             'run that continues as new, pass generation: "latest" to see only its '
             "current generation."
         ),
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "run_id": _RUN_ID_PROPERTY,
@@ -125,7 +126,7 @@ _INTROSPECT_TOOLS: tuple[Tool, ...] = (
     Tool(
         name="conductor_node_detail",
         description="One step's prompt, output, and activity stream for a run.",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "run_id": _RUN_ID_PROPERTY,
@@ -139,7 +140,7 @@ _INTROSPECT_TOOLS: tuple[Tool, ...] = (
         description=(
             "The parsed structure of a published workflow: its entry point, nodes, and routes."
         ),
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "name": {"type": "string", "description": "The catalogue tool name."},
@@ -154,12 +155,12 @@ _DIAGNOSE_TOOLS: tuple[Tool, ...] = (
     Tool(
         name="conductor_doctor",
         description="Run Conductor's own environment/provider/registry diagnostics.",
-        inputSchema={"type": "object", "properties": {}},
+        input_schema={"type": "object", "properties": {}},
     ),
     Tool(
         name="conductor_validate_workflow",
         description="Validate a published workflow the same way `conductor validate` does.",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "name": {"type": "string", "description": "The catalogue tool name."},
@@ -170,7 +171,7 @@ _DIAGNOSE_TOOLS: tuple[Tool, ...] = (
     Tool(
         name="conductor_run_logs",
         description="Locate a run's log files as resource links, never their contents (DD12).",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {"run_id": _RUN_ID_PROPERTY},
             "required": ["run_id"],
@@ -191,7 +192,7 @@ _RUNS_TOOLS: tuple[Tool, ...] = (
             "prompt, options, and a dashboard approval_url. Includes generation when "
             "available from live or event-log data; terminal records omit it."
         ),
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {"run_id": _RUN_ID_PROPERTY},
             "required": ["run_id"],
@@ -203,7 +204,7 @@ _RUNS_TOOLS: tuple[Tool, ...] = (
             "Block until a run reaches a terminal status or a human gate, capped at the "
             "server's --max-wait-seconds ceiling."
         ),
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "run_id": _RUN_ID_PROPERTY,
@@ -219,7 +220,7 @@ _RUNS_TOOLS: tuple[Tool, ...] = (
     Tool(
         name="conductor_cancel_run",
         description="Stop a live run gracefully (POST /api/stop, then a platform signal).",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "run_id": _RUN_ID_PROPERTY,
@@ -239,7 +240,7 @@ _RUNS_TOOLS: tuple[Tool, ...] = (
             "Generation is included only for live entries when available; use "
             "conductor_run_status for current-step, gate, token and cost details."
         ),
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "status": {"type": "string", "description": "Filter to this derived status."},
@@ -273,7 +274,7 @@ _DISCOVERY_TOOLS: tuple[Tool, ...] = (
             "--max-direct-tools, so individual workflow tools are not published directly -- "
             "use this tool (and conductor_run_workflow) instead."
         ),
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "query": {
@@ -294,7 +295,7 @@ _DISCOVERY_TOOLS: tuple[Tool, ...] = (
             "the exact catalogue tool name conductor_find_workflow reported -- never a "
             "filesystem path, URL, or registry source (NFR3)."
         ),
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "name": {
@@ -343,8 +344,7 @@ async def _dispatch_runs_tool(
     arguments: dict[str, Any],
     *,
     options: ServeOptions,
-    progress_token: str | int | None = None,
-    send_progress: Any = None,
+    send_progress: ProgressSender,
 ) -> dict[str, Any]:
     """Dispatch one ``tools/call`` for the ``runs`` toolset (E10). Only
     reachable for a name whose toolset is enabled -- mirrors
@@ -360,16 +360,12 @@ async def _dispatch_runs_tool(
             arguments["run_id"],
             wait_seconds=arguments.get("wait_seconds", 60.0),
             max_wait_seconds=options.max_wait_seconds,
-            progress_token=progress_token,
             send_progress=send_progress,
         )
     if name == "conductor_cancel_run":
         return _cancel_run(arguments["run_id"], force=arguments.get("force", False))
     if name == "conductor_list_runs":
-        # Wrapped in a dict -- the SDK's `@server.call_tool()` decorator only
-        # treats a bare `dict` return as structured content; a bare `list`
-        # falls through to its unstructured-content branch, where a list of
-        # plain dicts is not a valid `ContentBlock` and the call errors.
+        # Legacy clients require an object for structured content.
         return {
             "runs": _list_runs(
                 status=arguments.get("status"),
@@ -433,8 +429,7 @@ async def _dispatch_discovery_tool(
     catalogue: Catalogue,
     options: ServeOptions,
     tracker: LaunchTracker,
-    progress_token: str | int | None = None,
-    send_progress: Any = None,
+    send_progress: ProgressSender,
 ) -> dict[str, Any] | tuple[list[TextContent | ResourceLink], dict[str, Any]]:
     """Dispatch one ``tools/call`` for the ``discovery`` pair (E12-T2).
 
@@ -443,13 +438,7 @@ async def _dispatch_discovery_tool(
     therefore never callable, in direct mode.
 
     Args:
-        progress_token: The live request's ``progressToken``, if the caller
-            supplied one (``request_context.meta.progressToken``). Forwarded
-            to ``conductor_run_workflow`` so a bounded wait can emit
-            ``notifications/progress`` (E9-T5); ``conductor_find_workflow``
-            never blocks, so it is unused there.
-        send_progress: The live session's ``send_progress_notification``
-            bound method, forwarded unchanged.
+        send_progress: Request-scoped progress reporter for bounded waits.
 
     Raises:
         ValueError: If ``name`` names neither discovery tool.
@@ -464,7 +453,6 @@ async def _dispatch_discovery_tool(
             catalogue=catalogue,
             options=options,
             tracker=tracker,
-            progress_token=progress_token,
             send_progress=send_progress,
         )
     raise ValueError(f"Unknown tool: {name!r}.")
@@ -512,7 +500,6 @@ def build_server(catalogue: Catalogue, options: ServeOptions) -> Server:
             fixed tool's adapter, silently shadowing the workflow tool, which
             can only happen when both are actually published together.
     """
-    server = Server(SERVER_NAME, version=__version__)
     extra_tools = _extra_tools_for(options)
     discovery_mode = catalogue.mode == "discovery"
     discovery_tools = _DISCOVERY_TOOLS if discovery_mode else ()
@@ -540,62 +527,40 @@ def build_server(catalogue: Catalogue, options: ServeOptions) -> Server:
             "conflicting toolset."
         )
 
-    @server.list_tools()
-    async def _list_tools() -> list[Tool]:
-        if discovery_mode:
-            return [*discovery_tools, *extra_tools]
-        return [*catalogue.tools(), *extra_tools]
-
-    @server.call_tool()
-    async def _call_tool(name: str, arguments: dict[str, Any]):
+    async def _call_tool(
+        ctx: ServerRequestContext, name: str, arguments: dict[str, Any]
+    ) -> ToolResult:
+        # The SDK owns token correlation, including direct calls with no wire _meta.
+        send_progress = ctx.session.report_progress
         if discovery_mode and name in _DISCOVERY_TOOL_NAMES:
-            # E9-T5: thread the live request's `progressToken` and the
-            # session's `send_progress_notification` through so a bounded
-            # `conductor_run_workflow` wait can emit `notifications/progress`
-            # the same way a generated tool's own dispatch would (review
-            # round 1) -- without this, `_run_workflow` always received its
-            # `None` defaults and progress notifications were unreachable
-            # from the live server.
-            request_ctx = server.request_context
-            progress_token = request_ctx.meta.progressToken if request_ctx.meta else None
             return await _dispatch_discovery_tool(
                 name,
                 arguments,
                 catalogue=catalogue,
                 options=options,
                 tracker=tracker,
-                progress_token=progress_token,
-                send_progress=request_ctx.session.send_progress_notification,
+                send_progress=send_progress,
             )
         if not discovery_mode and name in catalogue.reverse:
-            # E9: a direct-mode generated workflow tool -- only reachable
-            # (and only published, per `_list_tools` above) when the
-            # catalogue is in direct mode, mirroring the discovery pair's
-            # own progress-token/send_progress threading.
-            request_ctx = server.request_context
-            progress_token = request_ctx.meta.progressToken if request_ctx.meta else None
             return await invoke_workflow_tool(
                 name,
                 arguments,
                 catalogue=catalogue,
                 options=options,
                 tracker=tracker,
-                progress_token=progress_token,
-                send_progress=request_ctx.session.send_progress_notification,
+                send_progress=send_progress,
             )
         if is_toolset_enabled(options, "runs") and name in _RUNS_TOOL_NAMES:
-            request_ctx = server.request_context
-            progress_token = request_ctx.meta.progressToken if request_ctx.meta else None
             return await _dispatch_runs_tool(
                 name,
                 arguments,
                 options=options,
-                progress_token=progress_token,
-                send_progress=request_ctx.session.send_progress_notification,
+                send_progress=send_progress,
             )
         return await _dispatch_extra_tool(name, arguments, catalogue=catalogue, options=options)
 
-    return server
+    workflow_tools = discovery_tools if discovery_mode else catalogue.tools()
+    return tool_server(SERVER_NAME, workflow_tools + extra_tools, _call_tool)
 
 
 async def serve_stdio(catalogue: Catalogue, options: ServeOptions) -> None:

@@ -272,12 +272,13 @@ class TestNeverSilentlyDropped:
         assert len(catalogue.entries) == 1
         exposed = catalogue.entries[0]
         assert exposed.resolution_tier == "degraded"
-        assert exposed.tool.inputSchema == {
+        assert exposed.tool.input_schema == {
             "type": "object",
             "properties": {
-                "_wait_seconds": exposed.tool.inputSchema["properties"]["_wait_seconds"],
+                "_wait_seconds": exposed.tool.input_schema["properties"]["_wait_seconds"],
             },
         }
+        assert exposed.tool.description is not None
         assert "could not be resolved" in exposed.tool.description
 
     def test_unresolvable_parent_file_tag_still_exposed(self, tmp_path: Path) -> None:
@@ -306,6 +307,7 @@ class TestNeverSilentlyDropped:
         assert len(catalogue.entries) == 1
         exposed = catalogue.entries[0]
         assert exposed.resolution_tier == "degraded"
+        assert exposed.tool.description is not None
         assert "could not be resolved" in exposed.tool.description
 
     def test_degraded_workflow_still_gets_a_pin(self, tmp_path: Path) -> None:
@@ -522,7 +524,7 @@ class TestSchemaLadderTiersOffline:
         assert exposed.resolution_tier == "index"
         assert exposed.pin.kind == "sha"
         assert exposed.pin.value == _FAKE_SHA
-        assert exposed.tool.inputSchema["properties"]["question"]["type"] == "string"
+        assert exposed.tool.input_schema["properties"]["question"]["type"] == "string"
 
     def test_tier2_sha_keyed_parse_cache(
         self, conductor_home: Path, monkeypatch: pytest.MonkeyPatch
@@ -565,6 +567,7 @@ class TestSchemaLadderTiersOffline:
         assert len(catalogue.entries) == 1
         exposed = catalogue.entries[0]
         assert exposed.resolution_tier == "cache"
+        assert exposed.tool.description is not None
         assert "from cache" in exposed.tool.description
 
     def test_tier3_fetch_and_parse_from_mirrored_file(
@@ -603,7 +606,7 @@ class TestSchemaLadderTiersOffline:
         assert len(catalogue.entries) == 1
         exposed = catalogue.entries[0]
         assert exposed.resolution_tier == "parsed"
-        assert exposed.tool.inputSchema["properties"]["pr_number"]["type"] == "number"
+        assert exposed.tool.input_schema["properties"]["pr_number"]["type"] == "number"
 
     def test_zero_network_build_completes_well_under_two_seconds(
         self, conductor_home: Path, monkeypatch: pytest.MonkeyPatch
@@ -772,7 +775,7 @@ workflows:
         ref.assert_called_once_with(self._config().registries["official"], None)
         materialize.assert_called_once_with(self._config().registries["official"], "main")
         assert [item.workflow for item in catalogue.entries] == ["new"]
-        assert catalogue.entries[0].tool.inputSchema["properties"]["answer"]["type"] == "number"
+        assert catalogue.entries[0].tool.input_schema["properties"]["answer"]["type"] == "number"
         assert catalogue.entries[0].pin.value == _NEW_SHA
         assert registry_cache._read_ref_pointer("official", None) == _NEW_SHA
         if cached:
@@ -853,10 +856,10 @@ workflows:
         expected_tier = "cache" if b_schema_source == "parse-cache" else "parsed"
         assert exposed.resolution_tier == expected_tier
         assert exposed.pin.value == _NEW_SHA
-        properties = exposed.tool.inputSchema["properties"]
+        properties = exposed.tool.input_schema["properties"]
         assert "question" not in properties
         assert properties["pr_number"]["type"] == "number"
-        assert "pr_number" in exposed.tool.inputSchema["required"]
+        assert "pr_number" in exposed.tool.input_schema["required"]
 
     def test_slow_ref_lookup_does_not_consume_local_schema_budget(
         self, conductor_home: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -893,7 +896,7 @@ workflows:
         assert set(by_workflow) == {"old", "review-pr"}
         local = by_workflow["review-pr"]
         assert local.resolution_tier == "parsed"
-        assert local.tool.inputSchema["properties"]["pr_number"]["type"] == "number"
+        assert local.tool.input_schema["properties"]["pr_number"]["type"] == "number"
 
     def test_unchanged_sha_resolves_twice_but_reuses_index(
         self, conductor_home: Path, monkeypatch: pytest.MonkeyPatch
@@ -1169,8 +1172,9 @@ class TestPartialIndexMetadata:
         exposed = catalogue.entries[0]
         # The index-declared `mcp.read_only` must survive, and `input`
         # must come from the parsed file rather than being empty.
-        assert exposed.tool.annotations.readOnlyHint is True
-        assert "pr_number" in exposed.tool.inputSchema["properties"]
+        assert exposed.tool.annotations is not None
+        assert exposed.tool.annotations.read_only_hint is True
+        assert "pr_number" in exposed.tool.input_schema["properties"]
 
 
 # ---------------------------------------------------------------------------
@@ -1307,18 +1311,18 @@ class TestCatalogueImmutability:
         catalogue = build_catalogue(ServeOptions(), registries_config=config, allow_network=False)
 
         first_call = catalogue.tools()
-        first_call[0].inputSchema["properties"]["injected"] = {"type": "string"}
+        first_call[0].input_schema["properties"]["injected"] = {"type": "string"}
 
         second_call = catalogue.tools()
-        assert "injected" not in second_call[0].inputSchema["properties"]
-        assert "injected" not in catalogue.entries[0].tool.inputSchema["properties"]
+        assert "injected" not in second_call[0].input_schema["properties"]
+        assert "injected" not in catalogue.entries[0].tool.input_schema["properties"]
 
     def test_mutating_entries_tool_does_not_corrupt_canonical_catalogue(
         self, tmp_path: Path
     ) -> None:
         """Regression: ``catalogue.entries`` must not expose the
         catalogue's canonical ``Tool`` objects directly -- mutating an
-        entry's ``tool.inputSchema`` obtained this way must not corrupt
+        entry's ``tool.input_schema`` obtained this way must not corrupt
         what subsequent ``entries``/``tools()`` calls return."""
         entry = write_path_registry(
             tmp_path, name="official", workflows={"review-pr": _REVIEW_PR_YAML}
@@ -1326,10 +1330,10 @@ class TestCatalogueImmutability:
         config = _registries_config(official=entry)
         catalogue = build_catalogue(ServeOptions(), registries_config=config, allow_network=False)
 
-        catalogue.entries[0].tool.inputSchema["properties"]["injected"] = {"type": "string"}
+        catalogue.entries[0].tool.input_schema["properties"]["injected"] = {"type": "string"}
 
-        assert "injected" not in catalogue.entries[0].tool.inputSchema["properties"]
-        assert "injected" not in catalogue.tools()[0].inputSchema["properties"]
+        assert "injected" not in catalogue.entries[0].tool.input_schema["properties"]
+        assert "injected" not in catalogue.tools()[0].input_schema["properties"]
 
 
 # ---------------------------------------------------------------------------
@@ -1354,6 +1358,7 @@ class TestWorkflowDirDeadline:
         assert len(catalogue.entries) == 1
         exposed = catalogue.entries[0]
         assert exposed.resolution_tier == "degraded"
+        assert exposed.tool.description is not None
         assert "deadline" in exposed.tool.description
 
     def test_deadline_bounds_a_parse_that_runs_past_it(
@@ -1392,4 +1397,5 @@ class TestWorkflowDirDeadline:
         assert len(catalogue.entries) == 1
         exposed = catalogue.entries[0]
         assert exposed.resolution_tier == "degraded"
+        assert exposed.tool.description is not None
         assert "budget" in exposed.tool.description

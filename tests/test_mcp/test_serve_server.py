@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from mcp.shared.memory import create_connected_server_and_client_session
+from mcp import Client
 
 import conductor.mcp.serve.server as server_module
 from conductor import __version__
@@ -158,10 +158,8 @@ class TestServerToolsList:
         catalogue = _two_tool_catalogue(tmp_path)
         server = build_server(catalogue, ServeOptions(toolsets=("workflows",)))
 
-        async with create_connected_server_and_client_session(server) as client:
-            # `create_connected_server_and_client_session` already drove
-            # `initialize` to completion before yielding -- if it failed, the
-            # context manager itself would raise.
+        # Legacy mode exercises the initialize handshake over memory streams.
+        async with Client(server, mode="legacy") as client:
             result = await client.list_tools()
 
         assert sorted(tool.name for tool in result.tools) == ["deploy", "review_pr"]
@@ -171,12 +169,12 @@ class TestServerToolsList:
         catalogue = _two_tool_catalogue(tmp_path)
         server = build_server(catalogue, ServeOptions())
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             result = await client.list_tools()
 
         by_name = {tool.name: tool for tool in result.tools}
         for entry in catalogue.entries:
-            assert by_name[entry.tool_name].inputSchema == entry.tool.inputSchema
+            assert by_name[entry.tool_name].input_schema == entry.tool.input_schema
             assert by_name[entry.tool_name].description == entry.tool.description
 
     @pytest.mark.asyncio
@@ -187,10 +185,10 @@ class TestServerToolsList:
         catalogue = _two_tool_catalogue(tmp_path)
         server = build_server(catalogue, ServeOptions())
 
-        async with create_connected_server_and_client_session(server) as first_client:
+        async with Client(server, mode="legacy") as first_client:
             first = await first_client.list_tools()
 
-        async with create_connected_server_and_client_session(server) as second_client:
+        async with Client(server, mode="legacy") as second_client:
             second = await second_client.list_tools()
 
         assert first.tools == second.tools
@@ -202,7 +200,7 @@ class TestServerToolsList:
         catalogue = _two_tool_catalogue(tmp_path)
         server = build_server(catalogue, ServeOptions())
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             first = await client.list_tools()
             second = await client.list_tools()
 
@@ -215,7 +213,7 @@ class TestServerToolsList:
         )
         server = build_server(empty, ServeOptions(toolsets=("workflows",)))
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             result = await client.list_tools()
 
         assert result.tools == []
@@ -228,10 +226,9 @@ class TestServerToolsList:
         catalogue = _two_tool_catalogue(tmp_path)
         server = build_server(catalogue, ServeOptions())
 
-        async with create_connected_server_and_client_session(server) as client:
-            result = await client.initialize()
-
-        assert result.serverInfo.version == __version__
+        async with Client(server, mode="legacy") as client:
+            assert client.server_info is not None
+            assert client.server_info.version == __version__
 
     @pytest.mark.asyncio
     async def test_tool_schemas_are_identical_under_different_launch_directories(
@@ -251,14 +248,14 @@ class TestServerToolsList:
         server_a = build_server(catalogue, ServeOptions(launch_dir=dir_a))
         server_b = build_server(catalogue, ServeOptions(launch_dir=dir_b))
 
-        async with create_connected_server_and_client_session(server_a) as client_a:
+        async with Client(server_a, mode="legacy") as client_a:
             tools_a = await client_a.list_tools()
-        async with create_connected_server_and_client_session(server_b) as client_b:
+        async with Client(server_b, mode="legacy") as client_b:
             tools_b = await client_b.list_tools()
 
         assert tools_a.tools == tools_b.tools
         for tool in tools_a.tools:
-            properties = (tool.inputSchema or {}).get("properties", {})
+            properties = tool.input_schema.get("properties", {})
             assert "launch_dir" not in properties
             assert "cwd" not in properties
 
@@ -278,11 +275,11 @@ class TestServerToolsList:
         assert catalogue.mode == "discovery"
         server = build_server(catalogue, options)
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             result = await client.list_tools()
 
         for tool in result.tools:
-            properties = (tool.inputSchema or {}).get("properties", {})
+            properties = tool.input_schema.get("properties", {})
             assert "launch_dir" not in properties
             assert "cwd" not in properties
 
@@ -454,24 +451,24 @@ class TestDirectModeWorkflowToolsAreCallable:
         )
         _patch_registries_config(monkeypatch, config)
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             result = await client.call_tool("deploy", {})
 
-        assert result.isError is not True
+        assert result.is_error is not True
         assert len(calls) == 1
-        assert result.structuredContent is not None
-        assert result.structuredContent["run_id"] == "run00001"
-        assert result.structuredContent["status"] == "running"
+        assert result.structured_content is not None
+        assert result.structured_content["run_id"] == "run00001"
+        assert result.structured_content["status"] == "running"
 
     @pytest.mark.asyncio
     async def test_an_unknown_direct_mode_tool_name_is_still_refused(self, tmp_path: Path) -> None:
         catalogue, _ = _two_tool_catalogue_with_config(tmp_path)
         server = build_server(catalogue, ServeOptions())
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             result = await client.call_tool("not_a_real_tool", {})
 
-        assert result.isError is True
+        assert result.is_error is True
 
 
 class TestRunsToolsetIsPublishedAndDispatched:
@@ -480,7 +477,7 @@ class TestRunsToolsetIsPublishedAndDispatched:
         catalogue = _two_tool_catalogue(tmp_path)
         server = build_server(catalogue, ServeOptions())
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             result = await client.list_tools()
 
         names = {tool.name for tool in result.tools}
@@ -496,7 +493,7 @@ class TestRunsToolsetIsPublishedAndDispatched:
         catalogue = _two_tool_catalogue(tmp_path)
         server = build_server(catalogue, ServeOptions(toolsets=("workflows",)))
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             result = await client.list_tools()
 
         names = {tool.name for tool in result.tools}
@@ -522,13 +519,13 @@ class TestRunsToolsetIsPublishedAndDispatched:
             )
         )
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             result = await client.call_tool("conductor_run_status", {"run_id": "run00001"})
 
-        assert result.isError is not True
-        assert result.structuredContent is not None
-        assert result.structuredContent["run_id"] == "run00001"
-        assert result.structuredContent["source"] == "live"
+        assert result.is_error is not True
+        assert result.structured_content is not None
+        assert result.structured_content["run_id"] == "run00001"
+        assert result.structured_content["source"] == "live"
 
     @pytest.mark.asyncio
     async def test_conductor_list_runs_is_dispatched(
@@ -550,12 +547,12 @@ class TestRunsToolsetIsPublishedAndDispatched:
             )
         )
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             result = await client.call_tool("conductor_list_runs", {})
 
-        assert result.isError is not True
-        assert result.structuredContent is not None
-        run_ids = {entry["run_id"] for entry in result.structuredContent["runs"]}
+        assert result.is_error is not True
+        assert result.structured_content is not None
+        run_ids = {entry["run_id"] for entry in result.structured_content["runs"]}
         assert "run00002" in run_ids
 
     @pytest.mark.asyncio
@@ -568,11 +565,11 @@ class TestRunsToolsetIsPublishedAndDispatched:
         catalogue = _two_tool_catalogue(tmp_path)
         server = build_server(catalogue, ServeOptions())
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             result = await client.call_tool("conductor_run_status", {"run_id": "nonexistent"})
 
-        assert result.isError is not True
-        assert result.structuredContent["source"] == "not_found"
+        assert result.is_error is not True
+        assert result.structured_content["source"] == "not_found"
 
 
 class TestRunEventsGenerationSelector:
@@ -583,17 +580,17 @@ class TestRunEventsGenerationSelector:
         )
         server = build_server(catalogue, ServeOptions(toolsets=("runs", "introspect")))
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             result = await client.list_tools()
 
         [tool] = [t for t in result.tools if t.name == "conductor_run_events"]
-        properties = tool.inputSchema["properties"]
+        properties = tool.input_schema["properties"]
         assert set(properties) == {"run_id", "event_types", "limit", "generation"}
         assert properties["generation"]["oneOf"] == [
             {"type": "integer", "minimum": 1},
             {"type": "string", "enum": ["latest"]},
         ]
-        assert tool.inputSchema["required"] == ["run_id"]
+        assert tool.input_schema["required"] == ["run_id"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("selector", [2, "latest"])
@@ -612,14 +609,14 @@ class TestRunEventsGenerationSelector:
         )
         server = build_server(catalogue, ServeOptions(toolsets=("runs", "introspect")))
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             result = await client.call_tool(
                 "conductor_run_events", {"run_id": "gen00001", "generation": selector}
             )
             omitted = await client.call_tool("conductor_run_events", {"run_id": "gen00001"})
 
-        assert result.isError is not True
-        assert omitted.isError is not True
+        assert result.is_error is not True
+        assert omitted.is_error is not True
         assert calls[0]["generation"] == selector
         assert calls[1]["generation"] is None
 
@@ -631,9 +628,9 @@ class TestRunEventsGenerationSelector:
         )
         server = build_server(catalogue, ServeOptions(toolsets=("runs", "introspect")))
 
-        async with create_connected_server_and_client_session(server) as client:
+        async with Client(server, mode="legacy") as client:
             result = await client.call_tool(
                 "conductor_run_events", {"run_id": "gen00001", "generation": selector}
             )
 
-        assert result.isError is True
+        assert result.is_error is True

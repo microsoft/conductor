@@ -12,7 +12,7 @@ outside. Read [providers](../providers.md) first for the shared contract.
   `ProviderSettings` fields `native_tools`, `setting_sources`, `auth_mode` in
   `src/conductor/config/schema.py`.
 - Changing `settings_dir`, `session_key`, skills, or plugins handling for this provider.
-- Bumping the `claude-agent-sdk` floor in `pyproject.toml` (currently `>=0.2.82`).
+- Bumping the `claude-agent-sdk` floor in `pyproject.toml` (`>=0.2.140` for MCP SDK v2).
 
 ## Required invariants
 

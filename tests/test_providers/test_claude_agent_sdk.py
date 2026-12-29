@@ -3304,22 +3304,12 @@ class TestValidateConnectionProbeSetPerPlatform:
     def test_posix_probes_the_driveless_path(self) -> None:
         assert any(p == "/usr/local/bin/claude" for p in self._probed(windows=False))
 
-    def test_windows_skips_only_the_driveless_path(self) -> None:
-        """A rooted, driveless path resolves against the current drive.
-
-        ``/usr/local/bin/claude`` becomes ``C:\\usr\\local\\bin\\claude``, which
-        any unprivileged local user can create. The other five are
-        ``Path.home()``-anchored and carry no such risk -- dropping them reported
-        "no CLI" for a Windows user whose CLI sits at ``~/.claude/local/claude``,
-        where Claude Code's own local installer puts it, and which the pinned SDK
-        (0.2.87) probes and would happily run.
-        """
+    def test_windows_probes_native_install_not_posix_wrappers(self) -> None:
+        # SDK 0.2.140 skips both the current-drive path and extensionless wrappers.
         probed = self._probed(windows=True)
         assert not any(p == "/usr/local/bin/claude" for p in probed)
-        assert any(p.endswith(".claude/local/claude") for p in probed), (
-            "a Windows user's local install must still be found"
-        )
-        assert any(p.endswith(".npm-global/bin/claude") for p in probed)
+        assert any(p.endswith(".local/bin/claude.exe") for p in probed)
+        assert not any(p.endswith("/claude") for p in probed)
 
 
 class TestSettingsDirAddDirs:
@@ -3537,7 +3527,7 @@ class TestSettingsDirAddDirs:
         Asserting ``options.add_dirs`` alone proves only that Conductor set the
         field. ``settings_dir`` has no fallback delivery path -- there is no
         prompt-injection equivalent that could carry a settings tier -- and the
-        pin is ``claude-agent-sdk>=0.2.82``, a floor with no ceiling, so a lock
+        SDK requirement has a floor with no ceiling, so a lock
         bump that renamed or dropped the flag would leave every other test in
         this class green with the feature silently dead.
         """

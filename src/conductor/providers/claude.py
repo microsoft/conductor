@@ -886,7 +886,7 @@ class ClaudeProvider(AgentProvider):
         if not MCP_SDK_AVAILABLE:
             logger.warning(
                 "MCP servers configured but MCP SDK not installed. "
-                "Install with: uv add 'mcp>=1.0.0'"
+                "Install with: uv add 'mcp>=2.4.0,<3'"
             )
             return None
 

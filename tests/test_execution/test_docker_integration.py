@@ -1404,6 +1404,14 @@ async def test_real_docker_otel_trace_matches_parentage_and_fallback(
         if service == "trace-host":
             assert tool.attributes["gen_ai.tool.call.id"] == f"{phase}-call"
 
+    # A native MCP request must be exported by the runner under its current tool span.
+    (request,) = [
+        span
+        for span in spans
+        if span.service == "trace-runner" and span.attributes.get("mcp.method.name") == "tools/call"
+    ]
+    assert request.parent_id == span_named("trace-runner", "execute_tool correction").span_id
+
     containers = {item["Id"]: item["Config"]["Labels"] for item in inventory["containers"]}
     volumes = {item["Name"]: item["Labels"] for item in inventory["volumes"]}
     assert all(

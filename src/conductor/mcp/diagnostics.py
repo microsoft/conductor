@@ -5,15 +5,31 @@ from __future__ import annotations
 import logging
 import ntpath
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path, PureWindowsPath
 from types import TracebackType
 from typing import Any
 
+from opentelemetry import baggage, context
+
 SAFE_TRANSPORT_DIAGNOSTICS: ContextVar[bool] = ContextVar(
     "safe_mcp_transport_diagnostics", default=False
 )
 _installed = False
+
+
+@contextmanager
+def without_mcp_baggage() -> Iterator[None]:
+    """Keep the current span, but don't send ambient baggage to a tool server."""
+    # SDK v2 injects the active propagators into request _meta, even for
+    # initialization and discovery. Baggage can contain unrelated application data.
+    token = context.attach(baggage.clear())
+    try:
+        yield
+    finally:
+        context.detach(token)
 
 
 def _is_sdk_source(pathname: str, sdk_root: str) -> bool:

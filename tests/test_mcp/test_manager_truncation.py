@@ -47,7 +47,7 @@ class _TruncationManagerFixture:
         mock_result = MagicMock()
         mock_result.content = [self.text_content]
         self.text_content.text = text
-        mock_result.structuredContent = None
+        mock_result.structured_content = None
         self.session.call_tool.return_value = mock_result
 
 
@@ -137,7 +137,7 @@ async def test_truncation_failure_does_not_fail_successful_tool_call(
     def _boom(*args: object, **kwargs: object) -> str:
         raise ValueError("truncation bug")
 
-    manager._maybe_truncate_response = _boom  # type: ignore[method-assign]
+    manager._maybe_truncate_response = _boom
 
     result = await manager.call_tool("server__tool", {})
 

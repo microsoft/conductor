@@ -1931,6 +1931,11 @@ An MCP tool execution produces a result envelope with three base keys:
 }
 ```
 
+Content blocks keep their workflow field names, including `mimeType` and
+`meta`. The MCP Python SDK v2 ignores unknown protocol fields. Servers should
+put custom block metadata in `_meta` (available as `content[i].meta`) or
+return application data in `structuredContent`.
+
 When the tool returns structured content (a dictionary under `structured`), its top-level keys are merged directly into the agent's output dictionary alongside the envelope. Downstream templates and route conditions can access these fields directly:
 
 ```jinja2

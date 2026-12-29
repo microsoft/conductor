@@ -116,7 +116,7 @@ class RunnerTraceFailure(StrEnum):
 
 
 def init_runner_tracer_provider() -> TracerProvider | RunnerTraceFailure | None:
-    """Build the runner's direct exporter without latching CLI or global state."""
+    """Build the runner exporter without latching a request's provider globally."""
     if guards.sdk_disabled():
         return None
     config = _resolve_otlp_config()
@@ -138,6 +138,9 @@ def init_runner_tracer_provider() -> TracerProvider | RunnerTraceFailure | None:
         {"service.name": os.environ.get("OTEL_SERVICE_NAME") or _DEFAULT_SERVICE_NAME}
     )
     try:
+        # Unlike Pydantic AI, MCP obtains its tracer globally. The delegator
+        # resolves the active runner_trace_scope on each call, even on reuse.
+        _install_delegating_global_provider()
         return _build_provider(
             resource,
             config.exporter_endpoint,
@@ -258,13 +261,15 @@ def _build_provider(
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
+    from conductor.telemetry.mcp_spans import McpSafeExporter
+
     # shutdown_on_exit=False: the SDK otherwise registers an atexit shutdown
     # whose BatchSpanProcessor join (up to 30s) can stall interpreter exit on a
     # hung collector. TelemetrySubscriber.close() is the single owner of the
     # provider lifecycle instead; a crashed run simply exports nothing more.
     provider = TracerProvider(resource=resource, sampler=sampler, shutdown_on_exit=False)
     try:
-        exporter = _create_otlp_exporter(protocol, endpoint)
+        exporter = McpSafeExporter(_create_otlp_exporter(protocol, endpoint))
     except Exception:
         _rollback_resource(provider, "provider")
         raise

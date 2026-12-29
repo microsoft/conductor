@@ -24,9 +24,9 @@ async def _close(manager: MCPManager) -> None:
 
 _SERVER = """
 import asyncio
-from mcp.server.fastmcp import FastMCP
+from mcp.server import MCPServer
 
-server = FastMCP("slow")
+server = MCPServer("slow")
 
 @server.tool()
 async def fast() -> str:

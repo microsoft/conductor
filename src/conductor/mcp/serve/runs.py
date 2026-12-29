@@ -43,10 +43,10 @@ from __future__ import annotations
 import io
 import logging
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from conductor.cli.pid import is_process_alive
 from conductor.console import make_console
@@ -70,6 +70,9 @@ from conductor.fleet.summary import (
     stream_event_log,
 )
 from conductor.mcp.serve.options import DEFAULT_MAX_WAIT_SECONDS
+
+if TYPE_CHECKING:
+    from conductor.mcp.serve.protocol import ProgressSender
 
 logger = logging.getLogger(__name__)
 
@@ -103,10 +106,6 @@ class GuardedEventLog:
             self.read_failed = True
             logger.debug("Could not read event log %s", self.path, exc_info=True)
 
-
-# ``ServerSession.send_progress_notification``'s signature (mirrors
-# ``mcp/serve/invoke.py``'s identical alias).
-_ProgressSender = Callable[[str | int, float, float | None, str | None], Awaitable[None]]
 
 RunSource = Literal["live", "terminal", "event_log", "not_found"]
 
@@ -406,15 +405,14 @@ async def conductor_await_run(
     *,
     wait_seconds: float = 60.0,
     max_wait_seconds: int = DEFAULT_MAX_WAIT_SECONDS,
-    progress_token: str | int | None = None,
-    send_progress: _ProgressSender | None = None,
+    send_progress: ProgressSender | None = None,
 ) -> dict[str, Any]:
     """``conductor_await_run(run_id, wait_seconds=60)`` (E10-T3, FR6).
 
     Bounded by ``max_wait_seconds`` (the server's ``--max-wait-seconds``
     ceiling) regardless of what the caller requests, emitting
-    ``notifications/progress`` once per poll when both ``progress_token``
-    and ``send_progress`` are supplied. Returns as soon as the run reaches
+    ``notifications/progress`` once per poll when requested by the caller.
+    Returns as soon as the run reaches
     a terminal status **or** ``at-gate`` -- reaching a gate ends the wait
     rather than burning the rest of the budget waiting for a human to
     resolve it (DD11). On a genuine timeout, the returned status still
@@ -428,11 +426,7 @@ async def conductor_await_run(
             Zero or negative returns (almost) immediately, after a single
             status check.
         max_wait_seconds: The server's ``--max-wait-seconds`` ceiling.
-        progress_token: The caller-supplied MCP progress token, if any.
-        send_progress: An async callable matching
-            ``ServerSession.send_progress_notification``'s signature.
-            ``None`` (the default) silently disables progress regardless
-            of ``progress_token``.
+        send_progress: Request-scoped progress reporter for bounded waits.
 
     Returns:
         A status dict; see :func:`_status_payload`. On a timeout, an
@@ -460,12 +454,10 @@ async def conductor_await_run(
             )
             return payload
 
-        if progress_token is not None and send_progress is not None:
+        if send_progress is not None:
             progress += 1.0
             status_label = lookup.summary.status if lookup.summary is not None else "starting"
-            await send_progress(
-                progress_token, progress, None, f"Waiting for run {run_id} ({status_label})..."
-            )
+            await send_progress(progress, None, f"Waiting for run {run_id} ({status_label})...")
 
         remaining = max(deadline - now, 0.0)
         await _sleep(min(_POLL_INTERVAL_SECONDS, remaining))

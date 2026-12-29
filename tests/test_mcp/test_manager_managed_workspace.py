@@ -12,8 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from mcp import ClientSession
-from mcp.shared.exceptions import McpError
+from mcp import ClientSession, MCPError
 
 from conductor.execution.errors import ExecutionSpecError
 from conductor.execution.local_process_scope import LocalProcessScopeController
@@ -155,7 +154,7 @@ async def test_clean_failed_startup_is_not_false_uncertainty(tmp_path: Path, mod
             await connect(manager, work, mode=mode)
         assert caught.value.__cause__ is not None
         if mode == "initialize-error":
-            assert isinstance(caught.value.__cause__, McpError)
+            assert isinstance(caught.value.__cause__, MCPError)
             assert caught.value.__cause__.error.code == -32001
         assert manager.sessions == {}
 
@@ -220,7 +219,7 @@ async def test_native_api_exit_error_requires_full_proof_before_warning_only(
         manager = MCPManager(managed_workspace=context)
         with pytest.raises(RuntimeError) as caught:
             await connect(manager, work, mode="initialize-error")
-        assert isinstance(caught.value.__cause__, McpError)
+        assert isinstance(caught.value.__cause__, MCPError)
         await manager.close(strict=True)
         assert manager.sessions == {}
         owner = next(iter(manager._owners.values()))
@@ -362,7 +361,7 @@ async def test_failed_startup_with_unconfirmed_teardown_keeps_primary_and_sticky
             await completed(connection)
             with pytest.raises(RuntimeError) as caught:
                 connection.result()
-            assert isinstance(caught.value.__cause__, McpError)
+            assert isinstance(caught.value.__cause__, MCPError)
             assert caught.value.__cause__.error.code == -32001
             assert manager.sessions == {}
             with pytest.raises(RuntimeError):
@@ -392,7 +391,7 @@ async def test_redacted_error_does_not_leak_through_controller_owner_logs(
         manager = MCPManager(managed_workspace=context)
         with pytest.raises(RuntimeError) as caught:
             await connect(manager, work, mode="secret-error")
-        assert isinstance(caught.value.__cause__, McpError)
+        assert isinstance(caught.value.__cause__, MCPError)
         assert caught.value.__cause__.error.message == "private-overlay"
 
         await manager.close(strict=True)

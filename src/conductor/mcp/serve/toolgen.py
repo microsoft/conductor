@@ -156,12 +156,12 @@ def build_tool(
     """
     input_schema = build_input_schema(inputs)
     annotations = ToolAnnotations(
-        readOnlyHint=mcp.read_only,
-        destructiveHint=mcp.destructive,
+        read_only_hint=mcp.read_only,
+        destructive_hint=mcp.destructive,
     )
     return Tool(
         name=name,
         description=describe_with_mode(description, mcp),
-        inputSchema=input_schema,
+        input_schema=input_schema,
         annotations=annotations,
     )

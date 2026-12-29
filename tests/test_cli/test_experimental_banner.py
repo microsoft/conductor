@@ -353,7 +353,7 @@ def _sdk_payload(run_id: str = "run-1", **meta: object) -> dict[str, object]:
         "name": "claude-agent-sdk",
         "status": "ok",
         "tier": "experimental",
-        "upstream_pin": "claude-agent-sdk>=0.2.82",
+        "upstream_pin": "claude-agent-sdk>=0.2.140",
         "maintainer": "@lesandiz (best-effort)",
     }
     block.update(meta)
