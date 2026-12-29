@@ -11,6 +11,86 @@ Pending changes are collected as fragment files in [`changelog.d/`](changelog.d/
 and compiled into this file at release time.
 
 <!-- towncrier release notes start -->
+## [0.1.58] - 2026-12-29
+
+### Added
+
+- Use `minItems` and `maxItems` in `output` schemas to set inclusive bounds
+  on the number of items in an array, including nested arrays. Conductor
+  rejects results outside those bounds rather than truncating them. (#759)
+- Use `--run-id` with `conductor checkpoint list` and `conductor resume` to
+  select checkpoints from one run of a workflow. `conductor checkpoint list
+  --json` prints metadata and full file paths for scripts. (#762)
+
+### Fixed
+
+- The per-server `timeout` of `runtime.mcp_servers` is now enforced for stdio
+  servers by providers that run MCP tools in Conductor and by `type: mcp` steps.
+  A server that does not answer in time no longer hangs the workflow: a tool call
+  or `type: mcp` step fails with an error, and an agent whose server misses the
+  limit at startup continues without its tools.
+  **Behaviour change:** the value is in milliseconds and was previously ignored
+  here, so an existing setting now takes effect. Check configs that already set it
+  (for example, `30` meant as seconds is a 30 ms limit). (#733)
+- On Windows, the `claude-agent-sdk` provider now finds a native Claude Code
+  executable even when an npm batch wrapper appears earlier on `PATH`, and
+  checks the native install location when no usable executable is on `PATH`.
+  Readiness checks and agent sessions use the same executable. If none is
+  available, installation guidance now recommends the native CLI or a bundled
+  Windows wheel rather than an npm wrapper. (#757)
+- **JSON output extraction**: agent responses, including Copilot responses, can
+  now include trailing prose, non-JSON braces or bracketed citations before the
+  JSON payload, and leading `<think>...</think>` blocks without causing parsing
+  failures. Truncated or malformed outer payloads are still rejected rather
+  than accepting a nested value in their place.
+  ([#764](https://github.com/microsoft/conductor/pull/764))
+- **Null values in route conditions**: a Jinja2 `when` condition whose value is
+  null, `0.0` or `-0.0` no longer matches. `when: "{{ output.blocker }}"` with
+  a null `blocker` previously took the route, because the rendered text `None`
+  counted as true. String values consisting of `None`, `0.0` or `-0.0` also no
+  longer match; lowercase `none` and empty lists or objects still match.
+  ([#766](https://github.com/microsoft/conductor/pull/766))
+- **UTF-8 BOM frontmatter support for skills and plugin agents**: `SKILL.md`
+  manifests and plugin agent definitions saved with a leading UTF-8 BOM now
+  parse their YAML frontmatter instead of failing with a missing-frontmatter
+  error. This also lets Claude-flavor plugin `agents/*.md` files load as agents
+  instead of being skipped as documentation. Injected skill manifests and
+  `references/*.md` content no longer retain the BOM.
+  ([#756](https://github.com/microsoft/conductor/pull/756))
+- Docker runs now leave conflicting volumes and same-name container replacements
+  alone. Agent runners refuse to start on a replaced workspace, and `resume`
+  refuses to attach while a previous runner is still present.
+  Container removal warnings report the failed operation and exit status,
+  timeout or exception type without including Docker daemon error text.
+  ([#761](https://github.com/microsoft/conductor/pull/761))
+
+### Changed
+
+- **Claude and OpenAI context compaction**: if Conductor cannot estimate the
+  context size, it now warns and skips compaction for that request instead of
+  using a fallback estimate. It tries again on the next request; the provider
+  may still reject an oversized request.
+
+  When too few requests remain to write a summary and leave room for the pending
+  turn and a follow-up, Conductor trims older history without an extra model
+  request. Trimming preserves the original task and recent messages, and keeps
+  a previous summary when it still fits. Summary requests count toward usage
+  and `max_agent_iterations` even if the new summary is too large to keep.
+  No workflow configuration changes are required.
+  ([#758](https://github.com/microsoft/conductor/pull/758))
+- Conductor's MCP client and `conductor mcp serve` now use the MCP Python SDK
+  v2. With tracing enabled, direct MCP steps and MCP tools called through the
+  Claude and OpenAI providers include native MCP request spans. Existing stdio
+  configurations still work, including servers using older SDKs. Rebuild Docker
+  agent runners and enable runner tracing to get these spans inside agents.
+  The optional `claude-agent-sdk` extra now requires version 0.2.140 or later.
+
+  Unknown MCP content-block fields are now ignored. Servers should put custom
+  metadata in `_meta`, exposed to workflows as `meta`, or return application
+  data in `structuredContent`.
+  ([#757](https://github.com/microsoft/conductor/pull/757))
+
+
 ## [0.1.57] - 2026-12-18
 
 ### Fixed
