@@ -77,10 +77,13 @@ workflow:
 ```
 
 * **`mode`**: Governs whether steps share a single volume. Defaults to `shared`. The value `isolated` is reserved for future per-step sandbox isolation.
-* **`persistence`**: Governs volume retention when execution concludes:
-  * `ephemeral`: The volume is removed when the workflow run finishes, regardless of outcome. This is the default.
-  * `durable`: The volume is retained after the run finishes, whether the workflow succeeds, fails, or is cancelled.
-  * `on-failure`: The volume is retained if the workflow fails or is cancelled. If the workflow completes cleanly, the volume is removed.
+* **`persistence`**: Determines the volume disposition policy during common cleanup:
+  * `ephemeral`: Removal is planned regardless of outcome. This is the default.
+  * `durable`: The volume is retained regardless of outcome.
+  * `on-failure`: The volume is retained on failure or cancellation, except for
+    an explicit failed termination. Removal is planned on success.
+  Actual removal depends on confirmed cleanup and the checks described in the
+  [table below](#disposition-table).
 * **Inheritance Rules**: The root workflow establishes the workspace configuration. Sub-workflows automatically inherit the root workspace policy. If a sub-workflow defines its own `workspace:` block, validation rejects it with an error.
 
 ### `restart:`
@@ -161,7 +164,11 @@ The digest gate provides strong guarantees, but operators should understand its 
 
 ## Disposition Table
 
-When a workflow run concludes, the backend disposes of workspace storage according to this matrix:
+The matrix describes the policy decision after common cleanup begins, not a
+guarantee that the volume is removed or retained. Removal requires confirmation
+that consumers have released it and that Docker checks have passed. If cleanup
+is unconfirmed, no new removal command is sent. An already sent removal may
+finish later. A hard crash can prevent common cleanup from starting at all.
 
 | Configured Policy | Workflow Outcome | Explicit Terminate Hit | Disposition Action |
 |---|---|---|---|
@@ -179,7 +186,9 @@ When a workflow run concludes, the backend disposes of workspace storage accordi
 
 * **Run-Scoped Reset**: `RunSpec.workspace_persistence` is re-evaluated per run. A retained volume from a prior run is not automatically kept forever unless subsequent runs also declare retention.
 * **Partial-Prepare Safety**: If a run fails during preparation after the volume has been attached, the backend never removes the volume prematurely. The disposition policy evaluates the failure and keeps the volume for inspection.
-* **Explicit Terminate Distinction**: When a workflow reaches a `type: terminate` step with `status: failed`, this represents an intentional author-controlled exit rather than an unexpected system crash. On `on-failure` policies, intentional terminations remove the volume.
+* **Explicit Terminate Distinction**: A `type: terminate` step with
+  `status: failed` is an intentional exit. Under `on-failure`, volume removal
+  is planned but still requires the safety checks.
 
 ## Claim Fencing
 
@@ -187,15 +196,40 @@ Retained workspaces persist on the host filesystem or Docker daemon across proce
 
 ### Fencing Protocol
 
-1. **Advisory Lock**: The engine serializes claim operations using a stable advisory file lock (`.conductor-claim.lock`) located in the Conductor runtime directory.
+1. **Advisory Lock**: Claim operations are serialized by the file lock
+   `$CONDUCTOR_HOME/workspaces/claims/<run_id>.lock`.
 2. **Owner Token**: Each claim records an owner token containing:
    * Process ID (PID)
    * Claim creation timestamp in UTC (`created_at`)
    * Unique UUID token
-3. **Cross-Process Liveness**: Before claiming a workspace, the acquiring process checks whether the current claim holder is still alive. If the holding process died without releasing the claim, the new process reclaims the lock safely.
+3. **Cross-Process Liveness**: A live PID, or one whose liveness can't be
+   checked, blocks acquisition. A claim belonging to a confirmed dead process
+   can be reclaimed automatically, but that doesn't prove the Docker daemon
+   has finished previously submitted operations.
 4. **Windows Bounded-Locking Protocol**: On Windows systems, claim locking uses `msvcrt.locking` with `LK_NBLCK` and `LK_UNLCK` on a one-byte range (`offset=0, length=1`) with a five-second deadline loop, providing reliable cross-process synchronization without external packages. On POSIX systems, it uses `fcntl.flock`. Cross-process PID liveness detection on Windows uses `OpenProcess` via stdlib `ctypes`.
 
-Claim fencing operates strictly within a single host machine. It does not provide distributed synchronization across multiple machines.
+At handoff, the root revokes the old attempt's permission to start new
+operations. If a write that can change the Docker workspace is still awaiting
+a response, Conductor holds the existing claim or attempts to acquire one for
+an ephemeral workspace. When claim protection is in place, the live owner's
+PID blocks another acquisition. Once all pending writes have ordinary CLI
+responses, Conductor attempts to release the claim. If protection was
+established, a lost response or ambiguous volume removal keeps the claim held.
+Warnings about claim acquisition or delayed release require manual
+verification; don't assume protection was established without checking.
+
+Conductor observes the Docker CLI process's result, not completion at the
+daemon. A timeout can't retract a sent write, and a lost connection isn't
+always distinguishable from an ordinary command failure. After a process
+death, lost connection or claim error, check the owner, labels, incarnation
+and mounts on the daemon before resume. Follow the
+[operator guidance](docker-backend.md#orphaned-resource-cleanup), and don't
+delete a live process's claim.
+
+Protection applies on one host with a shared `CONDUCTOR_HOME` and working
+claim storage. It isn't distributed and doesn't guarantee safety after process
+death. A caller using the low-level backend without the engine must serialize
+different owners itself.
 
 ## Workspace Inventory via Docker Labels
 

@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from conductor.bundle.collector import CollectedAgentDependencies
 from conductor.config.environment import builtin_local_environment
 from conductor.config.loader import load_config
 from conductor.engine.execution_resolution import BACKEND_FACTORIES, ExecutionResolverSession
 from conductor.engine.run_manifest import compile_run_manifest
 from conductor.engine.workspace_claim import acquire_workspace_claim
-from conductor.exceptions import ConfigurationError
+from conductor.exceptions import ConfigurationError, ExecutionError
 from conductor.execution import (
     LocalRunnerBackend,
     RunnerCapabilities,
@@ -21,7 +26,9 @@ from conductor.execution import (
     WorkspaceIdentity,
     WorkspaceLease,
 )
-from conductor.execution.types import BundleRef, CommandSpec
+from conductor.execution.docker import DockerRunnerBackend, _DockerAdmission
+from conductor.execution.types import BundleRef, CommandSpec, ResolvedExecutionSpec
+from tests.test_execution.test_docker_agent_realm import _bundle, _rows, _spec
 
 
 @dataclass
@@ -108,6 +115,131 @@ async def test_late_backend_attaches_using_saved_identity(monkeypatch) -> None:
     )
     await session.ensure_backends(["docker"])
     assert docker.attached[0][1:] == (identity, False)
+
+
+@pytest.mark.parametrize("stage", ["prepare", "attach", "bundle", "docker"])
+async def test_late_docker_prepare_not_published(
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    mcp_run: RunSpec,
+    fake_realm: tuple[DockerRunnerBackend, Path, Path],
+) -> None:
+    # Requirement: a stale response cannot publish a backend, lease or topology into B.
+    session = ExecutionResolverSession(builtin_local_environment())
+    docker = RetainedBackend()
+    backend, log, _ = fake_realm
+    selected = backend if stage == "docker" else docker
+    monkeypatch.setitem(BACKEND_FACTORIES, "docker", lambda: selected)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def pause() -> None:
+        entered.set()
+        await asyncio.wait_for(release.wait(), 5)
+
+    async def prepare(
+        run: RunSpec, *, _admission: _DockerAdmission | None = None
+    ) -> WorkspaceLease:
+        if stage == "docker":
+            # Requirement: discard the actual registration without sweeping the next root.
+            lease = await DockerRunnerBackend.prepare_run(backend, run, _admission=_admission)
+            await pause()
+            return lease
+        await pause()
+        return await RetainedBackend.prepare_run(docker, run)
+
+    async def attach(
+        run: RunSpec, identity: WorkspaceIdentity, *, expect_staged: bool
+    ) -> WorkspaceLease:
+        await pause()
+        return await RetainedBackend.attach_run(docker, run, identity, expect_staged=expect_staged)
+
+    async def materialize(
+        *args, on_topology: Callable[[tuple[CollectedAgentDependencies, ...]], None], **kwargs
+    ) -> BundleRef:
+        await pause()
+        on_topology(())
+        assert mcp_run.bundle is not None
+        return mcp_run.bundle
+
+    monkeypatch.setattr("conductor.engine.execution_resolution.materialize_run_bundle", materialize)
+    monkeypatch.setattr(selected, "prepare_run", prepare)
+    monkeypatch.setattr(docker, "attach_run", attach)
+    session.begin_generation()
+    if stage == "prepare":
+        session.backends["docker"] = docker
+        pending = asyncio.create_task(session.prepare_leases(mcp_run))
+    else:
+        identity = WorkspaceIdentity("docker", mcp_run.run_id, "original")
+        if stage == "docker":
+            mcp_run = replace(mcp_run, workspace_persistence="durable")
+        await session.prepare_leases(
+            replace(mcp_run, bundle=None) if stage == "bundle" else mcp_run,
+            resume_identities={"docker": identity} if stage == "attach" else None,
+        )
+        pending = asyncio.create_task(session.ensure_backends(["docker"]))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        before = log.read_bytes() if stage == "docker" else b""
+        if stage == "docker":
+            assert len(backend._lease_states) == 1
+            assert before
+        await session.finalize_leases("cancelled", retain=True)
+        session.begin_generation()
+        current = (CollectedAgentDependencies("B", "step", (), ()),)
+        session.set_agent_dependencies(current)
+    finally:
+        release.set()
+        result = await asyncio.wait_for(asyncio.gather(pending, return_exceptions=True), 3)
+    assert session.agent_dependencies == current and session.run_bundle is None
+    assert not session.leases and not docker.finalized
+    assert ("docker" in session.backends) == (stage == "prepare")
+    if stage == "docker":
+        assert log.read_bytes() == before
+        assert not backend._lease_states, result
+    assert isinstance(result[0], ExecutionError)
+
+
+async def test_docker_root_claim_stale_resource() -> None:
+    # Requirement: an equal lease from a retained attempt cannot register against the new one.
+    session = _session(RetainedBackend())
+    run = RunSpec("same", workspace_persistence="durable")
+    session.begin_generation()
+    await session.prepare_leases(run)
+    old = session.leases["docker"]
+    identities = session.workspace_identities()
+    await session.finalize_leases("failed", retain=True)
+    session.begin_generation()
+    await session.prepare_leases(run, resume_identities=identities)
+    current = session.leases["docker"]
+    assert old == current and old is not current
+    closed: list[WorkspaceLease] = []
+
+    async def close() -> None:
+        closed.append(current)
+
+    async def stale() -> None:
+        raise RuntimeError("stale release")
+
+    session.register_resource(current, close, lease=current)
+    with pytest.raises(ExecutionError):
+        session.register_resource(old, stale, lease=old)
+    await session.finalize_leases("succeeded")
+    assert closed == [current] and not session.quarantined
+
+
+async def test_docker_root_claim_anonymous_generation(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path],
+) -> None:
+    # Requirement: only Docker receives a fresh ID when the caller supplied none.
+    session = ExecutionResolverSession(builtin_local_environment())
+    session.backends["docker"] = fake_realm[0]
+    ids = set()
+    for _ in range(2):
+        session.begin_generation()
+        await session.prepare_leases(RunSpec(""))
+        ids.add(session.leases["docker"].lease_id)
+        await session.finalize_leases("succeeded")
+    assert "" not in ids and len(ids) == 2
 
 
 def test_executed_backend_history_is_union() -> None:
@@ -207,10 +339,130 @@ async def test_late_local_consumer_uses_original_bundle_under_claim(
             claim.release()
 
 
+@pytest.mark.parametrize("mode", ["sequential", "coordinated", "lost"])
+async def test_docker_cleanup_result(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path],
+    mcp_run: RunSpec,
+    caplog: pytest.LogCaptureFixture,
+    mode: str,
+) -> None:
+    # Requirement: disposal diagnostics never change success or leak daemon text.
+    backend, log, store = fake_realm
+    session = ExecutionResolverSession(builtin_local_environment())
+    session.backends["docker"] = backend
+    await session.prepare_leases(mcp_run)
+    lease = session.leases["docker"]
+    result = await backend.run_command(
+        CommandSpec("true", execution=ResolvedExecutionSpec("x")), lease
+    )
+    assert result.exit_code == 0
+    if mode == "coordinated":
+        session.register_resource(lease, AsyncMock(return_value=None), lease=lease)
+    backend._cli_env["FAKE_DOCKER_SCENARIO"] = (
+        "volume-removal-committed-unconfirmed" if mode == "lost" else "mcp-inventory-fails"
+    )
+    await session.finalize_leases("succeeded")
+    assert not session.cleanup_uncertain
+    assert "Docker cleanup failed" in caplog.text and "SECRET_DAEMON_VALUE" not in caplog.text
+    commands = [row["argv"] for row in _rows(log)]
+    assert sum(cmd[:2] == ["volume", "rm"] for cmd in commands) == int(mode == "lost")
+    assert bool(json.loads(store.read_text())["volumes"]) is (mode != "lost")
+    if mode == "lost":
+        dashboard = AsyncMock()
+        await session.close_cli_resource(dashboard.stop())
+        dashboard.stop.assert_awaited_once()
+        with pytest.raises(ExecutionError, match="cannot be reused"):
+            session.begin_generation()
+
+
+async def test_docker_cleanup_result_sequential_runner(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path], tmp_path: Path
+) -> None:
+    # Requirement: Docker finalizes once, without waiting behind the first sequential backend.
+    backend, log, store = fake_realm
+    session = ExecutionResolverSession(builtin_local_environment())
+    session.backends.update(docker=backend, alias=backend)
+    await session.prepare_leases(RunSpec("sequential", bundle=_bundle(tmp_path)))
+    await backend.run_agent(_spec(), session.leases["docker"])
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def pause(*args, **kwargs) -> None:
+        entered.set()
+        await release.wait()
+
+    with (
+        patch.object(session.backends["local"], "finalize_run", side_effect=pause),
+        patch.object(backend, "finalize_run", wraps=backend.finalize_run) as finalize,
+    ):
+        root = asyncio.create_task(session.finalize_leases("succeeded"))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            assert session.cleanup_deadline is None and not session.coordinated
+            finalize.assert_awaited_once()
+            (state,) = backend._lease_states.values()
+            assert state.stopping is not None
+            await asyncio.wait_for(asyncio.shield(state.stopping), 5)
+            assert not json.loads(store.read_text())["containers"]
+        finally:
+            release.set()
+            await asyncio.wait_for(root, 10)
+        finalize.assert_awaited_once()
+    assert sum(row["argv"][0] == "stop" for row in _rows(log)) == 1
+    assert not json.loads(store.read_text())["volumes"]
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_docker_cleanup_result_mixed(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path], mcp_run: RunSpec, confirmed: bool
+) -> None:
+    # Requirement: only on-time local proof permits disposal, even across repeated cancellation.
+    backend, log, store = fake_realm
+    local = LocalRunnerBackend()
+    session = ExecutionResolverSession(builtin_local_environment(), local)
+    session.backends["docker"] = backend
+    await session.prepare_leases(
+        replace(mcp_run, workspace_persistence="on-failure", local_workspace_root="managed"),
+        claim_active=True,
+    )
+    entered, release = asyncio.Event(), asyncio.Event()
+    confirm = local.confirm_workspace_released
+
+    async def pause(lease: WorkspaceLease) -> None:
+        entered.set()
+        await release.wait()
+        if confirmed:
+            await confirm(lease)
+
+    with patch.object(local, "confirm_workspace_released", side_effect=pause):
+        joining = asyncio.create_task(session.finalize_leases("succeeded"))
+        try:
+            await asyncio.wait_for(entered.wait(), 10)
+            deadline = session.cleanup_deadline
+            assert deadline is not None
+            assert json.loads(store.read_text())["volumes"]
+            joining.cancel("first")
+            asyncio.get_running_loop().call_soon(joining.cancel, "second")
+            if confirmed:
+                release.set()
+            else:
+                session._cleanup_expired.set()
+            with pytest.raises(asyncio.CancelledError) as caught:
+                await asyncio.wait_for(joining, 10)
+            assert caught.value.args == ("first",)
+            assert session.cleanup_uncertain is not confirmed
+        finally:
+            release.set()
+            async with asyncio.timeout(10):
+                await asyncio.gather(joining, return_exceptions=True)
+                await asyncio.gather(*session._resource_tasks)
+    await session.finalize_leases("failed", retain=True)
+    assert session.cleanup_deadline == deadline and session.cleanup_uncertain is not confirmed
+    assert sum(row["argv"][:2] == ["volume", "rm"] for row in _rows(log)) == int(confirmed)
+    assert bool(json.loads(store.read_text())["volumes"]) is not confirmed
+
+
 async def test_docker_only_run_resume_use_actual_root_cleanup(tmp_path, monkeypatch):
     # Requirement: both real engine entry points close SDK and target before Docker finalization.
-    import json
-
     from conductor.config.environment import EnvironmentDocument, ResolvedEnvironment
     from conductor.config.schema import WorkflowConfig
     from conductor.engine.workflow import WorkflowEngine

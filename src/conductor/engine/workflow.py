@@ -5138,13 +5138,14 @@ class WorkflowEngine:
         if files is not None and files.source.composition is not None:
             self._oci_projection = tempfile.TemporaryDirectory(prefix="conductor-composition-")
             return compose_oci_bundle(files, Path(self._oci_projection.name))
-        return await prepare_run_bundle(
-            self._execution_resolver.manifest,
-            self.workflow_path,
-            self._execution_session.environment,
-            on_topology=self._execution_session.set_agent_dependencies,
-            oci_files=files,
-        )
+        with self._execution_session.bundle_topology() as topology:
+            return await prepare_run_bundle(
+                self._execution_resolver.manifest,
+                self.workflow_path,
+                self._execution_session.environment,
+                on_topology=topology,
+                oci_files=files,
+            )
 
     def _prepare_oci_work_copy(self, bundle: BundleRef | None) -> None:
         """Give ordinary local consumers their own copy, without fabricating a lease."""
@@ -5292,7 +5293,7 @@ class WorkflowEngine:
         # finally without setting it died on an unexpected path.
         outcome: RunOutcome = "failed"
         redaction_token = None
-        claim = None
+        generation = self._execution_session._lease_generation
         try:
             oci_backends: set[str] = set()
             if self._subworkflow_depth == 0:
@@ -5306,7 +5307,7 @@ class WorkflowEngine:
             if self._subworkflow_depth == 0 and persistence is not None:
                 if not self._run_id:
                     self._run_id = uuid.uuid4().hex
-                claim = acquire_workspace_claim(self._run_id)
+                generation.claim = acquire_workspace_claim(self._run_id)
             backend_names = {
                 profile.backend for profile in self._execution_resolver.manifest.profiles.values()
             }
@@ -5349,7 +5350,7 @@ class WorkflowEngine:
                         workspace_persistence=persistence,
                     ),
                     workflow_path=self.workflow_path,
-                    claim_active=claim is not None,
+                    claim_active=generation.claim is not None,
                 )
                 self._workspace_lease = self._execution_session.lease_for_backend("local")
                 set_redactor = getattr(self._event_emitter, "set_redactor", None)
@@ -5394,8 +5395,7 @@ class WorkflowEngine:
                         self._workspace_lease = None
                         if redaction_token is not None:
                             redaction.reset_current(redaction_token)
-                        if claim is not None:
-                            _release_workspace_claim(claim)
+                        generation.handoff(_release_workspace_claim)
         # Successful completion: this run's periodic checkpoints are now stale.
         self._cleanup_run_periodic_checkpoints()
         return result
@@ -5482,7 +5482,7 @@ class WorkflowEngine:
         # prepare/finalize (run/resume parity).
         outcome: RunOutcome = "failed"
         redaction_token = None
-        claim = None
+        generation = self._execution_session._lease_generation
         try:
             oci_backends: set[str] = set()
             if self._subworkflow_depth == 0:
@@ -5604,7 +5604,7 @@ class WorkflowEngine:
 
                     verbose_log(note, style="yellow")
             if self._subworkflow_depth == 0 and persistence is not None:
-                claim = acquire_workspace_claim(self._run_id)
+                generation.claim = acquire_workspace_claim(self._run_id)
             backend_names = {
                 profile.backend for profile in self._execution_resolver.manifest.profiles.values()
             }
@@ -5646,7 +5646,7 @@ class WorkflowEngine:
                     workflow_path=self.workflow_path,
                     resume_identities=resume_identities,
                     expect_staged=expect_staged,
-                    claim_active=claim is not None,
+                    claim_active=generation.claim is not None,
                 )
                 self._workspace_lease = self._execution_session.lease_for_backend("local")
                 set_redactor = getattr(self._event_emitter, "set_redactor", None)
@@ -5688,8 +5688,7 @@ class WorkflowEngine:
                         self._workspace_lease = None
                         if redaction_token is not None:
                             redaction.reset_current(redaction_token)
-                        if claim is not None:
-                            _release_workspace_claim(claim)
+                        generation.handoff(_release_workspace_claim)
         # Successful completion: this run's periodic checkpoints are now stale.
         self._cleanup_run_periodic_checkpoints()
         return result

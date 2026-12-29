@@ -289,113 +289,73 @@ workspace files. A failed create does not authorize removal by name.
 An ephemeral run may replace a stale volume only when the ownership labels
 identify an older ephemeral workspace of the same run. A conflicting volume
 with missing ownership information or a retention label is not replaced.
+Before replacement, Conductor also checks for execution containers belonging
+to the previous incarnation. A surviving `exec` or `runner` container, even
+if stopped, or an inventory error prevents volume replacement.
 
 ### Finalization Protocol
 
-When a workflow run concludes (whether successfully, on failure, or upon cancellation):
+Once the root enters common cleanup, it starts stopping runner and staging
+resources independently of registered resource closures. For direct MCP,
+Conductor closes the SDK connection first, then closes the target by full
+container ID, even if SDK close fails. On the sequential path, Docker
+finalization also starts without waiting for the preceding backend to finish.
 
-1. The engine invokes `DockerRunnerBackend.finalize_run()` after registered lease resources have been released.
-2. Conductor inspects containers associated with the lease and attempts removal by full ID only when ownership labels and names match. If it recorded a full container ID for a name, it also checks that ID and leaves a same-name replacement alone.
-3. If the workspace is not retained, Conductor attempts to remove the named volume `conductor-ws-<run_id>` after verifying its ownership labels.
+The sweep can begin only after the required releases are confirmed. If a
+release fails or isn't confirmed within the cleanup deadline, Conductor warns
+and skips the sweep and volume removal. An already known container can still
+be closed by full ID later. For mixed runs with managed local execution,
+Docker volume removal also requires confirmation that the local workspace
+has been released.
 
-For direct MCP, the engine first attempts to close the SDK connection, then
-attempts to release the target by full container ID even if SDK close fails.
-If either release cannot be confirmed within the cleanup budget, Conductor
-reports the uncertainty and skips finalization of that lease.
+During the sweep, Conductor verifies container names, labels and full IDs,
+including the recorded ID when available. It continues with other verified
+candidates if one fails. The volume can be removed only if cleanup of all
+candidates is confirmed, its ownership labels match, and the retention policy
+permits removal. A failed list or an unconfirmed inspection or removal doesn't
+establish release. A container confirmed absent, or successfully removed after
+a stop error, counts as released. A warning alone doesn't change the workflow
+outcome. These rules don't bound the time before common cleanup starts after
+a step is cancelled, or the CLI's overall exit time.
 
-Cleanup has three lifecycle levels: attached step cleanup, backend-native
-run finalization, and manual recovery of orphaned resources. Only the
-orphaned level needs an operator recipe; never sweep resources belonging to
-other runs on a shared daemon.
+A late list response doesn't authorize a revoked attempt to continue its
+sweep. A command already sent to change the volume can't be recalled from the
+Docker daemon and may finish after Conductor stops waiting.
 
 ### Orphaned Resource Cleanup
 
-If a workflow process is killed abruptly with `SIGKILL`, running containers and
-the named workspace volume may remain. First confirm that this particular run
-has been abandoned and will not be resumed or finalized by a live process.
-While it is live, `conductor status --json` exposes its identifier under
-`running[].run_id` (alongside `workflow`, `pid`, and `event_log`); record that
-value in the CI job before the process exits. For an already-dead run, recover
-the identifier from its event log filename under `$TMPDIR/conductor/`:
+If the process dies, the Docker connection is lost, or a claim write fails,
+first determine which attempt owns the resources and whether the daemon is
+still processing an earlier operation. A missing process doesn't prove that
+the operation has finished. Don't resume the run or delete its resources
+until the state is established.
+
+Find the exact `run_id` in the run record or checkpoint, and check the owner's
+PID against the run record or local claim. While the process is live,
+`conductor status --json` exposes `running[].run_id`, `workflow`, `pid` and
+`event_log`; save the identifier in CI before the process exits. On a shared
+runner, match the record to the intended workflow and PID rather than choosing
+the first entry. For a terminated process, also check the event log filename
+under `$TMPDIR/conductor/`:
 `conductor-<workflow_name>-<YYYYMMDD-HHMMSS>-<run_id>.events.jsonl`.
-Confirm the identifier against the intended run before setting `RUN_ID`; do
-not infer it from a list of unrelated runs. A resumed run may reuse the same
-identifier, so check that no resumed process still owns it and prevent another
-resume until cleanup is complete. Do not remove a volume retained for resume.
+Confirm the identifier against the intended run, not an unrelated run. A
+resumed attempt may reuse the same `run_id`, so check its owner too and prevent
+another resume while examining or cleaning up abandoned resources. Don't remove
+a live process's claim or a volume needed for resume.
 
-On a shared daemon, use the run ID to list candidates only. Verify ownership
-labels, incarnation, and mounts before removing a specific container by full
-ID. Verify the exact volume independently before removing it.
-
-The bulk recipe below is for a dedicated, disposable CI daemon with no
-other runs and no workspace to retain. Set `RUN_ID` to the confirmed-abandoned
-identifier, then list, kill, and remove its containers (including stopped
-scratch containers), remove its named volume explicitly, and verify that both
-are gone:
+On the intended Docker daemon, use `run_id` only to list candidates:
 
 ```bash
-set -euo pipefail
-: "${RUN_ID:?Set RUN_ID to the confirmed-abandoned run id}"
+: "${RUN_ID:?Set RUN_ID to the confirmed run id}"
 docker ps -a --filter label=io.conductor.managed=true \
   --filter "label=io.conductor.run_id=${RUN_ID}"
-docker ps -q --filter label=io.conductor.managed=true \
-  --filter "label=io.conductor.run_id=${RUN_ID}" |
-  while IFS= read -r container; do docker kill "$container"; done
-docker ps -aq --filter label=io.conductor.managed=true \
-  --filter "label=io.conductor.run_id=${RUN_ID}" |
-  while IFS= read -r container; do docker rm -f "$container"; done
-if docker volume inspect "conductor-ws-${RUN_ID}" >/dev/null 2>&1; then
-  docker volume rm -f "conductor-ws-${RUN_ID}"
-fi
-
-# Both checks must succeed: no containers and no named workspace volume.
-test -z "$(docker ps -aq --filter label=io.conductor.managed=true \
-  --filter "label=io.conductor.run_id=${RUN_ID}")"
-if docker volume inspect "conductor-ws-${RUN_ID}" >/dev/null 2>&1; then
-  printf '%s\n' 'Workspace volume still exists' >&2
-  exit 1
-fi
 ```
 
-Do not substitute `docker container prune` or `docker volume prune` for this
-recipe: container prune removes only stopped containers, leaving a running
-orphan; on Docker API 1.42+, volume prune without `--all` removes only
-anonymous volumes, while this backend creates named workspace volumes.
-Label-wide `managed=true` removal and daemon-wide pruning can destroy OTHER
-Conductor runs' state on a shared daemon; use daemon-wide cleanup only on a
-dedicated, disposable daemon with no other runs.
-
-#### Sample CI Cleanup Step
-
-Before teardown, save the job's `running[].run_id` from `conductor status
---json` while its run record still exists: match the record to this job's
-workflow and PID rather than selecting the first entry on a shared runner.
-Persist the value as `CONFIRMED_ABANDONED_RUN_ID` only after confirming that
-the recorded run has terminated and will not be resumed; `if: always()` alone
-does not establish abandonment. Supply that variable to the step below, on a
-dedicated, disposable CI daemon with no workspace to retain.
-
-```yaml
-- name: Clean up Conductor Docker resources
-  if: always() && env.CONFIRMED_ABANDONED_RUN_ID != ''
-  env:
-    RUN_ID: ${{ env.CONFIRMED_ABANDONED_RUN_ID }}
-  run: |
-    set -euo pipefail
-    : "${RUN_ID:?Missing confirmed-abandoned run id}"
-    docker ps -aq --filter label=io.conductor.managed=true \
-      --filter "label=io.conductor.run_id=${RUN_ID}" |
-      while IFS= read -r container; do docker rm -f "$container"; done
-    if docker volume inspect "conductor-ws-${RUN_ID}" >/dev/null 2>&1; then
-      docker volume rm -f "conductor-ws-${RUN_ID}"
-    fi
-    test -z "$(docker ps -aq --filter label=io.conductor.managed=true \
-      --filter "label=io.conductor.run_id=${RUN_ID}")"
-    if docker volume inspect "conductor-ws-${RUN_ID}" >/dev/null 2>&1; then
-      printf '%s\n' 'Workspace volume still exists' >&2
-      exit 1
-    fi
-```
+Before any individual action, verify each container's full ID, owner, labels,
+incarnation and mounts. Independently verify the exact volume, its labels and
+retention policy. A matching name or `run_id` alone isn't enough. Don't perform
+bulk daemon cleanup or repeat an ambiguous volume removal just because the
+response was lost.
 
 ## Resume Semantics and Seeding Asymmetry
 
@@ -403,6 +363,9 @@ For a retained workspace, surviving script, direct MCP or agent runner
 containers block attachment, even if stopped. Conductor does not remove or
 adopt them during attachment. Follow the [manual recovery guidance](#orphaned-resource-cleanup)
 before retrying. Stopped scratch containers are used only for copying files.
+A failed check of an existing volume doesn't create a replacement. Unlike
+attachment, a new run prepares its own workspace. When a `run_id` is reused,
+an old ephemeral volume can be replaced only after the checks described above.
 
 When a workflow is resumed using `conductor resume`:
 

@@ -4,15 +4,89 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Sequence
 from functools import partial
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
 from conductor.config.environment import builtin_local_environment
 from conductor.engine.execution_resolution import ExecutionResolverSession
+from conductor.engine.mcp_entry import McpStepEntry
 from conductor.execution.docker import DockerRunnerBackend
 from conductor.execution.types import McpServerSpec, RunSpec
+from conductor.mcp.manager import MCPManager
+from tests.test_execution.test_docker_agent_realm import _bundle, _rows, _spec
+
+
+@pytest.mark.parametrize("mode", ["error", "late", "success", "retain"])
+async def test_docker_partial_shutdown(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path],
+    tmp_path: Path,
+    mcp_spec: McpServerSpec,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    # Requirement: a blocked or failed SDK close cannot strand a runner or authorize a sweep.
+    backend, log, store = fake_realm
+    session = ExecutionResolverSession(builtin_local_environment())
+    session.backends["docker"] = backend
+    await session.prepare_leases(RunSpec("partial", bundle=_bundle(tmp_path)))
+    lease = session.leases["docker"]
+    await backend.run_agent(_spec(), lease)
+    (runner,) = json.loads(store.read_text())["containers"].values()
+    closing, release, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def close(*, strict: bool) -> None:
+        assert strict
+        closing.set()
+        await release.wait()
+        if mode == "error":
+            raise RuntimeError("SDK close failed")
+
+    manager = AsyncMock(spec=MCPManager)
+    manager.close.side_effect = close
+    entry = McpStepEntry(manager)
+    session.register_resource(entry, lambda: entry.aclose(session.cleanup_deadline), lease=lease)
+    target = await entry.allocate(lambda: backend.open_mcp_stdio(mcp_spec, lease))
+    original = backend._run_docker
+
+    async def observe(argv: Sequence[str], *, timeout: float = 300) -> tuple[int, str, str]:
+        result = await original(argv, timeout=timeout)
+        if tuple(argv) == ("rm", "-f", runner["Id"]):
+            stopped.set()
+        return result
+
+    monkeypatch.setattr(backend, "_run_docker", observe)
+    before = len(_rows(log))
+    root = asyncio.create_task(session.finalize_leases("succeeded", retain=mode == "retain"))
+    try:
+        await asyncio.wait_for(closing.wait(), 5)
+        if mode != "error":
+            await asyncio.wait_for(stopped.wait(), 5)
+            assert set(json.loads(store.read_text())["containers"]) == {target.identity}
+        if mode == "late":
+            loop = asyncio.get_running_loop()
+            clock = loop.time
+            monkeypatch.setattr(loop, "time", lambda: clock() + 31)
+            await asyncio.wait_for(asyncio.shield(root), 5)
+            assert session.cleanup_uncertain
+    finally:
+        release.set()
+        async with asyncio.timeout(10):
+            await root
+            assert entry._cleanup is not None
+            await entry._cleanup
+            await asyncio.gather(*session._resource_tasks)
+    commands = [row["argv"] for row in _rows(log)[before:]]
+    state = json.loads(store.read_text())
+    assert stopped.is_set() and not state["containers"]
+    assert ["rm", "-f", target.args[-1]] in commands
+    assert session.cleanup_uncertain is (mode in {"late", "error"})
+    assert sum(cmd[0] == "ps" for cmd in commands) == int(not session.cleanup_uncertain)
+    assert bool(state["volumes"]) is (mode != "success")
+    assert not backend._lease_states
 
 
 async def test_failed_release_refuses_workspace_disposal(
