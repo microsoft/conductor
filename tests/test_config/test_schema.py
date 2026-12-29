@@ -310,6 +310,27 @@ class TestOutputField:
                 OutputField.model_validate({"type": "string", field_name: value})
             assert field_name in str(exc_info.value)
 
+    @pytest.mark.parametrize("keyword", ["minItems", "maxItems"])
+    def test_array_bounds_require_non_negative_integers(self, keyword: str) -> None:
+        # Reject misplaced bounds and values that would silently coerce to counts.
+        with pytest.raises(ValidationError, match=rf"{keyword}.*array"):
+            _ = OutputField.model_validate({"type": "string", keyword: 0})
+        for value in (None, -1, 1.5, True, "2"):
+            with pytest.raises(ValidationError, match=keyword):
+                _ = OutputField.model_validate({"type": "array", keyword: value})
+
+    def test_omitted_array_bound_round_trips(self) -> None:
+        # An absent bound must stay absent on the wire, unlike an explicit zero.
+        field = OutputField(type="array", maxItems=0)
+        dumped = field.model_dump()
+        assert "minItems" not in dumped
+        assert OutputField.model_validate(dumped) == field
+
+    def test_array_bounds_reject_inverted_range(self) -> None:
+        # An empty range cannot be satisfied by any array.
+        with pytest.raises(ValidationError, match="minItems.*maxItems"):
+            _ = OutputField(type="array", minItems=1, maxItems=0)
+
     def test_output_field_enum_rejects_array_and_object(self) -> None:
         """Test that enum is rejected for array and object types."""
         for scalar_type in ("array", "object"):

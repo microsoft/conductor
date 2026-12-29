@@ -21,9 +21,9 @@ from packaging.version import Version
 from pydantic import BaseModel
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import ModelHTTPError, UnexpectedModelBehavior
-from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.anthropic import AnthropicModel
-from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.output import ToolOutput
 
@@ -578,6 +578,26 @@ class TestRetries:
 
 class TestArrayItemConstraintOutputRetry:
     """Requirement: array-item constraint violations trigger pydantic-ai output retries."""
+
+    async def test_nested_array_length_retries_before_returning(self) -> None:
+        # Both violations must be corrected in-session, not truncated or rejected after return.
+        replies = iter([["a"], ["a", "b", "c", "d"], ["c", "d"]])
+
+        async def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[ToolCallPart(info.output_tools[0].name, {"rows": [next(replies)]})]
+            )
+
+        row = OutputField(type="array", minItems=2, maxItems=3, items=OutputField(type="string"))
+        agent = AgentDef.model_validate(
+            {"name": "formatter", "output": {"rows": {"type": "array", "items": row}}}
+        )
+        result = await build_agent(agent, "", "go", max_parse_recovery_attempts=2).run(
+            "go", model=FunctionModel(respond)
+        )
+
+        assert isinstance(result.output, BaseModel)
+        assert result.output.model_dump() == {"rows": [["c", "d"]]}
 
     @pytest.mark.asyncio
     async def test_array_item_constraint_violation_triggers_output_retry(

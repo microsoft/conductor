@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import functools
 import math
+import sys
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Annotated, Any, Literal, get_args
 from urllib.parse import urlparse
@@ -224,6 +225,10 @@ class BundleConfig(BaseModel):
         return v
 
 
+# Pydantic Core stores list bounds as Rust usize, the unsigned counterpart of Py_ssize_t.
+_ItemCount = Annotated[int, Field(strict=True, ge=0, le=2 * sys.maxsize + 1)]
+
+
 class OutputField(BaseModel):
     """Schema for a single output field from an agent."""
 
@@ -259,11 +264,29 @@ class OutputField(BaseModel):
     maxLength: int | None = None
     """Maximum length for string types."""
 
+    minItems: _ItemCount | None = Field(
+        default_factory=lambda: None, exclude_if=lambda v: v is None
+    )
+    """Inclusive minimum number of array items."""
+
+    maxItems: _ItemCount | None = Field(
+        default_factory=lambda: None, exclude_if=lambda v: v is None
+    )
+    """Inclusive maximum number of array items."""
+
     required: bool = True
     """Whether the field is required when used as an object property."""
 
     nullable: bool = False
     """Whether the field value may be null."""
+
+    @field_validator("minItems", "maxItems", mode="before", json_schema_input_type=_ItemCount)
+    @classmethod
+    def reject_null_item_count(cls, value: int | None) -> int:
+        """Only omission disables a bound; a blank YAML value must not silently disable it."""
+        if value is None:
+            raise ValueError("Expected a non-negative integer, not null")
+        return value
 
     @functools.cached_property
     def compiled_pattern(self) -> Any:
@@ -281,9 +304,17 @@ class OutputField(BaseModel):
     @model_validator(mode="after")
     def validate_type_specific_fields(self) -> OutputField:
         """Ensure type-specific fields are properly set and consistent."""
-        if self.type == "array" and self.items is None:
-            # Items are optional but recommended for arrays
-            pass
+        if self.type != "array":
+            for field_name in ("minItems", "maxItems"):
+                if getattr(self, field_name) is not None:
+                    raise ValueError(f"{field_name} can only be set when type is 'array'")
+        if (
+            self.minItems is not None
+            and self.maxItems is not None
+            and self.minItems > self.maxItems
+        ):
+            raise ValueError("minItems cannot be greater than maxItems")
+
         if self.type == "object" and self.properties is None:
             # Properties are optional but recommended for objects
             pass

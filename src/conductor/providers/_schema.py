@@ -97,8 +97,15 @@ def build_json_schema_field(
         if required:
             schema["required"] = required
 
-    if field.type == "array" and field.items:
-        schema["items"] = build_json_schema_field(field.items, depth=depth + 1, max_depth=max_depth)
+    if field.type == "array":
+        if field.minItems is not None:
+            schema["minItems"] = field.minItems
+        if field.maxItems is not None:
+            schema["maxItems"] = field.maxItems
+        if field.items:
+            schema["items"] = build_json_schema_field(
+                field.items, depth=depth + 1, max_depth=max_depth
+            )
 
     return schema
 
@@ -187,10 +194,15 @@ def build_prompt_schema_field(
         if required:
             schema["required"] = required
 
-    if field.type == "array" and field.items:
-        schema["items"] = build_prompt_schema_field(
-            field.items, depth=depth + 1, max_depth=max_depth
-        )
+    if field.type == "array":
+        if field.minItems is not None:
+            schema["minItems"] = field.minItems
+        if field.maxItems is not None:
+            schema["maxItems"] = field.maxItems
+        if field.items:
+            schema["items"] = build_prompt_schema_field(
+                field.items, depth=depth + 1, max_depth=max_depth
+            )
 
     return schema
 
