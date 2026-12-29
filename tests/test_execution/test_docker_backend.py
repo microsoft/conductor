@@ -15,6 +15,7 @@ from typing import TypedDict, cast
 
 import pytest
 
+from conductor.exceptions import ConfigurationError
 from conductor.execution.docker import (
     _CLI_TIMEOUT_RC,
     DockerRunnerBackend,
@@ -25,6 +26,7 @@ from conductor.execution.errors import ExecutionSpecError, WorkspaceAttachError
 from conductor.execution.types import (
     BundleRef,
     CommandSpec,
+    McpServerSpec,
     ResolvedExecutionSpec,
     RunSpec,
     WorkspaceIdentity,
@@ -2112,6 +2114,133 @@ async def test_retain_skips_volume_removal_but_reclaims_containers(
     assert json.loads((store / "containers.json").read_text()) == {}
     assert not any(argv[:2] == ["volume", "rm"] for argv in commands)
     assert (store / "volumes/conductor-ws-keep").exists()
+
+
+async def test_same_instance_reattach(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path], mcp_run: RunSpec, mcp_spec: McpServerSpec
+) -> None:
+    # Requirement: only the new handle may use the retained volume, without restaging it.
+    from tests.test_execution.test_docker_agent_realm import _spec
+
+    backend, log, store = fake_realm
+    run = replace(mcp_run, workspace_persistence="on-failure")
+    old = await backend.prepare_run(run)
+    identity = WorkspaceIdentity("docker", old.lease_id, old.incarnation)
+    target = await backend.open_mcp_stdio(mcp_spec, old)
+    target.mark_launch_attempted()
+    await backend.finalize_run(old, "failed", retain=True)
+    retained = json.loads(store.read_text())
+    before = len(_records(log))
+    current = await backend.attach_run(run, identity, expect_staged=True)
+    assert current == old and current is not old
+    spec = CommandSpec("true", execution=_minimal())
+    assert (await backend.run_command(spec, current)).exit_code == 0
+    with pytest.raises(WorkspaceAttachError):
+        await backend.attach_run(run, identity)
+    checkpoint = len(_records(log))
+    with pytest.raises(ExecutionSpecError, match="backend is finalizing"):
+        await backend.run_command(spec, old)
+    with pytest.raises(ConfigurationError):
+        await backend.run_agent(_spec(), old)
+    with pytest.raises(ExecutionSpecError):
+        await backend.open_mcp_stdio(mcp_spec, old)
+    with pytest.raises(ExecutionSpecError):
+        await target.validate_started()
+    await backend.finalize_run(old, "succeeded")
+    assert len(_records(log)) == checkpoint
+    assert json.loads(store.read_text()) == retained
+    assert not any(row["argv"][:2] == ["cp", "-a"] for row in _records(log)[before:])
+    await target.aclose()
+    assert _records(log)[-1]["argv"] == ["rm", "-f", target.args[-1]]
+    await backend.finalize_run(current, "succeeded")
+    assert json.loads(store.read_text())["volumes"] == {}
+
+
+@pytest.mark.parametrize("conflict", ["unstaged", "exec", "runner", "inventory"])
+async def test_same_instance_reattach_ephemeral(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path], conflict: str
+) -> None:
+    # Requirement: revoke even an unused handle; never replace an occupied or unknown volume.
+    backend, log, store = fake_realm
+    old = await _lease(backend)
+    spec = CommandSpec("true", execution=_minimal())
+    if conflict == "unstaged":
+        current = await _lease(backend)
+        assert (await backend.run_command(spec, current)).exit_code == 0
+        snapshot = store.read_bytes()
+        before = len(_records(log))
+        with pytest.raises(ExecutionSpecError, match="backend is finalizing"):
+            await backend.run_command(spec, old)
+        await backend.finalize_run(old, "failed")
+        assert len(_records(log)) == before
+        assert store.read_bytes() == snapshot
+        return
+
+    assert (await backend.run_command(spec, old)).exit_code == 0
+    if conflict == "inventory":
+        backend._cli_env["FAKE_DOCKER_SCENARIO"] = "mcp-inventory-fails"
+        reason = "could not list"
+    else:
+        labels = backend._label_args(backend._labels(old, conflict))
+        rc, _, _ = await backend._run_docker(
+            (
+                "create",
+                "--name",
+                "conductor-survivor",
+                *labels,
+                "-v",
+                f"{backend._volume_name(old)}:/workspace",
+                "alpine",
+            )
+        )
+        assert rc == 0
+        reason = "surviving execution containers"
+    snapshot = store.read_bytes()
+    before = len(_records(log))
+    current = await _lease(backend)
+    with pytest.raises(WorkspaceAttachError, match=reason):
+        await backend.run_command(spec, current)
+    assert store.read_bytes() == snapshot
+    assert not any(
+        row["argv"][:2] in (["volume", "rm"], ["volume", "create"])
+        for row in _records(log)[before:]
+    )
+
+
+async def test_duplicate_finalize_joins(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: even a repeatedly cancelled waiter joins one sweep with the first policy.
+    backend, log, store = fake_realm
+    lease = await backend.prepare_run(RunSpec("join", workspace_persistence="on-failure"))
+    entered, joined, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    finalize = backend._finalize_resources
+
+    async def hold(current: WorkspaceLease, *, retain: bool = False) -> None:
+        entered.set()
+        await release.wait()
+        await finalize(current, retain=retain)
+
+    async def duplicate() -> None:
+        joined.set()
+        await backend.finalize_run(lease, "succeeded")
+
+    monkeypatch.setattr(backend, "_finalize_resources", hold)
+    async with asyncio.timeout(15), asyncio.TaskGroup() as tasks:
+        first = tasks.create_task(backend.finalize_run(lease, "failed", retain=True))
+        try:
+            await entered.wait()
+            second = tasks.create_task(duplicate())
+            await joined.wait()
+            for _ in range(2):
+                second.cancel()
+                await asyncio.sleep(0)
+                assert not second.done()
+        finally:
+            release.set()
+    assert first.result() is None and second.cancelled()
+    assert sum(row["argv"][0] == "ps" for row in _records(log)) == 1
+    assert "conductor-ws-join" in json.loads(store.read_text())["volumes"]
 
 
 @pytest.mark.parametrize("retain", [False, True])

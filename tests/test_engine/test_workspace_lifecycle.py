@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal
@@ -32,13 +33,25 @@ from conductor.config.schema import (
     ValidatorConfig,
     WorkflowConfig,
     WorkflowDef,
+    WorkflowStepDef,
     WorkspaceConfig,
 )
 from conductor.engine.checkpoint import CheckpointData, CheckpointManager
 from conductor.engine.execution_resolution import BACKEND_FACTORIES
 from conductor.engine.workflow import RunContext, WorkflowEngine
+from conductor.engine.workspace_claim import (
+    WorkspaceClaimError,
+    acquire_workspace_claim,
+    workspace_claim_path,
+)
 from conductor.events import WorkflowEvent, WorkflowEventEmitter
-from conductor.exceptions import CheckpointError, ConfigurationError, ExecutionError, TemplateError
+from conductor.exceptions import (
+    CheckpointError,
+    ConfigurationError,
+    ExecutionError,
+    TemplateError,
+    WorkflowTerminated,
+)
 from conductor.execution import (
     AgentResult,
     AgentSpec,
@@ -52,7 +65,7 @@ from conductor.execution import (
     WorkspaceLease,
 )
 from conductor.execution import errors as execution_errors
-from conductor.execution.docker import DockerRunnerBackend, _RunnerState
+from conductor.execution.docker import _CLI_TIMEOUT_RC, DockerRunnerBackend, _RunnerState
 from conductor.execution.docker_paths import DockerAgentPathMapping
 from conductor.execution.errors import WorkspaceAttachError
 from conductor.execution.types import McpServerSpec, McpStdioTarget
@@ -65,7 +78,240 @@ from tests.test_execution.test_workspace_retention import (
 )
 from tests.test_execution.test_workspace_retention import (
     install_docker_processes,
+    lifecycle_engine,
+    restore,
 )
+from tests.test_mcp.fixtures.docker_realm import create_realm
+
+
+@pytest.mark.parametrize("mode", ["ps", "rm", "lost", "normal"])
+async def test_docker_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Requirement: a stale read must not touch B; a sent write fences resume until confirmed.
+    realm = create_realm(tmp_path, monkeypatch)
+    monkeypatch.setenv("CONDUCTOR_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(CheckpointManager, "get_checkpoints_dir", lambda: tmp_path)
+    store = tmp_path / "state.json"
+    source = tmp_path / "source"
+    source.mkdir()
+    path = source / "workflow.yaml"
+    path.write_text(
+        """workflow:
+  name: handoff
+  entry_point: first
+  workspace: {persistence: on-failure}
+  runtime:
+    mcp_servers: {alpha: {command: peer}, beta: {command: peer}}
+agents:
+  - {name: first, type: mcp, server: alpha, tool: receive, routes: [{to: middle}]}
+  - {name: middle, type: set, value: ok, routes: [{to: second}]}
+  - {name: second, type: mcp, server: beta, tool: receive, routes: [{to: $end}]}
+"""
+    )
+    run_id = "handoff"
+    volume = f"conductor-ws-{run_id}"
+    environment = _engine(tmp_path)._execution_session.environment
+
+    def engine(backend: DockerRunnerBackend) -> WorkflowEngine:
+        instance = WorkflowEngine(
+            load_config(path),
+            workflow_path=path,
+            execution_environment=environment,
+            run_context=RunContext(run_id=run_id),
+        )
+        instance._execution_session.backends["docker"] = backend
+        return instance
+
+    old = realm.backend
+    new = DockerRunnerBackend(old._docker_binary)
+    first, second = engine(old), engine(new)
+    held, respond, proceed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    listed: list[str] = []
+    old_commands: list[tuple[str, ...]] = []
+    old_cli, new_cli = old._run_docker, new._run_docker
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+
+    async def inventory(argv: Sequence[str], **kwargs) -> tuple[int, str, str]:
+        old_commands.append(tuple(argv))
+        if argv[0] == "ps" and mode == "ps":
+            assert not json.loads(store.read_text())["containers"]
+            held.set()
+            await respond.wait()
+        result = await old_cli(argv, **kwargs)
+        if argv[0] == "ps":
+            listed.extend(result[1].split())
+        return result
+
+    async def removal(argv: Sequence[str], **kwargs) -> tuple[int, str, str]:
+        result = await new_cli(argv, **kwargs)
+        if tuple(argv[:2]) == ("volume", "rm") and mode == "rm":
+            held.set()
+            await respond.wait()
+        return result
+
+    monkeypatch.setattr(old, "_run_docker", inventory)
+    monkeypatch.setattr(new, "_run_docker", removal)
+    if mode == "lost":
+        new._cli_env["FAKE_DOCKER_SCENARIO"] = "volume-removal-committed-unconfirmed"
+    primary = ExecutionError("interrupted at middle")
+    original: list[tuple[str, str]] = []
+
+    def interrupt(*args, **kwargs) -> None:
+        ((name, container),) = json.loads(store.read_text())["containers"].items()
+        original.append((name, container["Id"]))
+        raise primary
+
+    monkeypatch.setattr(first.set_executor, "execute", interrupt)
+    root = asyncio.create_task(first.run({}))
+    try:
+        if mode == "ps":
+            await asyncio.wait_for(held.wait(), 15)
+            monkeypatch.setattr(loop, "time", lambda: clock() + 31)
+        with pytest.raises(ExecutionError, match="interrupted at middle"):
+            await asyncio.wait_for(asyncio.shield(root), 15)
+        assert not workspace_claim_path(run_id).exists()
+        assert first._last_checkpoint_path is not None
+        checkpoint = CheckpointManager.load_checkpoint(first._last_checkpoint_path)
+        assert checkpoint.trigger == "failure" and checkpoint.current_agent == "middle"
+        assert checkpoint.failure["message"] == str(primary)
+        retained = json.loads(store.read_text())
+        assert volume in retained["markers"] and volume in retained["volumes"]
+        restore(second, checkpoint)
+        validated: asyncio.Future[McpStdioTarget] = loop.create_future()
+        open_target = new.open_mcp_stdio
+
+        async def open_peer(spec: McpServerSpec, lease: WorkspaceLease) -> McpStdioTarget:
+            target = await open_target(spec, lease)
+
+            async def validate() -> None:
+                await target.validate_started()
+                validated.set_result(target)
+                if mode == "ps":
+                    await proceed.wait()
+
+            return replace(target, validate_started=validate)
+
+        monkeypatch.setattr(new, "open_mcp_stdio", open_peer)
+        root = asyncio.create_task(second.resume(checkpoint.current_agent, checkpoint=checkpoint))
+        peer = await asyncio.wait_for(validated, 15)
+        ((name, identifier),) = original
+        assert peer.identity != name and peer.args[-1] != identifier
+        if mode == "ps":
+            before = json.loads(store.read_text())
+            assert before["containers"][peer.identity]["Id"] == peer.args[-1]
+            assert before["markers"] == retained["markers"]
+            assert before["volumes"] == retained["volumes"]
+            assert old_commands[-1][0] == "ps"
+            respond.set()
+            await asyncio.wait_for(asyncio.gather(*first._execution_session._resource_tasks), 5)
+            assert listed == [peer.identity]
+            assert old_commands[-1][0] == "ps"
+            assert json.loads(store.read_text()) == before
+            proceed.set()
+        if mode == "rm":
+            await asyncio.wait_for(held.wait(), 15)
+            monkeypatch.setattr(loop, "time", lambda: clock() + 31)
+        await asyncio.wait_for(asyncio.shield(root), 15)
+        assert second._last_checkpoint_path is None
+        assert not json.loads(store.read_text())["volumes"]
+        if mode in {"rm", "lost"}:
+            with pytest.raises(WorkspaceClaimError, match="held by PID"):
+                acquire_workspace_claim(run_id)
+        if mode == "rm":
+            respond.set()
+            await asyncio.wait_for(asyncio.gather(*second._execution_session._resource_tasks), 5)
+        if mode != "lost":
+            acquire_workspace_claim(run_id).release()
+            with pytest.raises(WorkspaceAttachError, match="missing"):
+                await engine(new).resume("middle", checkpoint=checkpoint)
+            assert json.loads(store.read_text())["volume_creates"] == 1
+        assert "SECRET_DAEMON_VALUE" not in caplog.text
+    finally:
+        respond.set()
+        proceed.set()
+        async with asyncio.timeout(15):
+            await asyncio.gather(root, return_exceptions=True)
+            for attempt in (first, second):
+                await asyncio.gather(*attempt._execution_session._resource_tasks)
+
+
+@pytest.mark.parametrize(
+    ("rc", "suffix", "released"),
+    [
+        pytest.param(1, "", True, id="exact"),
+        pytest.param(1, "-other", False, id="wrong-name"),
+        pytest.param(1, "\nconnection lost", False, id="extra-error"),
+        pytest.param(_CLI_TIMEOUT_RC, "", False, id="timeout"),
+    ],
+)
+async def test_docker_volume_removal_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rc: int, suffix: str, released: bool
+) -> None:
+    # Requirement: only exact absence after a failed removal permits reuse; never retry the write.
+    backend, _, _, log = install_docker_processes(tmp_path, monkeypatch)
+    engine = lifecycle_engine(tmp_path, entry="stop")
+    engine._execution_session.backends["docker"] = backend
+    original = backend._run_docker
+
+    async def removal(argv: Sequence[str]) -> tuple[int, str, str]:
+        result = await original(argv)
+        if tuple(argv[:2]) == ("volume", "rm"):
+            return rc, "", f"Error response from daemon: no such volume: {argv[-1]}{suffix}"
+        return result
+
+    monkeypatch.setattr(backend, "_run_docker", removal)
+    with (
+        patch(
+            "conductor.engine.workflow.prepare_run_bundle", return_value=retained_bundle(tmp_path)
+        ),
+        pytest.raises(WorkflowTerminated),
+    ):
+        await engine.run({})
+
+    removals = [cmd[-1] for cmd in docker_commands(log) if cmd[:2] == ["volume", "rm"]]
+    assert removals == ["conductor-ws-retention-engine"]
+    if released:
+        acquire_workspace_claim("retention-engine").release()
+    else:
+        with pytest.raises(WorkspaceClaimError, match="held by PID"):
+            acquire_workspace_claim("retention-engine")
+
+
+async def test_docker_handoff_ephemeral_claim_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Requirement: failed emergency protection must be actionable without hiding the step failure.
+    backend, _, _, _ = install_docker_processes(tmp_path, monkeypatch)
+    engine = lifecycle_engine(tmp_path, persistence=None)
+    engine._execution_session.backends["docker"] = backend
+    original = backend._run_docker
+
+    async def lost(argv: Sequence[str], **kwargs) -> tuple[int, str, str]:
+        result = await original(argv, **kwargs)
+        if tuple(argv[:2]) == ("volume", "rm"):
+            raise ConnectionError("response lost")
+        return result
+
+    monkeypatch.setattr(backend, "_run_docker", lost)
+    with (
+        patch(
+            "conductor.engine.workflow.prepare_run_bundle", return_value=retained_bundle(tmp_path)
+        ),
+        patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path),
+        patch.object(engine.context, "store", side_effect=ExecutionError("step interrupted")),
+        patch(
+            "conductor.engine.execution_resolution.acquire_workspace_claim",
+            side_effect=PermissionError,
+        ),
+        pytest.raises(ExecutionError, match="step interrupted"),
+    ):
+        await engine.run({})
+    assert not workspace_claim_path("retention-engine").exists()
+    assert any(
+        "retention-engine" in msg and "manual verification" in msg for msg in caplog.messages
+    )
 
 
 def _engine(
@@ -787,6 +1033,86 @@ class _RetainedDocker:
         self.outcomes.append((outcome, retain))
         if not retain:
             self.volume = False
+
+
+@pytest.mark.parametrize("child", [False, True])
+async def test_docker_root_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, child: bool
+) -> None:
+    # Requirement: even first use in a child must respect a live ephemeral handoff.
+    backend, _, store, log = install_docker_processes(tmp_path, monkeypatch)
+    monkeypatch.setitem(BACKEND_FACTORIES, "docker", lambda: backend)
+    engine = lifecycle_engine(tmp_path, persistence=None)
+    if child:
+        parent = tmp_path / "parent.yaml"
+        config = WorkflowConfig(
+            workflow=WorkflowDef(name="parent", entry_point="child"),
+            agents=[
+                WorkflowStepDef(
+                    name="child", workflow="workflow.yaml", routes=[RouteDef(to="$end")]
+                )
+            ],
+        )
+        parent.write_text(config.model_dump_json(by_alias=True), encoding="utf-8")
+        engine = WorkflowEngine(
+            config,
+            CopilotProvider(mock_handler=lambda *_: {}),
+            workflow_path=parent,
+            execution_environment=engine._execution_session.environment,
+            run_context=RunContext(run_id="retention-engine"),
+        )
+    owner = acquire_workspace_claim("retention-engine")
+    try:
+        with (
+            patch(
+                "conductor.engine.workflow.prepare_run_bundle",
+                return_value=retained_bundle(tmp_path),
+            ),
+            patch.object(backend, "prepare_run", wraps=backend.prepare_run) as prepare,
+            pytest.raises((WorkspaceClaimError, ExecutionError), match="held by PID"),
+        ):
+            await engine.run({})
+        prepare.assert_not_awaited()
+        assert not log.exists() and not store.exists()
+        assert json.loads(owner.path.read_text())["token"] == owner.token
+    finally:
+        owner.release()
+
+
+async def test_docker_root_claim_retained_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: each retained root owns one claim until exit, including failed dispatch.
+    _, binary, store, log = install_docker_processes(tmp_path, monkeypatch)
+    monkeypatch.setitem(BACKEND_FACTORIES, "docker", lambda: DockerRunnerBackend(binary))
+    engine = lifecycle_engine(tmp_path)
+    with (
+        patch(
+            "conductor.engine.workflow.prepare_run_bundle", return_value=retained_bundle(tmp_path)
+        ),
+        patch(
+            "conductor.engine.workflow.acquire_workspace_claim", wraps=acquire_workspace_claim
+        ) as acquire,
+        patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path),
+    ):
+        with (
+            patch.object(engine.context, "store", side_effect=RuntimeError("interrupted")),
+            pytest.raises(RuntimeError, match="interrupted"),
+        ):
+            await engine.run({})
+        acquire.assert_called_once_with("retention-engine")
+        volume = store / "volumes" / "conductor-ws-retention-engine"
+        assert (volume / ".conductor-staged").exists()
+        assert engine._last_checkpoint_path is not None
+        checkpoint = CheckpointManager.load_checkpoint(engine._last_checkpoint_path)
+        resumed = lifecycle_engine(tmp_path)
+        restore(resumed, checkpoint)
+        acquire.reset_mock()
+        await resumed.resume("first", checkpoint=checkpoint)
+        acquire.assert_called_once_with("retention-engine")
+    assert not volume.exists()
+    assert sum(cmd[:2] == ["volume", "create"] for cmd in docker_commands(log)) == 1
+    acquire_workspace_claim("retention-engine").release()
 
 
 @pytest.mark.asyncio

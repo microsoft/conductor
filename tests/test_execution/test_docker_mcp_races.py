@@ -9,13 +9,166 @@ from pathlib import Path
 
 import pytest
 
-from conductor.execution.errors import ExecutionSpecError
+from conductor.execution.docker import _DockerAdmission
+from conductor.execution.errors import ExecutionSpecError, WorkspaceAttachError
 from conductor.execution.types import (
     McpServerSpec,
     RunSpec,
 )
 
 from .test_docker_mcp import FakeRealm
+
+
+@pytest.mark.parametrize("pause", ["ps", "inspect", "volume", "deadline", "control", "lost"])
+async def test_revoked_docker_sweep(
+    fake_realm: FakeRealm,
+    mcp_run: RunSpec,
+    mcp_spec: McpServerSpec,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    pause: str,
+) -> None:
+    # Requirement: late reads confer no authority; a lost deletion reply forbids handoff.
+    backend, log, store = fake_realm
+    gate = _DockerAdmission()
+    lease = await backend.prepare_run(mcp_run, _admission=gate)
+    target = await backend.open_mcp_stdio(mcp_spec, lease)
+    original = backend._run_docker
+    entered, resume, safe = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    deadline = clock() + 30
+    if pause == "lost":
+        backend._cli_env["FAKE_DOCKER_SCENARIO"] = "volume-removal-committed-unconfirmed"
+    disposing = pause in {"control", "lost"}
+    before_sweep = len(log.read_text().splitlines())
+
+    async def hold_reply(argv: Sequence[str]) -> tuple[int, str, str]:
+        result = await original(argv)
+        if disposing:
+            hold = tuple(argv[:2]) == ("volume", "rm")
+        else:
+            hold = argv[0] == ("volume" if pause == "deadline" else pause)
+        if hold:
+            entered.set()
+            await resume.wait()
+        return result
+
+    monkeypatch.setattr(backend, "_run_docker", hold_reply)
+    await backend.begin_release(lease, "succeeded", deadline=deadline, retain=False)
+    async with asyncio.timeout(45), asyncio.TaskGroup() as tasks:
+        tasks.create_task(backend.finalize_run(lease, "succeeded"))
+        try:
+            await asyncio.wait_for(entered.wait(), 10)
+            snapshot = store.read_bytes()
+            before = len(log.read_text().splitlines())
+            if pause == "deadline":
+                monkeypatch.setattr(loop, "time", lambda: clock() + 30)
+            else:
+                gate.revoke()
+                gate.when_safe(safe.set)
+                assert safe.is_set() != disposing
+        finally:
+            resume.set()
+    await backend.finalize_run(lease, "succeeded")
+    commands = [json.loads(row)["argv"] for row in log.read_text().splitlines()]
+    assert not commands[before:]
+    assert store.read_bytes() == snapshot
+    if disposing:
+        assert safe.is_set() == (pause == "control")
+        assert target.identity not in json.loads(snapshot)["containers"]
+        assert json.loads(snapshot)["volumes"] == {}
+        removal = ["volume", "rm", "-f", backend._volume_name(lease)]
+        assert commands[before_sweep:].count(removal) == 1
+        assert "SECRET_DAEMON_VALUE" not in caplog.text
+
+
+async def test_revoked_docker_sweep_waits_for_both_mounts(
+    fake_realm: FakeRealm,
+    mcp_run: RunSpec,
+    mcp_spec: McpServerSpec,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Requirement: wait for both sent creates, then close late targets by ID without publication.
+    backend, _, store = fake_realm
+    gate = _DockerAdmission()
+    lease = await backend.prepare_run(mcp_run, _admission=gate)
+    await (await backend.open_mcp_stdio(mcp_spec, lease)).aclose()
+    original = backend._run_docker
+    pending: list[asyncio.Event] = []
+    both, safe = asyncio.Event(), asyncio.Event()
+
+    async def hold_mount(argv: Sequence[str]) -> tuple[int, str, str]:
+        result = await original(argv)
+        if argv[0] == "create" and "--env-file" in argv:
+            release = asyncio.Event()
+            pending.append(release)
+            if len(pending) == 2:
+                both.set()
+            await release.wait()
+        return result
+
+    async def open_late() -> None:
+        with pytest.raises(ExecutionSpecError):
+            await backend.open_mcp_stdio(mcp_spec, lease)
+
+    monkeypatch.setattr(backend, "_run_docker", hold_mount)
+    async with asyncio.timeout(20), asyncio.TaskGroup() as tasks:
+        calls = {tasks.create_task(open_late()) for _ in range(2)}
+        try:
+            await both.wait()
+            with pytest.raises(WorkspaceAttachError):
+                await backend.prepare_run(mcp_run)
+            gate.revoke()
+            gate.when_safe(safe.set)
+            pending[0].set()
+            await asyncio.wait(calls, return_when=asyncio.FIRST_COMPLETED)
+            assert not safe.is_set()
+        finally:
+            for event in pending:
+                event.set()
+    assert safe.is_set()
+    assert json.loads(store.read_text())["containers"] == {}
+
+
+@pytest.mark.parametrize("fault", ["inventory", "inspect", "malformed", "remove"])
+async def test_revoked_docker_sweep_unconfirmed(
+    fake_realm: FakeRealm,
+    mcp_run: RunSpec,
+    mcp_spec: McpServerSpec,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    fault: str,
+) -> None:
+    # Requirement: one unknown consumer vetoes volume removal but not other verified cleanups.
+    backend, log, store = fake_realm
+    lease = await backend.prepare_run(mcp_run)
+    first = await backend.open_mcp_stdio(mcp_spec, lease)
+    second = await backend.open_mcp_stdio(mcp_spec, lease)
+    original = backend._run_docker
+
+    async def fail_one(argv: Sequence[str]) -> tuple[int, str, str]:
+        if argv[0] == "inspect" and argv[-1] == first.identity:
+            if fault == "inspect":
+                raise OSError("SECRET_DAEMON_VALUE")
+            if fault == "malformed":
+                return 0, "{", ""
+        if fault == "remove" and tuple(argv) == ("rm", "-f", first.args[-1]):
+            return 1, "", "SECRET_DAEMON_VALUE"
+        return await original(argv)
+
+    if fault == "inventory":
+        backend._cli_env["FAKE_DOCKER_SCENARIO"] = "mcp-inventory-fails"
+    monkeypatch.setattr(backend, "_run_docker", fail_one)
+    await backend.finalize_run(lease, "succeeded")
+    remaining = json.loads(store.read_text())
+    expected = {first.identity, second.identity} if fault == "inventory" else {first.identity}
+    assert set(remaining["containers"]) == expected
+    assert backend._volume_name(lease) in remaining["volumes"]
+    assert not any(
+        json.loads(line)["argv"][:2] == ["volume", "rm"] for line in log.read_text().splitlines()
+    )
+    assert caplog.records and "SECRET_DAEMON_VALUE" not in caplog.text
 
 
 async def test_repeated_interruptions_share_one_target_cleanup(
@@ -78,8 +231,6 @@ async def test_failed_create_never_starts_and_sweep_respects_receipt(
     fault: str,
 ) -> None:
     # Requirement: post-create failures never start a peer or authorize removing a replacement.
-    from conductor.execution.errors import WorkspaceAttachError
-
     backend, log, store = fake_realm
     lease = await backend.prepare_run(mcp_run)
     original = backend._run_docker

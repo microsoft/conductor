@@ -156,9 +156,60 @@ docs/design/docker-backend.md).
 """
 
 
-@dataclass
+@dataclass(slots=True)
+class _DockerAdmission:
+    """Single-loop handoff barrier shared with the root before lease acquisition."""
+
+    revoked: bool = False
+    deadline: float | None = None
+    writes: int = 0
+    lost: bool = False
+    _callbacks: list[Callable[[], None]] = field(default_factory=list)
+
+    @property
+    def open(self) -> bool:
+        return not self.revoked and (
+            self.deadline is None or asyncio.get_running_loop().time() < self.deadline
+        )
+
+    @property
+    def safe(self) -> bool:
+        return not self.writes and not self.lost
+
+    def revoke(self) -> None:
+        self.revoked = True
+
+    def when_safe(self, callback: Callable[[], None]) -> None:
+        """Call synchronously when no sent write can outlive the handoff."""
+        if self.safe:
+            callback()
+        elif not self.lost:
+            self._callbacks.append(callback)
+
+    def finish(self, confirmed: bool) -> None:
+        self.writes -= 1
+        if not confirmed:
+            self.lost = True
+            self._callbacks.clear()
+        if self.safe:
+            callbacks, self._callbacks = self._callbacks, []
+            for callback in callbacks:
+                callback()
+
+
+@dataclass(eq=False)
 class _LeaseState:
+    """Mutable state of one issuance, even when a resume repeats the same identity."""
+
+    lease: WorkspaceLease
     run: RunSpec
+    admission: _DockerAdmission
+    stopping: asyncio.Task[None] | None = None
+    retain: bool = False
+    staging: asyncio.Task[None] | None = None
+    attempt: int = 0
+    runner_cleanup: set[asyncio.Task[None]] = field(default_factory=set)
+    finalization: asyncio.Task[None] | None = None
     attached: bool = False
     staged: bool = False
     expect_staged: bool = False
@@ -180,7 +231,7 @@ class _RunnerState:
     features: frozenset[str]
 
 
-type _RunnerKey = tuple[tuple[str, str], str, str]
+type _RunnerKey = tuple[_LeaseState, str, str]
 
 
 @dataclass
@@ -240,6 +291,16 @@ def _cleanup_failure(operation: str, failure: int | Exception) -> str:
     if failure == _CLI_TIMEOUT_RC:
         return f"{operation}: timed out"
     return f"{operation}: exit {failure}"
+
+
+def _missing_container(rc: int, stderr: str, identifier: str) -> bool:
+    missing = re.fullmatch(
+        r"(?:error response from daemon: |error: )?no such (?:container|object): "
+        + re.escape(identifier),
+        stderr.strip(),
+        re.IGNORECASE,
+    )
+    return rc > 0 and missing is not None
 
 
 def _runner_rebuild_error(image: str, detail: str) -> ConfigurationError:
@@ -472,13 +533,9 @@ class DockerRunnerBackend:
         """Capture configuration without contacting the filesystem or daemon."""
         self._docker_binary = docker_binary
         self._cli_env = dict(os.environ)
-        self._lease_states: dict[tuple[str, str], _LeaseState] = {}
-        self._staged: dict[tuple[str, str], asyncio.Task[None]] = {}
-        self._closed_leases: set[tuple[str, str]] = set()
-        self._attempts: dict[tuple[str, str], int] = {}
+        self._lease_states: dict[str, _LeaseState] = {}
         self._runners: dict[_RunnerKey, list[asyncio.Task[_RunnerState]]] = {}
         self._busy_runners: set[asyncio.Task[_RunnerState]] = set()
-        self._runner_cleanup: dict[tuple[str, str], set[asyncio.Task[None]]] = {}
         self._runner_retirements: WeakKeyDictionary[
             asyncio.Task[_RunnerState], asyncio.Task[None]
         ] = WeakKeyDictionary()
@@ -511,8 +568,8 @@ class DockerRunnerBackend:
         """Create a workspace consumer; the SDK only attaches to its immutable ID."""
         if lease is None or lease.backend != "docker":
             raise ExecutionSpecError("Docker MCP requires a Docker workspace lease")
-        state = self._lease_states.get(self._lease_key(lease))
-        if state is None or state.run.bundle is None:
+        state = self._active_state(lease)
+        if state.run.bundle is None:
             raise ExecutionSpecError("Docker MCP requires a prepared bundle lease")
         execution = spec.execution
         if execution is None or not execution.image:
@@ -534,7 +591,7 @@ class DockerRunnerBackend:
             self._create_environment(spec, self._cli_env, execution), strict=True
         ) as path:
             argv = self._create_argv(command, lease, execution, name, attempt, path)
-            rc, output, _stderr = await self._run_docker(argv)
+            rc, output, _stderr = await self._write_workspace(state, argv)
             if rc:
                 raise ExecutionSpecError("Docker MCP create did not confirm a container ID")
             # Keep the create receipt even if unlinking the env-file or inspection fails.
@@ -572,11 +629,13 @@ class DockerRunnerBackend:
 
         def mark_launch_attempted() -> None:
             nonlocal attempted
-            if attempted or closing is not None or self._lease_key(lease) in self._closed_leases:
+            self._active_state(lease)
+            if attempted or closing is not None:
                 raise ExecutionSpecError("Docker MCP launch attempt is already consumed")
             attempted = True
 
         async def validate_started() -> None:
+            self._active_state(lease)
             if not attempted or closing is not None:
                 raise ExecutionSpecError("Docker MCP launch is not active")
             await verify_container(self._run_docker, identifier, name, labels)
@@ -658,10 +717,9 @@ class DockerRunnerBackend:
             raise ConfigurationError(
                 "Docker agent execution requires a Docker lease and runner image"
             )
-        lease_state = self._lease_states.get(self._lease_key(lease))
-        if lease_state is None or lease_state.run.bundle is None:
-            raise ConfigurationError("Docker agent realm requires a published run bundle")
         key = self._runner_key(lease, spec.execution)
+        if key[0].run.bundle is None:
+            raise ConfigurationError("Docker agent realm requires a published run bundle")
         capture = _cycle is not None and _cycle.primary
         if _cycle is not None:
             _cycle.primary = False
@@ -677,7 +735,7 @@ class DockerRunnerBackend:
             reserved_key, task = reservation
             if reserved_key != key:
                 raise ConfigurationError("Docker validation cycle changed its execution realm")
-            if task not in self._runners.get(key, ()) or key[0] in self._closed_leases:
+            if task not in self._runners.get(key, ()):
                 self._busy_runners.discard(task)
                 assert _cycle is not None
                 _cycle.reservation = None
@@ -742,8 +800,11 @@ class DockerRunnerBackend:
             if _cycle is None or _cycle.reservation is None:
                 self._busy_runners.discard(task)
 
-    @staticmethod
-    def _runner_key(lease: WorkspaceLease, execution: ResolvedExecutionSpec) -> _RunnerKey:
+    def _runner_key(self, lease: WorkspaceLease, execution: ResolvedExecutionSpec) -> _RunnerKey:
+        try:
+            state = self._active_state(lease)
+        except ExecutionSpecError as exc:
+            raise ConfigurationError("Docker lease is finalizing") from exc
         spec = asdict(execution)
         if not execution.env:
             spec.pop("env")
@@ -751,7 +812,7 @@ class DockerRunnerBackend:
             spec.pop("extra_hosts")
         options = json.dumps(spec, sort_keys=True, separators=(",", ":"))
         return (
-            DockerRunnerBackend._lease_key(lease),
+            state,
             execution.image,
             hashlib.sha256(options.encode()).hexdigest(),
         )
@@ -760,8 +821,6 @@ class DockerRunnerBackend:
         self, lease: WorkspaceLease, execution: ResolvedExecutionSpec
     ) -> asyncio.Task[_RunnerState]:
         key = self._runner_key(lease, execution)
-        if key[0] in self._closed_leases:
-            raise ConfigurationError("Docker lease is finalizing")
         tasks = self._runners.setdefault(key, [])
         task = next((item for item in tasks if item not in self._busy_runners), None)
         if task is None:
@@ -773,6 +832,7 @@ class DockerRunnerBackend:
     async def _start_runner(
         self, lease: WorkspaceLease, execution: ResolvedExecutionSpec
     ) -> _RunnerState:
+        state = self._active_state(lease)
         explicit = dict(execution.env)
         validate_runner_environment(explicit)
         env = dict.fromkeys(sorted(_RUNNER_OTEL_CLEAR), "") | explicit
@@ -809,10 +869,10 @@ class DockerRunnerBackend:
         try:
             with self._container_env_file(env) as env_file:
                 argv[1:1] = ("--env-file", env_file)
-                rc, stdout, stderr = await self._run_docker(argv)
+                rc, stdout, stderr = await self._write_workspace(state, argv)
             if rc != 0:
                 raise ConfigurationError(f"Docker runner create failed: {_bounded(stderr)}")
-            identifier = self._lease_states[self._lease_key(lease)].record_container(name, stdout)
+            identifier = state.record_container(name, stdout)
             await self._verify_created_volume(lease)
             rc, _stdout, stderr = await self._run_docker(("start", identifier))
             if rc != 0:
@@ -857,7 +917,7 @@ class DockerRunnerBackend:
                 self._runners.pop(key)
         cleanup = asyncio.create_task(self._cleanup_runner(lease, task, graceful=graceful))
         self._runner_retirements[task] = cleanup
-        cleanups = self._runner_cleanup.setdefault(key[0], set())
+        cleanups = key[0].runner_cleanup
         cleanups.add(cleanup)
         cleanup.add_done_callback(cleanups.discard)
         return cleanup
@@ -997,9 +1057,7 @@ class DockerRunnerBackend:
         binary = self._resolved_binary()
         if binary is None:
             raise ConfigurationError("Docker CLI was not found")
-        state = self._lease_states.get(self._lease_key(lease))
-        if state is None:
-            raise ConfigurationError("Docker lease was not prepared by this backend")
+        state = self._active_state(lease)
         if (
             spec.fusion_tier is not None or spec.auto_tier is not None
         ) and RUNNER_ROUTING_FEATURE not in runner.features:
@@ -1012,6 +1070,7 @@ class DockerRunnerBackend:
         mapped = await self._select_agent_working_dir(
             runner, map_agent_paths(spec, state.run.bundle)
         )
+        self._active_state(lease)
 
         async def send_interrupt(execution_id: str) -> InterruptOutcome:
             rc, _stdout, stderr = await self._run_docker(
@@ -1075,25 +1134,121 @@ class DockerRunnerBackend:
             )
         return result
 
-    async def prepare_run(self, run: RunSpec) -> WorkspaceLease:
+    async def prepare_run(
+        self, run: RunSpec, *, _admission: _DockerAdmission | None = None
+    ) -> WorkspaceLease:
         """Acquire a lease, materializing retained volumes without staging their bundle."""
+        admission = _admission or _DockerAdmission()
+        if not admission.open:
+            raise WorkspaceAttachError("Docker workspace admission closed")
         lease = WorkspaceLease(
             lease_id=run.run_id,
             backend="docker",
             incarnation=uuid4().hex[:12],
         )
-        self._lease_states[self._lease_key(lease)] = _LeaseState(run=run)
-        if run.workspace_persistence is not None:
-            try:
-                await self._ensure_volume(lease, self._lease_states[self._lease_key(lease)])
-            except BaseException:
-                self._lease_states.pop(self._lease_key(lease), None)
-                raise
+        previous = self._lease_states.get(run.run_id)
+        if previous is not None and (
+            previous.attached
+            or previous.run.workspace_persistence is not None
+            or run.workspace_persistence is not None
+            or previous.stopping is not None
+            or not previous.admission.safe
+            or (previous.staging is not None and not previous.staging.done())
+            or any(key[0] is previous for key in self._runners)
+        ):
+            raise WorkspaceAttachError("Docker workspace is already in use")
+        state = _LeaseState(lease, run, admission)
+        if run.workspace_persistence is None:
+            # Supersede even an unused ephemeral handle before either caller can stage.
+            if previous is not None:
+                previous.admission.revoke()
+            self._lease_states[run.run_id] = state
+        else:
+            await self._acquire_volume(state)
         return lease
 
-    @staticmethod
-    def _lease_key(lease: WorkspaceLease) -> tuple[str, str]:
-        return (lease.lease_id, lease.incarnation)
+    async def _acquire_volume(self, state: _LeaseState) -> None:
+        """Reserve the volume name across the prepare or attach checks."""
+        lease = state.lease
+        if not state.admission.open or lease.lease_id in self._lease_states:
+            raise WorkspaceAttachError("Docker workspace is already in use")
+        self._lease_states[lease.lease_id] = state
+        try:
+            await self._ensure_volume(lease, state)
+            if state.attached:
+                await self._refuse_orphaned_executions(lease)
+            self._active_state(lease)
+        except BaseException:
+            self._forget(state)
+            raise
+
+    def _forget(self, state: _LeaseState) -> None:
+        state.admission.revoke()
+
+        def detach() -> None:
+            if self._lease_states.get(state.lease.lease_id) is state:
+                del self._lease_states[state.lease.lease_id]
+
+        state.admission.when_safe(detach)
+
+    def _issued_state(self, lease: WorkspaceLease) -> _LeaseState | None:
+        state = self._lease_states.get(lease.lease_id)
+        return state if state is not None and state.lease is lease else None
+
+    def _active_state(self, lease: WorkspaceLease) -> _LeaseState:
+        state = self._issued_state(lease)
+        if (
+            state is None
+            or state.stopping is not None
+            or not state.admission.open
+            or state.admission.lost
+        ):
+            raise ExecutionSpecError("backend is finalizing")
+        return state
+
+    async def _write_workspace(
+        self, state: _LeaseState, argv: Sequence[str], *, disposal: bool = False
+    ) -> tuple[int, str, str]:
+        """Account only mounted creates, inbound copies and volume mutations."""
+        gate = state.admission
+        if disposal:
+            if (
+                self._issued_state(state.lease) is not state
+                or not gate.open
+                or gate.writes
+                or state.retain
+            ):
+                raise ExecutionSpecError("Docker workspace disposal refused")
+        else:
+            self._active_state(state.lease)
+        confirmed = False
+        cancelled_copy = False
+        gate.writes += 1
+        try:
+            rc, stdout, stderr = await self._run_docker(argv)
+            confirmed = rc >= 0
+            if tuple(argv[:2]) == ("volume", "rm") and rc:
+                # Only an exact absence can disambiguate a failed removal by name.
+                missing = re.fullmatch(
+                    r"(?i:(?:error response from daemon: |error: )?no such volume: )"
+                    + re.escape(argv[-1]),
+                    stderr.strip(),
+                )
+                confirmed = confirmed and missing is not None
+                if confirmed:
+                    rc = 0
+            return rc, stdout, stderr
+        except asyncio.CancelledError:
+            cancelled_copy = (
+                argv[0] == "cp" and state.stopping is not None and gate.deadline is None
+            )
+            raise
+        finally:
+            # A direct finalize may still dispose after reaping staging cp and
+            # verifying scratch cleanup. That does not make handoff safe.
+            if not confirmed and not cancelled_copy:
+                state.retain = True
+            gate.finish(confirmed)
 
     @staticmethod
     def _volume_name(lease: WorkspaceLease) -> str:
@@ -1161,11 +1316,12 @@ class DockerRunnerBackend:
                 or not self._matches_volume(replace(lease, incarnation=previous), state, existing)
             ):
                 raise WorkspaceAttachError(f"Docker workspace {volume} label mismatch")
-            rc, _stdout, stderr = await self._run_docker(("volume", "rm", "-f", volume))
+            await self._refuse_orphaned_executions(replace(lease, incarnation=previous))
+            rc, _stdout, stderr = await self._write_workspace(state, ("volume", "rm", "-f", volume))
             if rc != 0:
                 raise _DockerFailure(f"could not replace stale Docker volume: {_bounded(stderr)}")
         create = ["volume", "create", *self._label_args(self._volume_labels(lease, state)), volume]
-        rc, _stdout, stderr = await self._run_docker(create)
+        rc, _stdout, stderr = await self._write_workspace(state, create)
         if rc != 0:
             raise _DockerFailure(f"docker volume create failed: {_bounded(stderr)}")
         return False
@@ -1249,10 +1405,7 @@ class DockerRunnerBackend:
         execution: ResolvedExecutionSpec,
         diagnostics: Callable[[str], None] | None,
     ) -> None:
-        key = self._lease_key(lease)
-        if key in self._closed_leases:
-            raise ExecutionSpecError("backend is finalizing")
-        state = self._lease_states[key]
+        state = self._active_state(lease)
         if state.staged and not state.attached:
             await self._verify_created_volume(lease)
             if state.run.bundle is not None:
@@ -1273,9 +1426,9 @@ class DockerRunnerBackend:
                 return
             if state.expect_staged or state.staged:
                 raise WorkspaceAttachError("Docker workspace staging marker is missing")
-        task = self._staged.get(key)
+        task = state.staging
         if task is not None and task.done():
-            self._staged.pop(key, None)
+            state.staging = None
             if not task.cancelled():
                 _ = task.exception()
             if state.staged:
@@ -1283,16 +1436,16 @@ class DockerRunnerBackend:
             task = None
         if task is None:
             task = asyncio.create_task(self._stage_workspace(lease, execution, diagnostics))
-            self._staged[key] = task
+            state.staging = task
         try:
             await asyncio.shield(task)
         finally:
             if (
                 task.done()
                 and (task.cancelled() or task.exception() is not None)
-                and self._staged.get(key) is task
+                and state.staging is task
             ):
-                self._staged.pop(key, None)
+                state.staging = None
 
     async def _ensure_image(
         self,
@@ -1344,16 +1497,16 @@ class DockerRunnerBackend:
         self, lease: WorkspaceLease, execution: ResolvedExecutionSpec
     ) -> str | None:
         """Read the committed marker via a stopped scratch container, not labels."""
+        state = self._active_state(lease)
         scratch = f"conductor-stage-{lease.lease_id[:8]}-{uuid4().hex[:6]}"
         destination = Path(tempfile.mkdtemp(prefix="conductor-probe-"))
         identifier = None
         try:
-            rc, stdout, stderr = await self._run_docker(
-                self._scratch_argv(lease, execution, scratch)
+            rc, stdout, stderr = await self._write_workspace(
+                state, self._scratch_argv(lease, execution, scratch)
             )
             if rc != 0:
                 raise WorkspaceAttachError(f"Docker marker probe create failed: {_bounded(stderr)}")
-            state = self._lease_states[self._lease_key(lease)]
             identifier = state.record_container(scratch, stdout)
             await self._verify_created_volume(lease)
             rc, _stdout, stderr = await self._run_docker(
@@ -1381,7 +1534,7 @@ class DockerRunnerBackend:
                 _remove_tree_with_retry(destination)
 
     async def _verify_attached_volume(self, lease: WorkspaceLease) -> None:
-        state = self._lease_states[self._lease_key(lease)]
+        state = self._active_state(lease)
         if state.attached:
             await self._ensure_volume(lease, state)
 
@@ -1389,7 +1542,7 @@ class DockerRunnerBackend:
         # Docker can silently auto-create an unlabeled volume between inspection
         # and container creation. This detects that race; it cannot prevent it.
         volume = self._volume_name(lease)
-        state = self._lease_states[self._lease_key(lease)]
+        state = self._active_state(lease)
         try:
             labels = await self._inspect_labels("volume", volume)
         except (OSError, _DockerFailure) as exc:
@@ -1398,6 +1551,7 @@ class DockerRunnerBackend:
             ) from exc
         if labels is None or not self._matches_volume(lease, state, labels):
             raise WorkspaceAttachError(f"Docker workspace {volume} missing or label mismatch")
+        self._active_state(lease)
 
     async def _stage_workspace(
         self,
@@ -1405,12 +1559,7 @@ class DockerRunnerBackend:
         execution: ResolvedExecutionSpec,
         diagnostics: Callable[[str], None] | None,
     ) -> None:
-        key = self._lease_key(lease)
-        if key in self._closed_leases:
-            raise ExecutionSpecError("backend is finalizing")
-        state = self._lease_states.get(key)
-        if state is None:
-            raise ExecutionSpecError("Docker lease was not prepared by this backend")
+        state = self._active_state(lease)
         existing = await self._ensure_volume(lease, state)
         bundle = state.run.bundle
         if bundle is None:
@@ -1431,7 +1580,7 @@ class DockerRunnerBackend:
         identifier = None
         try:
             self._build_staging_tree(bundle, staging)
-            rc, stdout, stderr = await self._run_docker(create_scratch)
+            rc, stdout, stderr = await self._write_workspace(state, create_scratch)
             if rc != 0:
                 raise _DockerFailure(
                     self._version_hint(stderr)
@@ -1440,15 +1589,15 @@ class DockerRunnerBackend:
             identifier = state.record_container(scratch, stdout)
             await self._verify_created_volume(lease)
             source = PurePath(staging).as_posix().rstrip("/") + "/."
-            rc, _stdout, stderr = await self._run_docker(
-                ("cp", "-a", source, f"{identifier}:/workspace")
+            rc, _stdout, stderr = await self._write_workspace(
+                state, ("cp", "-a", source, f"{identifier}:/workspace")
             )
             if rc != 0:
                 raise _DockerFailure(f"docker cp staging failed: {_bounded(stderr)}")
             marker = staging / ".conductor-staged"
             marker.write_text(bundle.staging_digest, encoding="utf-8")
-            rc, _stdout, stderr = await self._run_docker(
-                ("cp", "-a", str(marker), f"{identifier}:/workspace/.conductor-staged")
+            rc, _stdout, stderr = await self._write_workspace(
+                state, ("cp", "-a", str(marker), f"{identifier}:/workspace/.conductor-staged")
             )
             if rc != 0:
                 raise _DockerFailure(f"docker cp marker failed: {_bounded(stderr)}")
@@ -1457,8 +1606,10 @@ class DockerRunnerBackend:
 
             async def cleanup_staging() -> None:
                 try:
-                    if identifier is not None:
-                        await self._cleanup_container(lease, identifier, kill=False)
+                    if identifier is not None and not await self._cleanup_container(
+                        lease, identifier, kill=False
+                    ):
+                        state.retain = True
                 finally:
                     try:
                         _remove_tree_with_retry(staging)
@@ -1487,10 +1638,9 @@ class DockerRunnerBackend:
         _copy_tree_preserving_symlinks(tree, staging, allowed_root=tree)
 
     def _next_attempt(self, lease: WorkspaceLease) -> int:
-        key = self._lease_key(lease)
-        attempt = self._attempts.get(key, 0) + 1
-        self._attempts[key] = attempt
-        return attempt
+        state = self._active_state(lease)
+        state.attempt += 1
+        return state.attempt
 
     @staticmethod
     def _exec_container_name(spec: CommandSpec, lease: WorkspaceLease, attempt: int) -> str:
@@ -1570,9 +1720,7 @@ class DockerRunnerBackend:
             labels["io.conductor.attempt_id"] = spec.attempt_id
         argv = ["create", "--name", name, *self._label_args(labels), *_container_options(execution)]
         argv.extend(("-v", f"{self._volume_name(lease)}:/workspace"))
-        state = self._lease_states.get(self._lease_key(lease))
-        if state is None:
-            raise ExecutionSpecError("Docker lease was not prepared by this backend")
+        state = self._active_state(lease)
         root = state.run.bundle.root if state.run.bundle is not None else "main"
         argv.extend(("-w", _map_working_dir(spec.working_dir, root)))
         argv.extend(("--env-file", env_file))
@@ -1595,9 +1743,7 @@ class DockerRunnerBackend:
             raise ExecutionSpecError("Docker command requires an execution specification")
         if lease is None or lease.backend != "docker":
             raise ExecutionSpecError("Docker command requires a Docker workspace lease")
-        key = self._lease_key(lease)
-        if key in self._closed_leases:
-            raise ExecutionSpecError("backend is finalizing")
+        lease_state = self._active_state(lease)
         binary = self._resolved_binary()
         if binary is None:
             error = FileNotFoundError(errno.ENOENT, "Docker CLI was not found", self._docker_binary)
@@ -1626,12 +1772,12 @@ class DockerRunnerBackend:
                     create_argv = self._create_argv(spec, lease, execution, name, attempt, env_file)
                     if on_dispatch is not None:
                         on_dispatch()
-                    rc, output, stderr = await self._run_docker(create_argv)
+                    rc, output, stderr = await self._write_workspace(lease_state, create_argv)
                 if rc != 0:
                     return self._start_failed(
                         name, self._version_hint(stderr) or _bounded(stderr), started_at
                     )
-                identifier = self._lease_states[key].record_container(name, output)
+                identifier = lease_state.record_container(name, output)
                 # A vanished volume is silently auto-created by Docker on -v; detect
                 # the race after create and remove the container in finally.
                 await self._verify_created_volume(lease)
@@ -1753,7 +1899,7 @@ class DockerRunnerBackend:
                 else:
                     rc, _stdout, stderr = await self._run_docker(("kill", name))
                 if rc != 0:
-                    absent = rc != _CLI_TIMEOUT_RC and "no such container" in stderr.lower()
+                    absent = _missing_container(rc, stderr, name)
                     if not absent:
                         failures.append(_cleanup_failure(action, rc))
             except Exception as exc:
@@ -1768,13 +1914,7 @@ class DockerRunnerBackend:
                 )
         try:
             rc, _stdout, stderr = await self._run_docker(("rm", "-f", name))
-            missing = re.fullmatch(
-                r"(?:error response from daemon: |error: )?no such (?:container|object): "
-                + re.escape(name),
-                stderr.strip(),
-                re.IGNORECASE,
-            )
-            removed = rc == 0 or (rc != _CLI_TIMEOUT_RC and missing is not None)
+            removed = rc == 0 or _missing_container(rc, stderr, name)
             if not removed:
                 failures.append(_cleanup_failure("rm -f", rc))
         except Exception as exc:
@@ -1792,7 +1932,12 @@ class DockerRunnerBackend:
         return removed or absent
 
     async def attach_run(
-        self, run: RunSpec, identity: WorkspaceIdentity, *, expect_staged: bool = False
+        self,
+        run: RunSpec,
+        identity: WorkspaceIdentity,
+        *,
+        expect_staged: bool = False,
+        _admission: _DockerAdmission | None = None,
     ) -> WorkspaceLease:
         """Verify the existing volume without creating, staging, or removing resources."""
         if identity.backend != "docker" or identity.lease_id != run.run_id:
@@ -1803,10 +1948,10 @@ class DockerRunnerBackend:
             incarnation=identity.incarnation,
             location=identity.location,
         )
-        state = _LeaseState(run=run, attached=True, expect_staged=expect_staged)
-        await self._ensure_volume(lease, state)
-        await self._refuse_orphaned_executions(lease)
-        self._lease_states[self._lease_key(lease)] = state
+        state = _LeaseState(
+            lease, run, _admission or _DockerAdmission(), attached=True, expect_staged=expect_staged
+        )
+        await self._acquire_volume(state)
         return lease
 
     async def _refuse_orphaned_executions(self, lease: WorkspaceLease) -> None:
@@ -1874,17 +2019,25 @@ class DockerRunnerBackend:
                 f"could not verify Docker execution containers: {exc}"
             ) from exc
 
-    async def finalize_run(
-        self, lease: WorkspaceLease, outcome: RunOutcome, *, retain: bool = False
-    ) -> None:
-        """Clean up containers and remove the workspace only when not retained."""
-        key = self._lease_key(lease)
-        self._closed_leases.add(key)
+    def begin_release(
+        self, lease: WorkspaceLease, outcome: RunOutcome, *, deadline: float | None, retain: bool
+    ) -> asyncio.Task[None]:
+        """Seal admission and start only this issuance's runner and staging shutdown."""
+        state = self._issued_state(lease)
+        if state is None:
+            raise ExecutionSpecError("backend is finalizing")
+        if state.stopping is not None:
+            return state.stopping
+        state.admission.deadline = deadline
+        state.retain |= retain
+        staging = state.staging
+        if staging is not None and not staging.done():
+            staging.cancel()
         # Claim all retirements before awaiting: cancelled callers join the
         # same tasks, and completion callbacks may mutate the live set.
-        cleanups = set(self._runner_cleanup.get(key, ()))
+        cleanups = state.runner_cleanup.copy()
         for runner_key, tasks in tuple(self._runners.items()):
-            if runner_key[0] == key:
+            if runner_key[0] is state:
                 for runner in tuple(tasks):
                     if (
                         outcome == "succeeded"
@@ -1894,68 +2047,91 @@ class DockerRunnerBackend:
                         cleanups.add(self._retire_runner(lease, runner_key, runner, graceful=True))
                     else:
                         cleanups.add(self._retire_runner(lease, runner_key, runner))
-        cancelled = False
-        for cleanup in cleanups:
-            if await _await_task_cleanup(cast(asyncio.Task[object], cleanup)):
-                cancelled = True
-        self._runner_cleanup.pop(key, None)
-        task = self._staged.pop(key, None)
-        caller = asyncio.current_task()
-        cancelling_before = caller.cancelling() if caller is not None else 0
-        if task is not None and not task.done():
-            task.cancel()
-            await _await_task_cleanup(cast(asyncio.Task[object], task))
-        cancelled |= caller is not None and caller.cancelling() > cancelling_before
-        self._attempts.pop(key, None)
-        cleanup_task = asyncio.create_task(
-            self._finalize_resources(lease, retain=True)
-            if retain
-            else self._finalize_resources(lease)
-        )
+
+        async def drain() -> None:
+            for cleanup in cleanups:
+                await _await_task_cleanup(cleanup)
+                if not _task_succeeded(cleanup):
+                    state.retain = True
+                    self._warn_cleanup(lease, "runner retirement unconfirmed")
+            if staging is not None:
+                await _await_task_cleanup(staging)
+
+        state.stopping = asyncio.create_task(drain())
+        return state.stopping
+
+    async def finalize_run(
+        self, lease: WorkspaceLease, outcome: RunOutcome, *, retain: bool = False
+    ) -> None:
+        """Join the first shutdown and run the verified sweep at most once."""
+        state = self._issued_state(lease)
+        if state is None:
+            return
+        if state.finalization is None:
+            self.begin_release(lease, outcome, deadline=None, retain=retain)
+            state.finalization = asyncio.create_task(self._finalize_once(state))
         try:
-            await asyncio.shield(cleanup_task)
+            await asyncio.shield(state.finalization)
         except asyncio.CancelledError:
-            await _await_task_cleanup(cast(asyncio.Task[object], cleanup_task))
-            cancelled = True
+            await _await_task_cleanup(state.finalization)
+            raise
+
+    async def _finalize_once(self, state: _LeaseState) -> None:
+        lease = state.lease
+        assert state.stopping is not None
+        try:
+            await asyncio.shield(state.stopping)
+            if not state.admission.open or self._issued_state(lease) is not state:
+                return
+            if state.retain:
+                await self._finalize_resources(lease, retain=True)
+            else:
+                await self._finalize_resources(lease)
         except Exception as exc:
-            self._warn_cleanup(lease, str(exc))
+            self._warn_cleanup(lease, _cleanup_failure("finalize", exc))
         finally:
-            self._lease_states.pop(key, None)
-        if cancelled:
-            raise asyncio.CancelledError
+            self._forget(state)
 
     async def _finalize_resources(self, lease: WorkspaceLease, *, retain: bool = False) -> None:
-        try:
-            rc, stdout, stderr = await self._run_docker(
-                (
-                    "ps",
-                    "-aq",
-                    "--filter",
-                    "label=io.conductor.managed=true",
-                    "--filter",
-                    f"label=io.conductor.run_id={lease.lease_id}",
-                )
+        state = self._issued_state(lease)
+        if state is None or not state.admission.open:
+            return
+        rc, stdout, _ = await self._run_docker(
+            (
+                "ps",
+                "-aq",
+                "--filter",
+                "label=io.conductor.managed=true",
+                "--filter",
+                f"label=io.conductor.run_id={lease.lease_id}",
             )
-            if rc != 0:
-                self._warn_cleanup(lease, f"container listing failed: {_bounded(stderr)}")
-            else:
-                for candidate in stdout.split():
-                    await self._finalize_container(lease, candidate)
-            if not retain:
-                await self._finalize_volume(lease)
-        except Exception as exc:
-            self._warn_cleanup(lease, str(exc))
+        )
+        if rc != 0:
+            self._warn_cleanup(lease, _cleanup_failure("container listing failed", rc))
+            return
+        confirmed = True
+        for candidate in stdout.split():
+            if not state.admission.open or self._issued_state(lease) is not state:
+                return
+            try:
+                if not await self._finalize_container(state, candidate):
+                    confirmed = False
+            except Exception as exc:
+                confirmed = False
+                self._warn_cleanup(lease, _cleanup_failure("container cleanup", exc))
+        if confirmed and not retain and state.admission.open:
+            await self._finalize_volume(lease)
 
-    async def _finalize_container(self, lease: WorkspaceLease, candidate: str) -> None:
+    async def _finalize_container(self, state: _LeaseState, candidate: str) -> bool:
+        lease = state.lease
         rc, stdout, stderr = await self._run_docker(
             ("inspect", "--format", "{{json .}}", candidate)
         )
         if rc != 0:
-            if "no such container" not in stderr.lower():
-                self._warn_cleanup(
-                    lease, f"could not inspect container {candidate}: {_bounded(stderr)}"
-                )
-            return
+            if _missing_container(rc, stderr, candidate):
+                return True
+            self._warn_cleanup(lease, _cleanup_failure("container inspect", rc))
+            return False
         try:
             data = json.loads(stdout)
             metadata = data[0] if isinstance(data, list) else data
@@ -1963,8 +2139,8 @@ class DockerRunnerBackend:
             name = metadata["Name"]
             identifier = metadata["Id"]
         except (IndexError, KeyError, TypeError, json.JSONDecodeError):
-            self._warn_cleanup(lease, f"container {candidate} returned unverifiable metadata")
-            return
+            self._warn_cleanup(lease, "container returned unverifiable metadata")
+            return False
         resource = labels.get("io.conductor.resource") if isinstance(labels, dict) else None
         if (
             resource not in ("exec", "scratch", "runner")
@@ -1974,18 +2150,15 @@ class DockerRunnerBackend:
             or not isinstance(identifier, str)
             or not re.fullmatch(r"[0-9a-f]{64}", identifier)
         ):
-            self._warn_cleanup(lease, f"container {candidate} failed ownership verification")
-            return
-        state = self._lease_states.get(self._lease_key(lease))
-        if state is None:
-            return
+            self._warn_cleanup(lease, "container failed ownership verification")
+            return False
         expected = state.confirmed_ids.get(name.removeprefix("/"))
         if expected is not None and identifier != expected:
-            logger.warning(
-                "Skipping replacement Docker container %s (run_id=%s)", candidate, lease.lease_id
-            )
-            return
-        await self._cleanup_container(lease, identifier, kill=False)
+            self._warn_cleanup(lease, "Skipping replacement Docker container")
+            return False
+        if not state.admission.open or self._issued_state(lease) is not state:
+            return False
+        return await self._cleanup_container(lease, identifier, kill=False)
 
     async def _finalize_volume(self, lease: WorkspaceLease) -> None:
         volume = self._volume_name(lease)
@@ -1997,7 +2170,7 @@ class DockerRunnerBackend:
         if labels is None:
             return
         expected = self._labels(lease, "workspace")
-        state = self._lease_states.get(self._lease_key(lease))
+        state = self._issued_state(lease)
         if (
             not all(labels.get(k) == v for k, v in expected.items())
             or state is None
@@ -2005,9 +2178,9 @@ class DockerRunnerBackend:
         ):
             self._warn_cleanup(lease, f"volume {volume} failed label verification")
             return
-        rc, _stdout, stderr = await self._run_docker(("volume", "rm", "-f", volume))
-        if rc != 0 and "no such volume" not in stderr.lower():
-            self._warn_cleanup(lease, f"could not remove volume {volume}: {_bounded(stderr)}")
+        rc, _, _ = await self._write_workspace(state, ("volume", "rm", "-f", volume), disposal=True)
+        if rc != 0:
+            self._warn_cleanup(lease, _cleanup_failure("volume removal", rc))
 
     @staticmethod
     def _warn_cleanup(lease: WorkspaceLease, reason: str) -> None:

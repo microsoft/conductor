@@ -12,8 +12,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import tempfile
-from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
-from dataclasses import replace
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from weakref import WeakKeyDictionary
@@ -41,6 +42,12 @@ from conductor.engine.secrets import (
     SecretValueCache,
     index_config,
 )
+from conductor.engine.workspace_claim import (
+    WorkspaceClaim,
+    WorkspaceClaimError,
+    acquire_workspace_claim,
+    workspace_claim_path,
+)
 from conductor.exceptions import ConfigurationError, ExecutionError
 from conductor.execution import (
     BundleRef,
@@ -52,10 +59,12 @@ from conductor.execution import (
     WorkspaceIdentity,
     WorkspaceLease,
 )
-from conductor.execution.docker import DockerRunnerBackend
+from conductor.execution.docker import DockerRunnerBackend, _DockerAdmission
 from conductor.execution.local_process_scope import LocalProcessScopeController
 from conductor.execution.types import LocalWorkspaceBinding
+from conductor.filesystem import exists_strict
 from conductor.redaction import RunRedactor
+from conductor.run_id import new_run_id
 
 if TYPE_CHECKING:
     from conductor.bundle.collector import CollectedAgentDependencies
@@ -144,6 +153,77 @@ def _spec_to_contract(spec: ManifestExecutionSpec) -> ResolvedExecutionSpec:
     )
 
 
+@dataclass(slots=True)
+class _LeaseGeneration:
+    """Admission belongs to one root, even if a child outlives that root."""
+
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    closed: bool = False
+    claim: WorkspaceClaim | None = None
+    docker_run_id: str = ""
+    admissions: list[_DockerAdmission] = field(default_factory=list)
+
+    def require_open(self) -> None:
+        if self.closed:
+            raise ExecutionError("Workspace lease admission is closed for this generation.")
+
+    def revoke(self) -> None:
+        self.closed = True
+        for gate in self.admissions:
+            gate.revoke()
+
+    def handoff(self, release: Callable[[WorkspaceClaim], None]) -> None:
+        """Fence even unpublished acquisitions before returning the root's token."""
+        self.revoke()
+        claim, self.claim = self.claim, None
+        pending = [gate for gate in self.admissions if not gate.safe]
+        if not pending:
+            if claim is not None:
+                release(claim)
+            return
+        try:
+            owner = claim or acquire_workspace_claim(self.docker_run_id)
+        except (OSError, WorkspaceClaimError):
+            logger.warning(
+                "Cannot protect Docker workspace for run_id=%s; manual verification required "
+                "before reuse.",
+                self.docker_run_id,
+            )
+            return
+
+        def finish() -> None:
+            if all(gate.safe for gate in pending):
+                try:
+                    owner.release()
+                except (OSError, WorkspaceClaimError):
+                    logger.warning(
+                        "Cannot release claim for run_id=%s; manual verification required.",
+                        owner.run_id,
+                    )
+
+        logger.warning(
+            "Docker write unconfirmed for run_id=%s; holding workspace claim until confirmed. "
+            "If the result is lost, manual verification is required before reuse.",
+            owner.run_id,
+        )
+        for gate in pending:
+            gate.when_safe(finish)
+
+    def docker_spec(self, spec: RunSpec, *, rooted: bool) -> RunSpec:
+        """Only engine roots participate in a pending ephemeral handoff."""
+        self.docker_run_id = spec.run_id or self.docker_run_id or new_run_id()
+        if not spec.run_id:
+            spec = replace(spec, run_id=self.docker_run_id)
+        if (
+            rooted
+            and spec.workspace_persistence is None
+            and self.claim is None
+            and exists_strict(workspace_claim_path(spec.run_id))
+        ):
+            self.claim = acquire_workspace_claim(spec.run_id)
+        return spec
+
+
 class ExecutionResolverSession:
     """Run-shared backend instances and their prepared workspace leases."""
 
@@ -198,14 +278,16 @@ class ExecutionResolverSession:
         self._terminal_identities: dict[str, WorkspaceIdentity] = {}
         self._providers: list[AgentProvider] = []
         self._registry: ProviderRegistry | None = None
-        self._lease_releases: dict[WorkspaceLease, dict[int, Callable[[], Awaitable[None]]]] = {}
+        self._lease_releases: dict[
+            WorkspaceLease | int, dict[int, Callable[[], Awaitable[None]]]
+        ] = {}
         self._resource_releases: dict[int, Callable[[], Awaitable[None]]] = {}
         self._resource_tasks: set[asyncio.Future[Any]] = set()
         self._cleanup_task: asyncio.Task[None] | None = None
         self._cleanup_expired = asyncio.Event()
         self._cleanup_timer: asyncio.TimerHandle | None = None
         self.root_task: asyncio.Task[Any] | None = None
-        self._ensure_lock = asyncio.Lock()
+        self._lease_generation = _LeaseGeneration()
         self._owns_secrets = secret_cache is None
         if secret_cache is not None:
             if redactor is not None and secret_cache.redactor is not redactor:
@@ -265,6 +347,8 @@ class ExecutionResolverSession:
             raise ExecutionError(
                 "Managed root cleanup is unconfirmed; this session cannot be reused."
             )
+        self._lease_generation.revoke()
+        self._lease_generation = _LeaseGeneration()
         self._working_dir_base = Path.cwd() if working_dir_base is None else working_dir_base
         self.sealed = False
         self.cleanup_deadline = None
@@ -363,10 +447,23 @@ class ExecutionResolverSession:
         """Account attempted native resources independently of successful caches."""
         if self.sealed:
             raise ExecutionError("Managed root admission is sealed.")
+        if (
+            lease is not None
+            and lease.backend == "docker"
+            and not any(item is lease for item in self.leases.values())
+        ):
+            raise ExecutionError("Docker resource requires the current workspace lease.")
         releases = (
-            self._resource_releases if lease is None else self._lease_releases.setdefault(lease, {})
+            self._resource_releases
+            if lease is None
+            else self._lease_releases.setdefault(self._release_key(lease), {})
         )
         releases.setdefault(id(resource), release)
+
+    @staticmethod
+    def _release_key(lease: WorkspaceLease) -> WorkspaceLease | int:
+        # Docker reattachment preserves value equality, not ownership of callbacks.
+        return id(lease) if lease.backend == "docker" else lease
 
     @property
     def coordinated(self) -> bool:
@@ -374,13 +471,23 @@ class ExecutionResolverSession:
         return self.managed or bool(self._lease_releases)
 
     async def _release_lease(
-        self, backend: RunnerBackend, lease: WorkspaceLease, outcome: RunOutcome, *, retain: bool
+        self,
+        backend: RunnerBackend,
+        lease: WorkspaceLease,
+        outcome: RunOutcome,
+        *,
+        retain: bool,
+        stopping: asyncio.Task[None] | None = None,
     ) -> None:
-        releases = self._lease_releases.get(lease, {})
-        if releases:
-            results = await asyncio.gather(
-                *(close() for close in releases.values()), return_exceptions=True
-            )
+        async def close(callback: Callable[[], Awaitable[None]]) -> None:
+            await callback()
+
+        releases = self._lease_releases.get(self._release_key(lease), {})
+        owners: list[Awaitable[None]] = [close(callback) for callback in releases.values()]
+        if stopping is not None:
+            owners.append(stopping)
+        if owners:
+            results = await asyncio.gather(*owners, return_exceptions=True)
             assert self.cleanup_deadline is not None
             if (
                 self._cleanup_expired.is_set()
@@ -388,9 +495,22 @@ class ExecutionResolverSession:
                 or any(isinstance(result, BaseException) for result in results)
             ):
                 self.cleanup_uncertain = True
+                self._lease_generation.revoke()
                 logger.warning("Lease resource cleanup unconfirmed; refusing workspace disposal")
                 return
-        await backend.finalize_run(lease, outcome, retain=retain)
+        if not isinstance(backend, DockerRunnerBackend):
+            await backend.finalize_run(lease, outcome, retain=retain)
+
+    def _seal_docker(self) -> None:
+        """Late writes block reuse but are not workflow failures."""
+        generation = self._lease_generation
+        generation.revoke()
+        if any(not gate.safe for gate in generation.admissions):
+            self.cli_cleanup_pending = True
+        if self.quarantined:
+            _QUARANTINED_SECRETS.setdefault(asyncio.get_running_loop(), set()).add(
+                (self.secret_cache, self.redactor)
+            )
 
     def _track[T](self, task: asyncio.Future[T], *, mcp: bool = False) -> asyncio.Future[T]:
         self._resource_tasks.add(task)
@@ -436,10 +556,9 @@ class ExecutionResolverSession:
 
     async def close_cli_resource(self, coroutine: Coroutine[Any, Any, None]) -> None:
         """Attempt unrelated CLI cleanup without renewing a quarantined root's budget."""
-        if not self.quarantined:
+        if not self.quarantined or self.cleanup_deadline is None:
             await coroutine
             return
-        assert self.cleanup_deadline is not None
         task = self._track(asyncio.create_task(coroutine))
         # A refused lease release can finish well before expiry. Let the dashboard
         # drain in the remaining time without extending the root cleanup episode.
@@ -456,6 +575,7 @@ class ExecutionResolverSession:
             return
         binding = self._managed_binding
         self._terminal_identities = self.workspace_identities()
+        self._lease_generation.closed = True
         self.sealed = True
         leases, self.leases = self.leases, {}
         invocations = tuple(self._resource_tasks)
@@ -471,7 +591,11 @@ class ExecutionResolverSession:
             if native_deadline is not None:
                 self.cleanup_deadline = min(self.cleanup_deadline, native_deadline)
             self._cleanup_timer = loop.call_at(self.cleanup_deadline, self._cleanup_expired.set)
+        # A late child may still be preparing a lease absent from the detached snapshot.
+        for gate in self._lease_generation.admissions:
+            gate.deadline = self.cleanup_deadline
         attempts: set[asyncio.Future[Any]] = set()
+        docker: dict[asyncio.Future[None], tuple[DockerRunnerBackend, WorkspaceLease]] = {}
         finalized: set[int] = set()
         local = self.backends["local"]
         if binding is not None and self._registry is not None:
@@ -488,13 +612,36 @@ class ExecutionResolverSession:
             finalized.add(id(backend))
             if binding is not None and backend is local:
                 continue
-            attempts.add(
-                self._track(
-                    asyncio.create_task(self._release_lease(backend, lease, outcome, retain=retain))
+            stopping = None
+            # Direct finalization may have retired this lease; still join its callbacks.
+            if (
+                isinstance(backend, DockerRunnerBackend)
+                and backend._issued_state(lease) is not None
+            ):
+                stopping = backend.begin_release(
+                    lease, outcome, deadline=self.cleanup_deadline, retain=retain
+                )
+            attempt = self._track(
+                asyncio.create_task(
+                    self._release_lease(backend, lease, outcome, retain=retain, stopping=stopping)
                 )
             )
+            attempts.add(attempt)
+            if isinstance(backend, DockerRunnerBackend) and stopping is not None:
+                docker[attempt] = backend, lease
+
+        async def finish() -> None:
+            try:
+                if binding is None:
+                    await self._finish_lease_releases(attempts)
+                else:
+                    await self._finish_managed(local, leases["local"], outcome, retain, attempts)
+                await self._dispose_docker(docker, outcome, retain)
+            finally:
+                self._seal_docker()
+
         if binding is None:
-            self._cleanup_task = asyncio.create_task(self._finish_lease_releases(attempts))
+            self._cleanup_task = asyncio.create_task(finish())
             return
         if self._registry is not None:
             attempts.add(
@@ -514,9 +661,49 @@ class ExecutionResolverSession:
         for invocation in invocations:
             if not invocation.done():
                 invocation.cancel()
-        self._cleanup_task = asyncio.create_task(
-            self._finish_managed(local, leases["local"], outcome, retain, attempts)
-        )
+        self._cleanup_task = asyncio.create_task(finish())
+
+    async def _dispose_docker(
+        self,
+        docker: dict[asyncio.Future[None], tuple[DockerRunnerBackend, WorkspaceLease]],
+        outcome: RunOutcome,
+        retain: bool,
+    ) -> None:
+        """Only confirmed consumers may authorize a sweep, within the original budget."""
+        if not docker:
+            return
+        assert self.cleanup_deadline is not None
+        loop = asyncio.get_running_loop()
+        if any(
+            not task.done() or task.cancelled() or task.exception() is not None for task in docker
+        ):
+            self.cleanup_uncertain = True
+        if (
+            self.cleanup_uncertain
+            or self._cleanup_expired.is_set()
+            or loop.time() >= self.cleanup_deadline
+        ):
+            self._lease_generation.revoke()
+            for task, (backend, lease) in docker.items():
+                if not self.cleanup_uncertain:
+                    logger.warning(
+                        "Docker cleanup deadline expired before the sweep for lease %r; "
+                        "verify resource labels and mounts before manual cleanup.",
+                        self.redactor.scrub(lease.lease_id),
+                    )
+                state = backend._issued_state(lease)
+                if state is not None:
+                    task.add_done_callback(lambda _, b=backend, s=state: b._forget(s))
+            return
+        sweeps = {
+            self._track(asyncio.create_task(backend.finalize_run(lease, outcome, retain=retain)))
+            for backend, lease in docker.values()
+        }
+        _, pending = await asyncio.wait(sweeps, timeout=max(0, self.cleanup_deadline - loop.time()))
+        if pending:
+            self._lease_generation.revoke()
+            self.cli_cleanup_pending = True
+            logger.warning("Docker cleanup deadline expired; disposal is unconfirmed")
 
     async def _finish_lease_releases(self, attempts: set[asyncio.Future[Any]]) -> None:
         """Observe registered leases within the root budget, without cancelling late owners."""
@@ -529,10 +716,6 @@ class ExecutionResolverSession:
                 self._cleanup_expired.set()
                 self.cleanup_uncertain = True
                 logger.warning("Lease cleanup deadline expired; release is unconfirmed")
-        if self.cleanup_uncertain:
-            _QUARANTINED_SECRETS.setdefault(asyncio.get_running_loop(), set()).add(
-                (self.secret_cache, self.redactor)
-            )
 
     async def _finish_managed(
         self,
@@ -546,14 +729,18 @@ class ExecutionResolverSession:
         assert binding is not None and isinstance(local, LocalRunnerBackend)
         assert self.cleanup_deadline is not None
         controller = binding.runtime_context.process_scopes
-        proof_task = asyncio.create_task(controller.owners.wait_terminal())
+        proof_task = self._track(asyncio.create_task(controller.owners.wait_terminal()))
         waiting = self._resource_tasks | attempts | {proof_task}
         expired = asyncio.create_task(self._cleanup_expired.wait())
         pending = set(waiting)
         while pending and not self._cleanup_expired.is_set():
             done, _ = await asyncio.wait(pending | {expired}, return_when=asyncio.FIRST_COMPLETED)
             pending.difference_update(done)
-            if proof_task in done and proof_task.result().status != "released":
+            if proof_task in done and (
+                proof_task.cancelled()
+                or proof_task.exception() is not None
+                or proof_task.result().status != "released"
+            ):
                 break
         expired.cancel()
         if not proof_task.done():
@@ -562,9 +749,16 @@ class ExecutionResolverSession:
         proven = (
             proof_task.done()
             and not proof_task.cancelled()
+            and proof_task.exception() is None
             and proof_task.result().status == "released"
         )
-        self.cleanup_uncertain = self.cleanup_uncertain or bool(pending) or not proven
+        self.cleanup_uncertain = (
+            self.cleanup_uncertain
+            or bool(pending)
+            or not proven
+            or self._cleanup_expired.is_set()
+            or asyncio.get_running_loop().time() >= self.cleanup_deadline
+        )
         if not self.cleanup_uncertain:
             confirmation = self._track(asyncio.create_task(local.confirm_workspace_released(lease)))
             expiry = asyncio.create_task(self._cleanup_expired.wait())
@@ -576,9 +770,11 @@ class ExecutionResolverSession:
                 or confirmation.cancelled()
                 or confirmation.exception() is not None
                 or self._cleanup_expired.is_set()
+                or asyncio.get_running_loop().time() >= self.cleanup_deadline
             ):
                 self.cleanup_uncertain = True
         if self.cleanup_uncertain:
+            self._lease_generation.revoke()
             local.mark_workspace_uncertain(lease)
             _QUARANTINED_SECRETS.setdefault(asyncio.get_running_loop(), set()).add(
                 (self.secret_cache, self.redactor)
@@ -619,6 +815,18 @@ class ExecutionResolverSession:
     def set_agent_dependencies(self, dependencies: tuple[CollectedAgentDependencies, ...]) -> None:
         """Replace the generation's view with the same published bundle's topology."""
         self.agent_dependencies = dependencies
+
+    @contextmanager
+    def bundle_topology(
+        self,
+    ) -> Iterator[Callable[[tuple[CollectedAgentDependencies, ...]], None]]:
+        """Publish the collector's selection only to the requesting generation."""
+        generation = self._lease_generation
+        result: list[tuple[CollectedAgentDependencies, ...]] = []
+        yield result.append
+        generation.require_open()
+        if result:
+            self.set_agent_dependencies(result[0])
 
     def preflight_for(
         self, config: WorkflowConfig, workflow_path: Path | None
@@ -682,6 +890,8 @@ class ExecutionResolverSession:
         """
         if self.sealed:
             raise ExecutionError("Managed root admission is sealed.")
+        generation = self._lease_generation
+        generation.require_open()
         names = set(names)
         missing = names.difference(self.backends)
         upgrade_local = (
@@ -693,7 +903,8 @@ class ExecutionResolverSession:
         if not missing and not upgrade_local:
             return
 
-        async with self._ensure_lock:
+        async with generation.lock:
+            generation.require_open()
             for name in sorted(missing):
                 if name in self.backends:
                     continue
@@ -726,12 +937,13 @@ class ExecutionResolverSession:
                     if run_spec.bundle is None and backend.capabilities().shared_workspace:
                         if self.oci_root is not None:
                             raise ConfigurationError("OCI run is missing its verified bundle.")
-                        bundle = await materialize_run_bundle(
-                            self._root_workflow_path,
-                            self.environment,
-                            on_topology=self.set_agent_dependencies,
-                            _preflight=self._preflights[0] if self._preflights else None,
-                        )
+                        with self.bundle_topology() as topology:
+                            bundle = await materialize_run_bundle(
+                                self._root_workflow_path,
+                                self.environment,
+                                on_topology=topology,
+                                _preflight=self._preflights[0] if self._preflights else None,
+                            )
                         run_spec = replace(run_spec, bundle=bundle)
                         self._root_run_spec = run_spec
                     backend_spec = replace(
@@ -743,13 +955,7 @@ class ExecutionResolverSession:
                         ),
                     )
                     identity = (self._resume_identities or {}).get(name)
-                    if identity is not None:
-                        lease = await backend.attach_run(
-                            backend_spec,
-                            identity,
-                            expect_staged=(self._expect_staged or {}).get(name, False),
-                        )
-                    else:
+                    if identity is None:
                         if self._resume_identities is not None and name in self._executed_backends:
                             raise ConfigurationError(
                                 f"Checkpoint is missing the required identity for {name!r}."
@@ -758,8 +964,7 @@ class ExecutionResolverSession:
                             raise ConfigurationError(
                                 f"Cannot prepare late backend {name!r} without a workspace claim."
                             )
-                        lease = await backend.prepare_run(backend_spec)
-                    self.leases[name] = lease
+                    self.leases[name] = await self._issue_lease(name, backend, backend_spec)
                 self.backends[name] = backend
             if upgrade_local and (
                 "local" not in self.leases or self.leases["local"].location is None
@@ -775,12 +980,13 @@ class ExecutionResolverSession:
                 if run_spec.bundle is None:
                     if self.oci_root is not None:
                         raise ConfigurationError("OCI run is missing its verified bundle.")
-                    bundle = await materialize_run_bundle(
-                        self._root_workflow_path,
-                        self.environment,
-                        on_topology=self.set_agent_dependencies,
-                        _preflight=self._preflights[0] if self._preflights else None,
-                    )
+                    with self.bundle_topology() as topology:
+                        bundle = await materialize_run_bundle(
+                            self._root_workflow_path,
+                            self.environment,
+                            on_topology=topology,
+                            _preflight=self._preflights[0] if self._preflights else None,
+                        )
                     run_spec = replace(run_spec, bundle=bundle)
                     self._root_run_spec = run_spec
                 backend = self.backends["local"]
@@ -806,6 +1012,37 @@ class ExecutionResolverSession:
                         if isinstance(controller, LocalProcessScopeController):
                             controller.scrub = self.redactor.scrub
                         backend.mark_workspace_in_use(self.leases["local"])
+
+    async def _issue_lease(
+        self, name: str, backend: RunnerBackend, spec: RunSpec
+    ) -> WorkspaceLease:
+        """Fence both eager and child acquisition across prepare and attach."""
+        generation = self._lease_generation
+        generation.require_open()
+        identity = (self._resume_identities or {}).get(name)
+        expect_staged = (self._expect_staged or {}).get(name, False)
+        if isinstance(backend, DockerRunnerBackend):
+            spec = generation.docker_spec(spec, rooted=self.root_task is not None)
+            gate = _DockerAdmission()
+            generation.admissions.append(gate)
+            lease = (
+                await backend.prepare_run(spec, _admission=gate)
+                if identity is None
+                else await backend.attach_run(
+                    spec, identity, expect_staged=expect_staged, _admission=gate
+                )
+            )
+            if generation.closed:
+                # Never sweep a lease that was not published to this generation.
+                state = backend._issued_state(lease)
+                if state is not None and state.admission is gate:
+                    backend._forget(state)
+        elif identity is None:
+            lease = await backend.prepare_run(spec)
+        else:
+            lease = await backend.attach_run(spec, identity, expect_staged=expect_staged)
+        generation.require_open()
+        return lease
 
     def _backend_run_spec(self, name: str, run: RunSpec) -> RunSpec:
         managed_local = name == "local" and self._local_consumer
@@ -834,6 +1071,7 @@ class ExecutionResolverSession:
         claim_active: bool = False,
     ) -> None:
         """Prepare or attach one lease per distinct backend, idempotently."""
+        self._lease_generation.require_open()
         unknown = set(resume_identities or {}).difference(self.backends | BACKEND_FACTORIES)
         if unknown:
             raise ConfigurationError(
@@ -855,15 +1093,7 @@ class ExecutionResolverSession:
                 raise ConfigurationError("Cannot prepare managed local without a root claim.")
             lease = leases_by_backend.get(id(backend))
             if lease is None:
-                identity = (resume_identities or {}).get(name)
-                if identity is not None:
-                    lease = await backend.attach_run(
-                        backend_spec,
-                        identity,
-                        expect_staged=(expect_staged or {}).get(name, False),
-                    )
-                else:
-                    lease = await backend.prepare_run(backend_spec)
+                lease = await self._issue_lease(name, backend, backend_spec)
                 leases_by_backend[id(backend)] = lease
             self.leases[name] = lease
             if backend_spec.workspace_persistence is not None:
@@ -969,19 +1199,29 @@ class ExecutionResolverSession:
             if cancelled_error is not None:
                 raise cancelled_error
             return
+        if self._lease_generation.closed:
+            # A repeated request must not revoke an in-progress sequential finalizer.
+            return
+        self._lease_generation.closed = True
         leases = self.leases
         self.leases = {}
         cancelled = False
-        finalized_backends: set[int] = set()
-
+        unique: dict[int, tuple[str, RunnerBackend, WorkspaceLease]] = {}
         for name, lease in leases.items():
             backend = self.backends[name]
-            if id(backend) in finalized_backends:
-                continue
-            finalized_backends.add(id(backend))
-            finalize_task = asyncio.ensure_future(
-                backend.finalize_run(lease, outcome, retain=retain)
-            )
+            unique.setdefault(id(backend), (name, backend, lease))
+        # Enter the normal Docker finalizer before an earlier backend can block us.
+        started = {
+            key: asyncio.create_task(backend.finalize_run(lease, outcome, retain=retain))
+            for key, (_, backend, lease) in unique.items()
+            if isinstance(backend, DockerRunnerBackend)
+        }
+        for key, (name, backend, lease) in unique.items():
+            finalize_task = started.get(key)
+            if finalize_task is None:
+                finalize_task = asyncio.ensure_future(
+                    backend.finalize_run(lease, outcome, retain=retain)
+                )
             while True:
                 try:
                     await asyncio.shield(finalize_task)
@@ -1000,6 +1240,7 @@ class ExecutionResolverSession:
                     )
                     break
 
+        self._seal_docker()
         if self._owns_secrets:
             self.reset_secrets()
         if cancelled:

@@ -60,6 +60,58 @@ def _rows(log: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
 
 
+async def test_independent_runner_stop(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Requirement: stop all runners once without waiting for a peer or sweeping other resources.
+    backend, log, store = fake_realm
+    lease = await backend.prepare_run(RunSpec("release", bundle=_bundle(tmp_path)))
+    for image in ("runner:a", "runner:b"):
+        await backend.run_agent(_spec(image), lease)
+    first, second = [c["Id"] for c in json.loads(store.read_text())["containers"].values()]
+    scratch = backend._scratch_argv(lease, ResolvedExecutionSpec("image"), "conductor-orphan")
+    rc, receipt, _ = await backend._run_docker(scratch)
+    assert rc == 0
+    original = backend._run_docker
+    held, released, resume = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def pause(argv: Sequence[str], *, timeout: float = 300) -> tuple[int, str, str]:
+        if argv[0] == "stop" and argv[-1] == first:
+            held.set()
+            await resume.wait()
+        result = await original(argv, timeout=timeout)
+        if tuple(argv) == ("rm", "-f", second):
+            released.set()
+        return result
+
+    monkeypatch.setattr(backend, "_run_docker", pause)
+    before = len(_rows(log))
+    stopping = backend.begin_release(lease, "succeeded", deadline=None, retain=False)
+    try:
+        assert backend.begin_release(lease, "failed", deadline=None, retain=True) is stopping
+        with pytest.raises(ConfigurationError, match="finalizing"):
+            await backend.run_agent(_spec(), lease)
+        async with asyncio.timeout(15):
+            await held.wait()
+            await released.wait()
+            assert not stopping.done()
+    finally:
+        resume.set()
+        await asyncio.wait_for(stopping, 15)
+    assert list(json.loads(store.read_text())["containers"]) == ["conductor-orphan"]
+    assert not any(row["argv"][0] == "ps" for row in _rows(log)[before:])
+    await backend.finalize_run(lease, "failed", retain=True)
+    commands = [row["argv"] for row in _rows(log)[before:]]
+    for identifier in (first, second):
+        assert commands.count(["stop", "-t", "5", identifier]) == 1
+        assert commands.count(["rm", "-f", identifier]) == 1
+    assert ["rm", "-f", receipt.strip()] in commands
+    state = json.loads(store.read_text())
+    assert state["containers"] == state["volumes"] == {}
+
+
 @pytest.mark.parametrize("role", ["scratch", "exec", "runner"])
 @pytest.mark.parametrize("receipt", ["", "a" * 12], ids=["empty", "truncated"])
 async def test_invalid_create_receipt_cannot_authorize_use_or_direct_cleanup(

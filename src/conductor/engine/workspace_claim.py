@@ -10,7 +10,6 @@ import ctypes
 import errno
 import json
 import os
-import re
 import sys
 import time
 import uuid
@@ -20,7 +19,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-_RUN_ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+from conductor.filesystem import exists_strict
+from conductor.run_id import is_valid_run_id
+
 _LOCK_DEADLINE_SECONDS = 5.0
 
 
@@ -30,9 +31,14 @@ class WorkspaceClaimError(RuntimeError):
 
 def _claim_directory() -> Path:
     home = Path(os.environ.get("CONDUCTOR_HOME", Path.home() / ".conductor"))
-    directory = home / "workspaces" / "claims"
-    directory.mkdir(parents=True, exist_ok=True)
-    return directory
+    return home / "workspaces" / "claims"
+
+
+def workspace_claim_path(run_id: str) -> Path:
+    """Resolve the validated claim path without creating workspace state."""
+    if not is_valid_run_id(run_id):
+        raise WorkspaceClaimError("Invalid workspace run_id")
+    return _claim_directory() / f"{run_id}.json"
 
 
 @contextmanager
@@ -108,7 +114,7 @@ class WorkspaceClaim:
     def release(self) -> None:
         """Remove this claim if its token still matches, preserving replacements."""
         with _locked(self.path.with_suffix(".lock")):
-            if not self.path.exists():
+            if not exists_strict(self.path):
                 return
             try:
                 data = json.loads(self.path.read_text(encoding="utf-8"))
@@ -121,11 +127,10 @@ class WorkspaceClaim:
 
 def acquire_workspace_claim(run_id: str) -> WorkspaceClaim:
     """Acquire a local-machine claim, reclaiming only a confirmed dead owner."""
-    if not _RUN_ID.fullmatch(run_id):
-        raise WorkspaceClaimError("Invalid workspace run_id")
-    path = _claim_directory() / f"{run_id}.json"
+    path = workspace_claim_path(run_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
     with _locked(path.with_suffix(".lock")):
-        if path.exists():
+        if exists_strict(path):
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
                 pid = data["pid"]

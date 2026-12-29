@@ -115,6 +115,14 @@ secret resolution and redaction; the [workflow engine](workflow-engine.md) guide
   write. Change this only with a new real-daemon spike.
 - Finalization is fail-closed: only verified resources are deliberately removed, and
   unconfirmed cleanup produces a warning.
+- During common cleanup, `begin_release` starts runner and staging shutdown independently.
+  An unconfirmed registered resource release blocks the sweep. A failed container listing
+  or an unconfirmed inspection or removal prevents volume removal; other candidates are
+  still processed when one fails. Mixed managed-local/Docker volume removal also waits for
+  confirmation that the local workspace has been released.
+- Each Docker `WorkspaceLease` is tied to one issuance by object identity. After retention,
+  reattachment can return an equal lease, but the old handle cannot act for the new attempt.
+  `finalize_run` joins the first finalization rather than starting another sweep.
 - Retained volumes use marker protocol v2: publish `.conductor-staged` with the bundle digest
   in a separate `docker cp` only after copying the tree. On attached leases, verify the volume
   identity and marker before execution; a missing or mismatched marker after prior execution
@@ -187,6 +195,11 @@ secret resolution and redaction; the [workflow engine](workflow-engine.md) guide
   prepare fresh leases, never reuse finalized ones). Legacy cleanup shields and attempts each
   backend once, logging failures without masking the run outcome. Managed local cleanup uses the
   shared bounded root barrier; unconfirmed cleanup is surfaced and retains the tree.
+- On the coordinated path, `begin_teardown` starts Docker shutdown and resource closures
+  in parallel, preserving SDK then target order for each MCP. The sequential path starts
+  the Docker finalization task before awaiting the other backends. The existing coordinated
+  cleanup deadline doesn't bound the time before cleanup starts, file-lock acquisition,
+  or the full CLI exit.
 - Retained workspace policy is passed only to backends declaring `retained_workspace`; technical
   local leases in Docker-backed runs must receive `workspace_persistence=None` in both
   `prepare_leases` and `ensure_backends`. On resume, retained identities go through
@@ -198,6 +211,12 @@ secret resolution and redaction; the [workflow engine](workflow-engine.md) guide
 - `src/conductor/engine/workspace_claim.py::WorkspaceClaim` fences concurrent resume on the
   local machine. Its advisory lock serializes acquisition and token-checked release; Windows
   locking covers the same fixed one-byte range on both operations.
+- At handoff, `_LeaseGeneration` revokes admission and holds or attempts to acquire a claim
+  while sent Docker workspace writes lack a confirmable CLI response. A late read doesn't
+  authorize another sweep, and a sent write can't be recalled. A lost response keeps an
+  established claim held while the owner's PID is live; a claim write failure requires manual
+  verification. The protection boundary and operator actions are described in the
+  [workspace lifecycle](../design/workspace-lifecycle.md#claim-fencing).
 - An injected `(secret_cache, redactor)` pair must belong together (the cache's redactor); a
   mismatched pair is rejected at construction.
 
