@@ -27,6 +27,7 @@ from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import ToolOutput
 from pydantic_ai.tools import Tool
+from pydantic_ai.usage import RequestUsage
 
 from conductor.config.schema import OutputField
 from conductor.exceptions import ProviderError
@@ -398,6 +399,51 @@ class TestInterruptMidRun:
         assert outcome.is_partial is True
         assert outcome.result is None
         assert outcome.is_cancelled is False
+
+    async def test_partial_output_includes_usage_from_completed_calls(self) -> None:
+        from pydantic_ai.messages import ToolCallPart
+
+        signal = asyncio.Event()
+        completed_tools = 0
+
+        async def work() -> str:
+            nonlocal completed_tools
+            completed_tools += 1
+            if completed_tools == 2:
+                signal.set()
+            return "finished"
+
+        def respond(messages: list[Any], info: Any) -> ModelResponse:
+            call = completed_tools + 1
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name="work", args={})] if call < 3 else [TextPart("done")],
+                usage=RequestUsage(
+                    input_tokens=100 * call,
+                    output_tokens=10 * call,
+                    cache_read_tokens=20 * call,
+                    cache_write_tokens=5 * call,
+                ),
+            )
+
+        outcome = await run_with_interrupt(
+            Agent(FunctionModel(respond), tools=[work], output_type=str),
+            "do the work",
+            interrupt_signal=signal,
+            event_callback=None,
+            has_output_schema=False,
+        )
+
+        assert outcome.is_partial is True
+        assert outcome.partial_output == "done"
+        assert outcome.total_usage == {
+            "requests": 3,
+            "input_tokens": 600,
+            "output_tokens": 60,
+            "total_tokens": 660,
+            "cache_read_tokens": 120,
+            "cache_write_tokens": 30,
+        }
+        assert outcome.last_call_input_tokens == 300
 
 
 class TestPartialRunOverrides:

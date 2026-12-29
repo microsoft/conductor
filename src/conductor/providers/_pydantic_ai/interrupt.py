@@ -30,6 +30,7 @@ from pydantic_ai import Agent, UsageLimits
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import ModelMessage, ModelRequest, RetryFeedbackPart, UserPromptPart
 from pydantic_ai.run import AgentRunResult
+from pydantic_ai.usage import RunUsage
 from pydantic_graph.basenode import End
 
 from conductor.config.schema import MCPServerDef, ToolOutputConfig
@@ -453,11 +454,17 @@ def _make_interrupt_message(has_output_schema: bool) -> UserPromptPart:
     return UserPromptPart(content=content)
 
 
-def _usage_from_result(result: AgentRunResult[Any] | None) -> dict[str, Any] | None:
-    """Return JSON-safe usage from a pydantic-ai result, or None."""
+def _usage_from_result(
+    result: AgentRunResult[Any] | None, *, prior_usage: RunUsage | None = None
+) -> dict[str, Any] | None:
+    """Return JSON-safe usage for the run, or None."""
     if result is None or not hasattr(result, "usage"):
         return None
     usage = result.usage
+    if prior_usage is not None:
+        usage = RunUsage()
+        usage.incr(prior_usage)
+        usage.incr(result.usage)
     fields = run_usage_to_agent_output_fields(usage)
     return {
         "requests": getattr(usage, "requests", None),
@@ -596,7 +603,7 @@ async def run_with_interrupt(
             list(message_history or []),
             event_callback,
             has_output_schema,
-            **({"managed_run": managed_run} if managed_run is not None else {}),
+            managed_run=managed_run,
         )
 
     recovery_attempts: set[int] = set()
@@ -633,7 +640,8 @@ async def run_with_interrupt(
                         list(run.all_messages()),
                         event_callback,
                         has_output_schema,
-                        **({"managed_run": managed_run} if managed_run is not None else {}),
+                        prior_usage=run.usage,
+                        managed_run=managed_run,
                     )
 
                 emit_agent_turn_start(event_callback, iteration)
@@ -762,6 +770,7 @@ async def _request_partial_output(
     event_callback: EventCallback | None,
     has_output_schema: bool,
     *,
+    prior_usage: RunUsage | None = None,
     managed_run: _ManagedRun | None = None,
 ) -> RunOutcome:
     """Run one final model call asking for the best partial result.
@@ -802,6 +811,6 @@ async def _request_partial_output(
     return RunOutcome(
         partial_output=result.output,
         is_partial=True,
-        total_usage=_usage_from_result(result),
+        total_usage=_usage_from_result(result, prior_usage=prior_usage),
         last_call_input_tokens=last_request_input_tokens(result.all_messages()),
     )
