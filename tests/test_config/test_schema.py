@@ -1262,12 +1262,13 @@ class TestParallelGroup:
             group = ParallelGroup(name="test", agents=["a1", "a2"], failure_mode=mode)
             assert group.failure_mode == mode
 
-    def test_parallel_group_invalid_failure_mode(self) -> None:
+    @pytest.mark.parametrize("mode", ["invalid", "collect_errors"])
+    def test_parallel_group_invalid_failure_mode(self, mode: str) -> None:
         """Test that invalid failure mode raises error."""
         from conductor.config.schema import ParallelGroup
 
         with pytest.raises(ValidationError) as exc_info:
-            ParallelGroup(name="test", agents=["a1", "a2"], failure_mode="invalid")
+            ParallelGroup(name="test", agents=["a1", "a2"], failure_mode=mode)
         assert "failure_mode" in str(exc_info.value)
 
     def test_parallel_group_minimum_agents_validation(self) -> None:
@@ -1584,7 +1585,7 @@ class TestForEachDef:
     def test_failure_modes(self) -> None:
         """Test all failure modes are accepted."""
 
-        failure_modes = ["fail_fast", "continue_on_error", "all_or_nothing"]
+        failure_modes = ["fail_fast", "continue_on_error", "all_or_nothing", "collect_errors"]
 
         for mode in failure_modes:
             for_each = ForEachDef(

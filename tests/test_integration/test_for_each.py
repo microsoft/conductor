@@ -3,10 +3,13 @@
 Tests cover:
 - Template variable injection ({{ <var> }}, {{ _index }}, {{ _key }})
 - For-each execution with batching
-- Failure modes (fail_fast, continue_on_error, all_or_nothing)
+- Failure modes (fail_fast, continue_on_error, collect_errors, all_or_nothing)
 - Output aggregation (list and dict outputs)
 - Empty array handling
 """
+
+import asyncio
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
@@ -14,15 +17,28 @@ from conductor.config.schema import (
     AgentDef,
     ContextConfig,
     ForEachDef,
+    InputDef,
     LimitsConfig,
     OutputField,
+    RetryPolicy,
     RouteDef,
     RuntimeConfig,
+    SetStepDef,
+    StepDef,
     WorkflowConfig,
     WorkflowDef,
 )
 from conductor.engine.workflow import WorkflowEngine
+from conductor.events import WorkflowEventEmitter
+from conductor.exceptions import (
+    AgentTimeoutError,
+    ConfigurationError,
+    ExecutionError,
+    ProviderError,
+    TemplateError,
+)
 from conductor.executor.template import TemplateRenderer
+from conductor.providers.copilot import CopilotProvider, RetryConfig
 
 
 class TestLoopVariableTemplateRendering:
@@ -305,7 +321,7 @@ class TestForEachExecution:
 
     Tests cover:
     - Basic for-each execution with batching
-    - Failure modes (fail_fast, continue_on_error, all_or_nothing)
+    - Failure modes (fail_fast, continue_on_error, collect_errors, all_or_nothing)
     - Empty array handling
     - Output aggregation (list and dict)
     """
@@ -926,6 +942,163 @@ class TestForEachExecution:
         assert "For-each group 'processors' failed" in str(exc_info.value)
         assert "4 succeeded, 1 failed" in str(exc_info.value)
         assert "all_or_nothing mode" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+class TestCollectErrors:
+    """Drive conditional routing and the explicit inputs of the error handler."""
+
+    @staticmethod
+    def config(agent: StepDef, *, key_by: str | None = None) -> WorkflowConfig:
+        return WorkflowConfig(
+            workflow=WorkflowDef(
+                name="collect-errors",
+                entry_point="batch",
+                input={"rows": InputDef(type="array")},
+                context=ContextConfig(mode="explicit"),
+            ),
+            for_each=[
+                ForEachDef(
+                    name="batch",
+                    type="for_each",
+                    source="workflow.input.rows",
+                    **{"as": "row"},
+                    key_by=key_by,
+                    max_concurrent=1,
+                    failure_mode="collect_errors",
+                    agent=agent,
+                    routes=[
+                        RouteDef(to="report", when="{{ batch.errors | length > 0 }}"),
+                        RouteDef(to="$end"),
+                    ],
+                )
+            ],
+            agents=[
+                SetStepDef(
+                    name="report",
+                    input=["batch.outputs", "batch.errors", "batch.count"],
+                    values={
+                        "successes": "{{ batch.outputs | tojson }}",
+                        "failures": "{{ batch.errors | tojson }}",
+                        "total": "{{ batch.count }}",
+                    },
+                    routes=[RouteDef(to="$end")],
+                ),
+            ],
+        )
+
+    @pytest.mark.parametrize("second", ["invalid", "42"])
+    async def test_keyed_failures_across_batches(self, second: str) -> None:
+        config = self.config(
+            SetStepDef(name="number", value="{{ row.n }}", output_type="integer"), key_by="id"
+        )
+        engine = WorkflowEngine(config, MagicMock())
+        await engine.run({"rows": [{"id": "a", "n": "bad"}, {"id": "b", "n": second}]})
+        report = engine.context.agent_outputs["report"]
+        assert report["total"] == 2
+        assert report["failures"]["a"]["message"]
+        assert set(report["failures"]) == ({"a", "b"} if second == "invalid" else {"a"})
+        assert report["successes"] == ({} if second == "invalid" else {"b": 42})
+
+    @pytest.mark.parametrize("rows", [[], ["42"]])
+    async def test_no_errors_skips_handler(self, rows: list[str]) -> None:
+        config = self.config(SetStepDef(name="number", value="{{ row }}", output_type="integer"))
+        engine = WorkflowEngine(config, MagicMock())
+        await engine.run({"rows": rows})
+        assert "report" not in engine.context.agent_outputs
+        assert engine.context.agent_outputs["batch"]["outputs"] == ([42] if rows else [])
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            ProviderError("unavailable", failure_kind="provider_error"),
+            AgentTimeoutError(agent_name="worker", elapsed_seconds=1, timeout_seconds=1),
+        ],
+    )
+    async def test_single_agent_failure_routes_with_empty_list(self, error: Exception) -> None:
+        config = self.config(AgentDef(name="worker", prompt="Process {{ row }}"))
+        provider = MagicMock()
+        provider.execute = AsyncMock(side_effect=error)
+        engine = WorkflowEngine(config, provider)
+        await engine.run({"rows": ["only"]})
+        report = engine.context.agent_outputs["report"]
+        assert report["successes"] == []
+        assert report["total"] == 1
+        assert report["failures"]["0"]["exception_type"] == type(error).__name__
+        assert report["failures"]["0"]["item_key"] == "0"
+        provider.execute.assert_awaited_once()
+
+    async def test_retries_finish_before_one_failure_reaches_report(self) -> None:
+        config = self.config(
+            AgentDef(
+                name="worker",
+                prompt="Work",
+                retry=RetryPolicy(max_attempts=2, delay_seconds=0),
+            )
+        )
+        handler = Mock(
+            side_effect=ProviderError("unavailable", status_code=503, failure_kind="provider_error")
+        )
+        provider = CopilotProvider(
+            mock_handler=handler, retry_config=RetryConfig(max_attempts=3, base_delay=0, jitter=0)
+        )
+        emitter = WorkflowEventEmitter()
+        events = []
+        emitter.subscribe(events.append)
+        engine = WorkflowEngine(config, provider, event_emitter=emitter)
+        await engine.run({"rows": ["only"]})
+        assert handler.call_count == 2
+        failures = engine.context.agent_outputs["report"]["failures"]
+        assert list(failures) == ["0"]
+        assert "unavailable" in failures["0"]["message"]
+        [completed] = [event.data for event in events if event.type == "for_each_completed"]
+        assert (completed["success_count"], completed["failure_count"]) == (0, 1)
+        assert not any(event.type == "workflow_failed" for event in events)
+
+    async def test_report_receives_bounded_scrubbed_diagnostics(self) -> None:
+        def fail(*args, **kwargs):
+            engine._execution_session.redactor.register(["private-value"])
+            detail = "private-value " + "x" * 10_000
+            raise ProviderError(detail, suggestion=detail, failure_kind="timeout")
+
+        provider = MagicMock()
+        provider.execute = AsyncMock(side_effect=fail)
+        engine = WorkflowEngine(self.config(AgentDef(name="worker", prompt="Work")), provider)
+        await engine.run({"rows": ["only"]})
+        failure = engine.context.agent_outputs["report"]["failures"]["0"]
+        for field in ("message", "suggestion"):
+            assert "private-value" not in failure[field]
+            assert failure[field].endswith("(truncated)")
+
+    async def test_bad_template_is_not_a_recoverable_item_error(self) -> None:
+        config = self.config(SetStepDef(name="number", value="{{ row.typo }}"))
+        engine = WorkflowEngine(config, MagicMock())
+        with pytest.raises(TemplateError):
+            await engine.run({"rows": [{"n": 1}]})
+        assert "report" not in engine.context.agent_outputs
+
+    @pytest.mark.parametrize(
+        "error",
+        [ConfigurationError("bad model"), ProviderError("unclassified"), asyncio.CancelledError()],
+    )
+    async def test_fatal_failure_stops_before_next_batch(self, error: BaseException) -> None:
+        provider = MagicMock()
+        provider.execute = AsyncMock(side_effect=error)
+        engine = WorkflowEngine(self.config(AgentDef(name="worker", prompt="Work")), provider)
+        with pytest.raises(type(error)):
+            await engine.run({"rows": [1, 2]})
+        provider.execute.assert_awaited_once()
+        assert "report" not in engine.context.agent_outputs
+
+    @pytest.mark.parametrize("second", [{"id": 1}, {}])
+    async def test_duplicate_or_fallback_key_collision_prevents_dispatch(
+        self, second: dict
+    ) -> None:
+        provider = MagicMock()
+        config = self.config(AgentDef(name="worker", prompt="Work"), key_by="id")
+        with pytest.raises(ExecutionError, match="unique item keys"):
+            await WorkflowEngine(config, provider).run({"rows": [{"id": "1"}, second]})
+        provider.execute.assert_not_called()
 
 
 @pytest.mark.asyncio

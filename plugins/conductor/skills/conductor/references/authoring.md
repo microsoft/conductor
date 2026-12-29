@@ -894,6 +894,12 @@ for_each:
       - to: aggregator
 ```
 
+For `for_each` only, use `failure_mode: collect_errors` instead of
+`continue_on_error` when the next step must read `group_name.errors` even
+if every item fails recoverably. Check `group_name.count` to distinguish empty
+input. Use unique keys. Template, configuration and unclassified provider
+errors still abort the run.
+
 ### Loop Variables
 
 | Variable | Description |

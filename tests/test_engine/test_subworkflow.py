@@ -3566,8 +3566,9 @@ class TestSubWorkflowTerminate:
         }
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["fail_fast", "collect_errors"])
     async def test_failed_terminate_in_for_each_workflow_iteration(
-        self, tmp_workflow_dir: Path
+        self, tmp_workflow_dir: Path, mode: str
     ) -> None:
         """The for_each-of-workflow path (`_execute_subworkflow_with_inputs`) downgrades too.
 
@@ -3607,8 +3608,6 @@ class TestSubWorkflowTerminate:
         parent_path.write_text("dummy", encoding="utf-8")
 
         # for_each over a list of inputs, each iteration runs the sub-workflow.
-        # The first iteration's failed-terminate is what we expect to bubble
-        # up (fail_fast is the default).
         from conductor.config.schema import ForEachDef
 
         config = WorkflowConfig(
@@ -3641,7 +3640,7 @@ class TestSubWorkflowTerminate:
                             workflow="sub.yaml",
                             input_mapping={"item": "{{ item }}"},
                         ),
-                        "failure_mode": "fail_fast",
+                        "failure_mode": mode,
                         "routes": [RouteDef(to="$end")],
                     }
                 ),
@@ -3651,6 +3650,15 @@ class TestSubWorkflowTerminate:
 
         provider = CopilotProvider(mock_handler=lambda *_a, **_kw: {"items": ["x", "y"]})
         engine = WorkflowEngine(config, provider, workflow_path=parent_path)
+
+        if mode == "collect_errors":
+            await engine.run({})
+            errors = engine.context.agent_outputs["loop"]["errors"]
+            assert set(errors) == {"0", "1"}
+            for index, item in enumerate(("x", "y")):
+                assert errors[str(index)]["exception_type"] == "SubworkflowTerminatedError"
+                assert f"iteration {item} failed" in errors[str(index)]["message"]
+            return
 
         # The first iteration's failed-terminate must downgrade to
         # ExecutionError (NOT propagate as WorkflowTerminated through the
