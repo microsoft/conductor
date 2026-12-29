@@ -9177,8 +9177,8 @@ class WorkflowEngine:
         return failure_kind_of(error)
 
     @staticmethod
-    def _failure_message(error: BaseException) -> str:
-        """Bound and redact a failure message before it enters workflow context."""
+    def _failure_message(error: BaseException | str) -> str:
+        """Bound and redact a failure message or suggestion before it enters context."""
         text = Exception.__str__(error) if isinstance(error, ConductorError) else str(error)
         text = text or type(error).__name__
         if (redactor := redaction.current()) is not None:
@@ -12185,6 +12185,20 @@ class WorkflowEngine:
             )
             return str(fallback_index)
 
+    def _can_collect_item_error(self, group: ForEachDef, error: Exception) -> bool:
+        """Only turn known item failures into data, never a broken workflow or teardown."""
+        if self._execution_session.sealed:
+            return False
+        if isinstance(group.agent, SetStepDef):
+            # Conversion and output validation, not templates or ExecutionError
+            # subclasses such as workflow deadlines and budget limits.
+            return type(error) in (ExecutionError, ValidationError)
+        if isinstance(group.agent, WorkflowStepDef) and isinstance(
+            error, SubworkflowTerminatedError
+        ):
+            return True
+        return isinstance(error, AgentTimeoutError) or failure_kind_of(error) is not None
+
     async def _execute_for_each_group(self, for_each_group: ForEachDef) -> ForEachGroupOutput:
         """Execute for-each group with batched parallel execution.
 
@@ -12200,7 +12214,8 @@ class WorkflowEngine:
             for_each_group: The for-each group definition.
 
         Returns:
-            ForEachGroupOutput with aggregated outputs and errors.
+            ForEachGroupOutput with aggregated outputs and errors. ``collect_errors``
+            also returns when every item reports a recoverable failure.
 
         Raises:
             ExecutionError: Based on failure_mode:
@@ -12240,6 +12255,21 @@ class WorkflowEngine:
             empty_outputs = {} if for_each_group.key_by else []
             return ForEachGroupOutput(outputs=empty_outputs, errors={}, count=0)
 
+        collect_errors = for_each_group.failure_mode == "collect_errors"
+        if for_each_group.key_by:
+            item_keys = [
+                self._extract_key_from_item(item, for_each_group.key_by, idx)
+                for idx, item in enumerate(items)
+            ]
+            if collect_errors and len(set(item_keys)) != len(item_keys):
+                raise ExecutionError(
+                    f"For-each group '{for_each_group.name}' requires unique item keys "
+                    "in collect_errors mode",
+                    suggestion="Use a unique key_by field or omit key_by to use item indices.",
+                )
+        else:
+            item_keys = [str(i) for i in range(len(items))]
+
         self._emit(
             "for_each_started",
             {
@@ -12255,15 +12285,6 @@ class WorkflowEngine:
 
         # Create immutable context snapshot (shared across all items)
         context_snapshot = copy.deepcopy(self.context)
-
-        # Extract keys if key_by is specified
-        item_keys: list[str] = []
-        if for_each_group.key_by:
-            for idx, item in enumerate(items):
-                item_keys.append(self._extract_key_from_item(item, for_each_group.key_by, idx))
-        else:
-            # Use index-based keys
-            item_keys = [str(i) for i in range(len(items))]
 
         async def execute_single_item(item: Any, index: int, key: str) -> tuple[str, Any]:
             """Execute a single for-each item with injected loop variables.
@@ -12708,8 +12729,8 @@ class WorkflowEngine:
                         suggestion=suggestion or "Check item data and agent configuration",
                     ) from e
 
-            elif for_each_group.failure_mode == "continue_on_error":
-                # Collect all results and exceptions
+            else:
+                # All non-fail-fast modes drain the batch before applying their policy.
                 results = await asyncio.gather(
                     *[
                         execute_single_item(item, batch_start_idx + i, batch_keys[i])
@@ -12718,83 +12739,44 @@ class WorkflowEngine:
                     return_exceptions=True,
                 )
 
-                # Separate successes and failures
-                for i, result in enumerate(results):
-                    item_key = batch_keys[i]
-
+                for result in results:
                     if isinstance(result, (asyncio.CancelledError, ValidatorInterrupted)):
                         raise result
                     if (
                         isinstance(result, BaseException)
                         and (policy_error := find_gate_policy_error(result)) is not None
                     ):
-                        # A gate-policy refusal fails the run even under continue_on_error.
                         raise policy_error
+
+                for item_key, result in zip(batch_keys, results, strict=True):
                     if isinstance(result, Exception):
-                        # Item failed - store error
+                        if collect_errors and not self._can_collect_item_error(
+                            for_each_group, result
+                        ):
+                            raise result
+                        suggestion = getattr(result, "suggestion", None)
+                        if collect_errors and suggestion:
+                            suggestion = self._failure_message(suggestion)
                         for_each_output.errors[item_key] = ForEachError(
                             item_key=item_key,
                             exception_type=type(result).__name__,
-                            message=str(result),
-                            suggestion=getattr(result, "suggestion", None),
+                            message=self._failure_message(result)
+                            if collect_errors
+                            else str(result),
+                            suggestion=suggestion,
                         )
-                    else:
-                        # Item succeeded - store output
-                        # result is a tuple (key, output) when not an Exception
-                        success_result: tuple[str, Any] = result  # type: ignore[assignment]
-                        key_from_result, output_content = success_result
-                        if for_each_group.key_by:
-                            for_each_output.outputs[key_from_result] = output_content  # type: ignore[index]
-                        else:
-                            for_each_output.outputs.append(output_content)  # type: ignore[union-attr]
-
-            elif for_each_group.failure_mode == "all_or_nothing":
-                # Execute all items and collect results
-                results = await asyncio.gather(
-                    *[
-                        execute_single_item(item, batch_start_idx + i, batch_keys[i])
-                        for i, item in enumerate(batch_items)
-                    ],
-                    return_exceptions=True,
-                )
-
-                # Separate successes and failures
-                for i, result in enumerate(results):
-                    item_key = batch_keys[i]
-
-                    if isinstance(result, (asyncio.CancelledError, ValidatorInterrupted)):
+                    elif isinstance(result, BaseException):
                         raise result
-                    if (
-                        isinstance(result, BaseException)
-                        and (policy_error := find_gate_policy_error(result)) is not None
-                    ):
-                        # A gate-policy refusal fails the run even under continue_on_error.
-                        raise policy_error
-                    if isinstance(result, Exception):
-                        # Item failed - store error
-                        for_each_output.errors[item_key] = ForEachError(
-                            item_key=item_key,
-                            exception_type=type(result).__name__,
-                            message=str(result),
-                            suggestion=getattr(result, "suggestion", None),
-                        )
                     else:
-                        # Item succeeded - store output
-                        # result is a tuple (key, output) when not an Exception
-                        success_result: tuple[str, Any] = result  # type: ignore[assignment]
-                        key_from_result, output_content = success_result
-                        if for_each_group.key_by:
-                            for_each_output.outputs[key_from_result] = output_content  # type: ignore[index]
+                        _, output_content = result
+                        if isinstance(for_each_output.outputs, dict):
+                            for_each_output.outputs[item_key] = output_content
                         else:
-                            for_each_output.outputs.append(output_content)  # type: ignore[union-attr]
+                            for_each_output.outputs.append(output_content)
 
         # Verbose: Log summary
         _group_elapsed = _time.time() - _group_start
-        success_count = (
-            len(for_each_output.outputs)
-            if isinstance(for_each_output.outputs, dict)
-            else len(for_each_output.outputs)
-        )
+        success_count = len(for_each_output.outputs)
         failure_count = len(for_each_output.errors)
         self._emit(
             "for_each_completed",
@@ -12806,7 +12788,7 @@ class WorkflowEngine:
             },
         )
 
-        # Apply failure mode policy (for continue_on_error and all_or_nothing)
+        # collect_errors routes with the collected errors even when no item succeeded.
         if for_each_group.failure_mode == "continue_on_error":
             # Fail if ALL items failed
             if success_count == 0:

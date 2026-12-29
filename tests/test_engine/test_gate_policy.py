@@ -478,7 +478,9 @@ class TestNestedPropagation:
         assert "workflow_completed" not in collector.types()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("mode", ["continue_on_error", "all_or_nothing", "fail_fast"])
+    @pytest.mark.parametrize(
+        "mode", ["continue_on_error", "collect_errors", "all_or_nothing", "fail_fast"]
+    )
     async def test_a_nested_gate_failure_fails_the_run(self, tmp_path: Path, mode: str) -> None:
         _write(tmp_path, "child.yaml", CHILD)
         parent = _write(tmp_path, "parent.yaml", PARENT.replace("FAILURE_MODE", mode))

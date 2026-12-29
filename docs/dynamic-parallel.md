@@ -197,7 +197,7 @@ for_each:
 
 ## Failure Modes
 
-For-each groups support three failure modes:
+For-each groups support four failure modes:
 
 ### fail_fast (Default)
 
@@ -248,21 +248,45 @@ for_each:
 ```json
 {
   "fetchers": {
-    "outputs": {
-      "0": {"data": "..."},
-      "2": {"data": "..."}
-    },
+    "count": 3,
+    "outputs": [{"data": "..."}, {"data": "..."}],
     "errors": {
       "1": {
-        "error": "TimeoutError",
+        "item_key": "1",
+        "exception_type": "ProviderError",
         "message": "Request timed out",
-        "index": 1,
-        "item": "https://slow-api.com"
+        "suggestion": null
       }
     }
   }
 }
 ```
+
+### collect_errors
+
+Use `failure_mode: collect_errors` when a [report or fallback](#routing-from-for-each-groups)
+must run even if the only item, or every item, fails. This mode is only for
+`for_each`. It runs all batches for recoverable failures, then evaluates the
+normal group routes. A failed item does not by itself fail the run or trigger
+a retry of the workflow. Route to `type: terminate` with `status: failed` if
+the run should fail after reporting.
+
+**What is collected:** after retries, the [classified agent failures](workflow-syntax.md#failure-routing-on_failure)
+(`provider_error`, `timeout`, `parse_error`, `schema_error`), individual
+`timeout_seconds` expirations, `set` conversion and output validation errors,
+and an explicit failed `terminate` in a child workflow. A `decision` or `mcp`
+step that returns an error as data still produces an output, not a group error.
+
+**What stops the run:** template and configuration errors, unclassified provider
+errors, unconfirmed teardown, workflow limits, cancellation and gate policy
+refusals. These remain fatal even if another item succeeds.
+With `key_by`, the resolved keys must be unique, including any fallback
+indices. Conductor checks this before dispatching the first item.
+
+`count` includes failed items. If every item fails, `outputs` is empty (`{}`
+with `key_by`, `[]` otherwise) and `errors` contains the failures. For an empty
+source, `count` is zero and both collections are empty. In explicit context
+mode, declare the fields you read, e.g. `input: [processors.outputs, processors.errors, processors.count]`.
 
 ### all_or_nothing
 
@@ -292,7 +316,8 @@ After for-each execution completes, outputs are aggregated based on whether `key
 
 ### Index-Based Outputs (Default)
 
-When `key_by` is **not** specified, outputs are a **list** indexed by position:
+Without `key_by`, `outputs` lists successful results in source order, without
+placeholders. `errors` uses the original zero-based indices as string keys:
 
 ```yaml
 for_each:
@@ -377,7 +402,7 @@ agents:
 
 **Error structure with key_by:**
 
-When using `key_by` with `continue_on_error` or `all_or_nothing` failure modes, errors are keyed using the same extracted keys (or indices if key extraction fails):
+With `key_by`, `errors` uses the same extracted keys as `outputs` (or indices if key extraction fails):
 
 ```json
 {
@@ -388,10 +413,10 @@ When using `key_by` with `continue_on_error` or `all_or_nothing` failure modes, 
     },
     "errors": {
       "KPI-456": {
-        "error": "ValidationError",
+        "item_key": "KPI-456",
+        "exception_type": "ValidationError",
         "message": "Missing required field: metric",
-        "index": 1,
-        "key": "KPI-456"
+        "suggestion": null
       }
     }
   }
@@ -497,27 +522,35 @@ This ensures:
 
 ## Routing from For-Each Groups
 
-For-each groups support routing just like regular agents:
+Use `collect_errors` to handle a batch with no successful items. Check for
+empty input first so it does not trigger the fallback:
 
 ```yaml
 for_each:
   - name: processors
-    source: finder.output.items
+    type: for_each
+    source: workflow.input.rows
     as: item
-    failure_mode: continue_on_error
+    failure_mode: collect_errors
     agent:
-      # ... agent definition ...
+      name: parse_number
+      type: set
+      value: "{{ item }}"
+      output_type: integer
     routes:
-      - to: success_handler
-        when: "{{ processors.outputs | length >= 5 }}"
-      - to: partial_handler
-        when: "{{ processors.outputs | length > 0 }}"
+      - to: $end
+        when: "{{ processors.count == 0 }}"
       - to: failure_handler
+        when: "{{ processors.outputs | length == 0 }}"
+      - to: partial_handler
+        when: "{{ processors.errors | length > 0 }}"
+      - to: success_handler
 ```
 
 **Available in route conditions:**
 - `{{ group_name.outputs }}` - Aggregated outputs
-- `{{ group_name.errors }}` - Errors (if `continue_on_error` or `all_or_nothing`)
+- `{{ group_name.errors }}` - Errors available downstream with `continue_on_error` or `collect_errors`
+- `{{ group_name.count }}` - Number of source items
 - All previous agent outputs
 
 ## Examples
@@ -676,16 +709,17 @@ for_each:
     type: for_each
     source: checker.output.items
     as: item
-    failure_mode: continue_on_error
+    failure_mode: collect_errors
     
     agent:
+      name: validate_item
       prompt: "Validate {{ item }}"
       output:
         valid: { type: boolean }
     
     routes:
       - to: success_path
-        when: "{{ validators.outputs | length == (checker.output.items | length) }}"
+        when: "{{ validators.errors | length == 0 }}"
       - to: partial_path
         when: "{{ validators.outputs | length > 0 }}"
       - to: failure_path
@@ -877,13 +911,13 @@ agents:
 
 ### All Items Failing
 
-**Error**: `"All items failed in for-each group 'processors'"`
+**Error**: `"All items in for-each group 'processors' failed"`
 
 **Solution**:
 1. Check agent prompt is valid for the item structure
 2. Verify items match expected schema
 3. Test with a small sample first
-4. Check verbose logs: `conductor run --log-file debug.log`
+4. If a fallback should handle recoverable failures, use [`collect_errors`](#collect_errors) and route on `processors.errors`.
 
 ### Memory Issues with Large Arrays
 
@@ -910,7 +944,7 @@ for_each:
 2. **Source must be array**: Only list types are supported; dict iteration not supported
 3. **Inline agent only**: Agents must be defined inline, cannot reference existing agents
 4. **No dynamic `max_concurrent`**: Batch size is fixed at workflow definition time
-5. **Key conflicts**: When using `key_by`, duplicate keys cause overwrites
+5. **Key conflicts**: `collect_errors` rejects duplicate keys before processing. Other modes can overwrite results if keys collide.
 
 ## Performance Considerations
 

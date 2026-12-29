@@ -627,7 +627,7 @@ for_each:
     as: string                      # Loop variable name (must be valid identifier)
                                     # Reserved: workflow, context, output, _index, _key
     max_concurrent: integer         # Concurrent limit per batch (default: 10, range: 1-100)
-    failure_mode: string            # "fail_fast" (default), "continue_on_error", "all_or_nothing"
+    failure_mode: string            # "fail_fast" (default), "continue_on_error", "collect_errors", "all_or_nothing"
     key_by: string                  # Optional: path to extract key for dict-based outputs
 
     agent:                          # Inline agent definition (template for each item)

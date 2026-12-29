@@ -2346,7 +2346,9 @@ class ForEachDef(BaseModel):
     as_: str = Field(..., serialization_alias="as", validation_alias="as")
     agent: StepDef
     max_concurrent: int = Field(default=10, ge=1, le=100)
-    failure_mode: Literal["fail_fast", "continue_on_error", "all_or_nothing"] = "fail_fast"
+    failure_mode: Literal["fail_fast", "continue_on_error", "all_or_nothing", "collect_errors"] = (
+        "fail_fast"
+    )
     key_by: str | None = None
     routes: list[RouteDef] = Field(default_factory=list)
 

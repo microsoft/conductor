@@ -2436,6 +2436,7 @@ The following names cannot be used for the `as` parameter:
 
 - **`fail_fast`** (recommended): Stop immediately on first agent failure
 - **`continue_on_error`**: Run all agents; proceed if at least one succeeds
+- **[`collect_errors`](dynamic-parallel.md#collect_errors)** (`for_each` only): Proceed even if every item has a recoverable failure. Template, configuration and unclassified provider errors remain fatal. `key_by` must produce unique keys.
 - **`all_or_nothing`**: Run all agents; fail if any agent fails
 
 ### Accessing Parallel Outputs
@@ -2491,7 +2492,7 @@ agents:
 Structure:
 - **Without `key_by`**: `{{ group_name.outputs[index].field }}` - Array access
 - **With `key_by`**: `{{ group_name.outputs["key"].field }}` - Dict access
-- `{{ group_name.errors }}` - Dict of failed items (if `continue_on_error` or `all_or_nothing`)
+- `{{ group_name.errors }}` - Dict of failed items available downstream with `continue_on_error` or `collect_errors`
 
 ## Routes
 

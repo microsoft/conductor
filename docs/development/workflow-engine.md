@@ -74,7 +74,10 @@ human-in-the-loop surfaces (gates and the Esc/Ctrl+G interrupt listener).
   rejects `$continue` where the engine never evaluates it (parallel members, for-each inline
   agents, human gate `routes` / option `route`, questions `abort_route`).
 - Parallel / for-each `failure_mode`: `fail_fast` (default), `continue_on_error`,
-  `all_or_nothing`.
+  `all_or_nothing`. Only `for_each` also accepts [`collect_errors`](../dynamic-parallel.md#collect_errors).
+  It requires unique resolved keys and routes even when all items fail recoverably.
+  `_can_collect_item_error` uses `failure_kind_of` for provider failures; never infer a
+  classification from error text. Keep gate refusals and cancellation ahead of item handling.
 - Tool resolution (`src/conductor/executor/agent.py::resolve_agent_tools`): omitted `tools:` = all
   workflow tools, `[]` = none, a list = that subset (must be declared at workflow level). How each
   provider honors the list is in [providers](providers.md).
