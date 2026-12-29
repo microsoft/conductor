@@ -45,7 +45,13 @@ from conductor.engine.workspace_claim import (
     workspace_claim_path,
 )
 from conductor.events import WorkflowEvent, WorkflowEventEmitter
-from conductor.exceptions import CheckpointError, ConfigurationError, ExecutionError, TemplateError
+from conductor.exceptions import (
+    CheckpointError,
+    ConfigurationError,
+    ExecutionError,
+    TemplateError,
+    WorkflowTerminated,
+)
 from conductor.execution import (
     AgentResult,
     AgentSpec,
@@ -59,7 +65,7 @@ from conductor.execution import (
     WorkspaceLease,
 )
 from conductor.execution import errors as execution_errors
-from conductor.execution.docker import DockerRunnerBackend, _RunnerState
+from conductor.execution.docker import _CLI_TIMEOUT_RC, DockerRunnerBackend, _RunnerState
 from conductor.execution.docker_paths import DockerAgentPathMapping
 from conductor.execution.errors import WorkspaceAttachError
 from conductor.execution.types import McpServerSpec, McpStdioTarget
@@ -229,6 +235,48 @@ agents:
             await asyncio.gather(root, return_exceptions=True)
             for attempt in (first, second):
                 await asyncio.gather(*attempt._execution_session._resource_tasks)
+
+
+@pytest.mark.parametrize(
+    ("rc", "suffix", "released"),
+    [
+        pytest.param(1, "", True, id="exact"),
+        pytest.param(1, "-other", False, id="wrong-name"),
+        pytest.param(1, "\nconnection lost", False, id="extra-error"),
+        pytest.param(_CLI_TIMEOUT_RC, "", False, id="timeout"),
+    ],
+)
+async def test_docker_volume_removal_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rc: int, suffix: str, released: bool
+) -> None:
+    # Requirement: only exact absence after a failed removal permits reuse; never retry the write.
+    backend, _, _, log = install_docker_processes(tmp_path, monkeypatch)
+    engine = lifecycle_engine(tmp_path, entry="stop")
+    engine._execution_session.backends["docker"] = backend
+    original = backend._run_docker
+
+    async def removal(argv: Sequence[str]) -> tuple[int, str, str]:
+        result = await original(argv)
+        if tuple(argv[:2]) == ("volume", "rm"):
+            return rc, "", f"Error response from daemon: no such volume: {argv[-1]}{suffix}"
+        return result
+
+    monkeypatch.setattr(backend, "_run_docker", removal)
+    with (
+        patch(
+            "conductor.engine.workflow.prepare_run_bundle", return_value=retained_bundle(tmp_path)
+        ),
+        pytest.raises(WorkflowTerminated),
+    ):
+        await engine.run({})
+
+    removals = [cmd[-1] for cmd in docker_commands(log) if cmd[:2] == ["volume", "rm"]]
+    assert removals == ["conductor-ws-retention-engine"]
+    if released:
+        acquire_workspace_claim("retention-engine").release()
+    else:
+        with pytest.raises(WorkspaceClaimError, match="held by PID"):
+            acquire_workspace_claim("retention-engine")
 
 
 async def test_docker_handoff_ephemeral_claim_failure(

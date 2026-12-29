@@ -685,6 +685,12 @@ class ExecutionResolverSession:
         ):
             self._lease_generation.revoke()
             for task, (backend, lease) in docker.items():
+                if not self.cleanup_uncertain:
+                    logger.warning(
+                        "Docker cleanup deadline expired before the sweep for lease %r; "
+                        "verify resource labels and mounts before manual cleanup.",
+                        self.redactor.scrub(lease.lease_id),
+                    )
                 state = backend._issued_state(lease)
                 if state is not None:
                     task.add_done_callback(lambda _, b=backend, s=state: b._forget(s))

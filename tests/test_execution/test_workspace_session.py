@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -17,7 +17,11 @@ from conductor.config.environment import builtin_local_environment
 from conductor.config.loader import load_config
 from conductor.engine.execution_resolution import BACKEND_FACTORIES, ExecutionResolverSession
 from conductor.engine.run_manifest import compile_run_manifest
-from conductor.engine.workspace_claim import acquire_workspace_claim
+from conductor.engine.workspace_claim import (
+    WorkspaceClaim,
+    WorkspaceClaimError,
+    acquire_workspace_claim,
+)
 from conductor.exceptions import ConfigurationError, ExecutionError
 from conductor.execution import (
     LocalRunnerBackend,
@@ -27,6 +31,7 @@ from conductor.execution import (
     WorkspaceLease,
 )
 from conductor.execution.docker import DockerRunnerBackend, _DockerAdmission
+from conductor.execution.errors import ExecutionSpecError
 from conductor.execution.types import BundleRef, CommandSpec, ResolvedExecutionSpec
 from tests.test_execution.test_docker_agent_realm import _bundle, _rows, _spec
 
@@ -197,6 +202,64 @@ async def test_late_docker_prepare_not_published(
         assert log.read_bytes() == before
         assert not backend._lease_states, result
     assert isinstance(result[0], ExecutionError)
+
+
+@pytest.mark.parametrize("confirmed", [True, False], ids=["confirmed", "lost"])
+async def test_unpublished_docker_create_fences_handoff(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path], mcp_run: RunSpec, confirmed: bool
+) -> None:
+    # Requirement: even an unpublished volume write fences reuse until its response is confirmed.
+    backend, log, store = fake_realm
+    session = ExecutionResolverSession(builtin_local_environment())
+    session.begin_generation()
+    generation = session._lease_generation
+    generation.claim = acquire_workspace_claim(mcp_run.run_id)
+    held, respond = asyncio.Event(), asyncio.Event()
+    cli = backend._run_docker
+
+    async def hold_create(argv: Sequence[str]) -> tuple[int, str, str]:
+        result = await cli(argv)
+        if tuple(argv[:2]) == ("volume", "create"):
+            assert result[0] == 0
+            held.set()
+            await asyncio.wait_for(respond.wait(), 10)
+            if not confirmed:
+                raise ConnectionError("volume create response lost")
+        return result
+
+    await session.prepare_leases(
+        replace(mcp_run, workspace_persistence="durable"), claim_active=True
+    )
+    with (
+        patch.dict(BACKEND_FACTORIES, docker=lambda: backend),
+        patch.object(backend, "_run_docker", hold_create),
+    ):
+        pending = asyncio.create_task(session.ensure_backends(["docker"]))
+        try:
+            await asyncio.wait_for(held.wait(), 10)
+            before = log.read_bytes()
+            volumes = json.loads(store.read_text())["volumes"]
+            assert f"conductor-ws-{mcp_run.run_id}" in volumes
+            assert "docker" not in session.backends and session.lease_for_backend("docker") is None
+            await asyncio.wait_for(session.finalize_leases("cancelled", retain=True), 5)
+            generation.handoff(WorkspaceClaim.release)
+            assert not pending.done()
+            with pytest.raises(WorkspaceClaimError, match="held by PID"):
+                acquire_workspace_claim(mcp_run.run_id)
+        finally:
+            respond.set()
+            (result,) = await asyncio.wait_for(asyncio.gather(pending, return_exceptions=True), 5)
+
+    if confirmed:
+        assert isinstance(result, ExecutionSpecError)
+        acquire_workspace_claim(mcp_run.run_id).release()
+    else:
+        assert isinstance(result, ConnectionError)
+        with pytest.raises(WorkspaceClaimError, match="held by PID"):
+            acquire_workspace_claim(mcp_run.run_id)
+    assert "docker" not in session.backends and session.lease_for_backend("docker") is None
+    assert log.read_bytes() == before
+    assert json.loads(store.read_text())["volumes"] == volumes
 
 
 async def test_docker_root_claim_stale_resource() -> None:
@@ -411,6 +474,9 @@ async def test_docker_cleanup_result_sequential_runner(
     assert not json.loads(store.read_text())["volumes"]
 
 
+@pytest.mark.skipif(
+    sys.platform not in ("linux", "win32"), reason="Managed local custody requires Linux or Windows"
+)
 @pytest.mark.parametrize("confirmed", [True, False])
 async def test_docker_cleanup_result_mixed(
     fake_realm: tuple[DockerRunnerBackend, Path, Path], mcp_run: RunSpec, confirmed: bool

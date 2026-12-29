@@ -20,12 +20,13 @@ from conductor.mcp.manager import MCPManager
 from tests.test_execution.test_docker_agent_realm import _bundle, _rows, _spec
 
 
-@pytest.mark.parametrize("mode", ["error", "late", "success", "retain"])
+@pytest.mark.parametrize("mode", ["error", "late", "deadline", "success", "retain"])
 async def test_docker_partial_shutdown(
     fake_realm: tuple[DockerRunnerBackend, Path, Path],
     tmp_path: Path,
     mcp_spec: McpServerSpec,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     mode: str,
 ) -> None:
     # Requirement: a blocked or failed SDK close cannot strand a runner or authorize a sweep.
@@ -59,6 +60,17 @@ async def test_docker_partial_shutdown(
         return result
 
     monkeypatch.setattr(backend, "_run_docker", observe)
+    if mode == "deadline":
+        # Requirement: timely releases followed by a missed sweep warrant a lease warning only.
+        finish = session._finish_lease_releases
+
+        async def resume_after_deadline(attempts: set[asyncio.Future[None]]) -> None:
+            await asyncio.gather(*attempts)
+            session.cleanup_deadline = asyncio.get_running_loop().time()
+            await finish(attempts)
+
+        monkeypatch.setattr(session, "_finish_lease_releases", resume_after_deadline)
+
     before = len(_rows(log))
     root = asyncio.create_task(session.finalize_leases("succeeded", retain=mode == "retain"))
     try:
@@ -84,9 +96,20 @@ async def test_docker_partial_shutdown(
     assert stopped.is_set() and not state["containers"]
     assert ["rm", "-f", target.args[-1]] in commands
     assert session.cleanup_uncertain is (mode in {"late", "error"})
-    assert sum(cmd[0] == "ps" for cmd in commands) == int(not session.cleanup_uncertain)
+    assert sum(cmd[0] == "ps" for cmd in commands) == int(mode in {"success", "retain"})
     assert bool(state["volumes"]) is (mode != "success")
     assert not backend._lease_states
+    warnings = [
+        record.message
+        for record in caplog.records
+        if record.levelname == "WARNING" and "Docker cleanup deadline" in record.message
+    ]
+    if mode == "deadline":
+        assert not any(cmd[:2] == ["volume", "rm"] for cmd in commands)
+        assert len(warnings) == 1
+        assert lease.lease_id in warnings[0] and "sweep" in warnings[0]
+    else:
+        assert not warnings
 
 
 async def test_failed_release_refuses_workspace_disposal(
