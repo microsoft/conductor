@@ -3999,7 +3999,8 @@ class WorkflowEngine:
         Renders each input_mapping expression against the provided context and
         attempts JSON parsing for type coercion (so ``"5"`` becomes ``int(5)``
         and ``"[1,2]"`` becomes a list). Falls back to the raw rendered string
-        if JSON parsing fails.
+        if JSON parsing fails. A single outer expression that yields a native bool
+        or None keeps that value.
 
         When no input_mapping is defined, forwards the parent's workflow.input
         values as-is.
@@ -4013,16 +4014,27 @@ class WorkflowEngine:
         """
         if agent.input_mapping is not None:
             renderer = TemplateRenderer()
+            native_values: list[bool | None] = []
+
+            def record(value: Any) -> Any:
+                if value is None or isinstance(value, bool):
+                    native_values.append(value)
+                return value
+
             sub_inputs: dict[str, Any] = {}
             for key, template_expr in agent.input_mapping.items():
+                native_values.clear()
                 try:
-                    rendered = renderer.render(template_expr, context)
+                    rendered = renderer.render(template_expr, context, capture_output=record)
                 except Exception as e:
                     raise ExecutionError(
                         f"Failed to render input_mapping key '{key}' for agent '{agent.name}': {e}",
                         suggestion=f"Check that the expression '{template_expr}' "
                         "references valid context variables.",
                     ) from e
+                if native_values:
+                    sub_inputs[key] = native_values[0]
+                    continue
                 # Attempt JSON parse for type coercion (int, list, dict, bool, null).
                 # Falls back to raw string if the value isn't valid JSON.
                 try:

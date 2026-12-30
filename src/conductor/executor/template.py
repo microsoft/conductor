@@ -19,6 +19,7 @@ from jinja2 import (
     TemplateNotFound,
     TemplateSyntaxError,
     Undefined,
+    nodes,
 )
 from jinja2 import UndefinedError as Jinja2UndefinedError
 
@@ -27,6 +28,8 @@ from conductor.exceptions import ConfigurationError, TemplateError
 from conductor.file_string import FileString
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from conductor.bundle.oci_source import OciWorkflowFiles
 
 
@@ -196,12 +199,45 @@ class TemplateRenderer:
             return default
         return value
 
-    def render(self, template: str, context: dict[str, Any]) -> str:
+    @staticmethod
+    def _capture_single_output(env: Environment, template: str) -> nodes.Template:
+        parsed = env.parse(template)
+        # Assignments, macro definitions and whitespace do not count as outer output.
+        writers = [
+            (node, index)
+            for node in parsed.body
+            if not isinstance(node, (nodes.Assign, nodes.AssignBlock, nodes.Macro))
+            for index, part in enumerate(node.nodes if isinstance(node, nodes.Output) else [node])
+            if not (isinstance(part, nodes.TemplateData) and part.data.isspace())
+        ]
+        if len(writers) == 1:
+            output, index = writers[0]
+            if isinstance(output, nodes.Output) and not isinstance(
+                expr := output.nodes[index], nodes.TemplateData
+            ):
+                output.nodes[index] = nodes.Call(
+                    nodes.EnvironmentAttribute("capture_output"),
+                    [expr],
+                    [],
+                    None,
+                    None,
+                    lineno=expr.lineno,
+                )
+        return parsed
+
+    def render(
+        self,
+        template: str,
+        context: dict[str, Any],
+        *,
+        capture_output: Callable[[Any], Any] | None = None,
+    ) -> str:
         """Render a template string with the given context.
 
         Args:
             template: Jinja2 template string.
             context: Variables available in the template.
+            capture_output: Optional hook for a single outer expression in an inline template.
 
         Returns:
             Rendered string.
@@ -245,6 +281,10 @@ class TemplateRenderer:
                     check_oci_template_routes(path.read_text(encoding="utf-8"), template, path)
                 code = env.compile(str(template), filename=str(template.source_path))
                 tmpl = env.template_class.from_code(env, code, env.globals)
+            elif capture_output is not None:
+                env = self.env.overlay()
+                env.extend(capture_output=capture_output)
+                tmpl = env.from_string(self._capture_single_output(env, template))
             else:
                 tmpl = self.env.from_string(template)
             return tmpl.render(**context)
