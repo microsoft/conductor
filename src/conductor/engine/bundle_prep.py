@@ -2,11 +2,10 @@
 
 Bundle materialization is an execution preflight concern, not an execution
 backend concern: this module may depend on ``conductor.bundle`` while the leaf
-``conductor.execution`` package remains transport-neutral. A root run scans
-the statically knowable sub-workflow closure so a Docker-only child has its
-bundle ready before execution starts. ``ExecutionResolverSession`` repeats the
-same materialization defensively when a backend is discovered only at child
-construction time.
+``conductor.execution`` package remains transport-neutral. Root preparation
+includes statically known children that use remote shared workspaces or
+retained local files. ``ExecutionResolverSession`` materializes a missing
+bundle if it discovers a consumer only at child construction time.
 
 Every resume reuses or republishes the content-addressed bundle. Ephemeral
 workspaces prepare fresh leases; retained workspaces attach their prior leases.
@@ -48,6 +47,8 @@ from conductor.config.schema import (
 )
 from conductor.digest import canonical_json_digest
 from conductor.engine.run_manifest import (
+    BACKEND_CAPABILITY_PROVIDERS,
+    BackendCapabilityProvider,
     ResolvedRunManifest,
     RunPreflight,
     effective_profile_name,
@@ -96,11 +97,32 @@ def _workflow_steps(config: WorkflowConfig) -> list[WorkflowStepDef]:
     return steps
 
 
+def requires_remote_bundle(backend_name: str, provider: BackendCapabilityProvider | None) -> bool:
+    """Local shares a workspace too, but only retained local consumers need a copy."""
+    return (
+        backend_name != "local"
+        and provider is not None
+        and provider.capabilities().shared_workspace
+    )
+
+
+def _remote_bundle_by_name(name: str) -> bool:
+    return requires_remote_bundle(name, BACKEND_CAPABILITY_PROVIDERS.get(name))
+
+
+def _step_requires_bundle(backend: str, step: ExecutableStepBase, retained_local: bool) -> bool:
+    return _remote_bundle_by_name(backend) or (
+        retained_local
+        and backend == "local"
+        and isinstance(step, (AgentDef, ScriptStepDef, MCPStepDef))
+    )
+
+
 def scan_subworkflow_docker_usage(
     workflow_path: Path,
     environment: ResolvedEnvironment,
 ) -> bool | None:
-    """Scan a workflow closure for Docker-backed executable steps offline."""
+    """Compatibility wrapper for offline scans of remote shared-workspace consumers."""
     return scan_subworkflow_bundle_usage(workflow_path, environment)
 
 
@@ -110,13 +132,14 @@ def scan_subworkflow_bundle_usage(
     *,
     retained_local: bool = False,
 ) -> bool | None:
-    """Scan the closure once for Docker or actual retained-local consumers.
+    """Scan the closure once for remote shared-workspace or retained local consumers.
 
     Returns ``True`` when a consumer is found, ``False`` when the complete scanned
-    closure needs no bundle, and ``None`` when an offline sub-workflow reference
-    cannot be resolved. The unknown result deliberately triggers full bundle
-    collection, whose typed ``BundleUnfetchedError`` gives the actionable hard
-    failure instead of letting a potentially Docker-backed child go unnoticed.
+    closure needs no bundle, and ``None`` when usage cannot be determined, such as
+    for a missing path, an unresolved sub-workflow reference, or the nesting-depth
+    limit. Run preparation treats ``None`` as a reason to perform full collection,
+    which surfaces the underlying error. For example, an unavailable offline
+    reference may raise ``BundleUnfetchedError``.
     """
     root = Path(os.path.abspath(os.path.normpath(workflow_path.expanduser())))
     resolver = _Collector(root, environment, False, lambda message: logger.warning("%s", message))
@@ -149,11 +172,7 @@ def scan_subworkflow_bundle_usage(
                     suggestion="Define the profile in the environment document, or point the "
                     "step at one of the defined profiles.",
                 )
-            if profile.backend == "docker" or (
-                retained_local
-                and profile.backend == "local"
-                and isinstance(step, (AgentDef, ScriptStepDef, MCPStepDef))
-            ):
+            if _step_requires_bundle(profile.backend, step, retained_local):
                 return True
 
         if depth >= MAX_SUBWORKFLOW_DEPTH and _workflow_steps(config):
@@ -237,7 +256,7 @@ async def prepare_run_bundle(
 
     The first gate examines the already-resolved in-memory environment and is
     intentionally before every path probe or loader call. An environment with
-    no Docker profile and no retention therefore preserves the ordinary local
+    no remote shared workspace and no retention preserves the ordinary local
     path with zero bundle I/O. A workflow step's technical local placement is
     not a filesystem consumer; only its child's actual placement can opt in.
     """
@@ -249,11 +268,14 @@ async def prepare_run_bundle(
         "on-failure",
     }
     if not retained_local and not any(
-        profile.backend == "docker" for profile in environment.document.profiles.values()
+        _remote_bundle_by_name(profile.backend)
+        for profile in environment.document.profiles.values()
     ):
         return None
 
-    needs_bundle = any(profile.backend == "docker" for profile in manifest.profiles.values())
+    needs_bundle = any(
+        _remote_bundle_by_name(profile.backend) for profile in manifest.profiles.values()
+    )
     preflight = manifest._preflight
     if not needs_bundle:
         if workflow_path is None:
@@ -264,19 +286,15 @@ async def prepare_run_bundle(
                 for key, step in _executable_steps(active):
                     name = effective_profile_name(step, key, active.workflow.defaults, environment)
                     backend = environment.document.profiles[name].backend
-                    if backend == "docker" or (
-                        retained_local
-                        and backend == "local"
-                        and isinstance(step, (AgentDef, ScriptStepDef, MCPStepDef))
-                    ):
+                    if _step_requires_bundle(backend, step, retained_local):
                         needs_bundle = True
-        elif retained_local:
+        else:
             needs_bundle = (
-                scan_subworkflow_bundle_usage(workflow_path, environment, retained_local=True)
+                scan_subworkflow_bundle_usage(
+                    workflow_path, environment, retained_local=retained_local
+                )
                 is not False
             )
-        else:
-            needs_bundle = scan_subworkflow_docker_usage(workflow_path, environment) is not False
     if not needs_bundle:
         return None
     return await materialize_run_bundle(
