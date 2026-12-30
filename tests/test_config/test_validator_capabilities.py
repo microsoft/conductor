@@ -800,11 +800,11 @@ class TestConcurrencyCrossCheck:
                 AgentDef(name="b", prompt="hi"),
                 AgentDef(name="entry", prompt="hi"),
             ],
-            parallel=[ParallelGroup(name="entry", agents=["a", "b"])],
+            parallel=[ParallelGroup(name="grp", agents=["a", "b"])],
         )
         # Re-anchor entry_point to the parallel group; the workflow builder
         # picks agents[0] otherwise.
-        config.workflow.entry_point = "entry"
+        config.workflow.entry_point = "grp"
         with pytest.raises(ConfigurationError, match="not safe to run in parallel"):
             validate_workflow_config(config)
 
@@ -2050,9 +2050,9 @@ class TestSharedSessionKeyConcurrency:
                 AgentDef(name="b", prompt="hi", session_key="shared"),
                 AgentDef(name="entry", prompt="hi"),
             ],
-            parallel=[ParallelGroup(name="entry", agents=["a", "b"])],
+            parallel=[ParallelGroup(name="grp", agents=["a", "b"])],
         )
-        config.workflow.entry_point = "entry"
+        config.workflow.entry_point = "grp"
         with pytest.raises(ConfigurationError, match="Concurrent executions cannot share"):
             validate_workflow_config(config)
 
