@@ -11,6 +11,42 @@ Pending changes are collected as fragment files in [`changelog.d/`](changelog.d/
 and compiled into this file at release time.
 
 <!-- towncrier release notes start -->
+## [0.1.59] - 2026-12-30
+
+### Added
+
+- `for_each` groups can use [`failure_mode: collect_errors`](docs/dynamic-parallel.md#collect_errors)
+  to route with `outputs`, `errors`, and `count` even when every item fails
+  recoverably. Empty input still produces no errors. Configuration and template
+  errors, cancellations, gate refusals, and workflow limits still stop the run.
+  Use unique `key_by` values or omit `key_by` to use item indices. Existing
+  failure modes, defaults, and static parallel groups are unchanged. (#769)
+
+### Fixed
+
+- Once workflow teardown starts, Docker runner and staging shutdown no longer
+  waits for MCP closure or an earlier backend to finish. Each MCP connection
+  still closes its SDK before its target. Conductor warns and leaves the
+  workspace volume in place if required releases or volume ownership cannot
+  be confirmed, including release of a managed local workspace in mixed runs.
+  This does not change how long a step takes to reach teardown. (#768)
+- Docker cleanup is now scoped to the workspace lease for each attempt, so a
+  late inventory response from an older attempt cannot remove a resumed run’s
+  containers. A retained workspace can be reattached on the same backend. An
+  unconfirmed Docker write can hold the local claim and block another attempt
+  while the owner is alive. This protection applies on one host with a shared
+  `CONDUCTOR_HOME`; it cannot recall commands already sent to Docker. After a
+  lost connection, controller death, or a claim warning, verify ownership,
+  labels, workspace incarnation, and mounts before retrying. See the
+  [Docker recovery guidance](docs/design/docker-backend.md#orphaned-resource-cleanup).
+  No checkpoint, Docker label, or CLI format migration is required. (#768)
+- When you interrupt a Claude or OpenAI agent between model calls and keep its
+  partial result, completed calls now count toward total tokens, cost, and
+  audit-mode budget warnings. The context-window display still uses the most
+  recent call’s input size. This does not recover usage for an in-flight call
+  or change accounting when you give guidance or resume from the dashboard. (#770)
+
+
 ## [0.1.58] - 2026-12-29
 
 ### Added
