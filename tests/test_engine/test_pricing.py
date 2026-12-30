@@ -618,6 +618,9 @@ class TestPricingIntegration:
             pytest.param(("claude-opus-4-5", "claude-opus-4.5", "opus-4.5"), id="opus-4.5"),
             pytest.param(("claude-sonnet-4-5", "claude-sonnet-4.5", "sonnet-4.5"), id="sonnet-4.5"),
             pytest.param(("claude-haiku-4-5", "claude-haiku-4.5", "haiku-4.5"), id="haiku-4.5"),
+            pytest.param(("claude-opus-5-6", "claude-opus-5.6"), id="opus-5.6"),
+            pytest.param(("claude-sonnet-5-6", "claude-sonnet-5.6"), id="sonnet-5.6"),
+            pytest.param(("claude-fable-5-2", "claude-fable-5.2"), id="fable-5.2"),
             pytest.param(("claude-opus-5-5", "claude-opus-5.5"), id="opus-5.5"),
             pytest.param(("claude-sonnet-5-5", "claude-sonnet-5.5"), id="sonnet-5.5"),
             pytest.param(("claude-fable-5-1", "claude-fable-5.1"), id="fable-5.1"),
@@ -657,6 +660,24 @@ def test_claude_5_5_models_do_not_inherit_claude_5_rates() -> None:
     assert calculate_cost("claude-opus-5-5", 1_000_000, 1_000_000) == 24.0
 
 
+@pytest.mark.usefixtures("without_llm_prices")
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        # 100k uncached, 900k read from cache and 50k output, at the published rates.
+        ("claude-opus-5-6", 0.40 + 0.18 + 1.00),
+        ("claude-sonnet-5-6", 0.20 + 0.09 + 0.50),
+        ("claude-fable-5-2", 0.80 + 0.18 + 2.00),
+        ("claude-fable-5", 1.00 + 0.90 + 2.50),
+    ],
+)
+def test_newer_claude_5_models_cost_their_published_rate(model: str, expected: float) -> None:
+    """Neither unpriced nor at the rate of an older Claude 5 model, bare or dated."""
+    for name in (model, f"{model}-20261201"):
+        cost = calculate_cost(name, 1_000_000, 50_000, cache_read_tokens=900_000)
+        assert cost == pytest.approx(expected)
+
+
 @pytest.mark.parametrize("version", ["6", "7", "8"])
 def test_dashed_opus_4_x_ids_do_not_inherit_claude_opus_4_rates(version: str) -> None:
     """The API id ``claude-opus-4-X`` must price like ``claude-opus-4.X``, bare or dated."""
@@ -676,6 +697,10 @@ def test_sonnet_5_5_cache_read_is_priced_at_published_rate(model: str) -> None:
 @pytest.mark.parametrize(
     ("model", "cache_read", "cache_write"),
     [
+        ("claude-opus-5-6", 0.20, 5.00),
+        ("claude-sonnet-5-6", 0.10, 2.50),
+        ("claude-fable-5-2", 0.20, 10.00),
+        ("claude-fable-5", 1.00, 12.50),
         ("claude-fable-5-1", 0.25, 12.50),
         ("claude-fable-5.1", 0.25, 12.50),
         ("claude-sonnet-5", 0.20, 2.50),

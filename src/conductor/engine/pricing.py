@@ -292,8 +292,32 @@ DEFAULT_PRICING: dict[str, ModelPricing] = {
         cache_read_per_mtok=0.50,
         cache_write_per_mtok=6.25,
     ),
-    # Claude 5.5 models have their own rates; without exact keys the
+    "claude-fable-5": ModelPricing(
+        input_per_mtok=10.00,
+        output_per_mtok=50.00,
+        cache_read_per_mtok=1.00,
+        cache_write_per_mtok=12.50,
+    ),
+    # Later Claude 5 models have their own rates; without exact keys the
     # versioned-suffix fallback prices them at the older Claude 5 rate.
+    "claude-opus-5-6": ModelPricing(
+        input_per_mtok=4.00,
+        output_per_mtok=20.00,
+        cache_read_per_mtok=0.20,
+        cache_write_per_mtok=5.00,
+    ),
+    "claude-sonnet-5-6": ModelPricing(
+        input_per_mtok=2.00,
+        output_per_mtok=10.00,
+        cache_read_per_mtok=0.10,
+        cache_write_per_mtok=2.50,
+    ),
+    "claude-fable-5-2": ModelPricing(
+        input_per_mtok=8.00,
+        output_per_mtok=40.00,
+        cache_read_per_mtok=0.20,
+        cache_write_per_mtok=10.00,
+    ),
     "claude-opus-5-5": ModelPricing(
         input_per_mtok=4.00,
         output_per_mtok=20.00,
@@ -313,7 +337,25 @@ DEFAULT_PRICING: dict[str, ModelPricing] = {
         cache_write_per_mtok=12.50,
     ),
     # The SDK also reports dotted names (claude-*-X.Y) and the ``-`` fallback
-    # does not cover them, so each 5.5 model needs both spellings.
+    # does not cover them, so each of these models needs both spellings.
+    "claude-opus-5.6": ModelPricing(
+        input_per_mtok=4.00,
+        output_per_mtok=20.00,
+        cache_read_per_mtok=0.20,
+        cache_write_per_mtok=5.00,
+    ),
+    "claude-sonnet-5.6": ModelPricing(
+        input_per_mtok=2.00,
+        output_per_mtok=10.00,
+        cache_read_per_mtok=0.10,
+        cache_write_per_mtok=2.50,
+    ),
+    "claude-fable-5.2": ModelPricing(
+        input_per_mtok=8.00,
+        output_per_mtok=40.00,
+        cache_read_per_mtok=0.20,
+        cache_write_per_mtok=10.00,
+    ),
     "claude-opus-5.5": ModelPricing(
         input_per_mtok=4.00,
         output_per_mtok=20.00,
