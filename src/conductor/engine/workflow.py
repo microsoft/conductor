@@ -1108,8 +1108,9 @@ class WorkflowEngine:
         self._pricing_hook_priced_any = False
         self._pricing_hook_silent_warned = False
 
-        # One-time latch so the "budget set but no pricing" degraded warning
-        # is emitted at most once per workflow run (see _check_budget).
+        # One-time latch so the "budget set but no pricing" degraded warning,
+        # for all or some executions, is emitted at most once per workflow run
+        # (see _check_budget).
         self._budget_unpriced_warned = False
 
         # One-time latch so an impossible used > max context-window pair
@@ -2213,8 +2214,9 @@ class WorkflowEngine:
 
         When a budget is configured but token usage carries no pricing
         (e.g. an unpriced model), cost cannot be computed and the budget
-        cannot be enforced. A one-time degraded warning is emitted so the
-        silent no-op is visible.
+        cannot be enforced. When only some executions have no pricing, the
+        budget covers the others. In both cases a one-time degraded warning
+        is emitted so the gap is visible.
         """
         if self.limits.budget_usd is None:
             return
@@ -2231,11 +2233,23 @@ class WorkflowEngine:
                 logger.warning(
                     "Cost budget set ($%.2f) but no pricing is available for the "
                     "models used (%d tokens spent so far); the budget cannot be "
-                    "enforced. Add limits.budget pricing overrides or use a priced model.",
+                    "enforced. Add cost.pricing entries or use a priced model.",
                     self.limits.budget_usd,
                     summary.total_tokens,
                 )
             return
+
+        # Partly degraded: ``cost`` leaves out executions without pricing. Warn
+        # before the check, which raises in enforce mode.
+        if summary.has_unpriced and not self._budget_unpriced_warned:
+            self._budget_unpriced_warned = True
+            logger.warning(
+                "Cost budget set ($%.2f) but no pricing is available for %s; that "
+                "spend does not count toward the budget. Add cost.pricing entries or "
+                "use a priced model.",
+                self.limits.budget_usd,
+                ", ".join(summary.unpriced_models) or "an unknown model",
+            )
 
         result = self.limits.check_budget(cost)
         if not result.exceeded:

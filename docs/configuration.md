@@ -1064,6 +1064,9 @@ workflow:
   hard lifetime stop; `audit` only warns
 - Sub-workflow spend is merged into the parent budget, so a parent-level
   budget accounts for delegated `type: workflow` cost
+- Spend on models without pricing does not count toward the budget. The first
+  time this happens in a run, a warning names the models; add `cost.pricing`
+  entries to count them
 - When `budget_usd` is not set, no budget tracking occurs
 
 **Recommended graduation path**:
