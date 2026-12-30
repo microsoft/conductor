@@ -14,12 +14,14 @@ from typing import Any
 
 import pytest
 
+import conductor.config.environment as environment_module
 import conductor.engine.bundle_prep as bundle_prep
 import conductor.engine.execution_resolution as resolution_module
 from conductor.bundle.collector import CollectedAgentDependencies, CollectedBundle, _Collector
 from conductor.bundle.errors import BundleRootEscapeError, BundleUnfetchedError
 from conductor.bundle.model import BundleManifest
 from conductor.config.environment import (
+    AcaProfileOptions,
     DockerProfileOptions,
     EnvironmentDocument,
     ProfileDefinition,
@@ -117,8 +119,8 @@ class RecordingLocalBackend(LocalRunnerBackend):
 
 
 class RecordingDockerBackend(StubBackend):
-    def __init__(self) -> None:
-        super().__init__("docker")
+    def __init__(self, name: str = "docker") -> None:
+        super().__init__(name)
         self.attach_calls: list[tuple[RunSpec, WorkspaceIdentity, bool]] = []
 
     def capabilities(self) -> RunnerCapabilities:
@@ -126,7 +128,7 @@ class RecordingDockerBackend(StubBackend):
 
     async def prepare_run(self, run: RunSpec) -> WorkspaceLease:
         self.prepare_calls.append(run)
-        return WorkspaceLease(run.run_id, "docker", "one")
+        return WorkspaceLease(run.run_id, self.name, "one")
 
     async def attach_run(
         self,
@@ -136,7 +138,7 @@ class RecordingDockerBackend(StubBackend):
         expect_staged: bool = False,
     ) -> WorkspaceLease:
         self.attach_calls.append((run, identity, expect_staged))
-        return WorkspaceLease(identity.lease_id, "docker", identity.incarnation)
+        return WorkspaceLease(identity.lease_id, self.name, identity.incarnation)
 
 
 @pytest.fixture
@@ -244,6 +246,191 @@ def _observe_full_collections(
 
     monkeypatch.setattr(_Collector, "collect", observed)
     return observations
+
+
+def _worker_environment(worker: ProfileDefinition) -> ResolvedEnvironment:
+    return ResolvedEnvironment(
+        document=EnvironmentDocument(
+            default="local",
+            profiles={"local": ProfileDefinition(backend="local"), "worker": worker},
+        ),
+        name="test",
+        source="path",
+        path=None,
+        digest="sha256:test",
+    )
+
+
+def _register_worker(monkeypatch: pytest.MonkeyPatch, backend: StubBackend) -> ResolvedEnvironment:
+    monkeypatch.setattr(
+        environment_module,
+        "AVAILABLE_BACKEND_NAMES",
+        environment_module.AVAILABLE_BACKEND_NAMES | {backend.name},
+    )
+    monkeypatch.setitem(BACKEND_CAPABILITY_PROVIDERS, backend.name, backend)
+    monkeypatch.setitem(resolution_module.BACKEND_FACTORIES, backend.name, lambda: backend)
+    return _worker_environment(ProfileDefinition(backend=backend.name))
+
+
+def _forbid_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        bundle_prep, "scan_subworkflow_bundle_usage", lambda *a, **kw: pytest.fail("scan")
+    )
+
+
+async def test_shared_backend_root_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Requirement: a resolved remote file consumer gets a published bundle without a new scan.
+    backend = StubBackend("fictitious")
+    environment = _register_worker(monkeypatch, backend)
+    workflow = _write_script_workflow(tmp_path / "root.yaml", profile="worker")
+    observations = _observe_full_collections(monkeypatch)
+    _forbid_scan(monkeypatch)
+    engine = WorkflowEngine(
+        load_config(workflow), workflow_path=workflow, execution_environment=environment
+    )
+
+    assert await engine.run({}) == {"result": "ok\n"}
+    assert len(backend.prepare_calls) == 1
+    bundle = backend.prepare_calls[0].bundle
+    assert bundle is not None
+    assert len(observations) == 1
+    assert bundle.digest == observations[0][1].manifest.bundle_digest
+    published = Path(bundle.store_path) / "tree" / bundle.root / workflow.name
+    assert published.read_bytes() == workflow.read_bytes()
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["for-each", "precollected"])
+async def test_shared_backend_child_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cached: bool
+) -> None:
+    # Requirement: child defaults select the same bundle before dispatch and from frozen nodes.
+    backend = StubBackend("fictitious")
+    environment = _register_worker(monkeypatch, backend)
+    child = _write_script_workflow(tmp_path / "child.yaml", workflow_default="worker")
+    root = tmp_path / "root.yaml"
+    observations = _observe_full_collections(monkeypatch)
+    if cached:
+        root.write_text(
+            "workflow: {name: root, entry_point: child}\n"
+            "agents:\n  - name: child\n    type: workflow\n    workflow: child.yaml\n"
+            "    routes: [{to: $end}]\n",
+            encoding="utf-8",
+        )
+        manifest = _manifest(root, environment)
+        assert manifest._preflight is not None
+        manifest._preflight.collect()
+        _forbid_scan(monkeypatch)
+        bundle = await bundle_prep.prepare_run_bundle(manifest, root, environment)
+        assert bundle is not None
+    else:
+        root.write_text(
+            "workflow: {name: root, entry_point: children, input: {items: {type: array}}}\n"
+            "agents: []\n"
+            "for_each:\n  - name: children\n    type: for_each\n"
+            "    source: workflow.input.items\n    as: item\n"
+            "    agent: {name: child, type: workflow, workflow: child.yaml}\n"
+            "    routes: [{to: $end}]\n"
+            'output: {result: "{{ children.outputs }}"}\n',
+            encoding="utf-8",
+        )
+        events: list[WorkflowEvent] = []
+        emitter = WorkflowEventEmitter()
+        emitter.subscribe(events.append)
+        engine = WorkflowEngine(
+            load_config(root),
+            workflow_path=root,
+            execution_environment=environment,
+            event_emitter=emitter,
+        )
+        await engine.run({"items": ["one", "two"]})
+        started = next(event for event in events if event.type == "workflow_started")
+        assert started.data["name"] == "root"
+        assert len(backend.prepare_calls) == 1
+        assert [call.command for call in backend.run_calls] == ["ok", "ok"]
+        bundle = backend.prepare_calls[0].bundle
+        assert bundle is not None
+        assert started.data["system"]["bundle"]["digest"] == bundle.digest
+
+    assert len(observations) == 1
+    published = Path(bundle.store_path) / "tree" / bundle.root / child.name
+    assert published.read_bytes() == child.read_bytes()
+
+
+async def test_shared_backend_retained_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: retained remote execution reattaches with the original published digest.
+    backend = RecordingDockerBackend("fictitious")
+    environment = _register_worker(monkeypatch, backend)
+    workflow = _write_script_workflow(tmp_path / "root.yaml", profile="worker")
+    workflow.write_text(
+        workflow.read_text().replace(
+            "  entry_point: script", "  entry_point: script\n  workspace: {persistence: durable}"
+        ),
+        encoding="utf-8",
+    )
+    engine = WorkflowEngine(
+        load_config(workflow),
+        workflow_path=workflow,
+        execution_environment=environment,
+        run_context=RunContext(run_id="shared-resume"),
+    )
+    original_store = engine.context.store
+
+    def interrupt(name: str, value: Mapping[str, str | int]) -> None:
+        if name == "script":
+            monkeypatch.setattr(engine.context, "store", original_store)
+            raise ExecutionError("interrupted after dispatch")
+        original_store(name, value)
+
+    monkeypatch.setattr(engine.context, "store", interrupt)
+    with pytest.raises(ExecutionError, match="interrupted after dispatch"):
+        await engine.run({})
+    assert [call.command for call in backend.run_calls] == ["ok"]
+    assert engine._last_checkpoint_path is not None
+    checkpoint = CheckpointManager.load_checkpoint(engine._last_checkpoint_path)
+
+    result = await engine.resume(checkpoint.current_agent, checkpoint=checkpoint)
+
+    assert result == {"result": "ok\n"}
+    assert len(backend.prepare_calls) == len(backend.attach_calls) == 1
+    prepared = backend.prepare_calls[0].bundle
+    attached = backend.attach_calls[0][0].bundle
+    assert prepared is not None and prepared.digest
+    assert attached is not None and attached.digest == prepared.digest
+    assert checkpoint.resume_contract is not None
+    assert checkpoint.resume_contract["bundle_digest"] == prepared.digest
+
+
+def _forbid_materialization(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        bundle_prep, "materialize_run_bundle", lambda *a, **kw: pytest.fail("materialize")
+    )
+
+
+@pytest.mark.parametrize("unused_aca", [False, True], ids=["batch", "unused-aca"])
+async def test_nonshared_backend_skips_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unused_aca: bool
+) -> None:
+    # Requirement: batch alone and an unused ACA profile both leave bundle I/O disabled.
+    if unused_aca:
+        environment = _worker_environment(
+            ProfileDefinition(
+                backend="aca", aca=AcaProfileOptions(pool_endpoint="https://pool.invalid")
+            )
+        )
+        workflow = _write_script_workflow(tmp_path / "root.yaml", profile="local")
+    else:
+        backend = StubBackend("fictitious")
+        capabilities = replace(backend.capabilities(), shared_workspace=False)
+        monkeypatch.setattr(backend, "capabilities", lambda: capabilities)
+        environment = _register_worker(monkeypatch, backend)
+        workflow = _write_script_workflow(tmp_path / "root.yaml", profile="worker")
+    manifest = _manifest(workflow, environment)
+    _forbid_scan(monkeypatch)
+    _forbid_materialization(monkeypatch)
+
+    assert await bundle_prep.prepare_run_bundle(manifest, workflow, environment) is None
 
 
 @pytest.mark.parametrize("steps", [1, 3])
@@ -497,7 +684,7 @@ async def test_registry_root_bundle_ref_uses_collected_logical_directory(
 async def test_environment_without_docker_profile_performs_zero_bundle_io(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Requirement: the no-Docker environment gate returns before every bundle I/O operation.
+    # Requirement: an ordinary local environment returns before every bundle I/O operation.
     environment = ResolvedEnvironment(
         document=EnvironmentDocument(
             default="local", profiles={"local": ProfileDefinition(backend="local")}
@@ -518,6 +705,7 @@ async def test_environment_without_docker_profile_performs_zero_bundle_io(
     monkeypatch.setattr(
         bundle_prep, "scan_subworkflow_docker_usage", lambda *args: pytest.fail("scan")
     )
+    _forbid_scan(monkeypatch)
 
     assert await bundle_prep.prepare_run_bundle(manifest, workflow, environment) is None
 
@@ -609,6 +797,29 @@ async def test_ephemeral_local_and_technical_retained_local_do_not_collect(
     ]
 
     assert results == [None, None]
+
+
+async def test_retained_local_workflow_with_set_child_skips_materialization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: a retained workflow step is not a file consumer when its child only sets data.
+    environment = builtin_local_environment()
+    root = tmp_path / "root.yaml"
+    root.write_text(
+        "workflow: {name: root, entry_point: child, workspace: {persistence: durable}}\n"
+        "agents:\n  - name: child\n    type: workflow\n    workflow: child.yaml\n"
+        "    routes: [{to: $end}]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "child.yaml").write_text(
+        "workflow: {name: child, entry_point: done}\n"
+        "agents:\n  - {name: done, type: set, value: ok, routes: [{to: $end}]}\n",
+        encoding="utf-8",
+    )
+    manifest = _manifest(root, environment)
+    _forbid_materialization(monkeypatch)
+
+    assert await bundle_prep.prepare_run_bundle(manifest, root, environment) is None
 
 
 @pytest.mark.parametrize("child_reference", ["child.yaml", "missing@acme/flows#main"])
@@ -1324,6 +1535,32 @@ async def test_mixed_backends_warn_and_execute_with_stub(
     ]
     assert warnings == ["Workflow uses mixed script execution backends: docker, local"]
     assert [call.command for call in docker_backend.run_calls] == ["docker"]
+
+
+async def test_standalone_oci_reuses_verified_bundle(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Requirement: a standalone OCI source supplies the verified tree without a filesystem scan.
+    from conductor.bundle.oci_source import OciWorkflowFiles
+    from conductor.config.loader import ConfigLoader
+    from tests.oci_handoff_fixture import publish_artifact
+
+    files = OciWorkflowFiles(publish_artifact("standalone", questions=False).select())
+    environment = builtin_local_environment()
+    manifest = compile_run_manifest(
+        ConfigLoader(oci_files=files).load(files.entrypoint),
+        workflow_path=files.entrypoint,
+        environment=environment,
+        oci_files=files,
+    )
+    _forbid_scan(monkeypatch)
+    _forbid_materialization(monkeypatch)
+
+    bundle = await bundle_prep.prepare_run_bundle(
+        manifest, files.entrypoint, environment, oci_files=files
+    )
+
+    assert bundle is not None
+    assert bundle.digest == files.source.identity.bundle_digest
+    assert bundle.store_path == str(files.source.store_path)
 
 
 async def test_composition_refuses_reserved_casefolded_root_before_workspace(

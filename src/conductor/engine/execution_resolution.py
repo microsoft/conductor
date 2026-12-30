@@ -27,7 +27,7 @@ from conductor.config.schema import (
     ScriptStepDef,
     WorkflowConfig,
 )
-from conductor.engine.bundle_prep import materialize_run_bundle
+from conductor.engine.bundle_prep import materialize_run_bundle, requires_remote_bundle
 from conductor.engine.run_manifest import (
     BACKEND_CAPABILITY_PROVIDERS,
     ManifestExecutionSpec,
@@ -934,7 +934,7 @@ class ExecutionResolverSession:
                         self._aca_profiles.update(dict.fromkeys(profiles, backend))
                 run_spec = self._root_run_spec
                 if run_spec is not None and name != "local":
-                    if run_spec.bundle is None and backend.capabilities().shared_workspace:
+                    if run_spec.bundle is None and requires_remote_bundle(name, backend):
                         if self.oci_root is not None:
                             raise ConfigurationError("OCI run is missing its verified bundle.")
                         with self.bundle_topology() as topology:

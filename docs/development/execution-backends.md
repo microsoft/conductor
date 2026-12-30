@@ -235,13 +235,18 @@ secret resolution and redaction; the [workflow engine](workflow-engine.md) guide
   cannot read host paths). `_require_mcp_backend_capability` preserves the local path and
   requires `mcp_stdio` on other backends for direct MCP steps.
 - `script_step_backends` restricts mixed-backend script warnings to actual script steps.
-- `prepare_run_bundle` checks the manifest and statically knowable child closure for Docker or
-  retained local file consumers before collecting the bundle.
-- `src/conductor/engine/bundle_prep.py` scans the statically knowable sub-workflow closure
-  offline (`scan_subworkflow_docker_usage`) so a Docker-only child has its bundle before execution
-  starts (`prepare_run_bundle`); the session repeats materialization defensively for late-found
-  backends. Bundle-backed steps need a workflow file on disk. Retained resume verifies and attaches
-  the recorded incarnation; it doesn't seed a fresh tree over retained files.
+- `src/conductor/engine/bundle_prep.py::prepare_run_bundle` uses `BACKEND_CAPABILITY_PROVIDERS`
+  to identify non-local backends declaring `shared_workspace`. An available profile alone
+  doesn't require a bundle. Check resolved root placements and statically known children
+  before execution. Local needs a bundle only for retained script, agent or direct MCP steps,
+  not for the workflow step that invokes a child.
+- Reuse a collected `RunPreflight` and its nodes rather than scanning or collecting again.
+  Otherwise, when root placements don't settle the question, `scan_subworkflow_bundle_usage`
+  scans offline. An unresolved child triggers full collection so the failure is reported.
+  For a late discovery, `ensure_backends` applies `requires_remote_bundle` to the live backend
+  and materializes only a missing bundle under the generation lock. Bundle-backed steps need
+  a workflow file on disk. Retained resume verifies and attaches the recorded incarnation;
+  it doesn't seed a fresh tree over retained files.
 
 ### Bundles (`src/conductor/bundle/`)
 
