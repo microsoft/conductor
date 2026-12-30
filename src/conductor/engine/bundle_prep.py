@@ -135,10 +135,11 @@ def scan_subworkflow_bundle_usage(
     """Scan the closure once for remote shared-workspace or retained local consumers.
 
     Returns ``True`` when a consumer is found, ``False`` when the complete scanned
-    closure needs no bundle, and ``None`` when an offline sub-workflow reference
-    cannot be resolved. The unknown result deliberately triggers full bundle
-    collection, whose typed ``BundleUnfetchedError`` gives the actionable hard
-    failure instead of letting a potential file consumer go unnoticed.
+    closure needs no bundle, and ``None`` when usage cannot be determined, such as
+    for a missing path, an unresolved sub-workflow reference, or the nesting-depth
+    limit. Run preparation treats ``None`` as a reason to perform full collection,
+    which surfaces the underlying error. For example, an unavailable offline
+    reference may raise ``BundleUnfetchedError``.
     """
     root = Path(os.path.abspath(os.path.normpath(workflow_path.expanduser())))
     resolver = _Collector(root, environment, False, lambda message: logger.warning("%s", message))

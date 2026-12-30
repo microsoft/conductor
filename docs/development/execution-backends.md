@@ -235,11 +235,12 @@ secret resolution and redaction; the [workflow engine](workflow-engine.md) guide
   cannot read host paths). `_require_mcp_backend_capability` preserves the local path and
   requires `mcp_stdio` on other backends for direct MCP steps.
 - `script_step_backends` restricts mixed-backend script warnings to actual script steps.
-- `src/conductor/engine/bundle_prep.py::prepare_run_bundle` uses `BACKEND_CAPABILITY_PROVIDERS`
-  to identify non-local backends declaring `shared_workspace`. An available profile alone
-  doesn't require a bundle. Check resolved root placements and statically known children
-  before execution. Local needs a bundle only for retained script, agent or direct MCP steps,
-  not for the workflow step that invokes a child.
+- For non-OCI sources, `src/conductor/engine/bundle_prep.py::prepare_run_bundle` uses
+  `BACKEND_CAPABILITY_PROVIDERS` to identify non-local backends declaring `shared_workspace`.
+  An available profile alone doesn't require a bundle. Check resolved root placements and
+  statically known children before execution. Local needs a bundle only for retained script,
+  agent or direct MCP steps, not for the workflow step that invokes a child. For standalone
+  OCI sources, it reuses the verified bundle regardless of local retention.
 - Reuse a collected `RunPreflight` and its nodes rather than scanning or collecting again.
   Otherwise, when root placements don't settle the question, `scan_subworkflow_bundle_usage`
   scans offline. An unresolved child triggers full collection so the failure is reported.

@@ -11,6 +11,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -299,58 +300,76 @@ async def test_shared_backend_root_bundle(tmp_path: Path, monkeypatch: pytest.Mo
     assert published.read_bytes() == workflow.read_bytes()
 
 
-@pytest.mark.parametrize("cached", [False, True], ids=["for-each", "precollected"])
-async def test_shared_backend_child_bundle(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cached: bool
+def _write_worker_child_workflow(tmp_path: Path) -> tuple[Path, Path]:
+    child = _write_script_workflow(tmp_path / "child.yaml", workflow_default="worker")
+    root = tmp_path / "root.yaml"
+    root.write_text(
+        "workflow: {name: root, entry_point: child}\n"
+        "agents:\n  - name: child\n    type: workflow\n    workflow: child.yaml\n"
+        "    routes: [{to: $end}]\n",
+        encoding="utf-8",
+    )
+    return root, child
+
+
+async def test_shared_backend_child_bundle_from_precollected_nodes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Requirement: child defaults select the same bundle before dispatch and from frozen nodes.
+    # Requirement: frozen child defaults trigger publication without a rescan or recollection.
+    environment = _register_worker(monkeypatch, StubBackend("fictitious"))
+    root, child = _write_worker_child_workflow(tmp_path)
+    observations = _observe_full_collections(monkeypatch)
+    manifest = _manifest(root, environment)
+    assert manifest._preflight is not None
+    manifest._preflight.collect()
+    _forbid_scan(monkeypatch)
+
+    bundle = await bundle_prep.prepare_run_bundle(manifest, root, environment)
+
+    assert bundle is not None
+    assert len(observations) == 1
+    published = Path(bundle.store_path) / "tree" / bundle.root / child.name
+    assert published.read_bytes() == child.read_bytes()
+
+
+async def test_shared_backend_child_bundle_before_for_each_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: the root announces the shared bundle before both for-each children run.
     backend = StubBackend("fictitious")
     environment = _register_worker(monkeypatch, backend)
     child = _write_script_workflow(tmp_path / "child.yaml", workflow_default="worker")
     root = tmp_path / "root.yaml"
     observations = _observe_full_collections(monkeypatch)
-    if cached:
-        root.write_text(
-            "workflow: {name: root, entry_point: child}\n"
-            "agents:\n  - name: child\n    type: workflow\n    workflow: child.yaml\n"
-            "    routes: [{to: $end}]\n",
-            encoding="utf-8",
-        )
-        manifest = _manifest(root, environment)
-        assert manifest._preflight is not None
-        manifest._preflight.collect()
-        _forbid_scan(monkeypatch)
-        bundle = await bundle_prep.prepare_run_bundle(manifest, root, environment)
-        assert bundle is not None
-    else:
-        root.write_text(
-            "workflow: {name: root, entry_point: children, input: {items: {type: array}}}\n"
-            "agents: []\n"
-            "for_each:\n  - name: children\n    type: for_each\n"
-            "    source: workflow.input.items\n    as: item\n"
-            "    agent: {name: child, type: workflow, workflow: child.yaml}\n"
-            "    routes: [{to: $end}]\n"
-            'output: {result: "{{ children.outputs }}"}\n',
-            encoding="utf-8",
-        )
-        events: list[WorkflowEvent] = []
-        emitter = WorkflowEventEmitter()
-        emitter.subscribe(events.append)
-        engine = WorkflowEngine(
-            load_config(root),
-            workflow_path=root,
-            execution_environment=environment,
-            event_emitter=emitter,
-        )
-        await engine.run({"items": ["one", "two"]})
-        started = next(event for event in events if event.type == "workflow_started")
-        assert started.data["name"] == "root"
-        assert len(backend.prepare_calls) == 1
-        assert [call.command for call in backend.run_calls] == ["ok", "ok"]
-        bundle = backend.prepare_calls[0].bundle
-        assert bundle is not None
-        assert started.data["system"]["bundle"]["digest"] == bundle.digest
+    root.write_text(
+        "workflow: {name: root, entry_point: children, input: {items: {type: array}}}\n"
+        "agents: []\n"
+        "for_each:\n  - name: children\n    type: for_each\n"
+        "    source: workflow.input.items\n    as: item\n"
+        "    agent: {name: child, type: workflow, workflow: child.yaml}\n"
+        "    routes: [{to: $end}]\n"
+        'output: {result: "{{ children.outputs }}"}\n',
+        encoding="utf-8",
+    )
+    events: list[WorkflowEvent] = []
+    emitter = WorkflowEventEmitter()
+    emitter.subscribe(events.append)
+    engine = WorkflowEngine(
+        load_config(root),
+        workflow_path=root,
+        execution_environment=environment,
+        event_emitter=emitter,
+    )
 
+    await engine.run({"items": ["one", "two"]})
+
+    started = next(event for event in events if event.type == "workflow_started")
+    assert started.data["name"] == "root"
+    assert len(backend.prepare_calls) == 1
+    assert [call.command for call in backend.run_calls] == ["ok", "ok"]
+    bundle = backend.prepare_calls[0].bundle
+    assert bundle is not None
+    assert started.data["system"]["bundle"]["digest"] == bundle.digest
     assert len(observations) == 1
     published = Path(bundle.store_path) / "tree" / bundle.root / child.name
     assert published.read_bytes() == child.read_bytes()
@@ -408,6 +427,13 @@ def _forbid_materialization(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+def _register_batch_only_worker(monkeypatch: pytest.MonkeyPatch) -> ResolvedEnvironment:
+    backend = StubBackend("fictitious")
+    capabilities = replace(backend.capabilities(), shared_workspace=False)
+    monkeypatch.setattr(backend, "capabilities", lambda: capabilities)
+    return _register_worker(monkeypatch, backend)
+
+
 @pytest.mark.parametrize("unused_aca", [False, True], ids=["batch", "unused-aca"])
 async def test_nonshared_backend_skips_bundle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unused_aca: bool
@@ -421,16 +447,35 @@ async def test_nonshared_backend_skips_bundle(
         )
         workflow = _write_script_workflow(tmp_path / "root.yaml", profile="local")
     else:
-        backend = StubBackend("fictitious")
-        capabilities = replace(backend.capabilities(), shared_workspace=False)
-        monkeypatch.setattr(backend, "capabilities", lambda: capabilities)
-        environment = _register_worker(monkeypatch, backend)
+        environment = _register_batch_only_worker(monkeypatch)
         workflow = _write_script_workflow(tmp_path / "root.yaml", profile="worker")
     manifest = _manifest(workflow, environment)
     _forbid_scan(monkeypatch)
     _forbid_materialization(monkeypatch)
 
     assert await bundle_prep.prepare_run_bundle(manifest, workflow, environment) is None
+
+
+@pytest.mark.parametrize("precollected", [False, True], ids=["scan", "precollected"])
+async def test_nonshared_backend_skips_child_bundle_with_unused_shared_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, precollected: bool
+) -> None:
+    # Requirement: an unused shared profile must not make a batch-only child consume a bundle.
+    environment = _register_batch_only_worker(monkeypatch)
+    environment.document.profiles["unused"] = ProfileDefinition(
+        backend="docker", docker=DockerProfileOptions(image="python:3.12")
+    )
+    root, _ = _write_worker_child_workflow(tmp_path)
+    manifest = _manifest(root, environment)
+    assert manifest._preflight is not None
+    if precollected:
+        manifest._preflight.collect()
+    scan = Mock(wraps=bundle_prep.scan_subworkflow_bundle_usage)
+    monkeypatch.setattr(bundle_prep, "scan_subworkflow_bundle_usage", scan)
+    _forbid_materialization(monkeypatch)
+
+    assert await bundle_prep.prepare_run_bundle(manifest, root, environment) is None
+    assert scan.called is not precollected
 
 
 @pytest.mark.parametrize("steps", [1, 3])
