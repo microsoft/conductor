@@ -251,11 +251,9 @@ class TestEnvelopeMerge:
         self, executor: McpStepExecutor
     ) -> None:
         # Requirement: structured keys named ``outputs``/``errors`` are never
-        # flattened onto the envelope — WorkflowContext duck-types
-        # parallel/for-each group outputs by exactly those two top-level
-        # keys, so flattening them would misclassify this step's output as a
-        # group output in every context mode (and confuse for-each source
-        # resolution). They stay reachable under ``structured``.
+        # flattened onto the envelope — they are the keys of a
+        # parallel/for-each group output. They stay reachable under
+        # ``structured``.
         manager = FakeMCPManager(
             envelope={
                 "content": [{"type": "text", "text": "ok"}],

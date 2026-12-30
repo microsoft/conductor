@@ -135,6 +135,13 @@ class WorkflowContext:
     ``a.output.error``.
     """
 
+    group_names: frozenset[str] | None = field(default=None, kw_only=True)
+    """Parallel and for-each groups, bound from configuration (not serialized).
+
+    ``None`` means never bound, as in a context used without an engine; see
+    :meth:`is_group_output`.
+    """
+
     current_iteration: int = 0
     """Current execution iteration count."""
 
@@ -203,6 +210,7 @@ class WorkflowContext:
             generation=self.generation + 1,
             original_inputs=copy.deepcopy(self.original_inputs),
             error_sources=self.error_sources,
+            group_names=self.group_names,
         )
         ctx.set_workflow_inputs(copy.deepcopy(inputs))
         return ctx
@@ -284,6 +292,29 @@ class WorkflowContext:
         """
         self.error_sources = frozenset(names)
 
+    def bind_group_names(self, names: Iterable[str]) -> None:
+        """Bind the steps whose output is a parallel or for-each group output.
+
+        Args:
+            names: Parallel and for-each groups in the active configuration.
+        """
+        self.group_names = frozenset(names)
+
+    def is_group_output(self, name: str) -> bool:
+        """Return whether a step's stored output is a group output.
+
+        A group's output is exposed as stored (``group.outputs``, ``group.errors``);
+        every other output is wrapped as ``step.output``. Bound group names decide,
+        an empty set included. Only a context without them checks the output's keys.
+
+        Args:
+            name: Name of the step or group.
+        """
+        if self.group_names is not None:
+            return name in self.group_names
+        output = self.agent_outputs.get(name)
+        return isinstance(output, dict) and "outputs" in output and "errors" in output
+
     def build_for_agent(
         self,
         agent_name: str,
@@ -355,13 +386,7 @@ class WorkflowContext:
             if mode == "accumulate":
                 # All prior agent outputs available
                 for agent, output in self.agent_outputs.items():
-                    # Check if this is a parallel group output
-                    # (has 'outputs' and 'errors' keys at top level)
-                    is_parallel_group = (
-                        isinstance(output, dict) and "outputs" in output and "errors" in output
-                    )
-
-                    if is_parallel_group:
+                    if self.is_group_output(agent):
                         # Parallel groups store their structure directly
                         ctx[agent] = output
                     else:
@@ -379,14 +404,7 @@ class WorkflowContext:
                     return ctx
                 last_output = self.agent_outputs.get(last_agent, {})
 
-                # Check if this is a parallel group output
-                is_parallel_group = (
-                    isinstance(last_output, dict)
-                    and "outputs" in last_output
-                    and "errors" in last_output
-                )
-
-                if is_parallel_group:
+                if self.is_group_output(last_agent):
                     ctx[last_agent] = last_output
                 else:
                     ctx[last_agent] = {"output": last_output}
@@ -455,16 +473,7 @@ class WorkflowContext:
             if entity_name in self.error_sources and parts[1] == "error":
                 self._add_error_input(ctx, entity_name, parts[2:], is_optional)
             elif entity_name in self.agent_outputs:
-                agent_output = self.agent_outputs[entity_name]
-
-                # Check if this is a parallel group (has 'outputs' and 'errors' keys)
-                is_parallel_group = (
-                    isinstance(agent_output, dict)
-                    and "outputs" in agent_output
-                    and "errors" in agent_output
-                )
-
-                if is_parallel_group:
+                if self.is_group_output(entity_name):
                     # Handle parallel group references
                     self._add_parallel_group_input(ctx, entity_name, parts[1:], is_optional)
                 else:

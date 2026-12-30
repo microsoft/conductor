@@ -152,8 +152,9 @@ human-in-the-loop surfaces (gates and the Esc/Ctrl+G interrupt listener).
   keeping every returned answer and the reported usage. Never manufacture answers or
   probabilities.
 - Output keys `ok`, `error_kind`, `error`, `model`, `usage`, `outputs`, `errors` are reserved
-  (`DECISION_RESERVED_OUTPUT_KEYS`); `outputs`/`errors` would make `WorkflowContext` mistake the
-  output for a group output.
+  (`DECISION_RESERVED_OUTPUT_KEYS`); `outputs`/`errors` are the keys of a group output.
+  In an engine, `WorkflowContext.group_names`, bound from configuration, decides which outputs
+  are group outputs; only a context that was never bound checks the keys.
 - Accounting: reported usage is recorded exactly once through `UsageTracker.record` under the
   step name (for-each: `<group>[<key>]`) with an empty `PricingSource`, so only `cost.pricing` or
   the static table can price it; no usage reported means no row and a null cost. No chat-model

@@ -2070,9 +2070,8 @@ DECISION_RESERVED_OUTPUT_KEYS = frozenset(
 )
 """Top-level keys a decision step's output owns, so no question may use them.
 
-``outputs`` and ``errors`` are reserved because ``WorkflowContext`` recognizes
-group outputs by exactly those keys; an ordinary step output carrying them
-would be mistaken for a parallel or for-each group.
+``outputs`` and ``errors`` are reserved because they are the keys of a parallel
+or for-each group output.
 """
 
 _DECISION_NAME_PATTERN = regex.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")

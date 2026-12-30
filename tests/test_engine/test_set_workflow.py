@@ -36,6 +36,7 @@ from conductor.config.schema import (
     WorkflowConfig,
     WorkflowDef,
 )
+from conductor.engine.context import WorkflowContext
 from conductor.engine.workflow import WorkflowEngine
 from conductor.events import WorkflowEvent, WorkflowEventEmitter
 from conductor.exceptions import TemplateError, ValidationError
@@ -344,6 +345,49 @@ class TestSetInForEach:
         )
         result = await _make_engine(config).run({})
         assert result["all"] == "item-1,item-2,item-3"
+
+    @pytest.mark.asyncio
+    async def test_set_output_with_group_keys_is_not_a_group(self) -> None:
+        """``outputs`` and ``errors`` are ordinary fields of a set step, also after resume."""
+        config = WorkflowConfig(
+            workflow=WorkflowDef(
+                name="set-group-keys",
+                entry_point="build",
+                runtime=RuntimeConfig(provider="copilot"),
+                context=ContextConfig(mode="accumulate"),
+                limits=LimitsConfig(max_iterations=20),
+            ),
+            agents=[
+                SetStepDef(
+                    name="build",
+                    values={"outputs": "{{ ['a', 'b'] }}", "errors": "{{ [] }}"},
+                    routes=[
+                        RouteDef(to="loop", when="{{ build.output.outputs | length == 2 }}"),
+                        RouteDef(to="$end"),
+                    ],
+                ),
+            ],
+            for_each=[
+                ForEachDef(
+                    name="loop",
+                    type="for_each",
+                    source="build.output.outputs",
+                    **{"as": "item"},
+                    agent=SetStepDef(name="binder", value="item-{{ item }}"),
+                    routes=[RouteDef(to="$end")],
+                ),
+            ],
+            output={"all": "{{ loop.outputs | join(',') }}"},
+        )
+        engine = _make_engine(config)
+        result = await engine.run({})
+        assert result["all"] == "item-a,item-b"
+
+        before = engine.context.get_for_template()
+        engine.set_context(WorkflowContext.from_dict(engine.context.to_dict()))
+        assert engine.context.get_for_template() == before
+        assert "output" in before["build"]
+        assert "outputs" in before["loop"]
 
     @pytest.mark.asyncio
     async def test_set_in_for_each_emits_set_events_per_item(self) -> None:
