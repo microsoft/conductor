@@ -23,6 +23,8 @@ from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
 
+from jinja2 import pass_context
+
 from conductor import redaction
 from conductor.billing import BillingMode, aggregate_label
 from conductor.config.environment import ResolvedEnvironment, builtin_local_environment
@@ -3999,7 +4001,8 @@ class WorkflowEngine:
         Renders each input_mapping expression against the provided context and
         attempts JSON parsing for type coercion (so ``"5"`` becomes ``int(5)``
         and ``"[1,2]"`` becomes a list). Falls back to the raw rendered string
-        if JSON parsing fails.
+        if JSON parsing fails. An expression that yields a native bool or None
+        keeps that value; text such as ``"None"`` stays text.
 
         When no input_mapping is defined, forwards the parent's workflow.input
         values as-is.
@@ -4013,8 +4016,17 @@ class WorkflowEngine:
         """
         if agent.input_mapping is not None:
             renderer = TemplateRenderer()
+            printed: list[Any] = []
+
+            @pass_context  # Without it, Jinja records constants of untaken branches.
+            def record(_context: Any, value: Any) -> Any:
+                printed.append(value)
+                return value
+
+            renderer.env.finalize = record
             sub_inputs: dict[str, Any] = {}
             for key, template_expr in agent.input_mapping.items():
+                printed.clear()
                 try:
                     rendered = renderer.render(template_expr, context)
                 except Exception as e:
@@ -4023,6 +4035,11 @@ class WorkflowEngine:
                         suggestion=f"Check that the expression '{template_expr}' "
                         "references valid context variables.",
                     ) from e
+                # Jinja renders a native bool or None with str(), which is not JSON.
+                # As text, "False" and "None" would be truthy in the child.
+                value = printed[-1] if printed else rendered
+                if (value is None or isinstance(value, bool)) and str(value) == rendered.strip():
+                    rendered = json.dumps(value)
                 # Attempt JSON parse for type coercion (int, list, dict, bool, null).
                 # Falls back to raw string if the value isn't valid JSON.
                 try:

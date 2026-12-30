@@ -1661,6 +1661,73 @@ class TestSubWorkflowInputMapping:
         assert "Flag=True" in inner_prompt
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("expression", "value"),
+        [
+            ("{{ workflow.input.flag }}", True),
+            ("{{ workflow.input.flag }}", False),
+            ("{{ workflow.input.flag }}", None),
+            ("{{ workflow.input.flag }}", "True"),
+            ("{{ workflow.input.flag }}", "False"),
+            ("{{ workflow.input.flag }}", "None"),
+            ("{{ workflow.input.flag }}", "Fals"),
+            ("{% if workflow.input.flag %}{{ true }}{% else %}{{ false }}{% endif %}", True),
+        ],
+    )
+    async def test_input_mapping_keeps_bool_none_and_text_apart(
+        self, tmp_workflow_dir: Path, expression: str, value: bool | str | None
+    ) -> None:
+        """A native bool or null stays native, and text that spells one stays text."""
+        _write_yaml(
+            tmp_workflow_dir / "sub.yaml",
+            """\
+            workflow:
+              name: sub-wf
+              entry_point: check
+              input:
+                flag:
+                  type: boolean
+            agents:
+              - name: check
+                type: set
+                value: "{{ 'on' if workflow.input.flag else 'off' }}"
+                output_type: string
+                routes:
+                  - to: "$end"
+            output:
+              flag: "{{ workflow.input.flag | json }}"
+              branch: "{{ check.output }}"
+            """,
+        )
+        parent_path = tmp_workflow_dir / "parent.yaml"
+        parent_path.write_text("dummy", encoding="utf-8")
+
+        config = WorkflowConfig(
+            workflow=WorkflowDef(
+                name="parent",
+                entry_point="sub_wf",
+                runtime=RuntimeConfig(provider="copilot"),
+            ),
+            agents=[
+                WorkflowStepDef(
+                    name="sub_wf",
+                    workflow="sub.yaml",
+                    input_mapping={"flag": expression},
+                    routes=[RouteDef(to="$end")],
+                ),
+            ],
+            output={
+                "flag": "{{ sub_wf.output.flag | json }}",
+                "branch": "{{ sub_wf.output.branch }}",
+            },
+        )
+
+        engine = WorkflowEngine(config, CopilotProvider(), workflow_path=parent_path)
+        result = await engine.run({"flag": value})
+
+        assert result == {"flag": value, "branch": "on" if value else "off"}
+
+    @pytest.mark.asyncio
     async def test_no_input_mapping_forwards_parent_inputs(self, tmp_workflow_dir: Path) -> None:
         """Test backward compat: no input_mapping forwards parent workflow.input.*."""
         _write_yaml(
