@@ -250,10 +250,7 @@ class TestEnvelopeMerge:
     async def test_outputs_errors_keys_are_reserved_from_flattening(
         self, executor: McpStepExecutor
     ) -> None:
-        # Requirement: structured keys named ``outputs``/``errors`` are never
-        # flattened onto the envelope — they are the keys of a
-        # parallel/for-each group output. They stay reachable under
-        # ``structured``.
+        # Unbound contexts identify groups by these keys. Engine-bound contexts use names.
         manager = FakeMCPManager(
             envelope={
                 "content": [{"type": "text", "text": "ok"}],

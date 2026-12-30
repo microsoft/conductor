@@ -613,7 +613,7 @@ MCP steps produce an output envelope:
 }
 ```
 
-When `structured` is a dictionary, its top-level keys are merged onto the step output dict. Reserved keys are never overridden by the merge: the envelope's own `content`, `structured`, `is_error`, plus `outputs` and `errors` (the keys of a parallel/for-each group output). Colliding structured keys are dropped with a debug-level log and stay reachable under `output.structured.<key>`.
+When `structured` is a dictionary, its top-level keys are merged onto the step output dict. The merge reserves the envelope's `content`, `structured`, and `is_error` keys. The output contract also reserves `outputs` and `errors` because unbound contexts identify groups by these keys. Engine-bound contexts use configured group names. Colliding structured keys are dropped with a debug-level log and stay reachable under `output.structured.<key>`.
 
 ### Error Handling and `is_error` Routing
 

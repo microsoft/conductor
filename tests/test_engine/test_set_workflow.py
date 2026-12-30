@@ -346,6 +346,32 @@ class TestSetInForEach:
         result = await _make_engine(config).run({})
         assert result["all"] == "item-1,item-2,item-3"
 
+    async def test_parallel_member_output_is_a_for_each_source(self) -> None:
+        config = WorkflowConfig(
+            workflow=WorkflowDef(name="group-source", entry_point="group"),
+            agents=[
+                SetStepDef(name="member", values={"items": "{{ ['a', 'b'] }}"}),
+                SetStepDef(name="helper", value="unused"),
+            ],
+            parallel=[
+                ParallelGroup(
+                    name="group", agents=["member", "helper"], routes=[RouteDef(to="loop")]
+                ),
+            ],
+            for_each=[
+                ForEachDef(
+                    name="loop",
+                    type="for_each",
+                    source="group.outputs.member.items",
+                    **{"as": "item"},
+                    agent=SetStepDef(name="binder", value="item-{{ item }}"),
+                    routes=[RouteDef(to="$end")],
+                ),
+            ],
+            output={"all": "{{ loop.outputs | json }}"},
+        )
+        assert await _make_engine(config).run({}) == {"all": ["item-a", "item-b"]}
+
     @pytest.mark.asyncio
     async def test_set_output_with_group_keys_is_not_a_group(self) -> None:
         """``outputs`` and ``errors`` are ordinary fields of a set step, also after resume."""

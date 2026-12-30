@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
+from conductor.config.loader import load_config
 from conductor.config.schema import (
     AgentDef,
     HumanGateStepDef,
@@ -51,6 +54,54 @@ class TestParallelGroupBasicValidation:
             )
             warnings = validate_workflow_config(config)
             assert isinstance(warnings, list)
+
+
+@pytest.mark.parametrize(
+    ("agent", "parallel", "for_each", "kinds"),
+    [
+        ("build", "build", "loop", "agent and parallel group"),
+        ("build", "group", "build", "agent and for-each group"),
+        ("producer", "build", "build", "parallel group and for-each group"),
+    ],
+    ids=["agent-parallel", "agent-for-each", "parallel-for-each"],
+)
+def test_step_names_are_unique_across_kinds(
+    tmp_path: Path, agent: str, parallel: str, for_each: str, kinds: str
+) -> None:
+    path = tmp_path / "workflow.yaml"
+    path.write_text(
+        f"""\
+workflow:
+  name: test
+  entry_point: member
+agents:
+  - name: member
+    type: set
+    values:
+      items: "{{{{ [1] }}}}"
+  - name: helper
+    type: set
+    value: helper
+  - name: {agent}
+    type: set
+    value: example
+parallel:
+  - name: {parallel}
+    agents: [member, helper]
+for_each:
+  - name: {for_each}
+    type: for_each
+    source: member.output.items
+    as: item
+    agent:
+      name: item_step
+      type: set
+      value: "{{{{ item }}}}"
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError, match=f"Duplicate step name 'build' across {kinds}"):
+        load_config(path)
 
 
 class TestParallelAgentReferences:
@@ -231,11 +282,11 @@ class TestCrossAgentDependencies:
 
 
 class TestUniqueNames:
-    """Tests for PE-2.5: Validate unique names (parallel groups vs agents)."""
+    """Static name checks for configs created without schema validation."""
 
     def test_duplicate_name_agent_and_parallel_group(self) -> None:
         """Test that agent and parallel group cannot have same name."""
-        config = WorkflowConfig(
+        config = WorkflowConfig.model_construct(
             workflow=WorkflowDef(name="test", entry_point="duplicate"),
             agents=[
                 AgentDef(name="duplicate", model="gpt-4", prompt="Task 1"),
@@ -250,7 +301,7 @@ class TestUniqueNames:
 
     def test_multiple_duplicate_names(self) -> None:
         """Test that multiple name conflicts are all reported."""
-        config = WorkflowConfig(
+        config = WorkflowConfig.model_construct(
             workflow=WorkflowDef(name="test", entry_point="name1"),
             agents=[
                 AgentDef(name="name1", model="gpt-4", prompt="Task 1"),
