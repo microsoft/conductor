@@ -12,7 +12,7 @@ workflow:
   entry_point: first_agent       # Required: starting agent, parallel group, or for-each group
 
   runtime:
-    provider: copilot            # copilot (default), openai, claude, claude-agent-sdk, hermes (experimental)
+    provider: copilot            # copilot (default), openai, claude, claude-agent-sdk, hermes, apple
     default_model: gpt-5.2       # Default model for agents
     temperature: 0.7             # 0.0-1.0 (optional)
     max_tokens: 4096             # Max output tokens per response (optional)
@@ -137,7 +137,7 @@ agents:
         - provider_error         # API 500s, rate limits
         - timeout                # Provider request timed out (not timeout_seconds)
                                  # Validation errors are never retried.
-                                 # Applied by copilot/claude/openai; hermes and
+                                 # Applied by copilot/claude/openai and apple (before tool dispatch); hermes and
                                  # claude-agent-sdk make a single attempt.
 
     on_failure:                  # Optional: route a classified terminal failure
@@ -247,7 +247,7 @@ description: |
 **Provider mechanism (same observable contract — "the agent has access to the named skill"):**
 - **Copilot** — the resolved skill directory is registered on the SDK session via `skill_directories`, so the agent discovers and loads skill content natively (progressive disclosure via `SKILL.md` frontmatter). This is more token-efficient than eager injection.
 - **Claude Agent SDK** — also native, through the Claude Code plugin surface: the plugin owning the skill is registered on the session and the skill enabled by its `<plugin>:<skill>` name. Skills the workflow did not declare are suppressed, so `skills: []` really is an opt-out and ambient skills from the machine never load.
-- **Claude** and **hermes** — the loader reads `SKILL.md` plus every `references/*.md` file in the skill directory and prepends them to the agent's rendered prompt inside `<skills><skill name="...">...</skill></skills>` tags. Inserted between workspace instructions and the user prompt.
+- **Claude**, **OpenAI**, **apple** and **hermes** — the loader reads `SKILL.md` plus every `references/*.md` file in the skill directory and prepends them to the agent's rendered prompt inside `<skills><skill name="...">...</skill></skills>` tags. Inserted between workspace instructions and the user prompt.
 
 **Two provider-specific limits worth knowing:**
 - `claude-agent-sdk` has **no bare skill-directory option** — a skill is enabled by name through the plugin that ships it. A path skill outside a Claude Code plugin is therefore rejected at validation time, with both remedies named (package it as a plugin, or run that agent on `copilot`, which accepts the identical skill untouched).
@@ -1046,6 +1046,21 @@ agents:
     model: gpt-5.2
     prompt: "Analyze: {{ fast_classifier.output.category }}"
 ```
+
+### Apple Foundation Models (experimental)
+
+`provider: apple` requires native Apple Silicon on macOS 27+, Apple Intelligence
+and the matching release helper. Check `conductor doctor --provider apple --check`.
+Omit the model or use `system`; explicitly override an inherited cloud model.
+No reasoning effort, endpoint, plugins, skill discovery, dialog or persistent
+sessions. Use small typed outputs and short prompts. Apple calls queue.
+
+Only inference is local. For MCP, filter original tool names such as
+`tools: [lookup]` on the server, then declare `tools: [store__lookup]` at the
+top level and on the agent. Without either list all server-authorized tools
+are available. Agent `tools: []` opts out. If tools are enabled, omit the
+validator or set `validator.max_retries: 0`. Resume can replay a whole group;
+use `restart: {mode: fail}` for operations that must not repeat.
 
 ## MCP Server Configuration
 

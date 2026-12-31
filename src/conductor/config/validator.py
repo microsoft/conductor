@@ -33,10 +33,11 @@ from conductor.config.schema import (
     gate_timeout_is_literal_enabled,
     on_failure_errors,
 )
-from conductor.exceptions import ConfigurationError
+from conductor.exceptions import ConfigurationError, ValidationError
 from conductor.plugins.errors import PluginError, PluginSourceUnavailableError
 from conductor.plugins.manifest import PluginFlavor
 from conductor.plugins.registry import describe_dropped_components, resolve_plugins
+from conductor.providers._apple import policy as apple_policy
 from conductor.providers.capabilities import (
     ProviderCapabilities,
     generation_reset_supported,
@@ -660,6 +661,11 @@ def validate_workflow_config(
     # Decision steps run on the effective root provider (inherited by
     # sub-workflows). The engine enforces the same rule at run time.
     errors.extend(_validate_decision_steps(config, _root_runtime))
+
+    try:
+        apple_policy.check_workflow(config, _root_runtime)
+    except (ValidationError, ConfigurationError) as exc:
+        errors.append(str(exc))
 
     # Continue-as-new routes: carried inputs, scope, and placement. The engine
     # enforces the scope rules again at run time.

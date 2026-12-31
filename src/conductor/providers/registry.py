@@ -175,6 +175,18 @@ class ProviderRegistry:
             ProviderError: If provider creation fails.
         """
         provider_type = self.provider_type_for(agent)
+        if provider_type == "apple":
+            if managed_workspace is not None:
+                raise ProviderError(
+                    "The 'apple' provider does not support managed local workspaces.",
+                    is_retryable=False,
+                )
+            from conductor.providers.apple import AppleProvider
+
+            provider = await self._get_or_create_provider(provider_type)
+            if agent.tools != [] and isinstance(provider, AppleProvider):
+                provider.check_mcp_servers(self.runtime.mcp_servers)
+            return provider
         if managed_workspace is not None:
             return await self._get_or_create_provider(
                 provider_type, managed_workspace=managed_workspace
@@ -250,7 +262,9 @@ class ProviderRegistry:
                 provider_type=provider_type,
                 # Native validation belongs to execute(managed_workspace=...),
                 # after the provider is registered, never to an unowned factory probe.
-                validate=managed_workspace is None,
+                # Apple starts under its per-execution lease and session deadline,
+                # never while the registry lock blocks unrelated providers.
+                validate=managed_workspace is None and provider_type != "apple",
                 mcp_servers=self._mcp_servers,
                 default_model=runtime.default_model,
                 temperature=runtime.temperature,

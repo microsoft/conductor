@@ -22,6 +22,7 @@ from conductor.config.schema import AgentDef, OutputField
 from conductor.exceptions import ConfigurationError
 from conductor.exceptions import ValidationError as ConductorValidationError
 from conductor.executor.output import validate_output
+from conductor.providers._apple.schema import output_schema as apple_output_schema
 from conductor.providers._pydantic_ai.agent_builder import build_agent
 from conductor.providers._pydantic_ai.converters import output_schema_to_pydantic_model
 from conductor.providers._schema import build_json_schema_properties, build_prompt_schema_properties
@@ -202,6 +203,48 @@ class TestHermesPromptSchema:
         assert nested["required"] == ["req"]
         assert nested["properties"]["req"]["type"] == "string"
         assert nested["properties"]["opt"]["type"] == "string"
+
+
+class TestAppleGenerationSchema:
+    """Native guidance is a subset; Conductor still checks the full contract."""
+
+    @pytest.mark.parametrize("name", ["code", "ratio", "nullable_enum", "rows"])
+    def test_nullable_does_not_become_optional(self, name: str) -> None:
+        with pytest.raises(ConductorValidationError, match=rf"{name}.*nullable"):
+            apple_output_schema({name: SHARED_OUTPUT_SCHEMA[name]})
+
+    def test_supported_guides_and_residual_constraints(self) -> None:
+        fields = {k: SHARED_OUTPUT_SCHEMA[k] for k in ("category", "score", "label", "nested")}
+        fields["code"] = SHARED_OUTPUT_SCHEMA["code"].model_copy(update={"nullable": False})
+        fields["flags"] = OutputField(
+            type="array", minItems=1, maxItems=2, items=OutputField(type="boolean", enum=[True])
+        )
+        native = apple_output_schema(fields)
+        props = native["properties"]
+        assert native["required"] == ["category", "score", "nested", "code", "flags"]
+        assert props["nested"]["required"] == ["req"]
+        assert props["category"]["enum"] == ["A", "B", "C"]
+        assert props["score"] == {"type": "number", "minimum": 0, "maximum": 100}
+        assert props["code"] == {"type": "string", "pattern": r"^[A-Z]{3}$"}
+        assert props["label"] == {"type": "string"}
+        assert props["flags"] == {
+            "type": "array",
+            "items": {"type": "boolean"},
+            "minItems": 1,
+            "maxItems": 2,
+        }
+        valid = {
+            "category": "B",
+            "score": 0,
+            "nested": {"req": "r"},
+            "code": "ABC",
+            "flags": [True],
+        }
+        validate_output(valid, fields)
+        with pytest.raises(ConductorValidationError, match="minLength"):
+            validate_output({**valid, "label": ""}, fields)
+        with pytest.raises(ConductorValidationError, match="one of"):
+            validate_output({**valid, "flags": [False]}, fields)
 
 
 class TestClaudeAgentSdkOutputFormat:

@@ -10,7 +10,7 @@ from __future__ import annotations
 import importlib
 import io
 import json
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import typer.main
@@ -19,6 +19,7 @@ from typer.testing import CliRunner
 
 from conductor.cli.app import app
 from conductor.console import make_console
+from conductor.exceptions import ProviderError
 from conductor.providers.diagnostics import (
     AUTH_DIAGNOSTIC_SCOPE,
     CredentialEnvVar,
@@ -191,6 +192,113 @@ class TestDoctorOffline:
         assert "✗" not in result.output
         assert "○ GITHUB_TOKEN" in result.output
         assert "optional" in result.output
+
+
+class TestAppleDoctor:
+    def test_offline_presence_is_not_readiness(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from conductor.providers._apple import installation
+
+        monkeypatch.setattr(installation, "helper_installed", lambda: True)
+        create = AsyncMock()
+        monkeypatch.setattr("conductor.providers.factory.create_provider", create)
+        result = runner.invoke(app, ["doctor", "providers", "--provider", "apple", "--json"])
+        assert result.exit_code == 0
+        (diag,) = json.loads(result.stdout)["providers"]
+        assert diag["installed"] and not diag["checked"]
+        assert diag["credentials_optional"] and not diag["credential_env_vars"]
+        assert "Apple Silicon" in diag["note"] and "not verified" in diag["note"]
+        create.assert_not_called()
+
+    @pytest.mark.parametrize("flag", ["--check", "--models"])
+    def test_ready_without_inference(self, flag: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        from conductor.providers._apple import installation
+        from conductor.providers._apple.client import AppleClient
+
+        monkeypatch.setattr(installation, "helper_installed", lambda: True)
+        lease = MagicMock()
+        peer = lease.return_value.__aenter__.return_value
+        peer.description = {
+            "available": True,
+            "reason": None,
+            "os": "macOS 27.1",
+            "variant": "local[/etc/x]",
+            "context_size": 7168,
+            "version": "fixture",
+            "private": "not-for-display",
+        }
+        monkeypatch.setattr(AppleClient, "lease", lease)
+        args = ["doctor", "providers", "--provider", "apple", flag]
+        result = runner.invoke(app, [*args, "--json"])
+        assert result.exit_code == 0, result.output
+        (diag,) = json.loads(result.stdout)["providers"]
+        assert diag["connection_ok"] and diag["tier"] == "experimental"
+        assert diag["system_model"] == {"variant": "local[/etc/x]", "os": "macOS 27.1"}
+        (model,) = diag["models"]
+        assert model["id"] == "system" and model["max_context_window_tokens"] == 7168
+        assert model["input_per_mtok"] == model["output_per_mtok"] == 0
+        assert model["pricing_source"] == "provider"
+        result = runner.invoke(app, args)
+        assert result.exit_code == 0, result.output
+        for field in ("ready", "local[/etc/x]", "macOS 27.1", "system", "7,168", "0.00"):
+            assert field in result.output
+        assert "not-for-display" not in result.output
+        peer.request.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("installed", "reason"),
+        [
+            (False, "requires native Apple Silicon and macOS 27 or later"),
+            (False, "missing helper; reinstall"),
+            (True, "signature verification failed"),
+            (True, "helper version mismatch"),
+        ],
+    )
+    def test_helper_failure(
+        self, monkeypatch: pytest.MonkeyPatch, installed: bool, reason: str
+    ) -> None:
+        from conductor.providers._apple import installation
+
+        monkeypatch.setattr(installation, "helper_installed", lambda: installed)
+        monkeypatch.setattr(
+            installation, "resolve_helper", MagicMock(side_effect=ProviderError(reason))
+        )
+        result = runner.invoke(
+            app, ["doctor", "providers", "--provider", "apple", "--check", "--json"]
+        )
+        assert result.exit_code == 1, result.output
+        (diag,) = json.loads(result.stdout)["providers"]
+        assert diag["installed"] is installed
+        assert not diag["connection_ok"] and reason in diag["connection_error"]
+        assert "SDK not installed" not in result.output
+
+    @pytest.mark.parametrize(
+        ("reason", "hint"),
+        [
+            ("appleIntelligenceNotEnabled", "Enable Apple Intelligence"),
+            ("modelNotReady", "assets"),
+            ("private-reason", "System Settings"),
+        ],
+    )
+    def test_unavailable_model(
+        self, monkeypatch: pytest.MonkeyPatch, reason: str, hint: str
+    ) -> None:
+        from conductor.providers._apple import installation
+        from conductor.providers._apple.client import AppleClient
+
+        monkeypatch.setattr(installation, "helper_installed", lambda: True)
+        lease = MagicMock()
+        peer = lease.return_value.__aenter__.return_value
+        peer.description = {"available": False, "reason": reason}
+        monkeypatch.setattr(AppleClient, "lease", lease)
+        result = runner.invoke(
+            app, ["doctor", "providers", "--provider", "apple", "--models", "--json"]
+        )
+        assert result.exit_code == 1
+        (diag,) = json.loads(result.stdout)["providers"]
+        assert hint in diag["connection_error"]
+        assert "private-reason" not in result.output
+        assert diag["models"] is None
+        peer.request.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -1467,6 +1575,18 @@ class TestDoctorEncodingFallback:
         output = buffer.getvalue().decode("cp1252")
         assert "X ANTHROPIC_API_KEY" in output
         assert "o GH_TOKEN" in output
+
+    def test_cp1252_apple_repair_hint(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from conductor.providers._apple import installation
+
+        buffer, stream = self._bind_console(monkeypatch, "cp1252")
+        monkeypatch.setattr(installation, "helper_installed", lambda: False)
+        error = ProviderError("Helper missing.", suggestion="Reinstall the signed helper.")
+        monkeypatch.setattr(installation, "resolve_helper", MagicMock(side_effect=error))
+        result = runner.invoke(app, ["doctor", "providers", "--provider", "apple", "--check"])
+        stream.flush()
+        assert result.exit_code == 1
+        assert "Reinstall the signed helper" in buffer.getvalue().decode("cp1252")
 
     def test_utf8_console_keeps_unicode_glyphs(self, monkeypatch: pytest.MonkeyPatch) -> None:
         buffer, stream = self._bind_console(monkeypatch, "utf-8")

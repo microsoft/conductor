@@ -150,9 +150,38 @@ def test_registered_provider_refusal_uses_yaml_name() -> None:
 
 
 def test_capability_declarations() -> None:
-    for name in ("copilot", "claude", "openai", "claude-agent-sdk", "hermes"):
+    for name in ("copilot", "claude", "openai", "claude-agent-sdk", "hermes", "apple"):
         assert get_capabilities(name).generation_reset is True
     assert get_capabilities("aca").generation_reset is False
+
+
+@pytest.mark.parametrize("reset", [True, False])
+async def test_apple_attempts_both_owners_on_shutdown_failure(reset: bool) -> None:
+    from conductor.providers.apple import AppleProvider
+
+    provider = AppleProvider()
+    helper = AsyncMock(side_effect=ProviderError("helper did not stop"))
+    tools = AsyncMock(side_effect=ProviderError("manager did not stop"))
+    with (
+        patch.object(provider._client, "reset" if reset else "close", helper),
+        patch.object(provider._tools, "close", tools),
+        pytest.raises(ProviderError, match="helper did not stop") as caught,
+    ):
+        await (provider.reset_for_generation() if reset else provider.close())
+    helper.assert_awaited_once_with()
+    tools.assert_awaited_once_with()
+    assert "MCP shutdown also failed" in caught.value.__notes__[0]
+
+
+async def test_apple_mcp_failure_blocks_new_generation() -> None:
+    from conductor.providers.apple import AppleProvider
+
+    provider = AppleProvider()
+    with (
+        patch.object(provider._tools, "close", side_effect=ProviderError("MCP still active")),
+        pytest.raises(ProviderError, match="MCP still active"),
+    ):
+        await provider.reset_for_generation()
 
 
 def test_copilot_external_runtime_is_not_supported(monkeypatch: pytest.MonkeyPatch) -> None:

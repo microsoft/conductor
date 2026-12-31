@@ -37,6 +37,7 @@ from conductor.executor.output import parse_json_output, validate_output
 from conductor.executor.template import TemplateRenderer
 from conductor.mcp_auth import resolve_mcp_servers
 from conductor.providers.base import AgentOutput, EventCallback
+from conductor.providers.capabilities import provider_name_for_class
 from conductor.providers.context_tier import ContextTier
 from conductor.providers.copilot_routing import (
     FUSION_TIERS,
@@ -920,6 +921,12 @@ class AgentExecutor:
         backend_name: str | None = None,
     ) -> AgentSpec:
         """Build one transport-neutral invocation from effective provider values."""
+        if (
+            self._remote_provider_type == "apple"
+            or agent.provider == "apple"
+            or provider_name_for_class(type(self.provider)) == "apple"
+        ):
+            raise ConfigurationError("The 'apple' provider requires ordinary local execution.")
         if (
             backend_name == "aca"
             and agent.sandbox is not None

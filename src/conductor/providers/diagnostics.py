@@ -119,6 +119,9 @@ _CREDENTIAL_SPECS: dict[str, _CredentialSpec] = {
     ),
     "openai": _CredentialSpec(env_vars=("OPENAI_API_KEY",)),
     "hermes": _CredentialSpec(),
+    "apple": _CredentialSpec(
+        optional_auth_note="On-device; no API credentials. Requires Apple Silicon and macOS 27+."
+    ),
 }
 
 # Update-check opt-out env var (mirrors cli/update.py so diagnostics does not
@@ -220,6 +223,8 @@ class ProviderDiagnostic:
     :attr:`conductor.providers.claude_agent_sdk.ClaudeAgentSdkProvider.auth_status_diagnostic`
     for the field-level contract.
     """
+    system_model: dict[str, str] | None = None
+    """Selected identity fields from the on-device model readiness probe."""
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-safe representation."""
@@ -238,6 +243,7 @@ class ProviderDiagnostic:
             "models_error": self.models_error,
             "note": self.note,
             "auth_diagnostic": self.auth_diagnostic,
+            **({"system_model": self.system_model} if self.system_model else {}),
         }
 
 
@@ -498,6 +504,10 @@ def _sdk_available(name: str) -> bool:
             from conductor.providers.hermes import HERMES_SDK_AVAILABLE
 
             return HERMES_SDK_AVAILABLE
+        if name == "apple":
+            from conductor.providers._apple.installation import helper_installed
+
+            return helper_installed()
     except Exception:  # noqa: BLE001 - diagnostics must never raise
         return False
     return False
@@ -825,11 +835,25 @@ async def gather_provider(
     )
 
     do_check = check or list_models
+    if name == "apple" and not do_check:
+        try:
+            release = platform.mac_ver()[0]
+            os_name = f"macOS {release}" if release else platform.system()
+            host = f"{os_name} {platform.machine()}"
+        except Exception:  # noqa: BLE001 - diagnostics must never raise
+            host = "unknown"
+        presence = "present (not verified)" if installed else "not detected"
+        diag.note = (
+            f"{note} Host: {host}. Helper {presence}. "
+            "Run conductor doctor --provider apple --check to verify readiness."
+        )
     if not do_check or not implemented:
         return diag
 
     diag.checked = True
-    if not installed:
+    # Apple has no Python SDK. Its readiness probe explains unsupported hosts,
+    # missing files and failed trust checks even when the presence check failed.
+    if not installed and name != "apple":
         diag.connection_ok = False
         diag.connection_error = "SDK not installed"
         return diag
@@ -872,11 +896,20 @@ async def gather_provider(
         if isinstance(auth_diagnostic, dict):
             diag.auth_diagnostic = {**auth_diagnostic, "scope": AUTH_DIAGNOSTIC_SCOPE}
 
+        if name == "apple":
+            description = getattr(provider, "model_description", None)
+            if isinstance(description, dict):
+                diag.system_model = {
+                    key: value
+                    for key in ("variant", "os")
+                    if isinstance(value := description.get(key), str) and value
+                } or None
+
         # Gate on a verified (not merely truthy) connection: an inconclusive
         # probe means models.list() already failed once, so calling
         # list_models() here would just be a second guaranteed-failing
-        # round-trip.
-        if list_models and diag.connection_ok and diag.connection_note is None:
+        # round-trip. Apple already described its single model during --check.
+        if (list_models or name == "apple") and diag.connection_ok and diag.connection_note is None:
             try:
                 model_ids = await provider.list_models()
                 diag.models = (

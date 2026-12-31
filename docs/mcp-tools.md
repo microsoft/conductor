@@ -94,7 +94,7 @@ mcp_servers:
 
 The configuration fields are the same as `http`.
 
-> **Provider note:** The Claude and OpenAI providers support only `stdio` servers. The `http` and `sse` types are supported by the Copilot and Claude Agent SDK providers.
+> **Provider note:** The Claude and OpenAI providers support only `stdio` servers. The `http` and `sse` types are supported by the Copilot, Claude Agent SDK and [Apple](#apple-provider) providers.
 
 ## Direct MCP Steps
 
@@ -153,6 +153,7 @@ How `timeout` is applied depends on who owns the MCP connection:
 - Conductor-managed stdio connections (Claude and OpenAI agents, and `type: mcp`
   steps) enforce it on server startup (initialization and tool discovery) and on
   each tool call.
+- Apple enforces the same startup and call timeout for all three transports.
 - Copilot delegates timeout handling to its SDK.
 - Claude Agent SDK ignores this setting and logs a warning.
 
@@ -183,6 +184,8 @@ mcp_servers:
 **Per-agent filtering** — limit which tools a specific agent can use:
 
 ```yaml
+tools: [web-search__search]  # top-level grant, alongside agents
+
 agents:
   - name: researcher
     tools:
@@ -190,7 +193,9 @@ agents:
     prompt: "Research the topic..."
 ```
 
-When an agent specifies a `tools` list, only matching MCP tools are included in its requests. If `tools` is omitted or `null`, all available tools are passed.
+An explicit agent list must be a subset of the top-level workflow `tools`.
+If omitted or `null`, the agent inherits the workflow list, or the provider
+default when that list is empty. See [workflow tools](workflow-syntax.md#tools).
 
 ## Environment Variables
 
@@ -340,7 +345,7 @@ workflow:
 
 * **`enabled`** (boolean): Controls whether per-result MCP tool output size limiting is active. Defaults to `true`.
 * **`max_chars`** (integer): The maximum number of characters to retain from each individual tool result. Defaults to `50000`. Must be at least `1000`.
-* **`spill_to_file`** (boolean): When enabled, the full, raw tool output is saved to disk and a marker containing the file path is appended to the truncated prefix delivered to the model. Defaults to `true`. When disabled, behavior is provider-specific: the **Claude** provider truncates the output in-place to `max_chars` without saving a copy, while the **Copilot** provider disables SDK large-output handling entirely (the SDK has no truncate-without-spill mode) and logs a warning that tool output will not be capped.
+* **`spill_to_file`** (boolean): When enabled, the full, raw tool output is saved to disk and a marker containing the file path is appended to the truncated prefix delivered to the model. Defaults to `true`. When disabled, **Claude, OpenAI and Apple** truncate without saving a copy, while **Copilot** disables SDK large-output handling entirely (the SDK has no truncate-without-spill mode) and logs a warning that tool output will not be capped.
 * **`spill_dir`** (string or null): Custom directory for spill files. If `null`, it defaults to the process's temporary directory (`<tempfile.gettempdir()>/conductor/tool-output`). Relative paths are resolved against the current working directory of the process. Parent directories are created automatically.
 
 ### Important Notes and Constraints
@@ -348,7 +353,7 @@ workflow:
 * **Per-Result Cap:** The limit is a **per-result** cap applied to each tool result independently, not a cumulative context window budget. Multiple truncated tool results, combined with the agent's prompt and conversation history, can still exceed the model's context window. Tuning should be done via `max_chars` or `max_agent_iterations` to keep context consumption in check; cumulative context budgeting is out of scope.
 * **Spill File Security and Lifecycle:** Spill files contain the **raw** tool output, which may include secrets, API keys, or sensitive data. Conductor doesn't delete these files after execution. They are left in the operating system's temporary directory (or the custom `spill_dir`) and are cleaned up only by ambient OS temp cleanup processes or manual operator action.
 * **Multibyte Truncation (Copilot):** For the Copilot provider, `max_chars` is forwarded to the native SDK as bytes. This means multibyte UTF-8 characters (such as CJK characters or emojis) may be truncated earlier than `max_chars` characters.
-* **Truncation Event:** The `agent_tool_output_truncated` event is **Claude-only**. Because the Copilot SDK doesn't expose a hook for tool output truncation, this event is never emitted when using the Copilot provider.
+* **Truncation Event:** Claude, OpenAI and Apple emit `agent_tool_output_truncated`. The Copilot SDK doesn't expose a hook for tool output truncation.
 
 ### Provider-Specific Behavior
 
@@ -356,18 +361,57 @@ workflow:
 * **Copilot Provider:** Execution is delegated to the native Copilot SDK's `large_output` capability. If not configured, the SDK uses its default limit of `51200` bytes. The Conductor-configured `max_chars` is mapped to this byte limit.
 * **Claude Agent SDK Provider:** Handles tool execution via the native `claude` CLI. Configuration in `runtime.tool_output` is ignored. Truncation and token budgets for tool results are managed by the CLI's native `MAX_MCP_OUTPUT_TOKENS` environment variable.
 * **Hermes Provider:** Doesn't support MCP tools. The `runtime.tool_output` configuration is not applicable.
+* **Apple Provider:** Conductor applies the cap and spill policy before checking the remaining model window. A result that still does not fit fails the execution, even if the tool already ran.
 
 ## Provider Support
 
-| Feature | Copilot | OpenAI | Claude | Claude Agent SDK | Hermes |
-|---|---|---|---|---|---|
-| stdio servers | ✅ | ✅ | ✅ | ✅ | ❌ |
-| http servers | ✅ | ❌ | ❌ | ✅ | ❌ |
-| sse servers | ✅ | ❌ | ❌ | ✅ | ❌ |
-| Tool filtering | ✅ | ✅ | ✅ | ❌ (refused) | ❌ |
-| OAuth auto-auth | ✅ | N/A | N/A | ✅ | ❌ |
-| env var passing | ⚠️ Bug ([#163](https://github.com/github/copilot-sdk/issues/163)) | ✅ | ✅ | ✅ | ❌ |
-| Tool output limits | ✅ (native SDK) | ✅ (conductor-side) | ✅ (conductor-side) | ✅ (native CLI env var) | N/A |
+| Feature | Copilot | OpenAI | Claude | Claude Agent SDK | Hermes | Apple |
+|---|---|---|---|---|---|---|
+| stdio servers | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ |
+| http servers | ✅ | ❌ | ❌ | ✅ | ❌ | ✅ |
+| sse servers | ✅ | ❌ | ❌ | ✅ | ❌ | ✅ |
+| Tool filtering | ✅ | ✅ | ✅ | ❌ (refused) | ❌ | ✅ |
+| OAuth auto-auth | ✅ | N/A | N/A | ✅ | ❌ | ✅ |
+| env var passing | ⚠️ Bug ([#163](https://github.com/github/copilot-sdk/issues/163)) | ✅ | ✅ | ✅ | ❌ | ✅ (stdio only) |
+| Tool output limits | ✅ (native SDK) | ✅ (conductor-side) | ✅ (conductor-side) | ✅ (native CLI env var) | N/A | ✅ (conductor-side) |
+
+### Apple Provider
+
+The [Apple provider](providers/apple.md) runs the model locally. Python owns
+MCP discovery, authorization and execution, including remote tool calls. The
+helper receives tool descriptions, schemas and results, not launch settings
+or authentication headers. Do not put credentials in tool descriptions or
+results. Use `env` for stdio and `headers` for HTTP/SSE, not the reverse.
+For example, assuming each server offers a `lookup` tool:
+
+```yaml
+workflow:
+  runtime:
+    provider: apple
+    mcp_servers:
+      catalog:
+        type: http
+        url: https://catalog.example.org/mcp
+        headers:
+          Authorization: Bearer ${CATALOG_TOKEN}
+        tools: [lookup]
+      archive:
+        type: sse
+        url: https://archive.example.org/sse
+        tools: [lookup]  # existing OAuth discovery if required
+
+tools: [catalog__lookup, archive__lookup]
+```
+
+`tools: [catalog__lookup]` on an agent selects only that server and tool.
+The server filter always applies, even with a workflow grant. With neither
+workflow nor agent list, all tools allowed by server filters are available
+(`["*"]` means all). Agent `tools: []` disables provider discovery and calls,
+but [workflow authentication](#oauth-authentication-httpsse) can occur earlier.
+Missing grants, ambiguous names, unsupported schemas and failed selected
+servers stop the agent. Conductor rechecks authorization and arguments on
+each callback. See the [stdio example](../examples/apple-mcp.yaml) and
+[report-only validator and replay rules](providers/apple.md#tools-and-replay).
 
 ### Copilot Provider
 

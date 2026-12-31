@@ -203,6 +203,12 @@ class TestIsNewer:
         # Same numeric version, local is pre-release, remote is stable → upgrade
         assert is_newer("0.3.0", "0.3.0-beta.1") is True
 
+    @pytest.mark.parametrize("installed", ["0.3.0a1", "0.3.0b1", "0.3.0rc1"])
+    def test_installed_prerelease_wheel(self, installed: str) -> None:
+        assert is_newer("v0.3.0", installed)
+        assert not is_newer("v0.3.0-beta.2", installed)
+        assert not is_newer("v0.2.9", installed)
+
     def test_both_prerelease_same_numeric(self) -> None:
         # Both are pre-release with same numeric part → not newer
         assert is_newer("0.3.0-beta.2", "0.3.0-beta.1") is False

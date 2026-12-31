@@ -11,7 +11,7 @@ The `runtime` section of your workflow defines provider settings and global defa
 ```yaml
 workflow:
   runtime:
-    provider: copilot  # or 'claude', 'claude-agent-sdk', 'hermes'
+    provider: copilot  # or 'openai', 'claude', 'claude-agent-sdk', 'hermes', 'apple'
     default_model: gpt-5.2
     temperature: 0.7
     max_tokens: 4096
@@ -139,6 +139,24 @@ workflow:
 
 **See**: [Claude Provider Documentation](providers/claude-provider.md)
 
+### Apple Foundation Models (Experimental)
+
+```yaml
+workflow:
+  runtime:
+    provider: apple
+    default_model: system
+    max_tokens: 256
+```
+
+Requires native Apple Silicon, macOS 27+, Apple Intelligence and the
+[matching verified helper](providers/apple.md#install-and-check-readiness).
+Omit `default_model` or use `system`. On an Apple agent overriding a cloud
+default, set `model: system` explicitly. Leave `default_reasoning_effort`
+unset and apply reasoning only to other agents. Inference is local, but
+[MCP servers](mcp-tools.md#apple-provider) and downstream providers can use
+the network. See [examples and context limits](providers/apple.md).
+
 ### Hermes Provider (Experimental)
 
 > **Experimental** — see [Experimental Providers](providers/experimental.md) for stability policy.
@@ -246,6 +264,10 @@ The Anthropic SDK resolves them as a unit: set either one in YAML and it reads
 neither env var. Only `base_url` falls back on its own.
 
 #### Field compatibility by provider
+
+`apple` rejects **every field in this table**. It accepts the shorthand
+`provider: apple` or `provider: {name: apple}` only. MCP server headers and
+environment variables belong under `runtime.mcp_servers`, not `provider`.
 
 | Field | `copilot` | `claude` | `claude-agent-sdk` |
 |---|---|---|---|
@@ -615,6 +637,7 @@ workflow:
 **Ranges**:
 - **Copilot (OpenAI)**: 0.0 - 2.0
 - **Claude**: 0.0 - 1.0 (enforced by SDK)
+- **Apple**: 0.0 - 1.0. Even a low temperature does not guarantee a correct classification.
 
 **Guidelines**:
 - `0.0 - 0.3`: Factual, deterministic (data extraction, classification)

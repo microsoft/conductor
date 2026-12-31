@@ -1,0 +1,44 @@
+# Install the local time server separately: uv tool install mcp-server-time
+workflow:
+  name: apple-mcp
+  entry_point: read_clock
+  runtime:
+    provider: apple
+    max_agent_iterations: 3
+    mcp_servers:
+      clock:
+        type: stdio
+        command: mcp-server-time
+        args: ["--local-timezone=UTC"]
+        tools: [get_current_time]
+        timeout: 10000
+    tool_output:
+      max_chars: 1000
+      spill_to_file: false
+
+tools: [clock__get_current_time]
+
+agents:
+  - name: read_clock
+    tools: [clock__get_current_time]
+    working_dir: "."
+    restart:
+      mode: fail
+    prompt: |
+      Call the clock's get_current_time tool with timezone "UTC".
+      Copy the returned datetime, including the timezone offset.
+    output:
+      timestamp: {type: string}
+    routes:
+      - to: report
+
+  - name: report
+    tools: []
+    prompt: "Report this UTC timestamp in one sentence: {{ read_clock.output.timestamp }}"
+    output:
+      sentence: {type: string}
+    routes:
+      - to: $end
+
+output:
+  sentence: "{{ report.output.sentence }}"

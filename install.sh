@@ -10,6 +10,12 @@
 #   5. Stops a registered `conductor service` supervisor before the upgrade
 #      and re-registers it with the new environment afterwards (restoring
 #      it if anything fails); see "conductor service across the upgrade"
+#   6. On native Apple Silicon macOS 27+, uses the release wheel (no git
+#      required) and stages the optional notarized Apple helper before restart.
+#
+#   --release vX.Y.Z     Install an exact GitHub release, including a rollback
+#                       or prerelease (e.g. v0.2.0-beta.1). Reinstalls even
+#                       when current, to repair a missing or damaged helper.
 #
 # Private / mirrored package index:
 #   uv resolves Conductor's dependencies from https://pypi.org/simple by
@@ -62,6 +68,7 @@ GITHUB_DL="https://github.com/${REPO}/releases/download"
 # ---------------------------------------------------------------------------
 
 SOURCE="${CONDUCTOR_INSTALL_SOURCE:-}"
+RELEASE=""
 AUTO_STOP="${CONDUCTOR_INSTALL_AUTO_STOP:-0}"
 FORCE_FLAG="${CONDUCTOR_INSTALL_FORCE:-0}"
 SKIP_PATH_UPDATE="${CONDUCTOR_INSTALL_SKIP_PATH_UPDATE:-0}"
@@ -76,6 +83,8 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --source)           SOURCE="$2"; shift 2 ;;
         --source=*)         SOURCE="${1#--source=}"; shift ;;
+        --release)          RELEASE="${2:?--release requires a tag such as v0.2.0}"; shift 2 ;;
+        --release=*)        RELEASE="${1#--release=}"; : "${RELEASE:?--release requires a tag}"; shift ;;
         --auto-stop)        AUTO_STOP=1; shift ;;
         --force)            FORCE_FLAG=1; shift ;;
         --skip-path-update) SKIP_PATH_UPDATE=1; shift ;;
@@ -438,6 +447,27 @@ verify_install() {
         conductor --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^ ]*' | head -1
     fi
 }
+
+apple_eligible() {
+    [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || return 1
+    _os_version=$(sw_vers -productVersion 2>/dev/null) || return 1
+    [ "${_os_version%%.*}" -ge 27 ] 2>/dev/null
+}
+
+# Bound optional downloads while supervision is stopped. curl ships with macOS.
+install_apple_helper() (
+    _exe=$(fresh_conductor_exe) || exit 1
+    case "$_exe" in /*) ;; *) exit 1 ;; esac
+    _python="${_exe%/*}/python"
+    [ -x "$_python" ] || exit 1
+    _asset="conductor-apple-darwin-arm64.zip"
+    for _file in "$_asset.sha256" "$_asset"; do
+        curl -q -sSfL --proto '=https' --max-time 60 --max-filesize 67108864 \
+            -o "${tmpdir}/${_file}" "${GITHUB_DL}/${tag_name}/${_file}" || exit 1
+    done
+    # Only the freshly installed package knows the trusted signing identity.
+    "$_python" -I -m conductor.providers._apple.installation "$tmpdir/$_asset" "$tag_name"
+)
 
 # Path to the existing install's uv tool receipt, or empty if there isn't one.
 # Probes both directory names verify_install knows about, so the two functions
@@ -1170,6 +1200,10 @@ installer_cleanup() {
 main() {
     printf '\n\033[1mConductor Installer\033[0m\n\n'
 
+    if [ -n "$RELEASE" ] && [ -n "$SOURCE" ]; then
+        error "--release and --source cannot be combined."
+    fi
+
     # --- uv ---
     if ! need_cmd uv; then
         info "uv not found — installing…"
@@ -1191,6 +1225,7 @@ main() {
     display_version=""
     skip_constraints=0
     tag_name=""
+    install_apple=0
 
     if [ -n "$SOURCE" ]; then
         install_source="$SOURCE"
@@ -1198,14 +1233,29 @@ main() {
         skip_constraints=1
         info "Using local source override: $SOURCE"
     else
-        info "Fetching latest release…"
-        release_json=$(download_stdout "$GITHUB_API")
-        tag_name=$(printf '%s' "$release_json" | grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | cut -d'"' -f4)
+        tag_name="$RELEASE"
         if [ -z "$tag_name" ]; then
-            error "Could not determine latest release tag from GitHub API."
+            info "Fetching latest release…"
+            release_json=$(download_stdout "$GITHUB_API")
+            tag_name=$(printf '%s' "$release_json" | grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | cut -d'"' -f4)
+            if [ -z "$tag_name" ]; then
+                error "Could not determine latest release tag from GitHub API."
+            fi
+            success "Latest release: ${tag_name}"
         fi
-        success "Latest release: ${tag_name}"
-        install_source="git+https://github.com/${REPO}.git@${tag_name}"
+        if apple_eligible; then install_apple=1; fi
+        if [ -n "$RELEASE" ] || [ "$install_apple" = 1 ]; then
+            case "$tag_name" in *[!a-z0-9.-]*) error "Invalid release tag." ;; esac
+            printf '%s\n' "$tag_name" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+|(a|b|rc)[0-9]+)?$' \
+                || error "Expected a release tag such as v0.2.0 or v0.2.0-beta.1."
+        fi
+        if [ "$install_apple" = 1 ]; then
+            # Hatch normalizes prerelease tags to PEP 440 wheel versions.
+            wheel_version=$(printf '%s' "${tag_name#v}" | sed 's/-alpha\./a/;s/-beta\./b/;s/-rc\./rc/')
+            install_source="${GITHUB_DL}/${tag_name}/conductor_cli-${wheel_version}-py3-none-any.whl"
+        else
+            install_source="git+https://github.com/${REPO}.git@${tag_name}"
+        fi
         display_version="$tag_name"
     fi
 
@@ -1248,10 +1298,13 @@ main() {
             # disk already match what this run would install: `--extras tui`
             # (or --no-preserve-extras) still has work to do, and reporting
             # "up to date" would silently skip it.
-            if [ "$current_version" = "$latest_version" ] \
+            if [ -z "$RELEASE" ] && [ "$current_version" = "$latest_version" ] \
                 && [ "$resolved_extras" = "$receipt_now" ] \
                 && [ "$receipt_readable" = "1" ]; then
                 success "Conductor v${current_version} is already installed and up to date."
+                if [ "$install_apple" = 1 ]; then
+                    info "To repair the Apple helper, rerun install.sh --release ${tag_name}."
+                fi
                 printf '\n  Run \033[1mconductor --help\033[0m to get started.\n\n'
                 return 0
             fi
@@ -1380,6 +1433,16 @@ main() {
         success "Verified: conductor v${verified_version} responds correctly"
     else
         warn "Could not run conductor --version after install (PATH may need a fresh shell)."
+    fi
+
+    if [ "$install_apple" = 1 ]; then
+        info "Installing the Apple helper for ${tag_name}…"
+        if install_apple_helper; then
+            success "Verified and installed the Apple helper"
+        else
+            warn "Could not install the Apple helper for ${tag_name}. The base CLI remains usable."
+            warn "To repair the Apple provider, rerun install.sh --release ${tag_name}."
+        fi
     fi
 
     # --- conductor service: re-register through the new environment ---

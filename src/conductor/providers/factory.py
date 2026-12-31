@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from conductor.config.schema import ProviderName, ToolOutputConfig
-from conductor.exceptions import ProviderError, ValidationError
+from conductor.exceptions import ProviderError, ValidationError, suppress_failure_routing
 from conductor.install_hint import install_command
 from conductor.providers.aca import AZURE_IDENTITY_AVAILABLE, AcaRuntimeProvider
 from conductor.providers.base import AgentProvider
@@ -77,8 +77,7 @@ async def create_provider(
     connect to its backend before returning.
 
     Args:
-        provider_type: Which SDK provider to use. Currently supports
-            "copilot" and "claude".
+        provider_type: Which registered provider to use.
         validate: Whether to validate connection on creation. If True,
             calls validate_connection() and raises ProviderError on failure.
         mcp_servers: MCP server configurations to pass to the provider.
@@ -222,6 +221,26 @@ async def create_provider(
                 base_url=claude_base_url,
                 tool_output=tool_output,
             )
+        case "apple":
+            from conductor.providers.apple import AppleProvider
+
+            if (
+                provider_settings is not None
+                and provider_settings.name == "apple"
+                and provider_settings.has_structured_config()
+            ):
+                raise ValidationError("The on-device 'apple' provider accepts only 'name'.")
+            provider = AppleProvider(
+                model=default_model,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout=timeout if timeout is not None else 600.0,
+                mcp_servers=mcp_servers,
+                max_agent_iterations=max_agent_iterations,
+                max_session_seconds=max_session_seconds,
+                default_reasoning_effort=default_reasoning_effort,
+                tool_output=tool_output,
+            )
         case "hermes":
             if not HERMES_SDK_AVAILABLE:
                 raise ProviderError(
@@ -342,11 +361,31 @@ async def create_provider(
             raise ProviderError(
                 f"Unknown provider: {provider_type}",
                 suggestion=(
-                    "Valid providers are: copilot, openai, claude, claude-agent-sdk, hermes, aca"
+                    "Valid providers are: copilot, openai, claude, claude-agent-sdk, hermes, "
+                    "aca, apple"
                 ),
             )
 
-    if validate and not await provider.validate_connection():
+    if validate and provider_type == "apple":
+        # A readiness probe may start a helper. The registry cannot close it
+        # until the factory returns and transfers ownership.
+        try:
+            if not await provider.validate_connection():
+                hint = provider.connection_error_hint
+                raise ProviderError(
+                    "Apple Foundation Models is unavailable" + (f": {hint}" if hint else ""),
+                    suggestion="Run `conductor doctor --provider apple --check`.",
+                    provider_name="apple",
+                    is_retryable=False,
+                )
+        except BaseException as exc:
+            try:
+                await provider.close()
+            except Exception as cleanup:
+                suppress_failure_routing(exc)
+                exc.add_note(f"Apple readiness cleanup failed: {cleanup}")
+            raise
+    elif validate and not await provider.validate_connection():
         hint = provider.connection_error_hint
         raise ProviderError(
             f"Failed to connect to {provider_type} provider" + (f": {hint}" if hint else ""),
@@ -398,6 +437,8 @@ class ProviderFactory:
             provider_settings = None
 
         default_model = getattr(runtime_config, "model", None)
+        if provider_type == "apple":
+            default_model = getattr(runtime_config, "default_model", default_model)
         temperature = getattr(runtime_config, "temperature", None)
         max_tokens = getattr(runtime_config, "max_tokens", None)
         timeout = getattr(runtime_config, "timeout", None)

@@ -27,7 +27,7 @@ workflow:
 
   # Runtime configuration
   runtime:
-    provider: string | object       # "copilot" (default), "claude", "claude-agent-sdk", "hermes", or "openai"
+    provider: string | object       # "copilot" (default), "claude", "claude-agent-sdk", "hermes", "openai", "apple" (system model only)
                                     # — or a ProviderSettings object (see below)
     default_model: string           # Default model for all agents
     temperature: float              # 0.0-1.0, controls randomness (optional, copilot/claude/hermes)
@@ -246,7 +246,7 @@ agents:
       delay_seconds: float          # Base delay in seconds (0-300, default: 2.0)
       retry_on:                     # Error categories to retry (default: ["provider_error", "timeout"])
         - string                    # "provider_error" (API 500s, rate limits) or "timeout" (provider request timeout)
-                                    # Applied by copilot/claude/openai only; hermes and claude-agent-sdk make one attempt.
+                                    # Applied by copilot/claude/openai and apple (before tool dispatch); hermes and claude-agent-sdk make one attempt.
 
     # Route a classified terminal failure to a handler (optional, sequential `agent` steps only;
     # not on parallel members or for-each inline agents). Routed kinds: provider_error, timeout,
@@ -911,7 +911,7 @@ endpoints (Ollama, vLLM, LM Studio, Azure OpenAI, etc.).
 ```yaml
 runtime:
   provider:
-    name: string                  # "copilot" (default), "openai", "claude", "claude-agent-sdk", "hermes"
+    name: string                  # "copilot" (default), "openai", "claude", "claude-agent-sdk", "hermes", "apple" (name only)
     type: string                  # "openai" | "azure" | "anthropic" (Copilot-only)
     wire_api: string              # "completions" | "responses" (Copilot-only)
     base_url: string              # Endpoint base URL (copilot + hermes)

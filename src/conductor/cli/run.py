@@ -4605,6 +4605,13 @@ async def _build_mcp_servers(
     if not config.workflow.runtime.mcp_servers:
         return None
 
+    from conductor.providers._apple import policy as apple_policy
+    from conductor.providers.resolution import effective_mcp_consumer_providers
+
+    if "apple" in effective_mcp_consumer_providers(config):
+        for name, server in config.workflow.runtime.mcp_servers.items():
+            apple_policy.check_delivery(name, server)
+
     mcp_servers: dict[str, Any] = {}
     for name, server in config.workflow.runtime.mcp_servers.items():
         if server.secrets and secrets is None:

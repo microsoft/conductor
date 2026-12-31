@@ -2,16 +2,19 @@
 #
 # Runs on:
 #   - Push of v* tags (e.g., v0.1.0, v1.0.0-beta.1)
+#   - Manual dispatch on protected main (stage only; never publish)
 #
 # Jobs:
 #   - lint: Runs ruff linter and formatter check
 #   - typecheck: Runs ty (Red Knot) type checker
 #   - test: Runs pytest on Python 3.12 and 3.13
+#   - apple-policy / apple-sign: Gate trusted refs, sign and verify the Apple helper
 #   - release: Builds package and creates GitHub Release with artifacts
 
 name: Release
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - "v*"
@@ -24,7 +27,7 @@ env:
   PYTHON_VERSION: "3.12"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   lint:
@@ -115,14 +118,76 @@ jobs:
         env:
           ANTHROPIC_API_KEY: "sk-ant-test-fake-key-for-mocking"
 
+  apple-policy:
+    name: Check release trust prerequisites
+    needs: [test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require protected main or a protected release tag on main
+        env:
+          ENABLED: ${{ vars.APPLE_RELEASE_ENABLED }}
+        run: |
+          [[ "$GITHUB_REPOSITORY" == microsoft/conductor && "$GITHUB_REF_PROTECTED" == true ]]
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$GITHUB_REF" == refs/heads/main ]]
+          else
+            [[ "$GITHUB_REF" == refs/tags/v* ]]
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          fi
+          if [[ "$ENABLED" != true ]]; then
+            echo "::error::Apple release gate is not provisioned. See docs/release-checklist.md."
+            exit 1
+          fi
+
+  apple-sign:
+    name: Sign, notarize and verify Apple candidate
+    needs: [apple-policy]
+    environment: apple-signing
+    runs-on:
+      group: conductor-apple-signing
+      labels: [self-hosted, macOS, ARM64, conductor-apple]
+    timeout-minutes: 60
+    outputs:
+      sha256: ${{ steps.sign.outputs.sha256 }}
+      artifact: ${{ steps.bundle.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and verify the final distribution
+        id: sign
+        env:
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+        run: uv run --frozen --no-dev --python "$PYTHON_VERSION" python .github/scripts/apple-release.py --sign
+      - name: Stage for clean-machine offline verification
+        id: bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apple-candidate-${{ github.run_attempt }}
+          path: apple-dist/
+          if-no-files-found: error
+          retention-days: 7
+
   release:
     name: Create Release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [test, apple-sign]
+    environment: apple-publication
+    permissions:
+      actions: read
+      contents: write
     runs-on: ubuntu-latest
-    needs: [test]
 
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -158,6 +223,22 @@ jobs:
           uv export --no-hashes --frozen --no-emit-project --no-annotate \
             -o dist/constraints.txt
           sha256sum dist/constraints.txt > dist/constraints.txt.sha256
+
+      - name: Require the exact approved Apple distribution
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ needs.apple-sign.outputs.artifact }}
+          EXPECTED: ${{ needs.apple-sign.outputs.sha256 }}
+          APPROVED: ${{ vars.APPLE_PUBLICATION_ENABLED }}
+        run: |
+          [[ "$APPROVED" == true && "$ARTIFACT" =~ ^[0-9]+$ && "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]
+          gh api "/repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT/zip" > "$RUNNER_TEMP/apple.zip"
+          asset=conductor-apple-darwin-arm64.zip
+          unzip -p "$RUNNER_TEMP/apple.zip" "$asset" > "dist/$asset"
+          unzip -p "$RUNNER_TEMP/apple.zip" "$asset.sha256" > "dist/$asset.sha256"
+          cd dist
+          printf '%s  %s\n' "$EXPECTED" "$asset" | cmp - "$asset.sha256"
+          sha256sum --check "$asset.sha256"
 
       - name: Extract release notes
         run: |

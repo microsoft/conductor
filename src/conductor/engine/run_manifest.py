@@ -1130,6 +1130,10 @@ def _compile_mcp_secret_uses(
     for server_name in sorted(config.workflow.runtime.mcp_servers):
         server = config.workflow.runtime.mcp_servers[server_name]
         consumer = f"mcp:{server_name}"
+        if "apple" in consumers:
+            from conductor.providers._apple.policy import check_delivery
+
+            check_delivery(server_name, server)
         if server.type in ("http", "sse"):
             stdio_only = consumers & {"claude", "openai"}
             if stdio_only:

@@ -61,7 +61,7 @@ workflow:
   context_mode: accumulate          # accumulate | snapshot | minimal (default: accumulate)
 
   runtime:
-    provider: copilot               # copilot | claude | hermes | claude-agent-sdk
+    provider: copilot               # copilot | openai | claude | hermes | claude-agent-sdk | apple
                                       # Structured object form (e.g. custom routing,
                                       # or the experimental `aca` sandbox provider)
                                       # is also accepted — see docs/configuration.md
@@ -268,7 +268,7 @@ for requirements, BYOK restrictions and runtime support.
 
 Per-agent retry controls how an agent retries on transient failures. The `retry:` block is optional; when omitted the provider's own default applies (`copilot`, `claude` and `openai` make up to 3 attempts). When a `retry:` block is present, its `max_attempts` defaults to `1` (no retry).
 
-`max_attempts` and `retry_on` are applied only by providers whose execution path runs a Conductor retry loop: `copilot`, `claude` and `openai`. `hermes` and `claude-agent-sdk` make a single attempt per agent execution and do not apply `max_attempts` (their in-session structured-output recovery, `max_parse_recovery_attempts`, still applies to Hermes). Use [`on_failure`](#failure-routing-on_failure) to handle their terminal failures.
+`max_attempts` and `retry_on` apply to `copilot`, `claude` and `openai`. [Apple](providers/apple.md) defaults to one attempt and only retries transient inference failures **before** dispatching a tool. `hermes` and `claude-agent-sdk` make a single attempt per agent execution and do not apply `max_attempts` (their in-session structured-output recovery, `max_parse_recovery_attempts`, still applies to Hermes). Use [`on_failure`](#failure-routing-on_failure) to handle their terminal failures.
 
 The `timeout` category means a provider **request** timed out. It is not the agent's `timeout_seconds` deadline: when `timeout_seconds` expires the whole agent execution is cancelled and fails with an agent timeout, which is never retried.
 
@@ -2306,6 +2306,11 @@ After the conversation, the agent re-executes with the dialog transcript as addi
 
 ### Validator
 
+For an `apple` agent that can call MCP tools, omit `validator` or set
+`validator.max_retries: 0` explicitly (report only). The default would rerun
+the agent and could repeat side effects. Grading and schema repair run without
+tools. A validator is not an authorization gate.
+
 A `validator:` block runs a **second LLM call** after a provider-backed agent completes, grading its output against a user-defined rubric. If validation fails, the agent is re-run **once** with the validator's feedback appended. This is distinct from `retry:` (transient failures, same prompt) and the `output:` schema (shape/type, not content quality) — it catches output that is structurally valid but semantically wrong, incomplete, or off-rubric.
 
 ```yaml
@@ -2988,7 +2993,7 @@ workflow:
 
 * **Per-Result Cap:** The `max_chars` limit is a **per-result** cap applied to each tool result independently, not a cumulative context window budget. Multiple truncated tool results, combined with prompt and conversation history, can still exceed the model's context window. Users should tune this via `max_chars` or `max_agent_iterations` if needed.
 * **Spill files:** Spill files are written to the directory specified by `spill_dir` (resolving to `<tempfile.gettempdir()>/conductor/tool-output` if `null`). These files contain raw tool output (which may include secrets) and are not deleted by Conductor.
-* **Provider Support:** The Copilot provider maps this limit directly to bytes in the native SDK's `large_output` configuration. For Claude, the provider handles truncation conductor-side. This option is ignored by `claude-agent-sdk` (managed via native CLI `MAX_MCP_OUTPUT_TOKENS`) and is not applicable to `hermes` (no MCP tools).
+* **Provider Support:** The Copilot provider maps this limit directly to bytes in the native SDK's `large_output` configuration. For Claude, OpenAI and Apple, Conductor handles truncation. Apple also checks that the result fits the remaining model window. This option is ignored by `claude-agent-sdk` (managed via native CLI `MAX_MCP_OUTPUT_TOKENS`) and is not applicable to `hermes` (no MCP tools).
 
 See `examples/tool-output-limits.yaml` for a complete example.
 
@@ -3030,6 +3035,11 @@ What an agent gets depends on both levels:
 | `[web_search]` | must include `web_search` | exactly `web_search` |
 | omitted | `[web_search, calculator]` | the workflow list |
 | omitted | omitted or `[]` | the provider's default tools |
+
+For `apple`, the default is all tools authorized by the declared MCP servers,
+not a built-in toolset. Use original names in the server filter and
+`server__tool` in top-level and per-agent lists. To grant nothing to an
+agent, put `tools: []` **on that agent**. See the [clock example](../examples/apple-mcp.yaml).
 
 An agent that must not touch the filesystem, shell or network, such as a reviewer that
 should reason only over its prompt, should declare `tools: []` explicitly rather than
@@ -3224,6 +3234,7 @@ skill* — but the mechanism and its cost differ:
 | `claude` | eager injection into the rendered prompt | **full body on every call** |
 | `hermes` | eager injection into the rendered prompt | **full body on every call** |
 | `openai` | eager injection into the rendered prompt | **full body on every call** |
+| `apple` | eager injection into the rendered prompt | **full body on every call**, subject to the on-device window |
 | `aca` | not supported (`skills=False`) — rejected by `conductor validate` and by the executor at run time | n/a |
 
 Two consequences worth knowing:
@@ -3362,7 +3373,7 @@ happens to be installed. So the same problem is reported differently:
 | `claude-agent-sdk` cannot load it | error | warning, skipped |
 
 The one exception is a provider with **no native skill surface at all**
-(`claude`, `hermes`). Skipping there would drop the entire discovered set, so
+(`claude`, `openai`, `apple`, `hermes`). Skipping there would drop the entire discovered set, so
 that combination is an error either way — see below.
 
 #### Provider support
@@ -3375,7 +3386,7 @@ Discovery is realistically a `copilot` feature today:
   Most installed Copilot plugins are not Claude Code plugins, so expect a
   warning per skipped skill. Use `exclude` to silence the ones you know
   about.
-* **`claude` / `hermes`** — **rejected by `conductor validate`.** These
+* **`claude` / `openai` / `apple` / `hermes`** — **rejected by `conductor validate`.** These
   inject every skill body into every prompt, and a discovered set is
   unbounded and varies by machine, so there is no limit to tune that makes
   it work. Name the skills you want in `runtime.skills` instead, or run
@@ -3648,7 +3659,7 @@ is the exception: yours wins, and the plugin's copy is reported as shadowed.
 |---|---|
 | `copilot` | Yes — each component registered individually |
 | `claude-agent-sdk` | Yes, with one carve-out below |
-| `claude`, `hermes`, `aca` | No — `conductor validate` rejects `plugins:` |
+| `claude`, `openai`, `apple`, `hermes`, `aca` | No — `conductor validate` rejects `plugins:` |
 
 Conductor **deconstructs** a plugin rather than handing its root to the
 SDK. Both native SDKs have a whole-plugin option, and both are
@@ -4125,6 +4136,7 @@ MCP transport and delivery support is based on the effective providers of the ag
 | Copilot | Yes | Yes | Yes | Yes | Yes |
 | Claude | Yes | No (rejected before run) | Yes | n/a | n/a |
 | OpenAI | Yes | No (rejected before run) | Yes | n/a | n/a |
+| Apple | Yes | Yes | Yes (no headers) | Yes | No (use headers) |
 | Claude Agent SDK | Yes | Yes | Yes | Yes | No (config shape accepts only url/headers) |
 | Hermes | No MCP | No MCP | n/a | n/a | n/a |
 | ACA | Forwarded to runner | Forwarded to runner | per inner-runner contract | per inner-runner contract | per inner-runner contract |
@@ -4714,6 +4726,11 @@ Workspace persistence is a run-global policy. Root workflows set the policy, and
 
 ### Restart Policy (`restart:`)
 
+Apple agents have no persistent native session. An interrupted tool-enabled
+agent needs an explicit recovery decision. Resuming it can repeat tool
+operations, including those of other group members. For a non-idempotent
+operation, set `restart: {mode: fail}` on the step or enclosing group.
+
 When resuming a workflow that failed mid-step, Conductor uses the `restart:`
 policy to decide how to handle the recorded interrupted step. Its status is
 unknown, so rerunning it can repeat side effects. A checkpoint without
@@ -4767,5 +4784,6 @@ Conductor enforces fail-closed validation for features reserved for future relea
 
 - [Parallel Execution Guide](./parallel-execution.md) - Detailed parallel execution patterns
 - [ACA Provider](./providers/aca.md) - Experimental Azure Container Apps sandbox provider (`sandbox:` block, `runtime.provider: {name: aca}`)
+- [Apple Provider](./providers/apple.md) - Experimental on-device `system` model and workflow MCP tools
 - [Examples](../examples/) - Complete workflow examples
 - [README](../README.md) - Getting started and CLI reference

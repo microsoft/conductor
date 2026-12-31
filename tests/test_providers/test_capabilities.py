@@ -285,6 +285,7 @@ class TestResolver:
             ("copilot", True),
             ("claude", True),
             ("hermes", False),
+            ("apple", True),
             ("claude-agent-sdk", True),
         ],
     )
@@ -387,7 +388,7 @@ class TestNativeOtelSpansActive:
             native_otel_spans_active("unknown", None, telemetry_protocol="http/protobuf") is False
         )
 
-    @pytest.mark.parametrize("provider_name", ["hermes", "aca"])
+    @pytest.mark.parametrize("provider_name", ["hermes", "aca", "apple"])
     def test_inactive_when_provider_has_no_native_otel_capability(self, provider_name: str) -> None:
         # Given a provider without native spans, when its status is requested,
         # then it remains inactive for every OTLP protocol.
@@ -545,6 +546,7 @@ class TestDeclaredSkillsSupport:
             # False, so the validator rejected ``skills:`` on it -- while its
             # own execute() docstring described eager injection working.
             ("hermes", True),
+            ("apple", True),
             # aca is the one honest False: skill directories are host paths
             # the in-sandbox runner cannot read.
             ("aca", False),
@@ -560,6 +562,7 @@ class TestDeclaredSkillsSupport:
             ("claude-agent-sdk", True),
             ("claude", False),
             ("hermes", False),
+            ("apple", False),
         ],
     )
     def test_native_skill_mechanism_resolves_without_instantiating(

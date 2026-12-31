@@ -858,8 +858,9 @@ class RetryPolicy(BaseModel):
     Controls how an agent retries on transient failures such as API errors,
     rate limits, and provider request timeouts. Retry counter resets per agent
     execution. Only providers whose execution path runs a Conductor retry loop
-    (``copilot``, ``claude``, ``openai``) apply ``max_attempts``; ``hermes``
-    and ``claude-agent-sdk`` make a single attempt.
+    (``copilot``, ``claude``, ``openai``, ``apple``) apply ``max_attempts``;
+    ``apple`` never retries after a tool dispatch. ``hermes`` and
+    ``claude-agent-sdk`` make a single attempt.
 
     Example YAML::
 
@@ -1404,7 +1405,7 @@ def _validate_skill_entries(entries: list[str]) -> list[str]:
     return entries
 
 
-ProviderName = Literal["copilot", "openai", "claude", "claude-agent-sdk", "hermes", "aca"]
+ProviderName = Literal["copilot", "openai", "claude", "claude-agent-sdk", "hermes", "aca", "apple"]
 """Canonical set of supported agent provider names.
 
 Used by :attr:`AgentDef.provider` and :attr:`ProviderSettings.name` so the
@@ -2809,6 +2810,18 @@ class ProviderSettings(BaseModel):
 
     @model_validator(mode="after")
     def _check_field_compatibility(self) -> ProviderSettings:
+        if self.name == "apple":
+            extras = sorted(
+                key
+                for key in type(self).model_fields
+                if key != "name" and getattr(self, key) is not None
+            )
+            if extras:
+                raise ValueError(
+                    f"The on-device 'apple' provider accepts only 'name'; remove {extras}."
+                )
+            return self
+
         copilot_only_fields = {
             "type": self.type,
             "wire_api": self.wire_api,
