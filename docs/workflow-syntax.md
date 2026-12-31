@@ -2953,12 +2953,12 @@ Conductor emits structured lifecycle events whenever a checkpoint is written or 
 
 - **`checkpoint_saved`**: Emitted when a failure or periodic checkpoint is written to disk.
   - `path`: String filesystem path to the saved checkpoint JSON file.
-  - `agent_name`: Name of the step that was executing (failure checkpoint) or about to execute (periodic checkpoint).
+  - `agent_name`: Current step at failure or next pending step at a periodic checkpoint.
   - `error_type`: String exception class name for failure checkpoints, or `null` for periodic checkpoints.
   - `trigger`: String trigger type, either `"failure"` or `"periodic"`.
-  - `interrupted_step`: Optional dictionary included on failure checkpoints when a step was actively in flight. Contains:
-    - `name`: Name of the interrupted step.
-    - `status`: Always `"unknown"`, indicating that container side effects cannot be verified without inspection.
+  - `interrupted_step`: Included on failure checkpoints for retained workspaces when the current step is known. Contains:
+    - `name`: Current step, which may not have dispatched yet.
+    - `status`: Always `"unknown"`; the checkpoint cannot establish whether side effects occurred.
     - `attempt_id`: The execution attempt identifier if one was active, or `null`.
 
 - **`checkpoint_save_failed`**: Emitted when a periodic checkpoint write fails. Execution continues without halting the workflow.
@@ -4726,20 +4726,18 @@ Workspace persistence is a run-global policy. Root workflows set the policy, and
 
 ### Restart Policy (`restart:`)
 
-Apple agents have no persistent native session. An interrupted tool-enabled
-agent needs an explicit recovery decision. Resuming it can repeat tool
-operations, including those of other group members. For a non-idempotent
-operation, set `restart: {mode: fail}` on the step or enclosing group.
-
-When resuming a workflow that failed mid-step, Conductor uses the `restart:`
-policy to decide how to handle the recorded interrupted step. Its status is
-unknown, so rerunning it can repeat side effects. A checkpoint without
-`interrupted_step` uses `current_agent` as a heuristic, not proof that the
-step was running.
+When resuming from a **failure checkpoint**, Conductor uses `restart:` to
+decide whether to rerun the interrupted step. Its outcome is unknown, so
+rerunning it can repeat side effects. If `interrupted_step` is absent,
+Conductor uses `current_agent` as a heuristic, not proof that the step ran.
 
 #### Configuration Positions
 
-Configure restart policy globally under `workflow.defaults.restart`, or override it on individual step definitions:
+Set `workflow.defaults.restart` or override it on an executable step
+(`agent`, `script`, `mcp` or `workflow`). For a `parallel` group, set
+`restart:` on the named member under `agents:`. For a `for_each` group,
+set it on the inline `for_each.agent`. Neither group accepts `restart:`
+directly.
 
 ```yaml
 # Global default
@@ -4760,15 +4758,24 @@ agents:
 
 #### Semantics
 
-* **`rerun`** (default): If the step was interrupted mid-execution, re-run it from the beginning upon resume.
-* **`fail`**: If the step was interrupted mid-execution, fail immediately upon resume. Use this for non-idempotent steps, such as deploying artifacts or firing external webhooks.
+* **`rerun`** (default): Run the interrupted step again.
+* **`fail`**: Refuse to resume from this failure checkpoint.
 * **`reuse`**: Reserved for future step-level caching and output reuse.
 
 #### Step Groups
 
-For parallel groups and for-each groups, `restart:` applies to the whole group. If execution stopped while any member was running, resuming the workflow re-runs all items in the group from the beginning. Partial group re-execution is deferred.
+If any member's effective restart mode is `fail`, Conductor refuses to
+resume the interrupted group from the failure checkpoint. Otherwise the
+whole group runs again, including previously completed members or items.
 
-Periodic checkpoints behave differently from failure checkpoints. Because periodic checkpoints trigger at clean step boundaries where prior outputs are committed, resumption starts at the next pending step. The `restart:` policy governs steps that were interrupted midway during a failure.
+#### Replay limits
+
+`mode: fail` does not prevent a live **Resume** or guidance during a pause
+from rerunning work. Recovery from a [periodic checkpoint](#periodic-checkpoints)
+starts at the next pending step in that snapshot and can repeat later work.
+The model can also call a tool again. [Apple agents](providers/apple.md#tools-and-replay)
+start each attempt in a fresh session. Use stable idempotency keys for side
+effects and reconcile unknown outcomes before retrying.
 
 ### Reserved Modes and Validation Errors
 

@@ -124,6 +124,32 @@ def _scrub_log_value(obj: Any) -> Any:
     return active.scrub(obj)
 
 
+def _scrub_json_block(text: str, scrubber: redaction.RunRedactor) -> str:
+    """Scrub JSON values, including text blocks mirroring structured content."""
+    if text.lstrip().startswith(("{", "[", '"')):
+        try:
+            value = json.loads(text)
+        except json.JSONDecodeError:
+            # An MCP text block can be arbitrary prose, not necessarily JSON.
+            return text
+        safe = scrubber.scrub(value)
+        if safe != value:
+            return json.dumps(safe, ensure_ascii=False)
+    return text
+
+
+def _agent_event_text(text: str, blocks: list[str], structured: dict[str, Any] | None) -> str:
+    """Scrub decoded values and exact matches spanning the joined text blocks."""
+    scrubber = redaction.current()
+    if scrubber is None or not scrubber.active:
+        return text
+    if structured is not None:
+        text = json.dumps(scrubber.scrub(structured), ensure_ascii=False)
+    else:
+        text = "\n".join(_scrub_json_block(part, scrubber) for part in blocks)
+    return scrubber.scrub(text)
+
+
 async def _list_all_tools(session: Session) -> list[Tool]:
     """Return every tool a server advertises, following ``tools/list`` pagination."""
     from mcp.types import PaginatedRequestParams
@@ -653,9 +679,6 @@ class MCPManager:
                     )
                 else:
                     logger.error("Failed to connect to MCP server '%s': %s", name, scrubbed_exc)
-            if remote:
-                logger.info("Connected to remote MCP server '%s' with %d tools", name, len(tools))
-                return tools
             if safe_transport_diagnostics:
                 if isinstance(exc, McpTimeoutError):
                     raise McpTimeoutError(
@@ -674,6 +697,13 @@ class MCPManager:
                 f"Failed to connect to MCP server '{name}': {_scrub_log_value(str(exc))}"
             ) from exc
 
+        if remote:
+            logger.info(
+                "Connected to remote MCP server '%s' with %d tools",
+                _scrub_log_value(name),
+                len(tools),
+            )
+            return tools
         if safe_transport_diagnostics:
             logger.info("Connected to stdio MCP server '%s'", name)
             return tools
@@ -829,12 +859,16 @@ class MCPManager:
         server_name: str,
         tool_name: str,
         arguments: dict[str, Any],
+        *,
+        on_event_text: Callable[[str], None] | None = None,
     ) -> tuple[str, bool, bool]:
         """Call a discovered pair once, returning (model text, is_error, truncated).
 
         Unlike the legacy string-only API, this never splits an identifier or
         infers an error or truncation from server-authored text. A transport
         failure or timeout raises rather than synthesizing a tool response.
+        ``on_event_text`` receives a separate, scrubbed copy before model
+        truncation can split a registered secret. Spill files stay raw.
         """
         from httpx2 import TransportError
         from mcp import ConnectionClosedError, SessionNotFoundError
@@ -857,12 +891,19 @@ class MCPManager:
                 result = await self._bounded(
                     server_name, session.call_tool(tool_name, arguments=arguments)
                 )
-            text = "\n".join(
+            blocks = [
                 block.text if block.type == "text" else block.model_dump_json(by_alias=True)
                 for block in result.content
-            )
-            if not text and result.structured_content is not None:
-                text = json.dumps(result.structured_content, ensure_ascii=False, allow_nan=False)
+            ]
+            text = "\n".join(blocks)
+            structured = result.structured_content if not text else None
+            if structured is not None:
+                text = json.dumps(structured, ensure_ascii=False, allow_nan=False)
+            if on_event_text is not None and not result.is_error:
+                try:
+                    on_event_text(_agent_event_text(text, blocks, structured))
+                except Exception:
+                    logger.warning("Failed to prepare MCP tool event preview")
             delivered = self._maybe_truncate_response(text, server_name, tool_name)
             return delivered, result.is_error, delivered != text
         except McpTimeoutError:

@@ -62,6 +62,14 @@ def serve() -> None:
             code = "cancelled" if kind == "cancel" else "tool_failed"
             write({**header, "kind": "error", "code": code, "message": "private diagnostic"})
             continue
+        if MODE in {"duplicate_timeout", "duplicate_rate_limited"}:
+            with Path("generations").open("a") as log:
+                print(request["id"], file=log)
+            code = MODE.removeprefix("duplicate_")
+            error = {**header, "kind": "error", "code": code, "message": "busy"}
+            sys.stdout.buffer.write((json.dumps(error).encode() + b"\n") * 2)
+            sys.stdout.buffer.flush()
+            continue
         if MODE == "exit":
             return
         if MODE == "ignore":
@@ -76,6 +84,9 @@ def serve() -> None:
         if MODE == "refusal":
             write({**header, "kind": "error", "code": "refusal", "message": request["prompt"]})
             continue
+        if MODE == "rate_before_tool":
+            write({**header, "kind": "error", "code": "rate_limited", "message": "busy"})
+            continue
         text = request["prompt"]
         if MODE == "cwd":
             text = json.dumps([os.getcwd(), os.getenv("SYNTHETIC_SECRET"), sys.argv])
@@ -89,10 +100,12 @@ def serve() -> None:
             text='{"answer":"ok"}' if request["schema"] is not None else text, usage=usage
         )
         if request["tools"]:
+            batch = MODE in {"parallel", "incomplete_batch", "duplicate_call"}
             callback = {
                 **header,
                 "kind": "tool_call",
                 "round": 1,
+                "batch_size": 2 if batch else 1,
                 "call_id": "first",
                 "name": request["tools"][0]["name"],
                 "arguments": {},
@@ -118,6 +131,9 @@ def serve() -> None:
                 assert reply["kind"] == "tool_result"
             if MODE == "lost_reply":
                 return
+            if MODE == "rate_after_tool":
+                write({**header, "kind": "error", "code": "rate_limited", "message": "busy"})
+                continue
         if MODE == "duplicate_result":
             sys.stdout.buffer.write((json.dumps(result).encode() + b"\n") * 2)
             sys.stdout.buffer.flush()

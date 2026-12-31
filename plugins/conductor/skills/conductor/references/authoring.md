@@ -1059,8 +1059,13 @@ Only inference is local. For MCP, filter original tool names such as
 `tools: [lookup]` on the server, then declare `tools: [store__lookup]` at the
 top level and on the agent. Without either list all server-authorized tools
 are available. Agent `tools: []` opts out. If tools are enabled, omit the
-validator or set `validator.max_retries: 0`. Resume can replay a whole group;
-use `restart: {mode: fail}` for operations that must not repeat.
+validator or set `validator.max_retries: 0`. To refuse failure-checkpoint
+replay, set `restart: {mode: fail}` on the executable step (including a named
+parallel member or inline `for_each.agent`) or use `workflow.defaults.restart`,
+never the group itself. Any member with effective mode `fail` blocks replay
+of the whole group from that checkpoint. Live Resume, guidance during a pause,
+periodic recovery and another tool call can still repeat work. Use stable
+idempotency keys and reconcile external state before retrying.
 
 ## MCP Server Configuration
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -85,9 +86,11 @@ def _pool(output: ToolOutputConfig | None = None, server: str = "srv") -> AppleT
         {"arguments": {"item": 42, "extra": _SECRET}},
     ],
 )
-async def test_invalid_frame_never_dispatches(changes: dict[str, Any], call: AsyncMock) -> None:
+async def test_invalid_frame_never_dispatches(
+    changes: dict[str, Any], call: AsyncMock, tmp_path: Path
+) -> None:
     events = Mock()
-    invocation = await _pool().catalog("/work", None, 3, events, "worker")
+    invocation = await _pool().catalog(str(tmp_path), None, 3, events, "worker")
     invocation.definitions[0]["parameters"].clear()
     with pytest.raises(ProviderError) as caught:
         await invocation.dispatch(_frame(**changes))
@@ -98,17 +101,19 @@ async def test_invalid_frame_never_dispatches(changes: dict[str, Any], call: Asy
 
 
 @pytest.mark.parametrize("changes", [{"id": "stale"}, {"call_id": "one"}, {"round": 2}])
-async def test_correlation_and_round_limit(changes: dict[str, Any], call: AsyncMock) -> None:
-    invocation = await _pool().catalog("/work", None, 1, None, "worker")
+async def test_correlation_and_round_limit(
+    changes: dict[str, Any], call: AsyncMock, tmp_path: Path
+) -> None:
+    invocation = await _pool().catalog(str(tmp_path), None, 1, None, "worker")
     assert await invocation.dispatch(_frame()) == "saved"
     with pytest.raises(ProviderError):
         await invocation.dispatch({**_frame(call_id="two"), **changes})
     call.assert_awaited_once_with("save", arguments={"item": 2})
 
 
-async def test_alias_dispatch_and_event_redaction(call: AsyncMock) -> None:
+async def test_alias_dispatch_and_event_redaction(call: AsyncMock, tmp_path: Path) -> None:
     events = Mock()
-    invocation = await _pool(server="srv-a").catalog("/work", None, 1, events, "worker")
+    invocation = await _pool(server="srv-a").catalog(str(tmp_path), None, 1, events, "worker")
     wire_name = invocation.definitions[0]["name"]
     assert wire_name.isidentifier()
     arguments = {"item": 3, "label": "ü" * 480 + _SECRET * 2}
@@ -129,12 +134,48 @@ async def test_alias_dispatch_and_event_redaction(call: AsyncMock) -> None:
     assert complete.args[1]["result"] == redaction.REDACTED_MARKER
 
 
+@pytest.mark.parametrize("kind", ["text", "structured", "json_mirror"])
+async def test_event_scrubs_full_tool_result_before_model_cap(
+    kind: str, call: AsyncMock, tmp_path: Path
+) -> None:
+    secret = _SECRET + '"\\\n' + "雪" * 1100
+    payload = {"nested": [{"label": secret}]}
+    if kind == "text":
+        full = "saved " + secret
+        call.return_value = _result(full)
+    else:
+        full = json.dumps(payload, ensure_ascii=kind == "json_mirror")
+        blocks = [TextContent(type="text", text=full)] if kind == "json_mirror" else []
+        call.return_value = CallToolResult(content=blocks, structured_content=payload)
+    pool = _pool(ToolOutputConfig(max_chars=1000, spill_to_file=True, spill_dir=str(tmp_path)))
+    events = Mock()
+    invocation = await pool.catalog(str(tmp_path), None, 1, events, "worker")
+    scrubber = redaction.RunRedactor()
+    scrubber.register([secret])
+    token = redaction.set_current(scrubber)
+    try:
+        delivered = await invocation.dispatch(_frame())
+    finally:
+        redaction.reset_current(token)
+
+    assert delivered.startswith(full[:1000] + "\n\n[output truncated:")
+    _, truncation, complete = events.call_args_list
+    assert Path(truncation.args[1]["spill_path"]).read_text(encoding="utf-8") == full
+    assert complete.args[0] == "agent_tool_complete"
+    assert _SECRET not in repr(events.call_args_list)
+    preview = complete.args[1]["result"]
+    if kind == "text":
+        assert preview == "saved " + redaction.REDACTED_MARKER
+    else:
+        assert json.loads(preview) == {"nested": [{"label": redaction.REDACTED_MARKER}]}
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_same_round_is_serial_and_cancellation_stops_queue(
-    cancel: bool, call: AsyncMock
+    cancel: bool, call: AsyncMock, tmp_path: Path
 ) -> None:
     events = Mock()
-    invocation = await _pool().catalog("/work", None, 1, events, "worker")
+    invocation = await _pool().catalog(str(tmp_path), None, 1, events, "worker")
     entered, release = asyncio.Event(), asyncio.Event()
 
     async def save(*args: Any, **kwargs: Any) -> CallToolResult:
@@ -166,9 +207,11 @@ async def test_same_round_is_serial_and_cancellation_stops_queue(
 
 
 @pytest.mark.parametrize("failure", ["error", "timeout", "disconnect"])
-async def test_mutation_with_failed_response_is_not_replayed(failure: str, call: AsyncMock) -> None:
+async def test_mutation_with_failed_response_is_not_replayed(
+    failure: str, call: AsyncMock, tmp_path: Path
+) -> None:
     events = Mock()
-    invocation = await _pool().catalog("/work", None, 2, events, "worker")
+    invocation = await _pool().catalog(str(tmp_path), None, 2, events, "worker")
     if failure == "error":
         call.return_value = _result(_SECRET, error=True)
     elif failure == "timeout":
@@ -192,7 +235,7 @@ async def test_only_configured_result_reaches_helper(
 ) -> None:
     pool = _pool(ToolOutputConfig(max_chars=1000, spill_to_file=spill, spill_dir=str(tmp_path)))
     events = Mock()
-    invocation = await pool.catalog("/work", None, 2, events, "worker")
+    invocation = await pool.catalog(str(tmp_path), None, 2, events, "worker")
     text = "雪" * 1000 + "tail"
     call.return_value = _result(text)
     delivered = await invocation.dispatch(_frame())

@@ -244,6 +244,43 @@ class TestAppleDoctor:
         assert "not-for-display" not in result.output
         peer.request.assert_not_called()
 
+    @pytest.mark.parametrize(("flag", "available"), [("--check", True), ("--models", False)])
+    def test_unconfirmed_shutdown(
+        self, monkeypatch: pytest.MonkeyPatch, flag: str, available: bool
+    ) -> None:
+        from conductor.providers._apple import installation
+        from conductor.providers._apple.client import AppleClient
+
+        monkeypatch.setattr(installation, "helper_installed", lambda: True)
+        lease = MagicMock()
+        lease.return_value.__aenter__.return_value.description = {
+            "available": available,
+            "reason": None if available else "modelNotReady",
+            "context_size": 4096,
+        }
+        monkeypatch.setattr(AppleClient, "lease", lease)
+        close = AsyncMock(side_effect=RuntimeError("private cleanup details"))
+        monkeypatch.setattr(AppleClient, "close", close)
+        args = ["doctor", "providers", "--provider", "apple", flag]
+        result = runner.invoke(app, [*args, "--json"])
+        assert result.exit_code == 1, result.output
+        (diag,) = json.loads(result.stdout)["providers"]
+        assert diag["checked"] and diag["connection_ok"] is False
+        assert diag["models"] is None
+        error = diag["connection_error"]
+        assert "shutdown" in error
+        assert "private" not in result.output
+        if not available:
+            assert error.index("assets") < error.index("shutdown")
+
+        result = runner.invoke(app, args)
+        assert result.exit_code == 1, result.output
+        assert "shutdown" in result.output and "ready" not in result.output
+        assert "private" not in result.output
+        if not available:
+            assert "assets" in result.output
+        assert close.await_count == 2
+
     @pytest.mark.parametrize(
         ("installed", "reason"),
         [

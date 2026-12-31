@@ -99,6 +99,11 @@ exporters and surrounding workflow. No per-token API charge is attributed to
 
 ## Tools and replay
 
+If you start a workflow with `--provider apple`, ordinary checkpoints remember
+that default even when the YAML names a cloud provider. Omit `--provider` on
+resume or specify `apple` again. Start a new run to change the default.
+This does not override a provider explicitly selected on an individual agent.
+
 Conductor connects to declared [MCP tools](../mcp-tools.md#apple-provider)
 over stdio, Streamable HTTP or SSE. There are no built-in tools, plugins,
 resources or MCP prompts. Filter by original tool name on the server and
@@ -109,19 +114,34 @@ provider MCP connection. The workflow can still resolve server credentials
 before that agent runs. An unavailable selected server, missing grant or
 unsupported tool schema fails the execution rather than silently dropping a tool.
 
+Sub-workflows share the root provider's runtime settings and server
+connections. Omit `runtime.mcp_servers` in the child or repeat the root
+declarations exactly. To narrow access, set the child's top-level `tools`
+list or an agent's `tools` list. Use `tools: []` **on the agent** to opt out.
+
 When tools are available, omit `validator` or set **`validator.max_retries: 0`**
 alongside the criteria. This grades without rerunning the agent. The grader
 has no tools and is not an authorization check. Output repair also disables
 tools. Transient inference retries can occur only before dispatch; an error
 after dispatch does not prove that the operation failed on the server.
 
-Treat [checkpoint resume](../workflow-syntax.md#restart-policy-restart) as
-**at least once**. A new attempt starts a fresh session, and restarting an
-interrupted `parallel` or `for_each` group can rerun every member. For
-non-idempotent actions use a server-side idempotency key, reconcile the
-server's state before retrying, or set `restart: {mode: fail}` on the step or
-enclosing group. An explicit workflow loop or a new model tool call can
-also repeat an action. No exactly-once guarantee applies.
+If you stop a step that may have called an Apple agent's tools, guidance
+queued before the pause is not permission to repeat the step. Check what the
+server did before choosing **Resume** or submitting new guidance.
+
+Treat recovery as **at least once**. Each Apple attempt starts a fresh
+session. Replaying an interrupted `parallel` or `for_each` group can repeat
+even completed work. To refuse replay from a **failure checkpoint**, set
+[`restart: {mode: fail}`](../workflow-syntax.md#restart-policy-restart) on
+the executable step, including a named parallel member or the inline
+`for_each.agent`, or set `workflow.defaults.restart`. Neither group accepts
+`restart:` directly. If any member's effective mode is `fail`, Conductor
+refuses to resume the whole group from that failure checkpoint.
+
+This policy does not prevent a live **Resume**, guidance during a pause,
+recovery from a periodic checkpoint, a workflow loop or another model tool
+call from repeating an action. Use a stable server-side idempotency key per
+operation and reconcile uncertain outcomes with the server before retrying.
 
 ## Output, context and scheduling
 

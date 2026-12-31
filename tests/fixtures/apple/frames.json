@@ -5,12 +5,12 @@
   ],
   "guided": [
     {"v":1,"id":"g","kind":"generate","session_id":"s2","repair":false,"instructions":"Use lookup","prompt":"Find item 2","schema":{"type":"object","title":"Answer","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false,"x-order":["answer"]},"tools":[{"name":"lookup","description":"Find an item","parameters":{"type":"object","title":"Lookup","properties":{"item":{"type":"integer"}},"required":["item"],"additionalProperties":false,"x-order":["item"]}}],"temperature":0.0,"max_tokens":512,"max_iterations":2,"margin":128},
-    {"v":1,"id":"g","kind":"tool_call","call_id":"c1","name":"lookup","arguments":{"item":2},"round":1},
+    {"v":1,"id":"g","kind":"tool_call","call_id":"c1","name":"lookup","arguments":{"item":2},"round":1,"batch_size":1},
     {"v":1,"id":"g","kind":"tool_result","call_id":"c1","text":"blue\nbook"},
     {"v":1,"id":"g","kind":"result","text":"{\"answer\":\"blue book\"}","usage":{"input_tokens":310,"output_tokens":30,"cache_read_tokens":81,"last_call_input_tokens":null}}
   ],
   "repair": [
-    {"v":1,"id":"r","kind":"generate","session_id":"s2","repair":true,"instructions":"","prompt":"Return one word.","schema":{"type":"object","title":"Answer","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false,"x-order":["answer"]},"tools":[],"temperature":null,"max_tokens":512,"max_iterations":2,"margin":128},
+    {"v":1,"id":"r","kind":"generate","session_id":"s2","repair":true,"instructions":"","prompt":"Return one word.","schema":{"type":"object","title":"Answer","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false,"x-order":["answer"]},"tools":[],"temperature":null,"max_tokens":384,"max_iterations":2,"margin":128},
     {"v":1,"id":"r","kind":"result","text":"{\"answer\":\"blue\"}","usage":{"input_tokens":180,"output_tokens":11,"cache_read_tokens":120,"last_call_input_tokens":180}}
   ],
   "cancel": [
@@ -25,6 +25,6 @@
   "refusal": {"v":1,"id":"g","kind":"error","code":"refusal","message":"Request refused"},
   "timeout": {"v":1,"id":"g","kind":"error","code":"timeout","message":"Request timed out"},
   "invalid_version": {"v":2,"id":"g","kind":"result","text":"wrong peer"},
-  "invalid_call": {"v":1,"id":"g","kind":"tool_call","call_id":"c2","name":"lookup","arguments":[],"round":1},
-  "second_call": {"v":1,"id":"g","kind":"tool_call","call_id":"c2","name":"lookup","arguments":{"item":3},"round":1}
+  "invalid_call": {"v":1,"id":"g","kind":"tool_call","call_id":"c2","name":"lookup","arguments":[],"round":1,"batch_size":1},
+  "second_call": {"v":1,"id":"g","kind":"tool_call","call_id":"c2","name":"lookup","arguments":{"item":3},"round":1,"batch_size":2}
 }

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -78,6 +79,24 @@ async def test_same_cwd_reuses_child_but_never_session_authority(tmp_path: Path)
         assert first._channel._process.returncode == 0
         assert third._channel._process.pid != pid
     await client.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows locks a running child's working directory")
+async def test_replaced_working_directory_retires_previous_child(tmp_path: Path) -> None:
+    client = _client("cwd")
+    cwd = tmp_path / "workspace"
+    cwd.mkdir()
+    try:
+        async with client.lease(str(cwd)) as first:
+            assert first.cwd == str(cwd.resolve())
+        cwd.rename(tmp_path / "previous")
+        cwd.mkdir()
+        async with client.lease(str(cwd)) as second:
+            assert first._channel._process.returncode == 0
+            response = await second.request("generate", _params())
+            assert Path(json.loads(response["text"])[0]).samefile(cwd)
+    finally:
+        await client.close()
 
 
 async def test_reused_reader_does_not_reuse_first_lease_context(tmp_path: Path) -> None:
@@ -181,6 +200,20 @@ async def test_callback_batch_and_no_automatic_replay(tmp_path: Path) -> None:
     with pytest.raises(AppleError, match="disconnected"):
         async with _client("lost_reply").lease(str(tmp_path)) as peer:
             await peer.request("generate", _params("guided"), callback)
+    assert calls == ["first"]
+
+
+async def test_success_requires_all_declared_calls_even_after_queue_drains(tmp_path: Path) -> None:
+    calls = []
+
+    async def dispatch(frame: dict[str, Any]) -> str:
+        calls.append(frame["call_id"])
+        return "done"
+
+    with pytest.raises(AppleError, match="unexpected") as caught:
+        async with _client("incomplete_batch").lease(str(tmp_path)) as peer:
+            await peer.request("generate", _params("guided"), dispatch)
+    assert caught.value.code == "protocol"
     assert calls == ["first"]
 
 

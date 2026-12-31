@@ -14,11 +14,12 @@ import subprocess
 import tempfile
 import tomllib
 import zipfile
+from contextlib import suppress
 from pathlib import Path
 
 from packaging.version import Version
 
-from conductor.providers._apple import installation
+from conductor.providers._apple import installation, protocol
 
 
 def run(*args: str | Path) -> str:
@@ -40,29 +41,38 @@ async def check_build(helper: Path, version: str) -> None:
         helper,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        limit=protocol.MAX_FRAME_BYTES,
         env={"PATH": "/usr/bin:/bin"},
     )
     assert process.stdin and process.stdout
     try:
-        process.stdin.write(b'{"v":1,"kind":"describe","id":"release"}\n')
-        response = json.loads(await asyncio.wait_for(process.stdout.readline(), timeout=30))
-        if (
-            response["kind"] != "result"
-            or response["id"] != "release"
-            or response["v"] != 1
-            or response["version"] != version
-        ):
+        async with asyncio.timeout(30):
+            process.stdin.write(protocol.encode("describe", "release", {}))
+            await process.stdin.drain()
+            response = protocol.decode(await process.stdout.readline(), "release", "describe")
+        if response["kind"] != "result" or response["version"] != version:
             raise SystemExit("Helper did not report the expected build and protocol")
-    finally:
         process.stdin.close()
-        try:
-            await asyncio.wait_for(process.wait(), timeout=5)
-        except TimeoutError:
-            process.kill()
-            await process.wait()
-            raise
-    if process.returncode:
-        raise SystemExit("Helper failed to exit cleanly")
+        async with asyncio.timeout(5):
+            if await process.stdout.read(1):
+                raise SystemExit("Unexpected output after helper protocol response")
+            if await process.wait():
+                raise SystemExit("Helper failed to exit cleanly")
+    except TimeoutError:
+        raise SystemExit("Timed out waiting for helper response or exit") from None
+    except (protocol.AppleError, ValueError, OSError):
+        raise SystemExit("Invalid helper protocol response") from None
+    finally:
+        if process.returncode is None:
+            process.stdin.close()
+            with suppress(ProcessLookupError):
+                process.kill()
+            # A paused stdout pipe can prevent wait() completing even after a kill.
+            async with asyncio.timeout(5):
+                while await process.stdout.read(65536):
+                    pass
+                await process.wait()
 
 
 def sign(app: Path, tag: str, destination: Path) -> None:

@@ -15,7 +15,10 @@ run does not test MCP, and a developer build does not verify distribution.
 | Development helper with Python supervisor | One provisional run passed all 12 cases, including guided callbacks and cancellation on stdio, HTTP and SSE. At 1/2/4/8 callers the short queue tests completed about 3.6–3.8 requests/second. There were no generation failures, one incorrect flag pair and no misroutes in that pass. An earlier pass had a misroute. The local build was injected for testing, not installed from a signed release. |
 | Noninteractive, locked screen, `launchd` | Unverified. Do not rely on unattended monitoring based on an interactive result. |
 
-## Prepare the machine
+## Prepare for everyday evaluation
+
+Use these steps for a development or installed build, not as evidence for
+[release gate R](#release-gate-r-offline-first-use).
 
 1. Use a dedicated account and synthetic inputs. Record hardware and memory,
    OS build, locale, power mode, CLI version and whether the helper is a
@@ -25,13 +28,29 @@ run does not test MCP, and a developer build does not verify distribution.
    Run `conductor doctor --provider apple --models` and record the reported
    variant and window. Disabled Apple Intelligence or unfinished assets are
    readiness failures, not classification errors.
-3. For a release check, test install, same-tag repair, upgrade and rollback
-   separately. With OS assets already provisioned, disconnect external
-   networking before the first workflow, then run the classifier directly
-   with `conductor run examples/apple-classifier.yaml --input message="Export crashes."`.
-   Repeat with unrelated model environment settings pointing to an inert
-   endpoint. Keep external networking off. Verify that a missing helper
-   fails explicitly instead of using a cloud model.
+
+## Release gate R: offline first use
+
+Follow the [Apple distribution checklist](../release-checklist.md#apple-distribution-gate-r)
+for each exact candidate, including tag builds and reruns. An online
+readiness check can cache a successful assessment and invalidate the test.
+
+1. Provision the matching CLI wheel, dependencies, classifier example and
+   Apple Intelligence assets on a clean native Apple Silicon Mac running
+   macOS 27+ without developer tools. Stage the intact candidate ZIP and
+   adjacent checksum. Use a fresh snapshot with no cached candidate ticket.
+2. **Disconnect external networking before installing, verifying or probing
+   the candidate.** Stay offline. Run the checklist's manual helper installer
+   in the matching CLI environment, then `conductor doctor --provider apple --check`.
+   Record Gatekeeper and first-launch results.
+3. Run the no-MCP classifier with
+   `conductor run examples/apple-classifier.yaml --input message="Export crashes."`.
+   Record the result. Repeat with unrelated model environment settings pointing
+   to an inert endpoint. Verify separately that a missing helper fails explicitly
+   instead of using a cloud model.
+
+Test the release installer, same-tag repair, upgrade and rollback separately.
+Do not reuse a previously verified installation as offline first-use evidence.
 
 ## Run the synthetic evaluation
 

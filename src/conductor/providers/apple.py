@@ -10,6 +10,7 @@ import os
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from conductor import redaction
 from conductor.config.schema import AgentDef, RetryPolicy, ToolOutputConfig
 from conductor.exceptions import (
     ProviderError,
@@ -39,9 +40,15 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _emit(callback: EventCallback | None, event: str, **data: Any) -> None:
+def _emit(
+    callback: EventCallback | None, event: str, *, structured: bool = False, **data: Any
+) -> None:
     if callback is not None:
         try:
+            if scrubber := redaction.current():
+                data = scrubber.scrub_event_data(data)
+            if structured:
+                data["content"] = json.dumps(data["content"])
             callback(event, data)
         except Exception:
             logger.warning("Failed to emit Apple provider event %s", event)
@@ -250,13 +257,25 @@ class AppleProvider(AgentProvider):
                 self._run(agent, rendered_prompt, names, event_callback, interrupt_signal)
             )
             stop = asyncio.create_task(interrupt_signal.wait())
+            cancelled: asyncio.CancelledError | None = None
             try:
                 await asyncio.wait({work, stop}, return_when=asyncio.FIRST_COMPLETED)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
             finally:
                 stop.cancel()
-                if not work.done():
-                    work.cancel()
-                await asyncio.gather(work, stop, return_exceptions=True)
+                work.cancel()
+                # Unlike gather, wait won't forward another cancellation into teardown.
+                while not (work.done() and stop.done()):
+                    try:
+                        await asyncio.wait({work, stop})
+                    except asyncio.CancelledError as exc:
+                        cancelled = cancelled or exc
+            if cancelled is not None:
+                # An outer deadline must not turn failed shutdown into a collectible timeout.
+                if not work.cancelled():
+                    work.result()
+                raise cancelled
             # A completed result or failed teardown outranks a racing pause.
             if not work.cancelled() or not interrupt_signal.is_set():
                 return work.result()
@@ -293,7 +312,7 @@ class AppleProvider(AgentProvider):
                                 raise asyncio.CancelledError
                             self._check_ready(peer)
                             invocation = await self._tools.catalog(
-                                cwd, names, iterations, event_callback, agent.name
+                                peer.cwd, names, iterations, event_callback, agent.name
                             )
                             return await self._session(
                                 peer,
@@ -387,13 +406,21 @@ class AppleProvider(AgentProvider):
             inputs += usage["input_tokens"]
             outputs += usage["output_tokens"]
             cached += usage["cache_read_tokens"]
-            _emit(callback, "agent_message", content=text)
             if not fields or schema is None:
+                _emit(callback, "agent_message", content=text)
                 content = {"result": text}
                 break
+            # Escapes can conceal a registered value in JSON text. When secrets
+            # are active, only emit successfully decoded structured responses.
+            scrubber = redaction.current()
+            protect_json = scrubber is not None and scrubber.active
+            if not protect_json:
+                _emit(callback, "agent_message", content=text)
             try:
                 # Guided output is one JSON value, never prose or an implicit result wrapper.
                 parsed = json.loads(text, parse_float=_finite_number, parse_constant=_finite_number)
+                if protect_json:
+                    _emit(callback, "agent_message", structured=True, content=parsed)
                 content = normalize_agent_output(parsed, fields)
                 validate_output(content, fields, warn_undeclared_keys=True)
                 break
@@ -413,7 +440,7 @@ class AppleProvider(AgentProvider):
                     attempt=attempt + 1,
                     max_attempts=recoveries,
                     is_schema_failure=invalid_shape,
-                    error=str(exc),
+                    error=scrubber.scrub(str(exc)) if scrubber is not None else str(exc),
                 )
                 correction = build_parse_recovery_prompt(
                     str(exc), text, schema, is_schema_failure=invalid_shape
@@ -446,31 +473,40 @@ class AppleProvider(AgentProvider):
         interrupt_signal: asyncio.Event | None,
     ) -> tuple[dict[str, Any], int]:
         timer = asyncio.timeout(self._timeout)
-        pending = last_round = 0
+        batch_wait = asyncio.timeout(None)
+        completed = last_round = 0
 
         async def dispatch(frame: dict[str, Any]) -> str:
-            nonlocal pending, last_round
-            # MCP has its own timeout. A round may have multiple pending callbacks.
-            if timer.expired() or (interrupt_signal is not None and interrupt_signal.is_set()):
+            nonlocal completed, last_round
+            # The client serializes calls. Only Swift knows the full batch size.
+            if (
+                timer.expired()
+                or batch_wait.expired()
+                or (interrupt_signal is not None and interrupt_signal.is_set())
+            ):
                 raise asyncio.CancelledError
-            timer.reschedule(None)
-            pending += 1
-            try:
-                result = await invocation.dispatch(frame)
-            finally:
-                pending -= 1
-            if not pending:
-                timer.reschedule(asyncio.get_running_loop().time() + self._timeout)
-                if frame["round"] > last_round:
-                    last_round = frame["round"]
-                    _emit(callback, "agent_turn_start", turn=turn + last_round)
-                    _emit(callback, "agent_turn_start", turn="awaiting_model")
+            if not completed:
+                timer.reschedule(None)
+            else:
+                batch_wait.reschedule(None)
+            result = await invocation.dispatch(frame)
+            completed += 1
+            deadline = asyncio.get_running_loop().time() + self._timeout
+            if completed == frame["batch_size"]:
+                completed = 0
+                last_round = frame["round"]
+                timer.reschedule(deadline)
+                _emit(callback, "agent_turn_start", turn=turn + last_round)
+                _emit(callback, "agent_turn_start", turn="awaiting_model")
+            else:
+                # A missing callback is a broken exchange, not another model turn.
+                batch_wait.reschedule(deadline)
             return result
 
         _emit(callback, "agent_turn_start", turn=turn)
         _emit(callback, "agent_turn_start", turn="awaiting_model")
         try:
-            async with timer:
+            async with timer, batch_wait:
                 result = await peer.request(
                     "generate", params, on_tool=dispatch if params["tools"] else None
                 )
@@ -482,6 +518,8 @@ class AppleProvider(AgentProvider):
                 exc.code, can_retry=not params["repair"] and not invocation.dispatched
             ) from exc
         except TimeoutError as exc:
+            if batch_wait.expired():
+                raise AppleError("protocol") from exc
             if not timer.expired():
                 raise
             raise generation_failure(

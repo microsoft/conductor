@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any
@@ -65,7 +66,7 @@ def _selection(servers: dict[str, Any], requested: set[str] | None) -> dict[str,
 
 
 class AppleTools:
-    """Pool by server and cwd within one immutable resolved configuration.
+    """Keep one owner per server, with stdio scoped to the current physical cwd.
 
     Catalog construction and reset run under the provider's exclusive execution lease.
     """
@@ -73,14 +74,14 @@ class AppleTools:
     def __init__(self, servers: dict[str, Any], tool_output: ToolOutputConfig | None) -> None:
         self._servers = deepcopy(servers)
         self._tool_output = deepcopy(tool_output)
-        self._managers: dict[tuple[str, str], MCPManager] = {}
+        self._managers: dict[str, MCPManager] = {}
+        self._cwd: tuple[str, int, int] | None = None
         self._invocation: ToolInvocation | None = None
         self._uncertain = False
 
     async def _connect(self, cwd: str, server: str) -> tuple[MCPManager, list[dict[str, Any]]]:
         from conductor.mcp.manager import MCPManager, McpTimeoutError
 
-        key = (cwd, server)
         config = self._servers[server]
         transport = config.get("type", "stdio")
         if transport == "stdio":
@@ -92,24 +93,14 @@ class AppleTools:
         else:
             raise ValidationError(f"Unknown MCP transport for '{server}'.")
 
-        if key in self._managers:
-            manager = self._managers[key]
-            try:
-                if not manager.transport_closed(server):
-                    return manager, manager.get_server_tools(server)
-                # Loss discards the session, not its lifecycle owner. Only a new
-                # catalog may reconnect, never the callback that lost its reply.
-                await manager.close(strict=True)
-            except Exception:
-                raise ProviderError(
-                    f"Apple MCP server '{server}' cleanup is unconfirmed.", is_retryable=False
-                ) from None
-            del self._managers[key]
+        if server in self._managers:
+            manager = self._managers[server]
+            return manager, manager.get_server_tools(server)
 
         try:
             manager = MCPManager(tool_output=self._tool_output)
             # Own the attempt before startup: even a cancelled connect needs strict close.
-            self._managers[key] = manager
+            self._managers[server] = manager
             if transport == "stdio":
                 tools = await manager.connect_server(
                     name=server,
@@ -154,6 +145,24 @@ class AppleTools:
             raise ProviderError("Apple MCP cleanup is unconfirmed.", is_retryable=False)
         requested = None if names is None else set(names)
         selected = _selection(self._servers, requested)
+        try:
+            stat = os.stat(cwd)
+        except (OSError, ValueError):
+            raise ProviderError(
+                "Apple working directory is unavailable.", is_retryable=False
+            ) from None
+        directory = (cwd, stat.st_dev, stat.st_ino)
+        # Retire even unselected stdio owners before admitting the next directory.
+        # A lost transport can reconnect only at this boundary, never during a callback.
+        stale = [
+            server
+            for server, manager in self._managers.items()
+            if (directory != self._cwd and self._servers[server].get("type", "stdio") == "stdio")
+            or (server in selected and manager.transport_closed(server))
+        ]
+        if stale:
+            await self._retire(stale)
+        self._cwd = directory
         definitions: list[dict[str, Any]] = []
         grants: dict[str, Grant] = {}
         found: set[str] = set()
@@ -187,6 +196,8 @@ class AppleTools:
             try:
                 await self.close()
             except ProviderError:
+                if isinstance(primary, asyncio.CancelledError):
+                    raise
                 suppress_failure_routing(primary)
                 primary.add_note("Apple MCP server cleanup is also unconfirmed.")
             raise
@@ -200,25 +211,28 @@ class AppleTools:
         if self._invocation is not None:
             self._invocation.revoke()
             self._invocation = None
-        cancelled: asyncio.CancelledError | None = None
-        failures = 0
-        for key, manager in list(self._managers.items()):
-            try:
-                await manager.close(strict=True)
-            except asyncio.CancelledError as exc:
-                cancelled = cancelled or exc
-            except Exception:
-                # Do not expose SDK exception strings or tracebacks containing credentials.
-                failures += 1
-            else:
-                del self._managers[key]
-        self._uncertain = bool(self._managers)
-        if cancelled is not None:
-            if failures:
-                cancelled.add_note(f"Failed to close {failures} Apple MCP server(s).")
-            raise cancelled
-        if self._uncertain:
-            raise ProviderError("Apple MCP server cleanup is unconfirmed.", is_retryable=False)
+        self._cwd = None
+        if self._managers:
+            await self._retire(list(self._managers))
+
+    async def _retire(self, servers: list[str]) -> None:
+        from conductor.providers._apple.client import _finish
+
+        async def close_all() -> None:
+            failed = False
+            for server in servers:
+                try:
+                    await self._managers[server].close(strict=True)
+                except (Exception, asyncio.CancelledError):
+                    # Do not expose SDK exception strings or tracebacks containing credentials.
+                    failed = True
+                else:
+                    del self._managers[server]
+            self._uncertain = failed
+            if failed:
+                raise ProviderError("Apple MCP server cleanup is unconfirmed.", is_retryable=False)
+
+        await _finish(asyncio.create_task(close_all()))
 
 
 def _describe(

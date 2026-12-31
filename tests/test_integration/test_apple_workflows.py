@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import anyio
 import pytest
 from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 
@@ -37,6 +38,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 
 
 class _Peer:
+    cwd: str
     description = {
         "available": True,
         "reason": None,
@@ -76,6 +78,7 @@ class _Peer:
                     "id": request_id,
                     "call_id": "one",
                     "round": 1,
+                    "batch_size": 1,
                     "name": tool["name"],
                     "arguments": {"item": 2},
                 }
@@ -117,6 +120,7 @@ def peer(monkeypatch: pytest.MonkeyPatch) -> _Peer:
     @asynccontextmanager
     async def lease(self: AppleClient, cwd: str) -> AsyncIterator[_Peer]:
         assert "CONDUCTOR_WEB_BG" not in os.environ
+        helper.cwd = os.path.realpath(cwd, strict=True)
         yield helper
 
     monkeypatch.setattr(AppleClient, "lease", lease)
@@ -166,6 +170,7 @@ agents:
   - name: lookup
     prompt: Reserve book 2
     working_dir: .
+    retry: {{max_attempts: 2, delay_seconds: 0}}
     output:
       answer: {{type: string}}
     validator:
@@ -215,7 +220,10 @@ def mcp(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> AsyncMock:
         assert params.env["TOKEN"] == _SECRET
         assert Path(params.cwd).resolve() == tmp_path.resolve()
         session.connections.append("stdio")
-        yield MagicMock(), MagicMock()
+        # A second inference attempt checks the existing stdio reader for EOF.
+        writer, reader = anyio.create_memory_object_stream[Any]()
+        async with writer, reader:
+            yield reader, writer
 
     @asynccontextmanager
     async def http(url: str, *, http_client: Any, **kwargs: Any) -> AsyncIterator[Any]:
@@ -282,22 +290,39 @@ async def test_tool_repair_grader_and_opt_out(
     assert not usage.has_unpriced and usage.total_cost_usd == 0
 
 
-async def test_helper_exit_after_reservation_is_not_retried(
-    tmp_path: Path, mcp: AsyncMock, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("mode", "error", "retries"),
+    [
+        ("lost_reply", "disconnected", 0),
+        ("rate_after_tool", "rate limit", 0),
+        ("rate_before_tool", "rate limit", 1),
+    ],
+)
+async def test_retry_stops_at_reservation_dispatch(
+    tmp_path: Path,
+    mcp: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    error: str,
+    retries: int,
 ) -> None:
     helper = _ROOT / "tests/fixtures/apple/fake_helper.py"
     monkeypatch.setattr(
         "conductor.providers._apple.client.AppleClient",
-        lambda: AppleClient(command=[sys.executable, str(helper), "lost_reply"]),
+        lambda: AppleClient(command=[sys.executable, str(helper), mode]),
     )
     # The subprocess fixture sends an empty argument object.
     mcp.list_tools.return_value.tools[0].input_schema["required"] = []
     events = []
-    with pytest.raises(ProviderError, match="disconnected"):
+    with pytest.raises(ProviderError, match=error):
         await _run(_tool_workflow(tmp_path, "stdio"), events)
-    mcp.call_tool.assert_awaited_once_with("reserve", arguments={})
+    if mode == "rate_before_tool":
+        mcp.call_tool.assert_not_awaited()
+    else:
+        mcp.call_tool.assert_awaited_once_with("reserve", arguments={})
     assert len(_data(events, "agent_failed")) == 1
-    assert not _data(events, "agent_retry") and not _data(events, "agent_validator_start")
+    assert len(_data(events, "agent_retry")) == retries
+    assert not _data(events, "agent_validator_start")
 
 
 async def test_overflow_after_dispatch_requires_explicit_resume(

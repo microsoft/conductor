@@ -125,9 +125,20 @@ class ToolInvocation:
             if not self._active or (task and task.cancelling()):
                 raise asyncio.CancelledError
             self.dispatched = True
+            scrubber = redaction.current()
+            needs_preview = self._callback is not None and scrubber is not None and scrubber.active
+            preview = redaction.REDACTED_MARKER
+
+            def capture_preview(value: str) -> None:
+                nonlocal preview
+                preview = value
+
             try:
                 text, is_error, truncated = await grant.manager.call_agent_tool(
-                    grant.server, grant.tool, arguments
+                    grant.server,
+                    grant.tool,
+                    arguments,
+                    **({"on_event_text": capture_preview} if needs_preview else {}),
                 )
             except Exception as exc:
                 from conductor.mcp.manager import McpTimeoutError
@@ -149,7 +160,9 @@ class ToolInvocation:
                     suggestion="Check the MCP server and the tool arguments before restarting.",
                     is_retryable=False,
                 )
-            result = text
+            # A sibling can register a secret while the call is in flight.
+            # Never fall back to truncated text if a safe preview is missing.
+            result = preview if scrubber is not None and scrubber.active else text
             return text
         finally:
             self._emit("agent_tool_complete", name, tool_call_id=call, result=result)

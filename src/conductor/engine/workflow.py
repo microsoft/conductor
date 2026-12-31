@@ -444,8 +444,7 @@ class WebPauseOutcome:
     for how the caller tells these two ``False`` cases apart."""
 
     guidance: list[str] = field(default_factory=list)
-    """Guidance text(s) submitted while paused, in submission order. Empty
-    when the pause was resolved by a plain Resume click or disconnect."""
+    """Guidance applied at this pause, including queued text in submission order."""
 
     reason: Literal["resume", "guidance", "disconnect", "unavailable"] = "unavailable"
     """Why the pause resolved (or didn't). ``resume`` / ``guidance`` are
@@ -3399,6 +3398,12 @@ class WorkflowEngine:
     def _enforce_apple_policy(self) -> None:
         """Check the same root defaults as the shared registry, including in children."""
         runtime = self._provider_runtime
+        if self._subworkflow_depth == 0 and self._registry is not None:
+            default = getattr(self._registry, "default_provider_type", runtime.provider.name)
+            if default != self.config.workflow.runtime.provider.name:
+                raise ConfigurationError(
+                    "The root workflow's provider does not match the provider registry."
+                )
         self._apple_tools_enabled = apple_policy.check_workflow(self.config, runtime)
         if self._single_provider is None or self._registry is not None:
             return
@@ -5508,6 +5513,11 @@ class WorkflowEngine:
         if checkpoint is not None:
             require_checkpoint_version(checkpoint.version, checkpoint.file_path)
             base = parse_working_dir_base(checkpoint.working_dir_base)
+            if (
+                checkpoint.required_default_provider is not None
+                and self._decision_root_provider_name() != checkpoint.required_default_provider
+            ):
+                raise CheckpointError("This checkpoint requires 'apple' as the default provider.")
         source = self.oci_identity
         checkpoint_source = checkpoint.workflow_source if checkpoint is not None else None
         if source != checkpoint_source or (
@@ -5991,6 +6001,11 @@ class WorkflowEngine:
             copilot_session_ids=copilot_session_ids,
             copilot_session_cwds=copilot_session_cwds,
             provider_resume_sessions=resume_sessions,
+            required_default_provider=(
+                "apple"
+                if self.oci_identity is None and self._provider_runtime.provider.name == "apple"
+                else None
+            ),
             system_metadata=self._system_metadata,
             service_metadata=self.config.workflow.metadata,
             instructions_preamble=self._instructions_preamble,
@@ -8315,11 +8330,34 @@ class WorkflowEngine:
             case InterruptAction.CANCEL:
                 return current_agent_name
 
-    async def _resume_interrupted_step(self, step_name: str) -> str:
+    def _may_repeat_apple_tools(self, step_name: str) -> bool:
+        """Retrying a group also repeats members that finished before the interrupt."""
+        if not self._apple_tools_enabled:
+            return False
+        parallel = self._find_parallel_group(step_name)
+        for_each = self._find_for_each_group(step_name)
+        if parallel is not None:
+            members = [self._find_agent(name) for name in parallel.agents]
+        elif for_each is not None:
+            members = [for_each.agent]
+        else:
+            members = [self._find_agent(step_name)]
+        return any(
+            isinstance(member, AgentDef)
+            and member.tools != []
+            and self._provider_name_for(member) == "apple"
+            for member in members
+        )
+
+    async def _resume_interrupted_step(self, step_name: str, *, retrying: bool = True) -> str:
         """Pause an interrupted step that has no result to accept."""
         if self._interrupt_event is not None:
             self._interrupt_event.clear()
-        pause = await self._handle_web_pause(step_name, None)
+        pause = await self._handle_web_pause(
+            step_name,
+            None,
+            require_fresh_decision=retrying and self._may_repeat_apple_tools(step_name),
+        )
         if pause.handled and pause.reason in ("resume", "guidance"):
             if self._interrupt_event is not None:
                 self._interrupt_event.clear()
@@ -8334,7 +8372,11 @@ class WorkflowEngine:
         raise InterruptError(agent_name=step_name)
 
     async def _handle_web_pause(
-        self, agent_name: str, partial_output: AgentOutput | None
+        self,
+        agent_name: str,
+        partial_output: AgentOutput | None,
+        *,
+        require_fresh_decision: bool = False,
     ) -> WebPauseOutcome:
         """Handle a mid-agent interrupt when the web dashboard is connected.
 
@@ -8352,6 +8394,8 @@ class WorkflowEngine:
                 ``None`` for a provider-free step (an interrupted ``type:
                 mcp`` call produces no partial content) — the pause preview
                 is then a fixed placeholder, never step data.
+            require_fresh_decision: Keep queued guidance for the retry, but
+                only a new submission or Resume may authorize that retry.
 
         Returns:
             A :class:`WebPauseOutcome`. ``handled=True`` means the pause was
@@ -8383,32 +8427,30 @@ class WorkflowEngine:
             except (TypeError, ValueError):
                 preview = str(partial_output.content)[:500]
 
+        resume_event = self._web_dashboard.resume_event
+        kill_event = self._web_dashboard.kill_event
+        disconnect_event = self._web_dashboard.disconnect_event
+
+        # Clear stale signals before publishing the new pause.
+        resume_event.clear()
+        kill_event.clear()
+        disconnect_event.clear()
+
+        # Arm before publishing the pause. Do not clear the shared guidance
+        # event: ordinary pauses still consume already queued text (#400).
+        guidance_event = (
+            self._guidance.next_submission if require_fresh_decision else self._guidance.event
+        )
         self._emit(
             "agent_paused",
             {"agent_name": agent_name, "partial_content": preview},
         )
         logger.info("Agent '%s' paused — waiting for dashboard resume", agent_name)
 
-        resume_event = self._web_dashboard.resume_event
-        kill_event = self._web_dashboard.kill_event
-        disconnect_event = self._web_dashboard.disconnect_event
-
-        # Clear stale signals from prior pause cycles, then create wait tasks.
-        # We must check is_set() after creating tasks to close the race window
-        # where an HTTP handler sets the event between clear() and wait().
-        resume_event.clear()
-        kill_event.clear()
-        disconnect_event.clear()
-
         resume_task = asyncio.create_task(resume_event.wait())
         kill_task = asyncio.create_task(kill_event.wait())
         disconnect_task = asyncio.create_task(disconnect_event.wait())
-        # Guidance is a fourth wait arm (issue #400). Deliberately NOT cleared
-        # first: if guidance was already queued (submitted while the agent
-        # was still executing, before this pause began) the event is already
-        # set, so this task resolves immediately — the queued text is applied
-        # without requiring a second submission.
-        guidance_task = asyncio.create_task(self._guidance.event.wait())
+        guidance_task = asyncio.create_task(guidance_event.wait())
         tasks = {resume_task, kill_task, disconnect_task, guidance_task}
 
         # In subworkflows, also watch the interrupt_event so that a second
@@ -8463,7 +8505,7 @@ class WorkflowEngine:
                         await t
             raise
 
-        if kill_task in done:
+        if kill_task in done or (require_fresh_decision and kill_event.is_set()):
             raise InterruptError(agent_name=agent_name)
 
         # Stop-while-paused in a subworkflow: treat as interrupt
@@ -8472,7 +8514,7 @@ class WorkflowEngine:
                 self._interrupt_event.clear()
             raise InterruptError(agent_name=agent_name)
 
-        if guidance_task in done:
+        if guidance_task in done or (require_fresh_decision and resume_task in done):
             texts = self._guidance.drain()
             # Concurrent for-each branches share one GuidanceChannel and all
             # wake on the same broadcast asyncio.Event, but drain() is
@@ -8495,7 +8537,9 @@ class WorkflowEngine:
                 resume_event.clear()
                 self._emit("agent_resumed", {"agent_name": agent_name, "with_guidance": True})
                 logger.info("Agent '%s' resumed with guidance — re-executing", agent_name)
-                return WebPauseOutcome(True, texts, reason="guidance")
+                return WebPauseOutcome(
+                    True, texts, reason="guidance" if guidance_task in done else "resume"
+                )
             if self._apple_tools_enabled and partial_output is None and resume_task not in done:
                 # A sibling consumed this broadcast. It did not authorize a
                 # second attempt at this workflow's interrupted operation.
@@ -9364,7 +9408,7 @@ class WorkflowEngine:
             and self._interrupt_event is not None
             and self._interrupt_event.is_set()
         ):
-            return await self._resume_interrupted_step(next_step)
+            return await self._resume_interrupted_step(next_step, retrying=False)
         interrupt_result = await self._check_interrupt(next_step)
         if interrupt_result is not None:
             next_step = await self._handle_interrupt_result(interrupt_result, next_step)

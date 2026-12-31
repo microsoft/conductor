@@ -14,7 +14,7 @@ from weakref import WeakKeyDictionary
 
 from conductor import redaction
 from conductor.config.schema import ProviderName
-from conductor.exceptions import ProviderError
+from conductor.exceptions import ConfigurationError, ProviderError
 from conductor.providers.base import AgentProvider
 from conductor.providers.capabilities import generation_reset_supported
 from conductor.providers.factory import create_provider
@@ -130,7 +130,12 @@ class ProviderRegistry:
 
     @property
     def default_provider_type(self) -> ProviderType:
-        """Get the default provider type from workflow config."""
+        """Never route using a cached default different from the one checked by policy."""
+        if self.runtime.provider.name != self._default_provider_type:
+            raise ConfigurationError(
+                "The workflow's default provider changed after ProviderRegistry construction. "
+                "Apply provider overrides before creating the registry."
+            )
         return self._default_provider_type
 
     @property
@@ -152,7 +157,7 @@ class ProviderRegistry:
         Returns:
             The provider type to use for this agent.
         """
-        return cast(ProviderType, provider_type_for_agent(agent, self._default_provider_type))
+        return cast(ProviderType, provider_type_for_agent(agent, self.default_provider_type))
 
     async def get_provider(
         self, agent: AgentDef, *, managed_workspace: ManagedWorkspaceContext | None = None
@@ -207,7 +212,7 @@ class ProviderRegistry:
         Raises:
             ProviderError: If provider creation fails.
         """
-        return await self._get_or_create_provider(self._default_provider_type)
+        return await self._get_or_create_provider(self.default_provider_type)
 
     async def _get_or_create_provider(
         self,

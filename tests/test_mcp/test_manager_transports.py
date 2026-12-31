@@ -97,6 +97,9 @@ async def test_remote_discovery_and_single_dispatch(
         tools = await manager.connect_remote_server("srv__a", peer.transport, _URL, _HEADERS, 2000)
         assert peer.pages == [None, "second"]
         assert [t["name"] for t in tools] == ["srv__a__first", "srv__a__run__now"]
+        assert [msg for msg in caplog.messages if msg.startswith("Connected to ")] == [
+            "Connected to remote MCP server 'srv__a' with 2 tools"
+        ]
         with pytest.raises(ValueError, match="ambiguous"):
             await manager.call_agent_tool("srv__a", "run", {})
         text, error, truncated = await manager.call_agent_tool(

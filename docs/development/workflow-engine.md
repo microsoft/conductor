@@ -229,6 +229,12 @@ human-in-the-loop surfaces (gates and the Esc/Ctrl+G interrupt listener).
 
 ### Checkpoints
 
+- For a non-OCI run with Apple as the effective default, persist
+  `required_default_provider` with both failure and periodic checkpoints.
+  Restore that default before constructing the registry. Reject a conflicting
+  choice instead of sending the original inputs to the YAML's cloud default.
+  This pins provider selection, not a model session. OCI continues to use
+  its own resume contract.
 - Failure checkpoints are written from the engine's exception handlers
   (`_save_checkpoint_on_failure`); periodic and failure saves share `_write_checkpoint`, which
   must never raise (`_collect_provider_sessions` isolates each provider's `get_session_ids()` /
@@ -452,10 +458,11 @@ A root route to `$continue` starts a new generation of the same run
      checkpoint call, so every step type sees it. Root-only (`_subworkflow_depth == 0`):
      draining at every depth would let concurrent for-each sub-workflows race for one queued
      sentence.
-  2. A guidance wait-arm in `_handle_web_pause`, active at every depth. Its event is NOT cleared
-     before waiting, so guidance queued before the pause resolves it immediately. `drain()` is
-     destructive: only report `with_guidance: true` when this caller actually drained text;
-     a sibling that lost the race falls through to plain resume.
+  2. A guidance wait-arm in `_handle_web_pause`, active at every depth. Ordinary pauses
+     consume already queued guidance. If replay could repeat Apple tool work, keep the
+     text but require a fresh Resume or post-pause submission. Arm that wait before
+     emitting `agent_paused`. `drain()` is destructive: a sibling that received no text
+     must not treat the broadcast as permission to repeat a tool.
 - `_handle_web_pause` returns `WebPauseOutcome(handled, guidance)` so the caller can try
   `_send_guidance_followup` before re-executing.
 - Parallel and for-each members render with the current `guidance_section`.

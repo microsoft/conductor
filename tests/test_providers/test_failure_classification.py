@@ -368,13 +368,14 @@ class TestAppleClassification:
         ],
     )
     async def test_only_explicit_model_status_is_routable(
-        self, code: str, expected: str | None
+        self, code: str, expected: str | None, tmp_path: Path
     ) -> None:
         from conductor.providers._apple.protocol import AppleError
         from conductor.providers.apple import AppleProvider
 
         provider = AppleProvider()
         peer = SimpleNamespace(
+            cwd=str(tmp_path),
             description={"available": True, "context_size": 4096},
             request=AsyncMock(side_effect=[{"tokens": 10}, AppleError(code)]),
         )
@@ -389,7 +390,7 @@ class TestAppleClassification:
         "text,kind",
         [("not JSON", "parse_error"), ('{"decision":true}', "schema_error"), ("1", "schema_error")],
     )
-    async def test_output_exhaustion(self, text: str, kind: str) -> None:
+    async def test_output_exhaustion(self, text: str, kind: str, tmp_path: Path) -> None:
         from conductor.providers.apple import AppleProvider
 
         provider = AppleProvider()
@@ -401,6 +402,7 @@ class TestAppleClassification:
             "last_call_input_tokens": 12,
         }
         peer = SimpleNamespace(
+            cwd=str(tmp_path),
             description={"available": True, "context_size": 4096},
             request=AsyncMock(side_effect=[{"tokens": 10}, {"text": text, "usage": usage}] * 2),
         )

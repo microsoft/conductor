@@ -31,12 +31,13 @@ actor Fake: Model {
     }
 
     private func parallelLookup(_ item: Int, request: Request, host: Host) async throws -> String {
-        let text = try await host.call(id: request.id, name: "lookup",
-                                       arguments: #"{"item":\#(item)}"#, round: 1)
         let batch = Transcript.ToolCalls([2, 3].map {
             Transcript.ToolCall(id: String($0), toolName: "lookup",
                                 arguments: GeneratedContent(properties: ["item": $0]))
         })
+        let text = try await host.call(id: request.id, name: "lookup",
+                                       arguments: #"{"item":\#(item)}"#, round: 1,
+                                       batchSize: batch.count)
         let outputs = results.project(batch, adding: (String(item), text))
         var tokens = 52
         for entry in outputs {
@@ -51,12 +52,16 @@ actor Fake: Model {
     func execute(_ request: Request, host: Host) async throws -> Reply {
         if request.repair {
             guard session == request.session_id else { throw Failure.request }
+        } else {
+            reset()
+        }
+        let tokens = request.repair ? 180 : 52
+        if request.kind == "count_tokens" { return .count(tokens) }
+        try request.checkBudget(tokens: tokens, window: 692)
+        if request.repair {
             return .generated(#"{"answer":"blue"}"#, Usage(input: 180, output: 11,
                                                          cached: 120, last: 180))
         }
-        reset()
-        if request.kind == "count_tokens" { return .count(52) }
-        try request.checkBudget(tokens: 52, window: 692)
         session = request.session_id
         if request.prompt == "sleep" { try await Task.sleep(for: .seconds(60)) }
         guard !request.tools.isEmpty else {
@@ -65,7 +70,7 @@ actor Fake: Model {
         let name = request.prompt == "denied" ? "notGranted" : "lookup"
         @Sendable func lookup(_ item: Int, round: Int) async throws -> String {
             try await host.call(id: request.id, name: name, arguments: #"{"item":\#(item)}"#,
-                                round: round)
+                                round: round, batchSize: 1)
         }
         if request.prompt == "parallel" {
             async let first = parallelLookup(2, request: request, host: host)

@@ -21,7 +21,6 @@ from conductor.providers._apple.protocol import AppleError
 _STARTUP_SECONDS = 45
 _GRACE_SECONDS = 0.5
 _JOIN_SECONDS = 5
-_MAX_PENDING = 32
 type _Frame = dict[str, Any]
 type _Callback = Callable[[_Frame], Awaitable[str]]
 
@@ -49,6 +48,8 @@ class _Request:
         self.names = {tool["name"] for tool in params.get("tools", [])}
         self.limit = params.get("max_iterations", 0)
         self.round = 0
+        self.batch_size = 0
+        self.remaining = 0
         self.seen: set[str] = set()
         self.id_bytes = 0
         self.pending: deque[tuple[_Frame, int]] = deque()
@@ -59,6 +60,7 @@ class _Request:
 
     def enqueue(self, frame: _Frame, size: int) -> None:
         number = frame["round"]
+        batch_size = frame["batch_size"]
         call = frame["call_id"]
         self.id_bytes += len(call.encode())
         if (
@@ -66,14 +68,18 @@ class _Request:
             or frame["name"] not in self.names
             or call in self.seen
             or number > self.limit
-            or number not in (self.round, self.round + 1)
-            or (number != self.round and self.pending)
-            or len(self.pending) >= _MAX_PENDING
             or self.buffered + size > protocol.MAX_FRAME_BYTES
             or self.id_bytes > protocol.MAX_FRAME_BYTES
         ):
             raise AppleError("protocol")
-        self.round = number
+        if number == self.round + 1:
+            if self.remaining or self.pending:
+                raise AppleError("protocol")
+            self.round = number
+            self.batch_size = self.remaining = batch_size
+        if number != self.round or batch_size != self.batch_size or not self.remaining:
+            raise AppleError("protocol")
+        self.remaining -= 1
         self.seen.add(call)
         self.buffered += size
         self.pending.append((frame, size))
@@ -82,9 +88,12 @@ class _Request:
 class _Channel:
     """Reusable transport. Only a checked invocation lease may submit workflow data."""
 
-    def __init__(self, process: asyncio.subprocess.Process, cwd: str) -> None:
+    def __init__(
+        self, process: asyncio.subprocess.Process, cwd: str, identity: os.stat_result
+    ) -> None:
         assert process.stdin and process.stdout
         self.cwd = cwd
+        self.identity = identity
         self._process = process
         self._input = process.stdin
         self._output = process.stdout
@@ -105,9 +114,7 @@ class _Channel:
             request.enqueue(frame, len(line) - 1)
             if self._worker is None or self._worker.done():
                 self._worker = asyncio.create_task(self._dispatch(request), context=request.context)
-        elif frame["kind"] == "error":
-            request.done.set_result(AppleError(frame["code"]))
-        elif request.pending:
+        elif frame["kind"] == "result" and (request.pending or request.remaining):
             raise AppleError("protocol")
         else:
             request.done.set_result(frame)
@@ -186,13 +193,17 @@ class _Channel:
             except OSError:
                 raise AppleError("transport") from None
             result = await request.done
+            # Preserve host callback exceptions, but never trust a helper status
+            # (including a retryable error) after a broken exchange.
             if isinstance(result, BaseException):
                 raise result
-            if self._worker:
+            if result["kind"] == "result" and self._worker:
                 await self._worker
                 self._worker = None
             if self._failure:
                 raise self._failure
+            if result["kind"] == "error":
+                raise AppleError(result["code"])
             return result
         except BaseException:
             self._closing = True
@@ -234,6 +245,7 @@ class ApplePeer:
 
     def __init__(self, channel: _Channel, description: _Frame) -> None:
         self._channel = channel
+        self.cwd = channel.cwd
         self.description = description
         if scrubber := redaction.current():
             for key in ("variant", "os"):
@@ -268,7 +280,7 @@ class AppleClient:
         self._owner: asyncio.Task[Any] | None = None
         self._channel: _Channel | None = None
 
-    async def _spawn(self, command: tuple[str, ...], cwd: str) -> None:
+    async def _spawn(self, command: tuple[str, ...], cwd: str, identity: os.stat_result) -> None:
         if not command or not Path(command[0]).is_absolute():
             raise AppleError("startup")
         env = {"SystemRoot": os.environ["SYSTEMROOT"]} if os.name == "nt" else {}
@@ -284,14 +296,19 @@ class AppleClient:
             )
         except (OSError, ValueError):
             raise AppleError("startup") from None
-        self._channel = _Channel(process, cwd)
+        self._channel = _Channel(process, cwd, identity)
 
     async def _start(self, cwd: str) -> ApplePeer:
         try:
             cwd = os.path.realpath(cwd, strict=True)
+            identity = os.stat(cwd)
         except (OSError, ValueError):
             raise AppleError("startup") from None
-        if self._channel and (self._channel.cwd != cwd or self._channel._failure):
+        if self._channel and (
+            self._channel.cwd != cwd
+            or not os.path.samestat(self._channel.identity, identity)
+            or self._channel._failure
+        ):
             await self._retire(self._channel)
         try:
             async with asyncio.timeout(_STARTUP_SECONDS):
@@ -299,13 +316,15 @@ class AppleClient:
                     command = self._command
                     if command is None:
                         command = (str(await asyncio.to_thread(installation.resolve_helper)),)
-                    await _finish(asyncio.create_task(self._spawn(command, cwd)))
+                    await _finish(asyncio.create_task(self._spawn(command, cwd, identity)))
                 assert self._channel is not None
                 description = await self._channel.request("describe", {})
                 if description["version"] != conductor.__version__:
                     raise AppleError("version_mismatch")
+                if not os.path.samestat(identity, os.stat(cwd)):
+                    raise AppleError("startup")
                 return ApplePeer(self._channel, description)
-        except TimeoutError:
+        except OSError:
             raise AppleError("startup") from None
 
     async def _retire(self, channel: _Channel) -> None:

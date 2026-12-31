@@ -38,6 +38,10 @@ def test_shared_frames(case: str) -> None:
         _line(FRAMES["invalid_call"]),
         _line(FRAMES["text"][1]),  # stale request
         _line({**FRAMES["guided"][1], "round": True}),
+        _line({**FRAMES["guided"][1], "batch_size": True}),
+        _line({**FRAMES["guided"][1], "batch_size": 0}),
+        _line({**FRAMES["guided"][1], "batch_size": 33}),
+        _line({k: v for k, v in FRAMES["guided"][1].items() if k != "batch_size"}),
         _line({**FRAMES["guided"][1], "v": True}),
         _line({**FRAMES["guided"][1], "arguments": {"x": float("inf")}}),
         _line({**FRAMES["guided"][1], "arguments": {"x": "\ud800"}}),

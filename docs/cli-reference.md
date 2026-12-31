@@ -546,12 +546,14 @@ workflows without retained workspace persistence omit it.
   external actions cannot be established from the checkpoint.
 * **`attempt_id`**: The in-flight attempt identifier, or `null` if no attempt was active for that step.
 
-Checkpoints without `interrupted_step` can still have an interrupted step; resume
-uses `current_agent` as a heuristic rather than proof of an in-flight attempt.
-
-On resume, the engine evaluates the step's `restart:` policy:
-* If configured with `mode: rerun` (the default), Conductor re-executes the interrupted step from the top.
-* If configured with `mode: fail`, Conductor aborts the resumption attempt immediately, preventing non-idempotent actions from re-running.
+For a **failure checkpoint** without `interrupted_step`, resume uses
+`current_agent` as a heuristic rather than proof of an in-flight attempt.
+The [restart policy](workflow-syntax.md#restart-policy-restart) defaults to
+`mode: rerun`, which repeats the step or the entire interrupted group.
+`mode: fail` on the step or any member refuses that failure-checkpoint
+resume. It does not prevent live Resume or guidance, periodic checkpoint
+recovery or another tool call from repeating work. Use idempotency keys
+and reconcile external state before retrying.
 
 ### Resuming a Continue-as-New Run
 

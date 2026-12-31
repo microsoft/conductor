@@ -3753,6 +3753,13 @@ async def resume_workflow_async(
         else:
             if workflow_selector is not None and workflow_selector.startswith("oci://"):
                 raise CheckpointError("Workflow selector does not match the legacy checkpoint.")
+            if cp.required_default_provider is not None:
+                if provider_override not in (None, cp.required_default_provider):
+                    raise CheckpointError(
+                        "This checkpoint requires 'apple' as the default provider.",
+                        suggestion="Omit --provider or start a new run to switch providers.",
+                    )
+                provider_override = cp.required_default_provider
             if workflow_path is None and workflow_selector is not None:
                 from conductor.registry.cache import resolve_and_fetch
                 from conductor.registry.resolver import resolve_ref

@@ -920,8 +920,17 @@ async def gather_provider(
             except Exception as e:  # noqa: BLE001 - diagnostics must never raise
                 diag.models_error = _format_error(e)
     finally:
-        with contextlib.suppress(Exception):
+        try:
             await provider.close()
+        except Exception:  # noqa: BLE001 - never expose helper or transport diagnostics
+            if name == "apple":
+                diag.connection_ok = False
+                diag.models = None
+                shutdown = "Apple helper shutdown could not be confirmed."
+                if diag.connection_error:
+                    diag.connection_error += f"\n{shutdown}"
+                else:
+                    diag.connection_error = shutdown
 
     return diag
 

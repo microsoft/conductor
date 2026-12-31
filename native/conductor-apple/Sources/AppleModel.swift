@@ -140,7 +140,8 @@ private actor AppleModel: Model {
         let prefix = Array(entries[...index])
         try await checkBatch(request, prefix: prefix, batch: batch)
         let text = try await host.call(id: request.id, name: name,
-                                       arguments: arguments.jsonString, round: batches.count)
+                                       arguments: arguments.jsonString, round: batches.count,
+                                       batchSize: batch.count)
         try await checkBatch(request, prefix: prefix, batch: batch, adding: (call.id, text))
         return text
     }

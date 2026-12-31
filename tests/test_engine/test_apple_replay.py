@@ -13,6 +13,7 @@ import pytest
 from conductor.config.schema import WorkflowConfig
 from conductor.config.validator import validate_workflow_config
 from conductor.engine.checkpoint import CheckpointManager
+from conductor.engine.guidance import GuidanceChannel
 from conductor.engine.workflow import WorkflowEngine
 from conductor.events import WorkflowEvent, WorkflowEventEmitter
 from conductor.exceptions import (
@@ -77,6 +78,15 @@ def _provider() -> AppleProvider:
     return AppleProvider(mcp_servers={"local": {"command": "example", "tools": ["update"]}})
 
 
+def _dashboard(*, connected: bool = True) -> SimpleNamespace:
+    return SimpleNamespace(
+        has_connections=lambda: connected,
+        disconnect_event=asyncio.Event(),
+        resume_event=asyncio.Event(),
+        kill_event=asyncio.Event(),
+    )
+
+
 @pytest.mark.parametrize("kind", ["single", "parallel", "for_each"])
 @pytest.mark.parametrize("retries", [{}, {"max_retries": 1}])
 async def test_replaying_validator_rejected_before_dispatch(
@@ -118,26 +128,25 @@ async def test_tool_free_validator_can_still_correct(execute: AsyncMock) -> None
 
 
 @pytest.mark.parametrize("kind", ["single", "parallel", "for_each"])
-@pytest.mark.parametrize("pause", ["unavailable", "disconnect", "no-listener"])
+@pytest.mark.parametrize("pause", ["unavailable", "disconnect", "no-listener", "kill"])
 async def test_unknown_tool_outcome_does_not_auto_resume(
     kind: str, pause: str, execute: AsyncMock
 ) -> None:
     config = _workflow(kind)
-    dashboard = SimpleNamespace(
-        has_connections=lambda: pause == "disconnect",
-        disconnect_event=asyncio.Event(),
-        resume_event=asyncio.Event(),
-        kill_event=asyncio.Event(),
-    )
+    dashboard = _dashboard(connected=pause in ("disconnect", "kill"))
     calls = 0
     emitter = WorkflowEventEmitter()
     signal = asyncio.Event()
 
-    def disconnect(event: WorkflowEvent) -> None:
+    def stop(event: WorkflowEvent) -> None:
         if event.type == "agent_paused":
-            asyncio.get_running_loop().call_soon(dashboard.disconnect_event.set)
+            if pause == "kill":
+                engine.submit_guidance("Retry now")
+                dashboard.kill_event.set()
+            else:
+                asyncio.get_running_loop().call_soon(dashboard.disconnect_event.set)
 
-    emitter.subscribe(disconnect)
+    emitter.subscribe(stop)
 
     async def respond(**kwargs: Any) -> AgentOutput:
         nonlocal calls
@@ -145,6 +154,8 @@ async def test_unknown_tool_outcome_does_not_auto_resume(
             assert kwargs["interrupt_signal"] is signal
             calls += 1
             if calls == 1:
+                engine.submit_guidance("Be concise")
+                dashboard.resume_event.set()
                 signal.set()
                 return AgentOutput(content={"unknown": True}, raw_response="", partial=True)
         return _output(result="done")
@@ -161,6 +172,85 @@ async def test_unknown_tool_outcome_does_not_auto_resume(
     with pytest.raises(InterruptError):
         await asyncio.wait_for(engine.run({}), timeout=3)
     assert calls == 1
+
+
+@pytest.mark.parametrize("action", ["resume", "guidance", "tool-free"])
+async def test_retry_preserves_queued_guidance(action: str, execute: AsyncMock) -> None:
+    dashboard = _dashboard()
+    emitter = WorkflowEventEmitter()
+    signal = asyncio.Event()
+    config = _workflow()
+    if action == "tool-free":
+        # An unrelated tool-bearing agent must not change ordinary pause semantics.
+        worker = config.agents[0]
+        config.agents.append(worker.model_copy(update={"name": "unrelated"}))
+        config.agents[0] = worker.model_copy(update={"tools": []})
+    engine = WorkflowEngine(
+        config,
+        _provider(),
+        interrupt_event=signal,
+        web_dashboard=dashboard,  # type: ignore[arg-type]
+        event_emitter=emitter,
+    )
+
+    def decide(event: WorkflowEvent) -> None:
+        if event.type == "agent_paused":
+            if action == "resume":
+                dashboard.resume_event.set()
+            elif action == "guidance":
+                engine.submit_guidance("Check first")
+
+    async def respond(**kwargs: Any) -> AgentOutput:
+        if execute.await_count == 1:
+            engine.submit_guidance("Be concise")
+            signal.set()
+            return AgentOutput(content={}, raw_response="", partial=True)
+        return _output(result="done")
+
+    emitter.subscribe(decide)
+    execute.side_effect = respond
+    await asyncio.wait_for(engine.run({}), timeout=3)
+    expected = ["Be concise"] + (["Check first"] if action == "guidance" else [])
+    assert engine.context.user_guidance == expected
+    assert execute.await_count == 2
+    assert all(text in execute.await_args_list[1].kwargs["rendered_prompt"] for text in expected)
+
+
+async def test_shared_guidance_authorizes_only_one_apple_retry() -> None:
+    channel = GuidanceChannel()
+    emitter = WorkflowEventEmitter()
+    paused = 0
+
+    def decide(event: WorkflowEvent) -> None:
+        nonlocal paused
+        if event.type == "agent_paused":
+            paused += 1
+            if paused == 2:
+                channel.submit("Check first")
+
+    emitter.subscribe(decide)
+    dashboard = _dashboard()
+    engines = [
+        WorkflowEngine(
+            _workflow(),
+            _provider(),
+            web_dashboard=dashboard,  # type: ignore[arg-type]
+            event_emitter=emitter,
+            _guidance_channel=channel,
+        )
+        for _ in range(2)
+    ]
+    for engine in engines:
+        engine._enforce_apple_policy()
+    results = await asyncio.wait_for(
+        asyncio.gather(
+            *(engine._resume_interrupted_step("worker") for engine in engines),
+            return_exceptions=True,
+        ),
+        timeout=3,
+    )
+    assert results.count("worker") == 1
+    assert sum(isinstance(result, InterruptError) for result in results) == 1
 
 
 @pytest.mark.parametrize("restart", ["fail", "rerun"])

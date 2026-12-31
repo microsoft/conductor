@@ -25,9 +25,10 @@ _FRAMES = json.loads((_FIXTURES / "frames.json").read_text(encoding="utf-8"))
 
 
 @pytest.fixture
-def lease() -> Iterator[MagicMock]:
+def lease(tmp_path: Path) -> Iterator[MagicMock]:
     with patch.object(AppleClient, "lease") as mock:
         mock.return_value.__aenter__.return_value = SimpleNamespace(
+            cwd=str(tmp_path),
             description={"available": True, "context_size": 4096},
             request=AsyncMock(),
         )
@@ -217,6 +218,91 @@ async def test_invalid_number_cannot_satisfy_a_numeric_field(lease: MagicMock) -
         await provider.execute(agent, {}, "prompt")
     assert caught.value.failure_kind == "parse_error"
     assert peer.request.await_count == 2
+
+
+@pytest.mark.parametrize("code", ["timeout", "rate_limited"])
+async def test_duplicate_transient_terminal_never_retries_or_routes(
+    tmp_path: Path, code: str
+) -> None:
+    provider = AppleProvider(retry_config=RetryPolicy(max_attempts=3, delay_seconds=0))
+    provider._client = AppleClient(
+        command=[sys.executable, str(_FIXTURES / "fake_helper.py"), f"duplicate_{code}"]
+    )
+    agent = AgentDef(name="work", working_dir=str(tmp_path))
+    try:
+        with pytest.raises(AppleError) as caught:
+            await provider.execute(agent, {}, "prompt")
+        assert caught.value.code == "protocol"
+        assert not caught.value.is_retryable and caught.value.failure_kind is None
+        assert len((tmp_path / "generations").read_text().splitlines()) == 1
+    finally:
+        await provider.close()
+
+
+@pytest.mark.parametrize("fail_second", [True, False])
+async def test_serialized_callbacks_start_next_turn_only_after_entire_batch_succeeds(
+    tmp_path: Path, fail_second: bool
+) -> None:
+    provider = AppleProvider(mcp_servers={"db": {"command": "synthetic"}})
+    provider._client = AppleClient(
+        command=[sys.executable, str(_FIXTURES / "fake_helper.py"), "parallel"]
+    )
+    agent = AgentDef(name="work", working_dir=str(tmp_path))
+    events: list[str | int] = []
+    error = ProviderError("second callback failed", is_retryable=False)
+
+    def record(name: str, data: dict[str, Any]) -> None:
+        if name == "agent_turn_start":
+            events.append(data["turn"])
+
+    async def dispatch(frame: dict[str, Any]) -> str:
+        events.append(frame["call_id"])
+        if frame["call_id"] == "second" and fail_second:
+            raise error
+        return "ok"
+
+    invocation = SimpleNamespace(
+        definitions=_FRAMES["guided"][0]["tools"], dispatched=True, dispatch=dispatch, revoke=Mock()
+    )
+    try:
+        with patch.object(provider._tools, "catalog", return_value=invocation):
+            if fail_second:
+                with pytest.raises(ProviderError) as caught:
+                    await provider.execute(agent, {}, "prompt", event_callback=record)
+                assert caught.value is error
+            else:
+                await provider.execute(agent, {}, "prompt", event_callback=record)
+        expected = [1, "awaiting_model", "first", "second"]
+        assert events == (expected if fail_second else [*expected, 2, "awaiting_model"])
+    finally:
+        await provider.close()
+
+
+async def test_missing_callback_is_a_bounded_protocol_failure(lease: MagicMock) -> None:
+    provider = AppleProvider(timeout=0.05, mcp_servers={"db": {"command": "synthetic"}})
+    peer = lease.return_value.__aenter__.return_value
+    invocation = SimpleNamespace(
+        definitions=_FRAMES["guided"][0]["tools"],
+        dispatched=True,
+        dispatch=AsyncMock(return_value="ok"),
+        revoke=Mock(),
+    )
+
+    async def request(kind: str, params: dict[str, Any], on_tool: Any = None) -> dict[str, Any]:
+        if kind == "count_tokens":
+            return {"tokens": 1}
+        await on_tool({**_FRAMES["guided"][1], "batch_size": 2})
+        await asyncio.Event().wait()
+        pytest.fail("missing callback did not time out")
+
+    peer.request.side_effect = request
+    with (
+        patch.object(provider._tools, "catalog", return_value=invocation),
+        pytest.raises(AppleError) as caught,
+    ):
+        await asyncio.wait_for(provider.execute(AgentDef(name="work"), {}, "prompt"), timeout=3)
+    assert caught.value.code == "protocol" and caught.value.failure_kind is None
+    invocation.dispatch.assert_awaited_once()
 
 
 @pytest.mark.parametrize("uncertain", [True, False])

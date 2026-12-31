@@ -110,6 +110,7 @@ class _Call(_Fields):
     name: _Name
     arguments: dict[str, Any]
     round: PositiveInt
+    batch_size: PositiveInt = Field(le=32)
 
 
 class _Error(_Fields):

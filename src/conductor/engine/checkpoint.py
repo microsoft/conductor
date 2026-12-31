@@ -59,6 +59,7 @@ _CHECKPOINT_PROTOCOL_KEYS: frozenset[str] = frozenset(
         "copilot_session_ids",
         "copilot_session_cwds",
         "provider_resume_sessions",
+        "required_default_provider",
         "system",
         "instructions_preamble",
         "run_id",
@@ -393,6 +394,8 @@ class CheckpointData:
     """Reserved service ownership and occurrence tags, independent of the event log."""
     working_dir_base: str | None = None
     """Original host base; absent only in metadata read from v1."""
+    required_default_provider: Literal["apple"] | None = None
+    """On-device default pinned for non-OCI resumes; absent in legacy checkpoints."""
 
     @property
     def original_inputs(self) -> dict[str, Any] | None:
@@ -470,6 +473,15 @@ def _validate_continuation_blocks(checkpoint: dict[str, Any]) -> None:
         LimitEnforcer().restore_accounting_state(accounting.get("limits"))
     except ValueError as exc:
         raise CheckpointError(f"corrupt: accounting {exc}") from exc
+
+
+def _load_required_default_provider(data: dict[str, Any]) -> Literal["apple"] | None:
+    """A damaged pin must not silently fall back to a cloud provider from YAML."""
+    if "required_default_provider" not in data:
+        return None
+    if "workflow_source" in data or data["required_default_provider"] != "apple":
+        raise CheckpointError("Corrupt checkpoint required_default_provider.")
+    return "apple"
 
 
 def _load_oci_identity(data: dict[str, Any]) -> OciWorkflowIdentity | None:
@@ -626,6 +638,7 @@ class CheckpointManager:
         active_gate: dict[str, Any] | None = None,
         service_metadata: dict[str, Any] | None = None,
         provider_resume_sessions: list[dict[str, Any]] | None = None,
+        required_default_provider: Literal["apple"] | None = None,
     ) -> Path | None:
         """Serialize workflow state to a checkpoint file.
 
@@ -687,6 +700,7 @@ class CheckpointManager:
             service_metadata: Metadata whose reserved service string tags are persisted.
             provider_resume_sessions: Serialized provider resume records of
                 the current step's unfinished invocations; omitted when empty.
+            required_default_provider: On-device default to preserve on non-OCI resume.
 
         Returns:
             Path to the saved checkpoint file, or ``None`` if saving failed.
@@ -764,6 +778,8 @@ class CheckpointManager:
                 checkpoint["provider_resume_sessions"] = _make_json_serializable(
                     provider_resume_sessions
                 )
+            if required_default_provider is not None:
+                checkpoint["required_default_provider"] = required_default_provider
             service_snapshot = service_metadata_snapshot(service_metadata)
             if service_snapshot:
                 checkpoint["service_metadata"] = service_snapshot
@@ -788,6 +804,7 @@ class CheckpointManager:
                 checkpoint = scrubbed
 
             _validate_agent_errors(checkpoint)
+            _load_required_default_provider(checkpoint)
 
             # Serialize to JSON
             json_data = json.dumps(checkpoint, indent=2)
@@ -930,6 +947,7 @@ class CheckpointManager:
             # load with an empty mapping (legacy resume-by-id behavior).
             copilot_session_cwds=data.get("copilot_session_cwds", {}),
             provider_resume_sessions=_load_provider_resume_sessions(data, checkpoint_path),
+            required_default_provider=_load_required_default_provider(data),
             file_path=checkpoint_path,
             instructions_preamble=data.get("instructions_preamble"),
             run_id=data.get("run_id", "") or "",

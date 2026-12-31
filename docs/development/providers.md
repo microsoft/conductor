@@ -102,7 +102,7 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
 - Pydantic AI providers (`claude`, `openai`) build agents with `AgentRetries(tools=0, output=N)`:
   tool retries stay 0 because Conductor's `execute_with_retry` is the only retry layer for API and
   tool failures: `src/conductor/providers/_pydantic_ai/agent_builder.py`.
-- Only `copilot`, `claude` and `openai` run a Conductor transient-retry loop. `hermes` and
+- `copilot`, `claude`, `openai` and `apple` run a Conductor transient-retry loop. `hermes` and
   `claude-agent-sdk` make one attempt per execution and do not apply `retry.max_attempts`; this is
   documented, not an oversight to "fix" in one provider alone.
 
@@ -401,7 +401,12 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
   discovery and recheck the invocation's grants before every dispatch.
 - Keep independent agents in fresh sessions. Tool-enabled executions must not
   automatically replay side effects on repair, validation or transport loss.
-  Explicit checkpoint resume remains at-least-once.
+  Retry a transient model failure only before dispatch, never after it or
+  after a broken protocol exchange. The before/after controls are in
+  `tests/test_integration/test_apple_workflows.py::test_retry_stops_at_reservation_dispatch`.
+- Keep model-facing content separate from event previews. Scrub decoded
+  structured values before JSON encoding and full results before truncation.
+  Never convert unconfirmed cleanup into a successful probe or resumable pause.
 
 ### Hermes
 

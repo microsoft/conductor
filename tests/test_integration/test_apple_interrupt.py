@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -58,8 +59,9 @@ def _workflow(kind: str) -> WorkflowConfig:
 
 @pytest.mark.parametrize("kind", ["single", "parallel", "for_each"])
 async def test_pause_after_mutation_joins_work_before_disconnect(
-    kind: str, monkeypatch: pytest.MonkeyPatch
+    kind: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    monkeypatch.chdir(tmp_path)
     interrupt = asyncio.Event()
     dashboard = SimpleNamespace(
         has_connections=lambda: True,
@@ -96,11 +98,14 @@ async def test_pause_after_mutation_joins_work_before_disconnect(
                 "id": "request",
                 "call_id": "mutation",
                 "round": 1,
+                "batch_size": 1,
                 "name": params["tools"][0]["name"],
                 "arguments": {},
             }
         )
         receipts.append(receipt)
+        if len(receipts) == 1:
+            engine.submit_guidance("Check the result before moving on.")
         interrupt.set()
         try:
             await asyncio.Event().wait()
@@ -109,7 +114,9 @@ async def test_pause_after_mutation_joins_work_before_disconnect(
             await asyncio.sleep(0)
             joined.set()
 
-    peer = SimpleNamespace(description={"available": True, "context_size": 4096}, request=request)
+    peer = SimpleNamespace(
+        cwd=str(tmp_path), description={"available": True, "context_size": 4096}, request=request
+    )
     monkeypatch.setattr(provider._client, "_start", AsyncMock(return_value=peer))
     events: list[str] = []
     drained_at_pause: list[bool] = []
@@ -137,6 +144,7 @@ async def test_pause_after_mutation_joins_work_before_disconnect(
         assert not provider._client._gate.locked()
         assert receipts == ["updated"]
         mutation.assert_awaited_once_with("local", "update", {})
+        assert engine._guidance.pending == 1
         assert events.count("agent_tool_start") == events.count("agent_tool_complete") == 1
         assert not {"agent_retry", "agent_resumed", "agent_completed"}.intersection(events)
     finally:

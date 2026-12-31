@@ -51,6 +51,15 @@ def check_delivery(name: str, server: MCPServerDef) -> None:
         )
 
 
+def _effective_timeout(timeout: object) -> int | None:
+    """MCPManager only applies positive millisecond deadlines."""
+    if timeout is None:
+        return None
+    if type(timeout) is not int:
+        raise ConfigurationError("Invalid Apple MCP server timeout; expected milliseconds.")
+    return timeout if timeout > 0 else None
+
+
 def check_mcp_servers(declared: dict[str, MCPServerDef], resolved: dict[str, Any]) -> None:
     """Verify provider-owned destinations and grants without comparing resolved secrets."""
     if declared.keys() != resolved.keys():
@@ -63,10 +72,11 @@ def check_mcp_servers(declared: dict[str, MCPServerDef], resolved: dict[str, Any
             or actual.get("args", []) != server.args
             or actual.get("url") != server.url
             or actual.get("tools", ["*"]) != server.tools
+            or _effective_timeout(actual.get("timeout")) != _effective_timeout(server.timeout)
         ):
             raise ConfigurationError(
                 f"Resolved Apple MCP server '{name}' differs from the workflow's "
-                "transport, destination or tool filters."
+                "transport, destination, timeout or tool filters."
             )
 
 
@@ -89,6 +99,18 @@ def _eligible_servers(
 
 def _check_workflow_agent(agent: AgentDef, config: WorkflowConfig, runtime: RuntimeConfig) -> bool:
     """Check literal options using the registry's runtime and this workflow's grants."""
+    local = config.workflow.runtime
+    if (
+        agent.tools != []
+        and local is not runtime
+        and (local.mcp_servers or "mcp_servers" in local.model_fields_set)
+        and local.mcp_servers != runtime.mcp_servers
+    ):
+        raise ConfigurationError(
+            f"Apple agent '{agent.name}' shares the root workflow's MCP servers. "
+            "Sub-workflow runtime.mcp_servers must match the root or be omitted. "
+            "Use the sub-workflow's tools list to narrow access."
+        )
     servers = _eligible_servers(agent, runtime, config.tools)
     model = agent.model if agent.model is not None else runtime.default_model
     check_agent(
@@ -103,9 +125,9 @@ def _check_workflow_agent(agent: AgentDef, config: WorkflowConfig, runtime: Runt
         grader = agent.validator.model
         if not is_jinja_template(grader) and grader not in (None, "system"):
             raise ValidationError(f"{subject} requires validator.model: system or no override.")
-    if agent.plugins is None and config.workflow.runtime.plugins:
+    if agent.plugins is None and local.plugins:
         raise ValidationError(f"{subject} cannot inherit plugins. Set plugins: [].")
-    if agent.skills is None and config.workflow.runtime.skill_discovery.is_enabled:
+    if agent.skills is None and local.skill_discovery.is_enabled:
         raise ValidationError(f"{subject} cannot use skill_discovery. Declare skills explicitly.")
     workspace = config.workflow.workspace
     if workspace is not None and workspace.persistence != "ephemeral":

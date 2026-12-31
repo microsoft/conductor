@@ -97,6 +97,8 @@ async def test_registry_forwards_shared_options_not_cloud_settings() -> None:
         ({"command": "example", "tools": ["a"]}, {"command": "example"}),
         ({"command": "example"}, {"command": "other"}),
         ({"command": "example", "args": ["a"]}, {"command": "example", "args": ["b"]}),
+        ({"command": "example", "timeout": 75}, {"command": "example"}),
+        ({"command": "example", "timeout": 75}, {"command": "example", "timeout": 250}),
         (
             {"type": "http", "url": "https://example.invalid"},
             {"type": "http", "url": "https://other.invalid"},
@@ -120,6 +122,33 @@ async def test_server_and_filter_mismatch_refused_with_omitted_grants(
                 await WorkflowEngine(config, registry=registry).run({})
     probe.assert_not_called()
     execute.assert_not_called()
+
+
+@pytest.mark.parametrize(("before", "after"), [("copilot", "apple"), ("apple", "copilot")])
+async def test_registry_refuses_default_change_before_dispatch(before: str, after: str) -> None:
+    config = _config({}, runtime={"provider": before})
+    agent = config.agents[0]
+    assert isinstance(agent, AgentDef)
+    async with ProviderRegistry(config) as registry:
+        engine = WorkflowEngine(config, registry=registry)
+        _apply_provider_override(config, after)
+        with patch("conductor.providers.registry.create_provider") as create:
+            with pytest.raises(ConfigurationError, match="provider.*changed"):
+                await engine.run({})
+            with pytest.raises(ConfigurationError, match="provider.*changed"):
+                await registry.get_provider(agent)
+            create.assert_not_called()
+
+
+async def test_resume_refuses_registry_for_a_different_root_provider() -> None:
+    config = _config({}, runtime={"provider": "copilot"})
+    async with ProviderRegistry(_config({})) as registry:
+        with (
+            patch("conductor.providers.registry.create_provider") as create,
+            pytest.raises(ConfigurationError, match="provider does not match"),
+        ):
+            await WorkflowEngine(config, registry=registry).resume("task")
+        create.assert_not_called()
 
 
 async def test_slow_helper_start_does_not_hold_registry_lock() -> None:
@@ -253,6 +282,68 @@ async def test_child_defaults_cannot_hide_cloud_selection(
             with pytest.raises(ValidationError, match=error):
                 await WorkflowEngine(config, registry=registry, workflow_path=path).run({})
         create.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "child_servers",
+    [
+        "{srv: {command: example, tools: [read]}}",
+        "{srv: {command: other}}",
+        "{srv: {command: example, timeout: 75}}",
+        "{}",
+    ],
+)
+async def test_child_cannot_replace_root_apple_servers(tmp_path: Path, child_servers: str) -> None:
+    path = _nested(
+        tmp_path,
+        "provider: apple, mcp_servers: {srv: {command: example}}",
+        f"mcp_servers: {child_servers}",
+    )
+    config = load_config(path)
+    with pytest.raises(ConfigurationError, match="mcp_servers"):
+        validate_workflow_config(config, path)
+    async with ProviderRegistry(config, mcp_servers=await _build_mcp_servers(config)) as registry:
+        with (
+            patch("conductor.providers.registry.create_provider") as create,
+            pytest.raises(ConfigurationError, match="mcp_servers"),
+        ):
+            await WorkflowEngine(config, registry=registry, workflow_path=path).run({})
+        create.assert_not_called()
+
+
+@pytest.mark.parametrize("override", [False, True])
+async def test_child_uses_root_apple_defaults_and_local_grants(
+    tmp_path: Path, override: bool
+) -> None:
+    skill = tmp_path / "local"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("---\nname: local\ndescription: Local.\n---\nLocal skill\n")
+    root = "provider: copilot" if override else "provider: apple"
+    path = _nested(
+        tmp_path,
+        root + ", temperature: 0.5, mcp_servers: {srv: {command: example, timeout: 0}}",
+        "temperature: 1.5, default_reasoning_effort: high, skills: [./local]",
+        override=override,
+    )
+    with (tmp_path / "child.yaml").open("a", encoding="utf-8") as child:
+        child.write("tools: [srv__read]\n")
+    config = load_config(path)
+    validate_workflow_config(config, path)
+    servers = await _build_mcp_servers(config)
+    with (
+        patch.object(AppleProvider, "get_max_prompt_tokens", return_value=None),
+        patch.object(
+            AppleProvider,
+            "execute",
+            return_value=AgentOutput(content={"text": "ok"}, raw_response="ok", model="system"),
+        ) as execute,
+    ):
+        async with ProviderRegistry(config, mcp_servers=servers) as registry:
+            await WorkflowEngine(config, registry=registry, workflow_path=path).run({})
+        execute.assert_awaited_once()
+        assert execute.await_args is not None
+        assert execute.await_args.kwargs["tools"] == ["srv__read"]
+        assert "Local skill" in execute.await_args.kwargs["rendered_prompt"]
 
 
 async def test_explicit_apple_child_under_cloud_root_is_local(tmp_path: Path) -> None:

@@ -88,17 +88,19 @@ actor Host {
         failure = nil
     }
 
-    func call(id: String, name: String, arguments: String, round: Int) async throws -> String {
+    func call(id: String, name: String, arguments: String, round: Int,
+              batchSize: Int) async throws -> String {
         try Task.checkCancellation()
         guard let request, request.id == id, request.kind == "generate", failure == nil,
               !request.repair, request.tools.contains(where: { $0.name == name }),
               let object = try JSONSerialization.jsonObject(with: Data(arguments.utf8))
                 as? [String: Any] else { throw Failure.tool }
         guard (1...request.max_iterations).contains(round) else { throw Failure.iterations }
+        guard (1...32).contains(batchSize) else { throw Failure.wire }
         nextCall += 1
         let callID = "c\(nextCall)"
         try write(id, ["kind": "tool_call", "call_id": callID, "name": name,
-                       "arguments": object, "round": round])
+                       "arguments": object, "round": round, "batch_size": batchSize])
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { pending[callID] = $0 }
         } onCancel: {

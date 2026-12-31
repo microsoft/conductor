@@ -25,12 +25,14 @@ class Peer:
         )
 
     def send(self, frame):
+        assert self.child.stdin is not None
         raw = frame if isinstance(frame, bytes) else json.dumps(frame, ensure_ascii=False).encode()
         data = memoryview(raw + b"\n")
         while data:
             data = data[self.child.stdin.write(data) :]
 
     def read(self):
+        assert self.child.stdout is not None
         assert select.select([self.child.stdout], [], [], 30)[0], "helper did not finish"
         line = self.child.stdout.readline(limit + 2)
         assert line.endswith(b"\n") and len(line) <= limit + 1
@@ -50,6 +52,7 @@ def process(status=0):
     peer = Peer()
     try:
         yield peer
+        assert peer.child.stdin is not None and peer.child.stdout is not None
         peer.child.stdin.close()
         assert peer.child.wait(timeout=10) == status
         assert peer.child.stdout.read() == b"", "unexpected extra callback or terminal"
@@ -64,7 +67,9 @@ def collective_overflow(query, large):
         for large_items in ({2}, {3}, {2, 3}):
             peer.send(query)
             calls = [peer.read(), peer.read()]
-            assert all(c["kind"] == "tool_call" and c["round"] == 1 for c in calls)
+            assert all(
+                c["kind"] == "tool_call" and c["round"] == 1 and c["batch_size"] == 2 for c in calls
+            )
             assert {c["arguments"]["item"] for c in calls} == {2, 3}
             assert len({c["call_id"] for c in calls}) == 2
             for call in reversed(calls):
@@ -88,9 +93,23 @@ def fake():
         assert peer.exchange(text) == hello
         assert peer.exchange(dict(text, margin=129))["code"] == "context_overflow"
         assert peer.exchange(dict(text, margin=2**63 - 1))["code"] == "context_overflow"
+        preflight = dict(guided, id="count", kind="count_tokens")
+        recount = dict(repair, id="recount", kind="count_tokens")
+        assert peer.exchange(preflight) == {"v": 1, "id": "count", "kind": "result", "tokens": 52}
+        assert peer.exchange(recount)["code"] == "invalid_request"
+        assert peer.exchange(preflight)["tokens"] == 52
         assert peer.exchange(guided) == callback
         assert peer.exchange(result) == answer
+        assert peer.exchange(recount) == {"v": 1, "id": "recount", "kind": "result", "tokens": 180}
         assert peer.exchange(repair) == corrected
+        assert peer.exchange({**recount, "margin": 129})["tokens"] == 180
+        assert peer.exchange(dict(repair, margin=129))["code"] == "context_overflow"
+        assert peer.exchange(recount)["code"] == "invalid_request"
+        assert peer.exchange(guided) == callback
+        assert peer.exchange(result) == answer
+        assert peer.exchange(dict(recount, session_id="stale"))["code"] == "invalid_request"
+        assert peer.exchange(guided) == callback
+        assert peer.exchange(result) == answer
         assert peer.exchange(describe)["version"] == "fixture"
         assert peer.exchange(repair)["code"] == "invalid_request"
         assert peer.exchange(guided) == callback
@@ -106,15 +125,18 @@ def fake():
         assert peer.exchange(cancel) == cancelled
         peer.send(dict(guided, prompt="sleep"))
         assert peer.exchange(cancel) == cancelled
-        for action in ("respond", "cancel"):
+        for action in ("respond", "cancel", "fail_second"):
             peer.send(parallel)
             calls = [peer.read(), peer.read()]
             assert {c["call_id"] for c in calls} == {"c1", "c2"}
             for call in calls:
                 expected = callback if call["arguments"]["item"] == 2 else frames["second_call"]
-                assert call == dict(expected, call_id=call["call_id"])
+                assert call == dict(expected, call_id=call["call_id"], batch_size=2)
             if action == "cancel":
                 assert peer.exchange(cancel) == cancelled
+            elif action == "fail_second":
+                peer.send(result)
+                assert peer.exchange(dict(failed, call_id="c2")) == tool_error
             else:
                 for call in reversed(calls):
                     data = "🍋\n" if call["arguments"]["item"] == 2 else "雪"
@@ -167,7 +189,9 @@ def real(version):
         count = peer.exchange(dict(query, kind="count_tokens"))["tokens"]
         peer.send(query)
         calls = [peer.read(), peer.read()]
-        assert all(c["kind"] == "tool_call" and c["round"] == 1 for c in calls), calls
+        assert all(
+            c["kind"] == "tool_call" and c["round"] == 1 and c["batch_size"] == 2 for c in calls
+        ), calls
         assert {c["arguments"]["item"] for c in calls} == {2, 3}
         assert len({c["call_id"] for c in calls}) == 2
         for call in calls:
@@ -209,9 +233,10 @@ def real(version):
         assert peer.exchange(repeat) == callback
         next_item = dict(result, text="Look up item 8 to find the color.")
         assert peer.exchange(next_item)["code"] == "iteration_limit"
-        assert peer.exchange(dict(repeat, max_iterations=2)) == callback
+        assert peer.exchange({**repeat, "max_iterations": 2}) == callback
         second = peer.exchange(next_item)
-        assert second["round"] == 2 and second["arguments"] == {"item": 8}
+        assert second["round"] == 2 and second["batch_size"] == 1
+        assert second["arguments"] == {"item": 8}
         second_result = peer.exchange(dict(result, call_id=second["call_id"], text="violet"))
         assert json.loads(second_result["text"]) == {"answer": "violet"}
         assert peer.exchange(single) == callback

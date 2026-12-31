@@ -56,6 +56,7 @@ async def test_filtered_pagination_and_exact_dispatch(
     names: list[str] | None,
     expected: list[str],
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     session = AsyncMock()
     session.__aenter__.return_value = session
@@ -78,7 +79,7 @@ async def test_filtered_pagination_and_exact_dispatch(
     pool = AppleTools(servers, None)
     events = Mock()
     try:
-        invocation = await pool.catalog("/work", names, 3, events, "agent")
+        invocation = await pool.catalog(str(tmp_path), names, 3, events, "agent")
         assert [d["name"] for d in invocation.definitions] == [f"srv__a__{t}" for t in expected]
         if not expected:
             assert not (stdio.called or http.called)
@@ -92,7 +93,7 @@ async def test_filtered_pagination_and_exact_dispatch(
                 "fake",
                 ["arg"],
                 {"TOKEN": _SECRET},
-                Path("/work"),
+                tmp_path,
             )
             http.assert_not_called()
         else:
@@ -110,7 +111,7 @@ async def test_filtered_pagination_and_exact_dispatch(
 
 @pytest.mark.parametrize("cleanup_fails", [False, True])
 async def test_new_execution_replaces_lost_transport_only_after_strict_close(
-    monkeypatch: pytest.MonkeyPatch, cleanup_fails: bool
+    monkeypatch: pytest.MonkeyPatch, cleanup_fails: bool, tmp_path: Path
 ) -> None:
     first, second = AsyncMock(), AsyncMock()
     for session in (first, second):
@@ -138,21 +139,21 @@ async def test_new_execution_replaces_lost_transport_only_after_strict_close(
 
     monkeypatch.setattr(MCPManager, "close", close)
     pool = AppleTools({"srv": {"command": "fake"}}, None)
-    original = await pool.catalog("/work", None, 1, None, "first")
+    original = await pool.catalog(str(tmp_path), None, 1, None, "first")
     with pytest.raises(ProviderError, match="execution is unconfirmed"):
         await original.dispatch(_frame("srv__save"))
     first.call_tool.assert_awaited_once_with("save", arguments={})
     assert sessions.call_count == 1
     if cleanup_fails:
         with pytest.raises(ProviderError, match="cleanup is unconfirmed") as error:
-            await pool.catalog("/work", None, 1, None, "second")
+            await pool.catalog(str(tmp_path), None, 1, None, "second")
         assert _SECRET not in str(error.value)
         assert sessions.call_count == 1
         second.call_tool.assert_not_awaited()
         return
 
     try:
-        fresh = await pool.catalog("/work", None, 1, None, "second")
+        fresh = await pool.catalog(str(tmp_path), None, 1, None, "second")
         assert len(retired) == 1
         first.__aexit__.assert_awaited_once()
         second.call_tool.assert_not_awaited()
@@ -175,8 +176,11 @@ def _tool(server: str, tool: str, **schema: Any) -> dict[str, Any]:
 
 
 async def test_cwd_pool_never_reuses_grants_or_failed_owners(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    cwd = str(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
     opened: list[tuple[str, str]] = []
     closed: list[MCPManager] = []
 
@@ -198,43 +202,87 @@ async def test_cwd_pool_never_reuses_grants_or_failed_owners(
     monkeypatch.setattr(MCPManager, "call_agent_tool", spy)
     servers = {"a": {"command": "a"}, "ignored": {"command": "b"}}
     pool = AppleTools(servers, None)
-    first = await pool.catalog("/1", ["a__read"], 1, None, "reader")
-    second = await pool.catalog("/1", ["a__write"], 1, None, "writer")
+    first = await pool.catalog(cwd, ["a__read"], 1, None, "reader")
+    second = await pool.catalog(cwd, ["a__write"], 1, None, "writer")
     for invocation in (first, second):
         with pytest.raises(ProviderError):
             await invocation.dispatch(_frame("a__read"))
     spy.assert_not_awaited()
-    third = await pool.catalog("/2", ["a__read"], 1, None, "reader")
-    assert opened == [("a", "/1"), ("a", "/2")]
     with pytest.raises(ProviderError, match="unconfirmed") as caught:
-        await pool.close()
+        await pool.catalog(str(elsewhere), ["a__read"], 1, None, "reader")
     assert _SECRET not in str(caught.value)
-    assert len(closed) == 2
+    assert len(closed) == 1
     with pytest.raises(ProviderError):
-        await third.dispatch(_frame("a__read"))
+        await second.dispatch(_frame("a__write"))
     with pytest.raises(ProviderError, match="unconfirmed"):
-        await pool.catalog("/1", None, 1, None, "agent")
+        await pool.catalog(cwd, None, 1, None, "agent")
+    assert opened == [("a", cwd)]
     await pool.close()
-    assert closed[2] is closed[0]
-    await pool.catalog("/1", ["a__read"], 1, None, "reader")
-    assert opened[-1] == ("a", "/1") and len(opened) == 3
+    assert closed[1] is closed[0]
+    await pool.catalog(cwd, ["a__read"], 1, None, "reader")
+    assert opened == [("a", cwd), ("a", cwd)]
     await pool.close()
+
+
+async def test_only_current_stdio_owners_survive_directory_changes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    active: dict[str, MCPManager] = {}
+    opened: list[str] = []
+
+    async def connect(self: MCPManager, name: str, **kwargs: Any) -> list[dict[str, Any]]:
+        assert name not in active
+        active[name] = self
+        opened.append(name)
+        self.sessions[name] = object()
+        self.tools[name] = [_tool(name, "read")]
+        return self.tools[name]
+
+    async def close(self: MCPManager, *, strict: bool) -> None:
+        assert strict
+        (server,) = self.sessions
+        assert active.pop(server) is self
+
+    monkeypatch.setattr(MCPManager, "connect_server", connect)
+    monkeypatch.setattr(MCPManager, "connect_remote_server", connect)
+    monkeypatch.setattr(MCPManager, "close", close)
+    pool = AppleTools(
+        {
+            "a": {"command": "a"},
+            "b": {"command": "b"},
+            "remote": {"type": "http", "url": "https://service.invalid"},
+        },
+        None,
+    )
+    try:
+        for i, names in enumerate([None, ["a__read", "remote__read"], [], None]):
+            cwd = tmp_path / str(i)
+            cwd.mkdir()
+            await pool.catalog(str(cwd), names, 1, None, "item")
+            expected = {"a", "b"} if names is None else {"a"} if names else set()
+            assert set(active) == expected | {"remote"}
+        assert opened == ["a", "b", "remote", "a", "a", "b"]
+    finally:
+        await pool.close()
+    assert not active
 
 
 @pytest.mark.parametrize("name", ["other__read", "a__write", "read"])
 async def test_no_connection_for_disallowed_grant(
-    name: str, monkeypatch: pytest.MonkeyPatch
+    name: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     connect = AsyncMock()
     monkeypatch.setattr(MCPManager, "connect_server", connect)
     pool = AppleTools({"a": {"command": "fake", "tools": ["read"]}}, None)
     with pytest.raises(ValidationError, match="grants"):
-        await pool.catalog("/1", [name], 1, None, "agent")
+        await pool.catalog(str(tmp_path), [name], 1, None, "agent")
     connect.assert_not_awaited()
 
 
 @pytest.mark.parametrize("failure", ["missing", "server", "ambiguous", "schema", "reference"])
-async def test_no_partial_catalog(failure: str, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_no_partial_catalog(
+    failure: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     bad = _tool("a__b", "c")
     if failure == "schema":
         bad["input_schema"]["required"] = "not a list"
@@ -253,14 +301,14 @@ async def test_no_partial_catalog(failure: str, monkeypatch: pytest.MonkeyPatch)
     pool = AppleTools(servers, None)
     names = ["a__safe", "a__b__missing"] if failure == "missing" else None
     with pytest.raises((ValidationError, ProviderError)) as caught:
-        await pool.catalog("/work", names, 1, None, "agent")
+        await pool.catalog(str(tmp_path), names, 1, None, "agent")
     assert _SECRET not in str(caught.value)
     assert close.await_count == 2
     close.assert_awaited_with(strict=True)
 
 
-async def test_cancelled_startup_preserves_cancellation_and_reports_failed_close(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_cancelled_startup_with_failed_close_is_fatal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     import asyncio
 
@@ -269,9 +317,12 @@ async def test_cancelled_startup_preserves_cancellation_and_reports_failed_close
     close = AsyncMock(side_effect=[RuntimeError(_SECRET), None])
     monkeypatch.setattr(MCPManager, "connect_server", connect)
     monkeypatch.setattr(MCPManager, "close", close)
-    with pytest.raises(asyncio.CancelledError) as caught:
-        await pool.catalog("/work", None, 1, None, "agent")
-    assert "unconfirmed" in caught.value.__notes__[0]
-    assert _SECRET not in repr(caught.value.__notes__)
+    with pytest.raises(ProviderError, match="unconfirmed") as caught:
+        await pool.catalog(str(tmp_path), None, 1, None, "agent")
+    assert caught.value.failure_kind is None and not caught.value.is_retryable
+    assert _SECRET not in str(caught.value)
+    with pytest.raises(ProviderError, match="unconfirmed"):
+        await pool.catalog(str(tmp_path), None, 1, None, "agent")
+    connect.assert_awaited_once()
     await pool.close()
     assert close.await_count == 2
