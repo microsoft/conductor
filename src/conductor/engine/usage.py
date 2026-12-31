@@ -498,24 +498,25 @@ class UsageTracker:
             else 0
         )
 
+        # A malformed name would break the sorted, joined list of unpriced models
+        model = output.model if isinstance(output.model, str) else None
+
         cost = None
-        if output.model and isinstance(output.model, str):
+        if model:
             if source is None:
                 provider_pricing = self._provider_pricing
                 host = None
             else:
-                provider_pricing = (
-                    {output.model: source.pricing} if source.pricing is not None else None
-                )
+                provider_pricing = {model: source.pricing} if source.pricing is not None else None
                 host = source.host
             cost = calculate_cost(
-                model=output.model,
+                model=model,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
                 cache_read_tokens=cache_read,
                 cache_write_tokens=cache_write,
                 pricing=get_pricing(
-                    output.model,
+                    model,
                     self._pricing_overrides,
                     provider_pricing=provider_pricing,
                     host=host,
@@ -524,7 +525,7 @@ class UsageTracker:
 
         usage = AgentUsage(
             agent_name=agent_name,
-            model=output.model,
+            model=model,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             cache_read_tokens=cache_read,

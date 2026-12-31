@@ -2243,12 +2243,18 @@ class WorkflowEngine:
         # before the check, which raises in enforce mode.
         if summary.has_unpriced and not self._budget_unpriced_warned:
             self._budget_unpriced_warned = True
+            models = ", ".join(summary.unpriced_models) or "unknown"
+            if (redactor := redaction.current()) is not None:
+                models = redactor.scrub(models)
+            # One model can be priced on one host and unpriced on another, so
+            # this speaks of executions, not of models without pricing.
             logger.warning(
-                "Cost budget set ($%.2f) but no pricing is available for %s; that "
-                "spend does not count toward the budget. Add cost.pricing entries or "
-                "use a priced model.",
+                "Cost budget set ($%.2f) but no pricing is available for some "
+                "executions (models: %s); their spend does not count toward the "
+                "budget. If one rate fits every execution of a model in this "
+                "workflow, add it under cost.pricing.",
                 self.limits.budget_usd,
-                ", ".join(summary.unpriced_models) or "an unknown model",
+                models,
             )
 
         result = self.limits.check_budget(cost)
