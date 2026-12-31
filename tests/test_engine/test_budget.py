@@ -16,10 +16,12 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError as PydanticValidationError
 
+from conductor import redaction
 from conductor.config.schema import (
     AgentDef,
     LimitsConfig,
     OutputField,
+    ParallelGroup,
     RouteDef,
     RuntimeConfig,
     WorkflowConfig,
@@ -32,6 +34,7 @@ from conductor.events import WorkflowEventEmitter
 from conductor.exceptions import BudgetExceededError
 from conductor.providers.base import AgentOutput
 from conductor.providers.copilot import CopilotProvider
+from conductor.redaction import REDACTED_MARKER, RunRedactor
 
 # ---------------------------------------------------------------------------
 # Schema / Config Tests
@@ -414,6 +417,177 @@ class TestBudgetGraduationStep2:
 # ---------------------------------------------------------------------------
 # BudgetExceededError Tests
 # ---------------------------------------------------------------------------
+
+
+class TestBudgetUnpricedWarning:
+    """A budget that leaves out unpriced spend says so, once per run."""
+
+    @staticmethod
+    async def _run(
+        caplog: pytest.LogCaptureFixture,
+        models: list[str | None],
+        budget_usd: float | None = 100.0,
+        mode: str = "enforce",
+    ) -> list[str]:
+        """Run one $18-sized step per model; return the pricing warnings."""
+        names = [f"agent{i}" for i in range(len(models))]
+        config = WorkflowConfig(
+            workflow=WorkflowDef(
+                name="unpriced-budget",
+                entry_point=names[0],
+                limits=LimitsConfig(budget_usd=budget_usd, budget_mode=mode),
+            ),
+            agents=[
+                AgentDef(
+                    name=name,
+                    prompt="hi",
+                    output={"result": OutputField(type="string")},
+                    routes=[RouteDef(to=target)],
+                )
+                for name, target in zip(names, [*names[1:], "$end"], strict=True)
+            ],
+        )
+        provider = CopilotProvider(mock_handler=lambda *_a, **_kw: {})
+        pending = iter(models)
+
+        async def execute(*_a, **_kw) -> AgentOutput:
+            output = _make_expensive_output()
+            output.model = next(pending)
+            return output
+
+        provider.execute = execute  # type: ignore[assignment]
+        with caplog.at_level("WARNING", logger="conductor.engine.workflow"):
+            await WorkflowEngine(config, provider).run({})
+        return [m for m in caplog.messages if "no pricing is available" in m]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["audit", "enforce"])
+    async def test_partly_priced_run_names_the_unpriced_models(
+        self, caplog: pytest.LogCaptureFixture, mode: str
+    ) -> None:
+        models = ["claude-sonnet-4", "no-price-a", "claude-sonnet-4", "no-price-b"]
+        (warning,) = await self._run(caplog, models, mode=mode)
+        assert "($100.00)" in warning
+        assert "executions (models: no-price-a); their spend does not count" in warning
+        assert "cost.pricing" in warning
+
+    @pytest.mark.asyncio
+    async def test_model_without_a_name(self, caplog: pytest.LogCaptureFixture) -> None:
+        (warning,) = await self._run(caplog, ["claude-sonnet-4", None])
+        assert "(models: unknown);" in warning
+
+    def test_warns_before_the_budget_stops_the_run(self, caplog: pytest.LogCaptureFixture) -> None:
+        """Both can come with one check, as after a parallel group."""
+        engine = WorkflowEngine(
+            _make_config(budget_usd=5.0, budget_mode="enforce"),
+            CopilotProvider(mock_handler=lambda *_a, **_kw: {}),
+        )
+        unpriced = _make_expensive_output()
+        unpriced.model = "no-price"
+        engine.usage_tracker.record("priced", _make_expensive_output(), 1.0)
+        engine.usage_tracker.record("unpriced", unpriced, 1.0)
+        with (
+            caplog.at_level("WARNING", logger="conductor.engine.workflow"),
+            pytest.raises(BudgetExceededError),
+        ):
+            engine._check_budget()
+        assert any("(models: no-price);" in m for m in caplog.messages)
+
+    @pytest.mark.asyncio
+    async def test_a_parallel_group_warns_once_and_stops_on_the_priced_spend(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        models = {"paid": "claude-sonnet-4", "free_a": "no-price-a", "free_b": "no-price-b"}
+        output = {"result": OutputField(type="string")}
+        config = WorkflowConfig(
+            workflow=WorkflowDef(
+                name="parallel-budget",
+                entry_point="group",
+                limits=LimitsConfig(budget_usd=5.0, budget_mode="enforce"),
+            ),
+            agents=[AgentDef(name=n, prompt="hi", output=output) for n in [*models, "after"]],
+            parallel=[
+                ParallelGroup(name="group", agents=[*models], routes=[RouteDef(to="after")]),
+            ],
+        )
+        provider = CopilotProvider(mock_handler=lambda *_a, **_kw: {})
+        started: list[str] = []
+
+        async def execute(agent: AgentDef, *_a, **_kw) -> AgentOutput:
+            started.append(agent.name)
+            result = _make_expensive_output()
+            result.model = models.get(agent.name, "claude-sonnet-4")
+            return result
+
+        provider.execute = execute  # type: ignore[assignment]
+        emitter = WorkflowEventEmitter()
+        events: list = []
+        emitter.subscribe(events.append)
+        with (
+            caplog.at_level("WARNING", logger="conductor.engine.workflow"),
+            pytest.raises(BudgetExceededError) as stop,
+        ):
+            await WorkflowEngine(config, provider, event_emitter=emitter).run({})
+
+        (warning,) = [m for m in caplog.messages if "no pricing is available" in m]
+        assert "(models: no-price-a, no-price-b);" in warning
+        (event,) = [e for e in events if e.type == "budget_exceeded"]
+        assert event.data["spent_usd"] == pytest.approx(18.0)
+        assert stop.value.spent_usd == pytest.approx(18.0)
+        assert sorted(started) == sorted(models)
+
+    @pytest.mark.asyncio
+    async def test_a_model_name_that_is_not_text_does_not_hide_the_stop(self) -> None:
+        config = _make_config(budget_usd=5.0, budget_mode="enforce")
+        emitter = WorkflowEventEmitter()
+        events: list = []
+        emitter.subscribe(events.append)
+        engine = WorkflowEngine(
+            config, CopilotProvider(mock_handler=lambda *_a, **_kw: {}), event_emitter=emitter
+        )
+        malformed = _make_expensive_output()
+        malformed.model = 42  # type: ignore[assignment]
+        assert engine.usage_tracker.record("malformed", malformed, 1.0).model is None
+        engine.usage_tracker.record("priced", _make_expensive_output(), 1.0)
+        with pytest.raises(BudgetExceededError):
+            engine._check_budget()
+        assert [e.type for e in events] == ["budget_exceeded"]
+
+    def test_a_secret_in_a_model_name_is_redacted(self, caplog: pytest.LogCaptureFixture) -> None:
+        engine = WorkflowEngine(
+            _make_config(budget_usd=100.0), CopilotProvider(mock_handler=lambda *_a, **_kw: {})
+        )
+        unpriced = _make_expensive_output()
+        unpriced.model = "gateway/s3cret-token/model"
+        engine.usage_tracker.record("priced", _make_expensive_output(), 1.0)
+        engine.usage_tracker.record("unpriced", unpriced, 1.0)
+        redactor = RunRedactor()
+        redactor.register(["s3cret-token"])
+        token = redaction.set_current(redactor)
+        try:
+            with caplog.at_level("WARNING", logger="conductor.engine.workflow"):
+                engine._check_budget()
+        finally:
+            redaction.reset_current(token)
+        assert "s3cret-token" not in caplog.text
+        assert any(f"gateway/{REDACTED_MARKER}/model" in m for m in caplog.messages)
+
+    @pytest.mark.asyncio
+    async def test_fully_unpriced_run_keeps_its_own_warning(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        (warning,) = await self._run(caplog, ["no-price", "no-price", "claude-sonnet-4"])
+        assert "the budget cannot be enforced. Add cost.pricing entries" in warning
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("models", "budget_usd"),
+        [(["claude-sonnet-4", "claude-sonnet-4"], 100.0), (["claude-sonnet-4", "no-price"], None)],
+    )
+    async def test_no_warning_without_a_gap_or_a_budget(
+        self, caplog: pytest.LogCaptureFixture, models: list[str], budget_usd: float | None
+    ) -> None:
+        assert await self._run(caplog, models, budget_usd=budget_usd) == []
 
 
 class TestBudgetExceededError:

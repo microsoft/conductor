@@ -675,6 +675,7 @@ class TestBudget:
         summary = SimpleNamespace(
             total_cost_usd=0.5,
             total_tokens=10,
+            has_unpriced=False,
             billing=AggregateBilling(breakdown),  # type: ignore[arg-type]
         )
         engine.usage_tracker.get_summary = lambda: summary  # type: ignore[method-assign]
