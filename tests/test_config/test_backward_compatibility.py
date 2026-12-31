@@ -44,6 +44,9 @@ def get_copilot_example_files() -> list[Path]:
 
     for example in all_examples:
         # Skip provider-specific examples
+        if example.name in {"apple-classifier.yaml", "apple-mcp.yaml"}:
+            # apple-mixed.yaml still uses Copilot as the workflow default.
+            continue
         if "claude" in example.name.lower():
             continue
         if "hermes" in example.name.lower():

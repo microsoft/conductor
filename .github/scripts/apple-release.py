@@ -106,7 +106,7 @@ def sign(app: Path, tag: str, destination: Path) -> None:
     package(app, archive)
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     checksum = archive.with_suffix(".zip.sha256")
-    checksum.write_text(f"{digest}  {archive.name}\n", encoding="ascii")
+    checksum.write_bytes(f"{digest}  {archive.name}\n".encode("ascii"))
     # Round-trip the final bytes through the same extraction and trust checks
     # users get. Only the release job has developer tools to check the staple.
     installed = installation.install_archive(archive, tag)
