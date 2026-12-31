@@ -985,6 +985,7 @@ class WorkflowEngine:
             workflow_file=str(Path(workflow_path).resolve()) if workflow_path else "",
             workflow_name=config.workflow.name,
             error_sources=frozenset(config.failure_routes),
+            group_names=frozenset(g.name for g in (*config.parallel, *config.for_each)),
         )
         self.renderer = TemplateRenderer(oci_files=oci_files)
         self.router = Router()
@@ -5788,6 +5789,9 @@ class WorkflowEngine:
         """
         self.context = context
         self.context.bind_error_sources(self.config.failure_routes)
+        self.context.bind_group_names(
+            g.name for g in (*self.config.parallel, *self.config.for_each)
+        )
         if self.workflow_path is not None:
             self.context.workflow_dir = str(Path(self.workflow_path).resolve().parent)
             self.context.workflow_file = str(Path(self.workflow_path).resolve())
@@ -11465,14 +11469,9 @@ class WorkflowEngine:
         # Get the agent's raw output
         raw_output = self.context.agent_outputs[agent_name]
 
-        # Check if this is a parallel/for-each group output
-        # (has 'outputs' and 'errors' keys at top level)
-        is_group_output = (
-            isinstance(raw_output, dict) and "outputs" in raw_output and "errors" in raw_output
-        )
-
         # Wrap regular agent outputs with {"output": ...}
         # (matches the behavior of build_for_agent)
+        is_group_output = self.context.is_group_output(agent_name)
         wrapped_output = raw_output if is_group_output else {"output": raw_output}
 
         # Navigate through the dotted path (starting from second part)

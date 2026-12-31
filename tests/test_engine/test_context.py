@@ -996,7 +996,7 @@ class TestParallelGroupContextAccess:
 
     def test_explicit_mode_optional_parallel_agent_missing(self) -> None:
         """Test optional reference to missing parallel agent."""
-        ctx = WorkflowContext()
+        ctx = WorkflowContext(group_names=frozenset({"group1"}))
 
         parallel_output = {
             "outputs": {
@@ -1014,12 +1014,11 @@ class TestParallelGroupContextAccess:
         )
 
         # group1.outputs should exist but without 'missing'
-        if "group1" in agent_ctx and "outputs" in agent_ctx["group1"]:
-            assert "missing" not in agent_ctx["group1"]["outputs"]
+        assert agent_ctx["group1"] == {"outputs": {}}
 
     def test_explicit_mode_optional_parallel_field_missing(self) -> None:
         """Test optional reference to missing field in parallel agent."""
-        ctx = WorkflowContext()
+        ctx = WorkflowContext(group_names=frozenset({"group1"}))
 
         parallel_output = {
             "outputs": {
@@ -1036,14 +1035,8 @@ class TestParallelGroupContextAccess:
             mode="explicit",
         )
 
-        # Agent1 might not be in context since the field was missing
-        # and optional
-        if (
-            "group1" in agent_ctx
-            and "outputs" in agent_ctx["group1"]
-            and "agent1" in agent_ctx["group1"]["outputs"]
-        ):
-            assert "missing_field" not in agent_ctx["group1"]["outputs"]["agent1"]
+        # agent1 is left out since the field was missing and optional
+        assert agent_ctx["group1"] == {"outputs": {}}
 
     def test_explicit_mode_required_parallel_agent_missing_raises(self) -> None:
         """Test that missing required parallel agent raises error."""
@@ -1134,6 +1127,42 @@ class TestParallelGroupContextAccess:
         assert agent_ctx["workflow"]["input"]["goal"] == "test"
         assert agent_ctx["planner"]["output"]["plan"] == "step 1"
         assert agent_ctx["research_group"]["outputs"]["researcher"]["finding"] == "data"
+
+    @pytest.mark.parametrize("group_names", [{"checks"}, set()], ids=["other-group", "no-groups"])
+    @pytest.mark.parametrize(
+        ("mode", "inputs"),
+        [
+            ("accumulate", []),
+            ("last_only", []),
+            ("explicit", ["build.output"]),
+        ],
+    )
+    def test_step_output_with_group_keys_keeps_output_wrapper(
+        self, mode: str, inputs: list[str], group_names: set[str]
+    ) -> None:
+        """Bound group names decide what is a group, also when there are none."""
+        ctx = WorkflowContext()
+        ctx.bind_group_names(group_names)
+        output = {"type": "parallel", "outputs": ["app.js"], "errors": [], "exit_code": 0}
+        ctx.store("build", output)
+
+        agent_ctx = ctx.build_for_agent("report", inputs, mode=mode)
+
+        assert agent_ctx["build"] == {"output": output}
+
+    def test_restored_context_without_group_names_finds_groups_by_keys(self) -> None:
+        """A checkpoint read without an engine still exposes its group outputs."""
+        ctx = WorkflowContext()
+        ctx.store("upload", {"outputs": ["sent a.js"], "errors": {}, "count": 1})
+
+        restored = WorkflowContext.from_dict(ctx.to_dict())
+
+        assert restored.get_for_template()["upload"]["outputs"] == ["sent a.js"]
+
+    def test_next_generation_keeps_group_names(self) -> None:
+        """A continue-as-new generation runs the same groups."""
+        ctx = WorkflowContext(group_names=frozenset({"checks"}))
+        assert ctx.for_next_generation({}).group_names == frozenset({"checks"})
 
 
 class TestContextTrimmingWithParallelOutputs:

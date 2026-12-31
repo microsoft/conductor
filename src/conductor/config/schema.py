@@ -2070,9 +2070,8 @@ DECISION_RESERVED_OUTPUT_KEYS = frozenset(
 )
 """Top-level keys a decision step's output owns, so no question may use them.
 
-``outputs`` and ``errors`` are reserved because ``WorkflowContext`` recognizes
-group outputs by exactly those keys; an ordinary step output carrying them
-would be mistaken for a parallel or for-each group.
+The contract reserves ``outputs`` and ``errors`` because unbound contexts
+identify groups by these keys. Engine-bound contexts use configured group names.
 """
 
 _DECISION_NAME_PATTERN = regex.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
@@ -3955,16 +3954,21 @@ class WorkflowConfig(BaseModel):
         for_each_names = {f.name for f in self.for_each}
 
         # Steps are looked up by name, so a repeated name would shadow a definition.
+        kinds_by_name: dict[str, str] = {}
         for kind, steps in (
             ("agent", self.agents),
             ("parallel group", self.parallel),
             ("for-each group", self.for_each),
         ):
-            seen: set[str] = set()
             for step in steps:
-                if step.name in seen:
+                prior_kind = kinds_by_name.get(step.name)
+                if prior_kind == kind:
                     raise ValueError(f"Duplicate {kind} name '{step.name}'")
-                seen.add(step.name)
+                if prior_kind is not None:
+                    raise ValueError(
+                        f"Duplicate step name '{step.name}' across {prior_kind} and {kind}"
+                    )
+                kinds_by_name[step.name] = kind
 
         for name in (*agent_names, *parallel_names, *for_each_names):
             if name in RESERVED_ROUTE_TARGETS:

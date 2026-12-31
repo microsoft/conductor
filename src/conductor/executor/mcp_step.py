@@ -51,13 +51,9 @@ logger = logging.getLogger(__name__)
 # carrying same-named keys must never override them — the merge drops these
 # collisions rather than corrupting the envelope contract.
 #
-# ``outputs`` / ``errors`` are envelope-external but equally reserved:
-# ``WorkflowContext`` duck-types parallel/for-each group outputs by exactly
-# those two top-level keys, so a structured result flattening them onto the
-# envelope would make an ordinary step output misclassify as a group output
-# (losing its normal ``.output`` wrapper in all three context modes) and would
-# confuse for-each source resolution. They stay reachable under
-# ``output.structured.outputs`` / ``output.structured.errors``.
+# The contract also reserves ``outputs`` / ``errors``: unbound contexts identify
+# groups by these keys, while engine-bound contexts use configured group names.
+# The values stay reachable under ``output.structured``.
 _RESERVED_ENVELOPE_KEYS = frozenset({"content", "structured", "is_error", "outputs", "errors"})
 
 

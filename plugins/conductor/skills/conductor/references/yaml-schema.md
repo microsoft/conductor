@@ -505,7 +505,7 @@ MCP steps produce an envelope containing `content`, `structured`, and `is_error`
 {{ step.output.custom_field }}      # Directly accessible merged structured field
 ```
 
-Envelope keys (`content`, `structured`, `is_error`) take precedence over colliding structured keys, and `outputs` / `errors` are likewise reserved (the engine recognizes group outputs by those two keys); colliding structured keys stay reachable under `output.structured.<key>`.
+Envelope keys (`content`, `structured`, `is_error`) take precedence over colliding structured keys. The output contract also reserves `outputs` and `errors` because unbound contexts identify groups by these keys. Engine-bound contexts use configured group names. Colliding structured keys stay reachable under `output.structured.<key>`.
 
 ### Routing on MCP Output
 
