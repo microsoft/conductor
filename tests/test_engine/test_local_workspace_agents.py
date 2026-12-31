@@ -1733,17 +1733,18 @@ for_each:
         with pytest.raises(ConfigurationError, match="symlink_escape"):
             await resumed.resume("a", checkpoint=checkpoint)
     elif damage is not None:
-        logical = {
-            "settings": "main/settings",
-            "descendant": "skills/review/references/read.md",
+        logical, error = {
+            "settings": ("main/settings", "oci_source_escape"),
+            "descendant": ("skills/review/references/read.md", "Unsafe bundle store node"),
         }[damage]
         selected = one / logical
-        selected.rename(selected.with_name(selected.name + "-original"))
+        # A backup inside the skill could be rejected as undeclared before the symlink.
+        selected.rename(tmp_path / "original")
         try:
             selected.symlink_to(two / logical, target_is_directory=damage != "descendant")
         except OSError:
             pytest.skip("Symlink creation unavailable")
-        with pytest.raises(ConfigurationError, match="oci_source_escape|Unsafe bundle store node"):
+        with pytest.raises(ConfigurationError, match=error):
             await resumed.resume("a", checkpoint=checkpoint)
     else:
         (root_cwd / "data").write_text("retained", encoding="utf-8")
