@@ -620,12 +620,9 @@ output:
 
     from conductor.cli.run import run_workflow_async
 
-    with patch("conductor.cli.run.ProviderRegistry") as mock_registry_cls:
-        mock_registry = AsyncMock()
-        mock_registry_cls.return_value = mock_registry
-        mock_registry.__aenter__ = AsyncMock(return_value=mock_registry)
-        mock_registry.__aexit__ = AsyncMock(return_value=False)
+    with patch("conductor.providers.registry.create_provider") as create_provider:
         result = await run_workflow_async(wf_path, {}, environment="demo")
+    create_provider.assert_not_called()
 
     rendered = "\n".join(logged)
     assert secret not in rendered
