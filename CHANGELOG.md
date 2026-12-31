@@ -11,6 +11,29 @@ Pending changes are collected as fragment files in [`changelog.d/`](changelog.d/
 and compiled into this file at release time.
 
 <!-- towncrier release notes start -->
+## [0.1.60] - 2026-12-31
+
+### Fixed
+
+- When Conductor uses its built-in pricing table, cost estimates use the
+  published rates for Claude Opus 5.6, Sonnet 5.6, Fable 5.2 and Fable 5.
+  Dashed Opus and Sonnet 5.6 IDs no longer use the 5.0 rates, and dotted IDs
+  for Opus 5.6, Sonnet 5.6 and Fable 5.2 now match their dashed equivalents. (#773)
+- Sub-workflow `input_mapping` preserves booleans and null when a single Jinja
+  expression produces the value, even with surrounding whitespace. Native
+  `false` and `null` are now falsey in the child, while strings such as
+  `"False"` and `"None"` remain strings. Replace comparisons against those
+  strings that worked around the old behavior with boolean or null checks. (#775)
+- Ordinary steps that return both `outputs` and `errors` keep their
+  `step.output` wrapper in templates, routes, questions and `for_each` sources.
+  If you used `build.outputs` or `build.errors` to work around the bug, switch
+  to `build.output.outputs` or `build.output.errors`. Parallel and `for_each`
+  groups still expose `group.outputs` and `group.errors` directly. (#778)
+- Workflow loading now rejects names shared by an agent, parallel group or
+  `for_each` group. If your workflow reuses a name across these kinds, rename
+  one definition and update the routes, sources and templates that refer to it. (#779)
+
+
 ## [0.1.59] - 2026-12-30
 
 ### Added
