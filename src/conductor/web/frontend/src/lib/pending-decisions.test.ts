@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { pendingDecisions, PENDING_PROMPT_MAX_LENGTH } from './pending-decisions';
+import { firstPromptLine, pendingDecisions, PENDING_PROMPT_MAX_LENGTH } from './pending-decisions';
 import { useWorkflowStore } from '@/stores/workflow-store';
 import type { WorkflowEvent } from '@/types/events';
 import { nodeKey } from '@/lib/node-id';
@@ -347,5 +347,15 @@ describe('pending decisions panel preference', () => {
 
     expect(decisions()).toHaveLength(1);
     expect(useWorkflowStore.getState().pendingPanelCollapsed).toBe(true);
+  });
+});
+
+describe('firstPromptLine', () => {
+  it.each([
+    ['Merge release_v2_final into <branch>?', 'Merge release_v2_final into <branch>?'],
+    ['Delete *.ts files? 2 * 3 * 4', 'Delete *.ts files? 2 * 3 * 4'],
+    ['## **Approve** _this_ `npm_token` ~~old~~ change', 'Approve this npm_token old change'],
+  ])('removes formatting but keeps literal characters: %s', (prompt, expected) => {
+    expect(firstPromptLine(prompt)).toBe(expected);
   });
 });

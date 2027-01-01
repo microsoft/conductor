@@ -28,13 +28,15 @@ export function firstPromptLine(prompt: string | null | undefined): string {
   if (!line) return '';
 
   const plain = line
-    .replace(/<[^>]*>/g, '')
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
     .replace(/^#{1,6}\s+/, '')
     .replace(/^(?:>\s*)+/, '')
     .replace(/^(?:[-*+]\s+|\d+[.)]\s+)/, '')
-    .replace(/[*_~`]+/g, '')
+    // Paired markers only: names such as release_v2, *.ts and <branch> are content.
+    .replace(/(\*\*?|~~)(?=\S)(.+?)(?<=\S)\1/g, '$2')
+    .replace(/(?<!\w)(__?)(?=\S)(.+?)(?<=\S)\1(?!\w)/g, '$2')
+    .replace(/`([^`]+)`/g, '$1')
     .replace(/\s+/g, ' ')
     .trim();
 
