@@ -271,6 +271,8 @@ class ClaudeProvider(AgentProvider):
         self._api_key = api_key
         self._auth_token = auth_token
         self._resolve_environment = resolve_environment
+        self._credential_present = False
+        self._credential_from_environment = False
         # Fold the env fallback into the attribute (mirroring openai.py) so
         # downstream consumers (e.g. resolve_compaction_window's
         # has_custom_base_url) see a proxy endpoint even when it came from
@@ -348,11 +350,7 @@ class ClaudeProvider(AgentProvider):
 
     def _has_credentials(self) -> bool:
         """Check presence without reading, logging or returning credential values."""
-        if self._api_key is not None or self._auth_token is not None:
-            return bool(self._api_key or self._auth_token)
-        if self._resolve_environment and (
-            os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")
-        ):
+        if self._credential_present:
             return True
         client = self._client
         if client is None:
@@ -382,6 +380,8 @@ class ClaudeProvider(AgentProvider):
         else:
             effective_api_key = os.environ.get("ANTHROPIC_API_KEY")
             effective_auth_token = os.environ.get("ANTHROPIC_AUTH_TOKEN")
+            self._credential_from_environment = bool(effective_api_key or effective_auth_token)
+        self._credential_present = bool(effective_api_key or effective_auth_token)
         if not self._resolve_environment:
             effective_api_key = effective_api_key or ""
             effective_auth_token = effective_auth_token or ""
@@ -575,17 +575,28 @@ class ClaudeProvider(AgentProvider):
                 break
             cause = cause.__cause__
         if status_code in (401, 403):
-            if not self._has_credentials():
+            if status_code == 403:
                 self._last_connection_error = (
-                    "No Anthropic credential configured; set ANTHROPIC_API_KEY or "
-                    "ANTHROPIC_AUTH_TOKEN. For a Claude plan, use claude-agent-sdk "
-                    "with auth_mode: subscription."
+                    "Anthropic denied access (HTTP 403); check the configured endpoint, "
+                    "credential and permissions"
+                )
+            elif not self._has_credentials():
+                self._last_connection_error = (
+                    "No Anthropic credential configured; configure an API key or auth token"
                 )
             else:
-                self._last_connection_error = (
-                    f"Anthropic rejected the credential (HTTP {status_code}); "
-                    "check or replace ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN. "
-                    "For a Claude plan, use claude-agent-sdk with auth_mode: subscription."
+                self._last_connection_error = "Anthropic rejected the credential (HTTP 401); "
+                if self._credential_from_environment:
+                    self._last_connection_error += (
+                        "check or replace ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN"
+                    )
+                else:
+                    self._last_connection_error += "check the configured credential"
+            if self._credential_from_environment and status_code == 403:
+                self._last_connection_error += "; check ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN"
+            if self.pricing_host() == "anthropic":
+                self._last_connection_error += (
+                    ". For a Claude plan, use claude-agent-sdk with auth_mode: subscription."
                 )
         elif timeout:
             self._last_connection_error = (
@@ -597,10 +608,12 @@ class ClaudeProvider(AgentProvider):
             )
         elif not self._has_credentials():
             self._last_connection_error = (
-                "No Anthropic credential configured; set ANTHROPIC_API_KEY or "
-                "ANTHROPIC_AUTH_TOKEN. For a Claude plan, use claude-agent-sdk "
-                "with auth_mode: subscription."
+                "No Anthropic credential configured; configure an API key or auth token"
             )
+            if self.pricing_host() == "anthropic":
+                self._last_connection_error += (
+                    ". For a Claude plan, use claude-agent-sdk with auth_mode: subscription."
+                )
         else:
             self._last_connection_error = (
                 "Claude connection failed; check the endpoint and credentials"

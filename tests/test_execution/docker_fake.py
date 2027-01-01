@@ -414,6 +414,13 @@ def _dispatch(
                 "partial": release_byte == b"I",
             },
         }
+        if scenario == "realm-cache-ttl":
+            result["data"].update(
+                model="claude-sonnet-4-20250514",
+                input_tokens=100,
+                cache_write_tokens=80,
+                cache_write_1h_tokens=50,
+            )
         sys.stdout.buffer.write(json.dumps(result).encode() + b"\n")
         sys.stdout.buffer.flush()
         return 0

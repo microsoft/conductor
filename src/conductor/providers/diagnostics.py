@@ -898,8 +898,8 @@ async def gather_provider(
                         diag.models_error = hint
             except Exception as e:  # noqa: BLE001 - diagnostics must never raise
                 diag.models_error = (
-                    "Claude CLI model listing failed; check authentication and connectivity"
-                    if name == "claude-agent-sdk"
+                    "Claude model listing failed; check authentication and connectivity"
+                    if name in {"claude", "claude-agent-sdk"}
                     else _format_error(e)
                 )
     finally:

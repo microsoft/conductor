@@ -975,11 +975,25 @@ class TestLlmPricesLookup:
             assert get_pricing(model, host=host) is not None, model
 
     def test_anthropic_cache_write_uses_five_minute_rate(self) -> None:
-        pytest.importorskip("llm_prices")
-        pricing = get_pricing("claude-sonnet-4-20250514", host="anthropic")
+        prices = pytest.importorskip("llm_prices")
+        model = "claude-sonnet-4-20250514"
+        published = prices.lookup_provider("anthropic", model)
+        assert published is not None
+        pricing = get_pricing(model, host="anthropic")
         assert pricing is not None
-        table_row = DEFAULT_PRICING["claude-sonnet-4"]
-        assert pricing.cache_write_per_mtok == table_row.cache_write_per_mtok
+        assert pricing.cache_write_per_mtok == published.cache_write["5m"]
+        assert pricing.cache_write_1h_per_mtok == published.cache_write["1h"]
+        cost = calculate_cost(
+            model, 100, 0, cache_write_tokens=80, cache_write_1h_tokens=50, pricing=pricing
+        )
+        assert cost == pytest.approx(
+            (
+                20 * published.input
+                + 30 * published.cache_write["5m"]
+                + 50 * published.cache_write["1h"]
+            )
+            / 1_000_000
+        )
 
     def test_dated_anthropic_id_resolves_without_fuzzy_warning(
         self, caplog: pytest.LogCaptureFixture

@@ -88,6 +88,7 @@ class TestRoundTrips:
                 output_tokens=5,
                 cache_read_tokens=1,
                 cache_write_tokens=2,
+                cache_write_1h_tokens=1,
                 last_call_input_tokens=10,
                 session_seconds=3.5,
                 partial=False,
@@ -205,6 +206,8 @@ class TestWireGoldenKeySets:
             "session_seconds",
             "partial",
         }
+        assert result.cache_write_1h_tokens is None
+        assert "cache_write_1h_tokens" not in result.model_dump(mode="json")
 
     # Requirement: RunnerErrorData is the REDUCED neutral shape — only
     # `message` (no ACA-specific `code`/`trace_id`).
@@ -302,6 +305,7 @@ class TestCrossParseLegacyWireNames:
         }
         parsed = RunnerAgentResult.model_validate(legacy_result)
         assert parsed.content == {"answer": "42"}
+        assert parsed.cache_write_1h_tokens is None
 
     # Requirement: a legacy NDJSON event line ({"type", "data"}) validates
     # against RunnerEventFrame — the documenting model matches the real frame.

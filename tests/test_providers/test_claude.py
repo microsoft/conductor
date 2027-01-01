@@ -422,7 +422,13 @@ class TestConnectionValidation:
         monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
         assert await provider.validate_connection() is False
         hint = provider.connection_error_hint
-        assert hint is not None and "No Anthropic credential" in hint
+        assert hint is not None and "rejected" in hint
+        assert "ANTHROPIC_API_KEY" in hint
+        missing = ClaudeProvider(resolve_environment=False)
+        monkeypatch.setattr(missing, "_fetch_all_model_infos", AsyncMock(side_effect=failure))
+        assert await missing.validate_connection() is False
+        assert "No Anthropic credential" in (missing.connection_error_hint or "")
+        assert "ANTHROPIC_API_KEY" not in (missing.connection_error_hint or "")
         monkeypatch.setattr(
             provider, "_fetch_all_model_infos", AsyncMock(side_effect=TimeoutError(fake))
         )
@@ -442,6 +448,25 @@ class TestConnectionValidation:
         monkeypatch.setattr(provider, "_fetch_all_model_infos", AsyncMock(return_value=[]))
         assert await provider.validate_connection() is True
         assert provider.connection_error_hint is None
+
+    async def test_explicit_and_gateway_403_advice_is_scoped(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake = "private-credential"
+        monkeypatch.setenv("ANTHROPIC_API_KEY", fake)
+        request = httpx2.Request("GET", "https://gateway.invalid/v1/models")
+        response = httpx2.Response(403, request=request, json={"error": fake})
+        failure = anthropic.PermissionDeniedError(fake, response=response, body={"error": fake})
+        for kwargs in ({"api_key": fake}, {"base_url": "https://gateway.invalid"}):
+            provider = ClaudeProvider(**kwargs)
+            monkeypatch.setattr(provider, "_fetch_all_model_infos", AsyncMock(side_effect=failure))
+            assert await provider.validate_connection() is False
+            hint = provider.connection_error_hint
+            assert hint is not None and "permissions" in hint
+            assert "rejected" not in hint
+            assert fake not in hint and "gateway.invalid" not in hint
+            assert ("ANTHROPIC_API_KEY" in hint) is ("base_url" in kwargs)
+            assert ("auth_mode: subscription" in hint) is ("base_url" not in kwargs)
 
     @patch("conductor.providers.claude.ANTHROPIC_SDK_AVAILABLE", True)
     @patch("conductor.providers.claude.AsyncAnthropic")

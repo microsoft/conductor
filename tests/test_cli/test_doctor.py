@@ -58,6 +58,28 @@ def test_direct_claude_401_never_prints_fake_key(monkeypatch: pytest.MonkeyPatch
     assert fake not in result.output
 
 
+@pytest.mark.parametrize("json_output", [False, True])
+def test_direct_claude_model_error_never_prints_response(
+    monkeypatch: pytest.MonkeyPatch, json_output: bool
+) -> None:
+    sentinel = "private-response-never-print"
+    monkeypatch.setattr(
+        "conductor.providers.claude.ClaudeProvider.validate_connection",
+        AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(
+        "conductor.providers.claude.ClaudeProvider.list_models",
+        AsyncMock(side_effect=RuntimeError(sentinel)),
+    )
+    args = ["doctor", "providers", "--provider", "claude", "--models"]
+    if json_output:
+        args.append("--json")
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0
+    assert sentinel not in result.output
+    assert "model listing failed" in result.output.lower()
+
+
 # The submodule ``conductor.cli.app`` is shadowed by the ``app`` Typer object
 # it exports (``conductor/cli/__init__.py`` does ``from conductor.cli.app
 # import app``), so the string path / plain import resolves to the Typer, not

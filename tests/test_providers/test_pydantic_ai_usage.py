@@ -7,6 +7,7 @@ a way that Conductor's usage tracker can price correctly.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 from pydantic_ai.messages import ModelRequest, ModelResponse, RequestUsage, TextPart, UserPromptPart
@@ -74,6 +75,44 @@ def test_explicit_aggregate_one_hour_split_is_preserved() -> None:
     usage.incr(RunUsage(cache_write_tokens=15, details={"ephemeral_5m_input_tokens": 15}))
     usage.incr(RunUsage(cache_write_tokens=25, cache_write_1h_tokens=25))
     assert run_usage_to_agent_output_fields(usage)["cache_write_1h_tokens"] == 25
+
+
+def test_incr_mixed_ttl_stays_unknown_and_explicit_zero_needs_full_split() -> None:
+    usage = RunUsage()
+    usage.incr(RunUsage(cache_write_tokens=40, details={"ephemeral_5m_input_tokens": 40}))
+    usage.incr(RunUsage(cache_write_tokens=60))
+    assert usage.cache_write_tokens == 100
+    assert "cache_write_1h_tokens" not in run_usage_to_agent_output_fields(usage)
+    usage = RunUsage()
+    usage.incr(RunUsage(cache_write_tokens=40, details={"ephemeral_1h_input_tokens": 0}))
+    usage.incr(RunUsage(cache_write_tokens=60))
+    assert "cache_write_1h_tokens" not in run_usage_to_agent_output_fields(usage)
+    usage = RunUsage()
+    usage.incr(
+        RunUsage(
+            cache_write_tokens=40,
+            details={"ephemeral_5m_input_tokens": 40, "ephemeral_1h_input_tokens": 0},
+        )
+    )
+    assert run_usage_to_agent_output_fields(usage)["cache_write_1h_tokens"] == 0
+
+
+def test_interrupt_aggregation_preserves_known_split_and_unknown_remainder() -> None:
+    from conductor.providers._pydantic_ai.interrupt import _usage_from_result
+
+    prior = RunUsage(
+        input_tokens=100, cache_write_tokens=40, details={"ephemeral_1h_input_tokens": 25}
+    )
+    result = SimpleNamespace(usage=RunUsage(input_tokens=60, cache_write_tokens=60))
+    fields = _usage_from_result(result, prior_usage=prior)  # type: ignore[arg-type]
+    assert fields is not None and fields["cache_write_1h_tokens"] == 25
+    assert fields["cache_write_tokens"] == 100
+    prior = RunUsage(cache_write_tokens=40, details={"ephemeral_5m_input_tokens": 40})
+    fields = _usage_from_result(result, prior_usage=prior)  # type: ignore[arg-type]
+    assert fields is not None and "cache_write_1h_tokens" not in fields
+    result = SimpleNamespace(usage=RunUsage(cache_write_tokens=60, cache_write_1h_tokens=0))
+    fields = _usage_from_result(result, prior_usage=RunUsage(cache_write_tokens=40))  # type: ignore[arg-type]
+    assert fields is not None and "cache_write_1h_tokens" not in fields
 
 
 class TestRunUsageMapping:

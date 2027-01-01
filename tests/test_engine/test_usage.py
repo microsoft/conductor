@@ -48,7 +48,16 @@ def test_split_cache_usage_and_checkpoint_roundtrip() -> None:
 def test_invalid_one_hour_counts_are_sanitized_before_checkpoint(
     one_hour: int, expected: int | None
 ) -> None:
-    tracker = UsageTracker()
+    tracker = UsageTracker(
+        pricing_overrides={
+            "custom": ModelPricing(
+                input_per_mtok=2.0,
+                output_per_mtok=10.0,
+                cache_write_per_mtok=2.5,
+                cache_write_1h_per_mtok=4.0,
+            )
+        }
+    )
     row = tracker.record(
         "a",
         AgentOutput(
@@ -62,6 +71,9 @@ def test_invalid_one_hour_counts_are_sanitized_before_checkpoint(
         0.0,
     )
     assert row.cache_write_1h_tokens == expected
+    assert row.cost_usd == pytest.approx(
+        (60 * 2.0 + (40 - (expected or 0)) * 2.5 + (expected or 0) * 4.0) / 1_000_000
+    )
     restored = UsageTracker()
     restored.restore(tracker.to_dict())
     assert restored.get_summary().agents[0].cache_write_1h_tokens == expected

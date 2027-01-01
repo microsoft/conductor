@@ -124,6 +124,56 @@ class TestSdkCacheTtl:
         assert output.cache_write_tokens == 40
         assert output.cache_write_1h_tokens == 25
 
+    @pytest.mark.parametrize(("final_split", "expected"), [(None, 12), (0, 0)])
+    async def test_distinct_assistant_splits_sum_unless_final_split_is_explicit(
+        self, final_split: int | None, expected: int
+    ) -> None:
+        async def fake_query(**kwargs):
+            for one_hour in (5, 7):
+                yield _assistant(
+                    [TextBlock(text="a")],
+                    usage={
+                        "input_tokens": 10,
+                        "cache_creation_input_tokens": one_hour,
+                        "cache_creation": {"ephemeral_1h_input_tokens": one_hour},
+                    },
+                )
+            usage = {"input_tokens": 20, "cache_creation_input_tokens": 12}
+            if final_split is not None:
+                usage["cache_creation"] = {"ephemeral_1h_input_tokens": final_split}
+            yield _result(result="done", usage=usage)
+
+        with patch_sdk(fake_query):
+            output = await ClaudeAgentSdkProvider().execute(
+                AgentDef(name="test", prompt="hi"), {}, "hi"
+            )
+        assert output.cache_write_tokens == 12
+        assert output.cache_write_1h_tokens == expected
+
+    async def test_interruption_sums_distinct_assistant_splits(self) -> None:
+        interrupt = asyncio.Event()
+
+        async def fake_query(**kwargs):
+            for one_hour in (5, 7):
+                yield _assistant(
+                    [TextBlock(text="a")],
+                    usage={
+                        "input_tokens": 10,
+                        "cache_creation_input_tokens": one_hour,
+                        "cache_creation": {"ephemeral_1h_input_tokens": one_hour},
+                    },
+                )
+            interrupt.set()
+            await asyncio.Event().wait()
+
+        with patch_sdk(fake_query):
+            output = await ClaudeAgentSdkProvider().execute(
+                AgentDef(name="test", prompt="hi"), {}, "hi", interrupt_signal=interrupt
+            )
+        assert output.partial is True
+        assert output.cache_write_tokens == 12
+        assert output.cache_write_1h_tokens == 12
+
     async def test_usage_without_split_keeps_combined_rate(self) -> None:
         async def fake_query(**kwargs):
             yield _result(

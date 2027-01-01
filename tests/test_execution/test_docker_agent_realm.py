@@ -60,6 +60,31 @@ def _rows(log: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
 
 
+async def test_realm_cache_ttl_reaches_usage_cost(
+    fake_realm: tuple[DockerRunnerBackend, Path, Path], tmp_path: Path
+) -> None:
+    from conductor.engine.pricing import calculate_cost
+    from conductor.engine.usage import UsageTracker
+    from conductor.providers.base import AgentOutput
+
+    backend, _, _ = fake_realm
+    backend._cli_env["FAKE_DOCKER_SCENARIO"] = "realm-cache-ttl"
+    lease = await backend.prepare_run(RunSpec("cache-ttl", bundle=_bundle(tmp_path)))
+    result = await backend.run_agent(_spec(), lease)
+    assert result.cache_write_tokens == 80 and result.cache_write_1h_tokens == 50
+    output = AgentOutput(
+        content=result.content,
+        raw_response=None,
+        model=result.model,
+        input_tokens=result.input_tokens,
+        cache_write_tokens=result.cache_write_tokens,
+        cache_write_1h_tokens=result.cache_write_1h_tokens,
+    )
+    cost = UsageTracker().record("agent", output, 0).cost_usd
+    default = calculate_cost(result.model, 100, 0, cache_write_tokens=80)
+    assert cost is not None and default is not None and cost > default
+
+
 async def test_independent_runner_stop(
     fake_realm: tuple[DockerRunnerBackend, Path, Path],
     tmp_path: Path,

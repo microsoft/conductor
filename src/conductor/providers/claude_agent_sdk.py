@@ -283,7 +283,6 @@ def _derive_billing(
 
 _CLAUDE_AUTH_TIMEOUT: Final[float] = 5.0
 _MODEL_LISTING_TIMEOUT: Final[float] = 10.0
-_MODEL_LISTING_CLEANUP_TIMEOUT: Final[float] = 25.0
 _AUTH_STATUS_WHITELIST: Final[frozenset[str]] = frozenset(
     {"loggedIn", "authMethod", "apiProvider", "subscriptionType", "apiKeySource"}
 )
@@ -355,89 +354,6 @@ def _model_token_limit(row: Mapping[str, Any], *keys: str) -> int | None:
         if isinstance(value, int) and not isinstance(value, bool) and value > 0:
             return value
     return None
-
-
-async def _wait_for_listing_task(
-    task: asyncio.Task[Any], timeout: float
-) -> tuple[bool, asyncio.CancelledError | None]:
-    """Wait without forwarding cancellation to a task that owns SDK resources."""
-    deadline = asyncio.get_running_loop().time() + timeout
-    cancellation = None
-    while not task.done():
-        remaining = max(0, deadline - asyncio.get_running_loop().time())
-        try:
-            await asyncio.wait({task}, timeout=remaining)
-        except asyncio.CancelledError as exc:
-            if cancellation is None:
-                cancellation = exc
-        if remaining == 0:
-            break
-    if not task.done():
-        return False, cancellation
-    if task.cancelled():
-        return False, cancellation
-    if cancellation is not None:
-        task.exception()
-    else:
-        await task
-    return True, cancellation
-
-
-async def _close_listing_client(client: Any) -> bool:
-    """Bound public teardown, then stop and reap a still-owned CLI if necessary."""
-    disconnect = asyncio.create_task(client.disconnect())
-    cancellation = None
-    try:
-        try:
-            done, cancellation = await _wait_for_listing_task(
-                disconnect, _MODEL_LISTING_CLEANUP_TIMEOUT
-            )
-        except Exception as exc:  # noqa: BLE001 - cleanup must be reported
-            logger.warning("Claude CLI model listing cleanup failed (%s)", type(exc).__name__)
-            done = False
-        if done:
-            return True
-        if not disconnect.done():
-            logger.warning("Claude CLI model listing cleanup timed out")
-        transport = getattr(client, "_transport", None)
-        process = getattr(transport, "_process", None)
-        if process is None or not isinstance(getattr(process, "pid", None), int):
-            return False
-        kill = getattr(process, "kill", None)
-        wait = getattr(process, "wait", None)
-        if not callable(kill) or not callable(wait):
-            return False
-        if getattr(process, "returncode", None) is None:
-            with contextlib.suppress(ProcessLookupError):
-                kill()
-        try:
-            wait_task = asyncio.create_task(wait())
-            reaped, wait_cancellation = await _wait_for_listing_task(wait_task, 5)
-            if cancellation is None:
-                cancellation = wait_cancellation
-            if not reaped:
-                logger.warning("Claude CLI model listing could not confirm process reaping")
-                wait_task.cancel()
-        except OSError as exc:
-            logger.warning(
-                "Claude CLI model listing process reaping failed (%s)", type(exc).__name__
-            )
-        if not disconnect.done():
-            await asyncio.sleep(0)
-        return False
-    except Exception as exc:  # noqa: BLE001 - cleanup must be reported
-        logger.warning("Claude CLI model listing cleanup failed (%s)", type(exc).__name__)
-        return False
-    finally:
-        if not disconnect.done():
-            disconnect.cancel()
-            _, later = await _wait_for_listing_task(disconnect, 1)
-            if cancellation is None:
-                cancellation = later
-        if disconnect.done() and not disconnect.cancelled():
-            disconnect.exception()
-        if cancellation is not None:
-            raise cancellation
 
 
 def _build_sdk_agents(custom_agents: list[dict[str, Any]] | None) -> dict[str, Any] | None:
@@ -1363,6 +1279,62 @@ async def _shutdown_sdk_client(
     return failure, caller_cancelled
 
 
+async def _listing_connect(
+    client: Any, connect: asyncio.Task[Any], deadline: float
+) -> tuple[bool, Any, asyncio.CancelledError | None]:
+    """Bound the handshake once its Query exists; never interrupt the SDK spawn.
+
+    The SDK publishes no cleanup handle until transport.connect() returns. Its
+    version probe and process spawn are not fully bounded, so that window may
+    exceed the handshake budget; after publication, disconnect can close it.
+    """
+    transport = None
+    cancellation = None
+    loop = asyncio.get_running_loop()
+    while not connect.done():
+        state = vars(client)
+        transport = state.get("_transport") or transport
+        if state.get("_query") is not None and (
+            cancellation is not None or loop.time() >= deadline
+        ):
+            return False, transport, cancellation
+        remaining = max(0.0, deadline - loop.time())
+        try:
+            await asyncio.wait({connect}, timeout=min(0.01, remaining) if remaining else 0.01)
+        except asyncio.CancelledError as exc:
+            if cancellation is None:
+                cancellation = exc
+            if state.get("_query") is not None:
+                return False, transport, cancellation
+    transport = vars(client).get("_transport") or transport
+    return loop.time() < deadline, transport, cancellation
+
+
+async def _close_listing_transport(transport: Any) -> bool:
+    """Close a spawned transport if SDK disconnect had no Query to own it."""
+    if transport is None:
+        return True
+    process = getattr(transport, "_process", None)
+    if (
+        not isinstance(getattr(process, "pid", None), int)
+        or getattr(process, "returncode", None) is not None
+    ):
+        return True
+    close = asyncio.create_task(transport.close())
+    await _await_uncancellable(close)
+    if _task_failure(close) is not None:
+        return False
+    return getattr(process, "returncode", None) is not None
+
+
+def _listing_transport_closed(transport: Any) -> bool:
+    """Confirm SDK disconnect reached its transport, not just returned normally."""
+    if transport is None:
+        return False
+    ready = getattr(transport, "is_ready", None)
+    return callable(ready) and ready() is False
+
+
 async def _race_signals(
     start: Callable[[], Awaitable[Any]],
     interrupt_signal: asyncio.Event | None,
@@ -2109,11 +2081,18 @@ class ClaudeAgentSdkProvider(AgentProvider):
             self._model_listing_error = "Could not prepare the Claude CLI model listing"
             return None
 
-        connect: asyncio.Task[Any] | None = None
+        connect = asyncio.create_task(client.connect())
+        transport = None
+        caller_cancelled = None
         try:
-            async with asyncio.timeout(_MODEL_LISTING_TIMEOUT):
-                connect = asyncio.create_task(client.connect())
-                await asyncio.shield(connect)
+            deadline = asyncio.get_running_loop().time() + _MODEL_LISTING_TIMEOUT
+            ready, transport, caller_cancelled = await _listing_connect(client, connect, deadline)
+            if caller_cancelled is not None:
+                raise caller_cancelled
+            if not ready:
+                raise TimeoutError
+            await connect
+            async with asyncio.timeout_at(deadline):
                 info = client.get_server_info()
                 if inspect.isawaitable(info):
                     info = await info
@@ -2145,23 +2124,44 @@ class ClaudeAgentSdkProvider(AgentProvider):
             )
             return None
         finally:
-            if connect is not None and not connect.done():
-                connect.cancel()
-                await asyncio.wait({connect}, timeout=0.1)
-            if not await _close_listing_client(client) and self._model_info is not None:
+            query = vars(client).get("_query")
+            if transport is None:
+                transport = vars(client).get("_transport")
+            if transport is None and query is not None:
+                transport = getattr(query, "transport", None)
+            cleanup, cleanup_cancelled = await _shutdown_sdk_client(
+                client, agent_name="model listing"
+            )
+            if caller_cancelled is None:
+                caller_cancelled = cleanup_cancelled
+            if not connect.done():
+                if (
+                    query is not None
+                    and vars(client).get("_query") is None
+                    and cleanup is None
+                    and _listing_transport_closed(transport)
+                ):
+                    # The SDK has released its handle; cancellation can now end
+                    # an unanswered initialize without touching the closed CLI.
+                    try:
+                        await _cancel_and_reap((connect,))
+                    except asyncio.CancelledError as exc:
+                        if caller_cancelled is None:
+                            caller_cancelled = exc
+                else:
+                    connect_cancelled = await _await_uncancellable(connect)
+                    if caller_cancelled is None:
+                        caller_cancelled = connect_cancelled
+            if not connect.cancelled():
+                connect.exception()
+            if not await _close_listing_transport(transport):
+                cleanup = RuntimeError("Claude CLI model listing could not reap its transport")
+                logger.warning("Claude CLI model listing cleanup could not reap its transport")
+            if cleanup is not None:
                 self._model_info = None
                 self._model_listing_error = "Claude CLI model listing cleanup failed"
-            if connect is not None and not connect.done():
-                connect.cancel()
-                await asyncio.wait({connect}, timeout=1)
-            if connect is not None and connect.done():
-                if not connect.cancelled():
-                    connect.exception()
-            elif connect is not None:
-                logger.warning("Claude CLI model listing could not stop its connection task")
-                connect.add_done_callback(
-                    lambda task: task.exception() if not task.cancelled() else None
-                )
+            if caller_cancelled is not None:
+                raise caller_cancelled
         return list(self._model_info) if self._model_info is not None else None
 
     async def get_model_capabilities(self, model: str) -> ModelCapabilityInfo | None:
