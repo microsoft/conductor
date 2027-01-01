@@ -7,6 +7,7 @@ import json
 from dataclasses import replace
 from pathlib import Path
 from typing import ClassVar
+from unittest.mock import patch
 
 import pytest
 
@@ -16,7 +17,7 @@ from conductor.engine.context import WorkflowContext
 from conductor.engine.limits import LimitEnforcer
 from conductor.engine.workflow import RunContext, WorkflowEngine
 from conductor.events import WorkflowEvent, WorkflowEventEmitter
-from conductor.exceptions import CheckpointError, ExecutionError
+from conductor.exceptions import CheckpointError, ExecutionError, ProviderError
 from conductor.exceptions import TimeoutError as ConductorTimeoutError
 from conductor.execution.errors import WorkspaceAttachError
 from conductor.execution.local import LocalRunnerBackend
@@ -24,6 +25,7 @@ from conductor.execution.types import ManagedWorkspaceContext, RunSpec, Workspac
 from conductor.providers.base import AgentOutput, AgentProvider
 from conductor.providers.capabilities import ProviderCapabilities
 from conductor.providers.openai import OpenAIProvider
+from conductor.providers.registry import ProviderRegistry
 
 
 @pytest.fixture
@@ -345,6 +347,42 @@ async def test_close_api_error_with_complete_proof_is_only_a_warning(
     assert provider.released == [provider.calls[0].root] and not provider.closed
     assert not Path(provider.calls[0].root).exists()
     assert "RuntimeError" in caplog.text or "close API error" in caplog.text
+
+
+# Requirement: only actual hook cancellation blocks proven release, not a lookalike API error.
+@pytest.mark.parametrize("cancelled", [False, True], ids=["api-error", "cancelled"])
+async def test_registry_hook_cancellation_preserves_workspace(
+    tmp_path: Path, cancelled: bool
+) -> None:
+    class RegisteredProvider(Provider, abstract=True):
+        async def release_workspace(self, workspace_root: str) -> None:
+            self.released.append(workspace_root)
+            (Path(workspace_root) / "work/main/mutable").write_bytes(b"keep")
+            if cancelled:
+                raise asyncio.CancelledError
+            raise ProviderError("Workspace provider release task was cancelled", is_retryable=False)
+
+    path = flow(tmp_path)
+    config = load_config(path)
+    provider = RegisteredProvider()
+    run = WorkflowEngine(config, registry=ProviderRegistry(config), workflow_path=path)
+    output = AgentOutput(content={"result": "ok"}, raw_response="")
+    with (
+        patch("conductor.providers.registry.create_provider", return_value=provider),
+        patch.object(provider, "execute", return_value=output),
+    ):
+        if cancelled:
+            with pytest.raises(ExecutionError):
+                await run.run({})
+        else:
+            assert await run.run({}) == {"result": "ok"}
+
+    (root,) = map(Path, provider.released)
+    if cancelled:
+        assert json.loads((root / "identity.json").read_text())["runtime_state"] == "uncertain"
+        assert (root / "work/main/mutable").read_bytes() == b"keep"
+    else:
+        assert not root.exists()
 
 
 async def test_known_child_consumer_prepares_one_root_and_selects_child_namespace(

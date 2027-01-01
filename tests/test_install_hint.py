@@ -21,14 +21,17 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Callable
 from importlib.metadata import PackageNotFoundError
 from pathlib import Path
+from typing import get_args
 
 import pytest
 
 from conductor.install_hint import (
     DISTRIBUTION,
     REPO_GIT_URL,
+    ExtraName,
     InstallContext,
     InstallEnvironment,
     ReceiptContents,
@@ -51,6 +54,9 @@ entrypoints = [
 ]
 """
 
+DirectUrlPayload = dict[str, str | dict[str, str | bool]]
+SetDirectUrl = Callable[[DirectUrlPayload], None]
+
 
 def write_receipt(prefix: Path, body: str) -> Path:
     prefix.mkdir(parents=True, exist_ok=True)
@@ -60,10 +66,10 @@ def write_receipt(prefix: Path, body: str) -> Path:
 
 
 @pytest.fixture()
-def direct_url(monkeypatch: pytest.MonkeyPatch):
+def direct_url(monkeypatch: pytest.MonkeyPatch) -> SetDirectUrl:
     """Stand in for the installed distribution's PEP 610 ``direct_url.json``."""
 
-    def _set(payload: dict) -> None:
+    def _set(payload: DirectUrlPayload) -> None:
         monkeypatch.setattr("conductor.install_hint._direct_url", lambda: payload)
 
     return _set
@@ -249,7 +255,11 @@ class TestDetectEnvironment:
         ids=["local-wheel", "remote-sdist", "local-directory"],
     )
     def test_an_artifact_url_is_not_used_as_a_source(
-        self, tmp_path: Path, direct_url, payload: dict, expected: str | None
+        self,
+        tmp_path: Path,
+        direct_url: SetDirectUrl,
+        payload: DirectUrlPayload,
+        expected: str | None,
     ) -> None:
         """A wheel or sdist is one artifact, usually a download that has since
         been cleaned up, so pinning to it produces a command that fails with
@@ -546,6 +556,15 @@ class TestInstallCommandNeverRaises:
         assert expected in command
         assert "aca" in command
 
+    # Requirement: Adding Kubernetes must retain the recorded extras and install source.
+    def test_kubernetes_preserves_service_and_source(self, tmp_path: Path) -> None:
+        _ = write_receipt(tmp_path, RECEIPT_TUI.replace('["tui"]', '["service", "tui"]'))
+
+        assert install_command("kubernetes", tmp_path) == (
+            "uv tool install --force 'conductor-cli[kubernetes,service,tui] @ "
+            "git+https://github.com/microsoft/conductor.git@v0.1.30'"
+        )
+
     def test_composes_detection_and_rendering(self, tmp_path: Path, direct_url) -> None:
         direct_url({})
         write_receipt(tmp_path, RECEIPT_TUI)
@@ -571,8 +590,9 @@ class TestDeclaredExtrasAreReal:
     """A typo in an extra name reproduces #441 exactly — a confidently printed
     command that installs nothing."""
 
+    # Requirement: Each supported extra must be declared by both the package and typed hints.
     @pytest.mark.parametrize(
-        "extra", ["tui", "aca", "claude-agent-sdk", "telemetry", "pricing", "service"]
+        "extra", ["tui", "aca", "claude-agent-sdk", "telemetry", "pricing", "service", "kubernetes"]
     )
     def test_the_extra_is_declared_by_this_package(self, extra: str) -> None:
         import tomllib
@@ -583,3 +603,4 @@ class TestDeclaredExtrasAreReal:
         ]
 
         assert extra in declared
+        assert extra in get_args(ExtraName)

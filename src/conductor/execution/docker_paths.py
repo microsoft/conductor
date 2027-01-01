@@ -11,19 +11,22 @@ from pathlib import Path, PurePosixPath
 
 from conductor.exceptions import ConfigurationError
 from conductor.execution.types import AgentSpec, BundleRef, BundleSourcePaths
+from conductor.execution.workspace_paths import MappedWorkingDir as MappedDockerWorkingDir
+from conductor.execution.workspace_paths import VerifiedDirectory as VerifiedDockerDirectory
+from conductor.execution.workspace_paths import workspace_source_paths as docker_source_paths
+
+__all__ = [
+    "DockerAgentPathMapping",
+    "MappedDockerWorkingDir",
+    "VerifiedDockerDirectory",
+    "docker_source_paths",
+    "map_agent_paths",
+]
 
 _REMEDY = (
     "Declare the path under workflow.bundle.additional_roots or include the skill/plugin "
     "in the workflow bundle before running the agent in Docker."
 )
-
-
-class MappedDockerWorkingDir(str):
-    """Container cwd whose final spelling is ready for Docker argv."""
-
-
-class VerifiedDockerDirectory(MappedDockerWorkingDir):
-    """Container cwd already checked against a verified OCI tree on the host."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,18 +92,6 @@ def _map_skill(directory: str, layout: BundleSourcePaths, prefix: str | None) ->
         f"Agent skill directory {directory!r} is not present in the staged bundle topology.",
         suggestion=_REMEDY,
     )
-
-
-def docker_source_paths(path: Path, bundle: BundleRef) -> tuple[str, ...]:
-    """Translate a host source through declared roots, most specific first."""
-    source = Path(os.path.abspath(path))
-    candidates: dict[str, None] = {}
-    for host, namespace in sorted(bundle.source_roots, key=lambda item: -len(item[0])):
-        root = Path(os.path.abspath(host))
-        if source.is_relative_to(root):
-            relative = source.relative_to(root)
-            candidates[posixpath.join("/workspace", (Path(namespace) / relative).as_posix())] = None
-    return tuple(candidates)
 
 
 def _working_dir_candidates(value: str | None, bundle: BundleRef) -> tuple[str, ...]:

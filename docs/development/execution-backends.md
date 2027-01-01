@@ -1,9 +1,10 @@
 # Execution Backends, Bundles, Runner Protocol and Secrets
 
-How executable steps reach a runner backend (local subprocess, Docker, or ACA), how a run's workspace
-leases and content-addressed bundle are prepared, the wire contract for remote agent runtimes, and
-how environment-document secrets are resolved and redacted. This is the canonical guide for
-secret resolution and redaction; the [workflow engine](workflow-engine.md) guide links here.
+How executable steps reach a runner backend (local subprocess, Docker, Kubernetes or ACA),
+how a run's workspace leases and content-addressed bundle are prepared, the wire contract for
+remote agent runtimes, and how environment-document secrets are resolved and redacted.
+This is the canonical guide for secret resolution and redaction; the
+[workflow engine](workflow-engine.md) guide links here.
 
 ## When to read
 
@@ -27,7 +28,9 @@ secret resolution and redaction; the [workflow engine](workflow-engine.md) guide
   transport-neutral.
 - Command outcomes (`src/conductor/execution/types.py::CommandResult`) are data-shaped:
   `outcome="completed"` includes an `exit_code`, which may be non-zero, and `"timed_out"`
-  denotes a timeout. Cancellation is never an outcome: `asyncio.CancelledError` propagates
+  denotes a timeout. Distinguish `command_not_found` and `start_failed` from
+  `outcome_unknown` (the command may have run without a confirmed result).
+  Cancellation is never an outcome: `asyncio.CancelledError` propagates
   after backend teardown.
 - For legacy local commands and Docker CLI subprocesses, output is drained by a shielded
   `communicate()` task (`asyncio.wait_for(asyncio.shield(task), timeout)`). On timeout or
@@ -51,7 +54,7 @@ secret resolution and redaction; the [workflow engine](workflow-engine.md) guide
   Backends declare capability flags via `RunnerCapabilities.agent` and `RunnerCapabilities.interrupt`.
 - The direct MCP seam uses `McpServerSpec` and `McpStdioTarget` from
   `src/conductor/execution/types.py`. Docker declares `mcp_stdio=True` and supplies an owned
-  stdio target; local direct MCP keeps its existing engine path, and ACA refuses the operation.
+  stdio target; local direct MCP keeps its existing engine path. ACA and Kubernetes refuse it.
   The execution package doesn't import the MCP SDK.
 - `AgentExecutor` (`src/conductor/executor/agent.py`) calls the provider directly for ordinary
   local execution without a managed binding. Managed local uses `RunnerBackend.run_agent` with
@@ -175,10 +178,59 @@ secret resolution and redaction; the [workflow engine](workflow-engine.md) guide
   (`tests/test_execution/test_docker_integration.py`) and excluded from `make test`; unit tests use
   `tests/test_execution/docker_fake.py`.
 
+### Kubernetes batch scripts
+
+- `src/conductor/execution/kubernetes.py::KubernetesRunnerBackend` declares `batch`,
+  `shared_workspace` and `retained_workspace`. Reject agent steps, direct MCP and Kubernetes
+  placement of the `workflow` step itself, even through defaults. A local `workflow` step can
+  call a child whose scripts run on Kubernetes. Never fall back to local execution.
+- Keep the environment's shared target in `RunSpec.kubernetes`. The manifest resolves each
+  script's image, literal `env` and resource requests and limits into `KubernetesStepSpec`.
+  Pass it as `CommandSpec.kubernetes`, not Docker's `execution`. The root and its children
+  share one persistent volume claim (PVC) across Kubernetes profiles. Other backends share
+  context JSON, not filesystem changes.
+- On first use, share one preparation task per lease. A service Pod mounts the PVC at
+  `/volume`. Stage the bundle's projected `tree` when present, otherwise the stored `tree`
+  (`src/conductor/execution/workspace_transfer.py`). `src/conductor/runner/workspace.py`
+  publishes the tree before the staging marker. Stage only a never-used workspace. Verify
+  the directory and marker against `BundleRef.staging_digest` before reusing a published
+  tree; never rehash user edits or retry a failed verification as a fresh upload.
+- `src/conductor/execution/kubernetes_pod.py` limits both Pod types to Linux amd64/arm64.
+  For `ReadWriteOnce`, require node affinity to the service Pod's node for the rest of the
+  lease. `ReadWriteMany` omits this constraint. If the class is unspecified, omit
+  `storageClassName` and allow a cluster-assigned default on attach.
+- Each attempt gets its own Pod. The `runner_image` init container installs the executor
+  into an `emptyDir` without mounting the PVC. The step container mounts the executor
+  read-only and the PVC's `tree` at `/workspace`. The step image supplies the command and
+  its dependencies, not the executor's Python. `src/conductor/execution/workspace_paths.py`
+  resolves relative directories against the run base, while `workflow.dir` follows the
+  declaring file, including in an OCI projection.
+- Keep argv, environment overlays (including scoped secrets) and stdin in the exec stream,
+  out of the Pod spec and exec URL. Never inherit the CLI environment. The batch protocol
+  (`src/conductor/execution/script_stream.py`, `src/conductor/runner/script.py`) is separate
+  from the agent bridge. Buffer and verify stdin before launch. Recheck admission before the
+  request and again before the `G` grant. Record dispatch immediately before sending `G`;
+  launch requires the grant and input EOF.
+- Require a clean v5 exchange (`src/conductor/execution/kubernetes_stream.py`) **and** a
+  verified child result (`Z`, including both output lengths and hashes). Outer `Success`
+  alone is insufficient; a confirmed exit 3 remains routable as 3. Lost confirmation after
+  dispatch without a proven launch refusal gives `outcome_unknown`, not partial output or
+  an automatic retry. A command timeout includes preparation; `timed_out` requires a
+  confirmed stop. The 300-second Pod readiness budget and 30-second control request limit
+  do not bound the lifetime of a running command.
+- `src/conductor/execution/kubernetes_workspace.py` treats a retained PVC name as a conflict
+  check, not authority. Attach checks the idle PVC identity and all referencing Pods without
+  writing. Activate with one JSON Patch testing UID, resourceVersion, prior owner and idle
+  state, then check consumers again. Never take over by age. Stop Pods by UID and wait for
+  disappearance after DELETE. Unconfirmed writes or stops block release but do not change
+  a confirmed exit code. With no consumers, conditionally return the PVC to idle or delete
+  it with UID and resourceVersion preconditions and wait for absence.
+  See [CLI recovery](cli-and-runs.md#kubernetes-validation-and-recovery).
+
 ### Resolver session and leases (`src/conductor/engine/execution_resolution.py`)
 
 - `ExecutionResolverSession` owns run-shared backend instances (`BACKEND_FACTORIES`: `local`,
-  `docker`, and lazy-importing `aca`) and one workspace lease per distinct backend;
+  `docker`, `kubernetes` and lazy-importing `aca`) and one workspace lease per distinct backend;
   `ExecutionResolver` is the per-engine view (root and each sub-workflow).
 - `BACKEND_CAPABILITY_PROVIDERS` exposes static capability descriptors without eagerly importing
   optional cloud or HTTP SDKs.
@@ -195,9 +247,9 @@ secret resolution and redaction; the [workflow engine](workflow-engine.md) guide
   prepare fresh leases, never reuse finalized ones). Legacy cleanup shields and attempts each
   backend once, logging failures without masking the run outcome. Managed local cleanup uses the
   shared bounded root barrier; unconfirmed cleanup is surfaced and retains the tree.
-- On the coordinated path, `begin_teardown` starts Docker shutdown and resource closures
-  in parallel, preserving SDK then target order for each MCP. The sequential path starts
-  the Docker finalization task before awaiting the other backends. The existing coordinated
+- On the coordinated path, `begin_teardown` starts Docker and Kubernetes shutdown and
+  resource closures in parallel, preserving SDK then target order for each MCP. The sequential
+  path starts their finalizers before awaiting other backends. The existing coordinated
   cleanup deadline doesn't bound the time before cleanup starts, file-lock acquisition,
   or the full CLI exit.
 - Retained workspace policy is passed only to backends declaring `retained_workspace`; technical
@@ -336,8 +388,12 @@ secret resolution and redaction; the [workflow engine](workflow-engine.md) guide
   YAML with NO environment-variable expansion; secrets are typed references, never values. Import performs no
   I/O.
 - Profile definition: `ProfileDefinition` defines `backend`, optional `inherit_control_environment`,
-  `docker` (`DockerProfileOptions`), and `aca` (`AcaProfileOptions`). `DockerProfileOptions` accepts
+  `docker` (`DockerProfileOptions`), `kubernetes` (`KubernetesProfileOptions`) and
+  `aca` (`AcaProfileOptions`). `DockerProfileOptions` accepts
   `image`, optional `runner_image`, `env`, `extra_hosts`, and the documented container options.
+- A top-level `kubernetes` block (`KubernetesTarget`) is required exactly when Kubernetes
+  profiles exist. Omit absent Kubernetes blocks from serialized documents and manifests
+  to preserve existing digests.
 - The environment digest pops `None` optional fields (`secrets`, per-profile
   `inherit_control_environment`, `docker`, `runner_image` under docker, `aca`, and unset Docker
   `env`/`extra_hosts`) so adding an optional field never changes existing digests. Do the same for
@@ -354,11 +410,11 @@ secret resolution and redaction; the [workflow engine](workflow-engine.md) guide
 - `SecretUseIndex` / `index_config` store references and delivery targets only, never plaintext;
   each engine (root and child) gets its own immutable index over one shared cache.
 - Static checks (scope placement, delivery transport, collisions, `allow` policies) live in
-  `src/conductor/config/validator.py::_validate_secret_references`; Docker and ACA profile checks
+  `src/conductor/config/validator.py::_validate_secret_references`; backend profile checks
   (capability checks, Docker agent steps without `runner_image`, provider cross-checks allowing copilot,
   openai, and claude on remote realms, reserved environment names, mixed backends, multi-user staging,
   `inherit_control_environment`, `read_only` without tmpfs, `network: host`) in
-  `src/conductor/config/validator.py::_validate_docker_profiles`. Because `conductor run` skips the
+  `src/conductor/config/validator.py::_validate_backend_profiles`. Because `conductor run` skips the
   validator, the manifest and cache re-check what they depend on.
 
 ### Redaction
@@ -396,10 +452,12 @@ secret resolution and redaction; the [workflow engine](workflow-engine.md) guide
 - [ ] New optional request field is omitted when unset and gated on a `/health` feature
       advertisement in both the Docker and ACA backends.
 - [ ] Targeted interrupt uses execution ID routing over `/interrupt`.
-- [ ] Remote secrets enforce reserved name checks and deliver via `env_overlay` to stdio MCP tools only.
+- [ ] Remote agent secrets enforce reserved name checks and deliver via `env_overlay` to stdio MCP tools only.
 - [ ] New optional environment field is popped from the digest when `None`.
 - [ ] New sink or serialized artifact scrubs through the run redactor; no secret in messages.
-- [ ] Run `uv run pytest tests/test_execution tests/test_bundle tests/test_runner tests/test_aca_runner` plus
+- [ ] Run `uv run --locked --extra kubernetes --extra telemetry pytest -p no:cacheprovider
+      -m "not docker_integration and not kubernetes_integration"
+      tests/test_execution tests/test_bundle tests/test_runner tests/test_aca_runner` plus
       `tests/test_redaction.py`, `tests/test_engine/test_secrets_resolver.py`, and
       `tests/test_engine/test_aca_execution.py`.
 
@@ -413,6 +471,13 @@ open, which showed up as 30-second `timed_out` results. Tests:
 
 **Data-shaped outcomes.** Routing on exit codes requires a non-zero exit to be ordinary data,
 while a cancelled run must never look like a completed step.
+
+**Kubernetes regressions.** Keep child status independent of transport status
+(`tests/test_runner/test_script.py`, `tests/test_execution/test_script_stream.py`,
+`tests/test_execution/test_kubernetes_stream.py`). Check publication in
+`tests/test_runner/test_workspace.py`, Pod shape in `tests/test_execution/test_kubernetes_pod.py`
+and ownership and cancellation in `tests/test_execution/test_kubernetes_backend.py` and
+`tests/test_execution/test_kubernetes_lifecycle.py`. See [kind tests](testing.md#kubernetes-tests).
 
 **Agent realm seam.** Managed local and remote invocations use `run_agent`; ordinary local
 calls the provider directly. Manifest compilation validates backend capabilities before run

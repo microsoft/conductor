@@ -71,9 +71,8 @@ jobs:
         run: uv python install ${{ env.PYTHON_VERSION }}
 
       - name: Install dependencies
-        # The telemetry extra installs opentelemetry-sdk so ty can resolve the
-        # TYPE_CHECKING imports under src/conductor/telemetry/.
-        run: uv sync --group dev --extra telemetry
+        # Install extras whose TYPE_CHECKING imports ty must resolve.
+        run: uv sync --group dev --extra telemetry --extra kubernetes
 
       - name: Run ty type checker
         run: uv run ty check src
@@ -111,7 +110,7 @@ jobs:
         # Exclude performance tests: they assert wall-clock thresholds (e.g.
         # config load <100ms) that flake on shared GitHub Actions runners.
         # ci.yml uses the same filter — see its inline comment for rationale.
-        run: uv run pytest -n 2 --dist loadfile -m "not real_api and not install_scripts and not performance"
+        run: uv run pytest -n 2 --dist loadfile -m "not real_api and not install_scripts and not performance and not kubernetes_integration"
         env:
           ANTHROPIC_API_KEY: "sk-ant-test-fake-key-for-mocking"
 

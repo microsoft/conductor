@@ -6,8 +6,11 @@ deprecated alias (still works, warns, and forwards to the shared impl).
 
 from __future__ import annotations
 
+import json
+import os
 import re
 from pathlib import Path
+from typing import Literal, assert_never
 from unittest.mock import patch
 
 import pytest
@@ -16,9 +19,134 @@ from typer.testing import CliRunner
 
 import conductor.cli.checkpoint as checkpoint_module
 from conductor.cli.app import app
+from conductor.config.environment import resolve_environment
+from conductor.config.loader import load_config
 from conductor.engine.checkpoint import CheckpointData, CheckpointManager
+from conductor.engine.context import WorkflowContext
+from conductor.engine.limits import LimitEnforcer
+from conductor.engine.run_manifest import compile_run_manifest, manifest_semantic_digest
+from conductor.execution.kubernetes_workspace import reservation_name
 
 runner = CliRunner()
+
+
+type _Issue = Literal[
+    "absent", "empty", "invalid", "numeric", "replaced", "missing-key", "wrong-key", "unconfirmed"
+]
+
+
+@pytest.mark.parametrize(
+    ("issue", "reason"),
+    [
+        ("absent", "run_id"),
+        ("empty", "run_id"),
+        ("invalid", "run_id"),
+        ("numeric", "run_id"),
+        ("replaced", "reservation"),
+        ("missing-key", "reservation"),
+        ("wrong-key", "reservation"),
+        ("unconfirmed", "manual"),
+    ],
+)
+def test_kubernetes_resume_refuses_before_log_fallback(
+    tmp_path: Path, issue: _Issue, reason: str
+) -> None:
+    # Requirement: retained roots need their original reservation even before the first lease.
+    workflow = tmp_path / "workflow.yaml"
+    workflow.write_text(
+        """\
+workflow:
+  name: retained
+  entry_point: first
+  workspace: {persistence: on-failure}
+agents:
+  - name: first
+    type: set
+    value: done
+    routes: [{to: $end}]
+output: {result: "{{ first.output }}"}
+""",
+        encoding="utf-8",
+    )
+    environment = tmp_path / "env.yaml"
+    environment.write_text(
+        """\
+default: shell
+profiles:
+  shell: {backend: local}
+  remote: {backend: kubernetes, kubernetes: {image: step}}
+kubernetes:
+  context: unused
+  namespace: test
+  runner_image: runner
+  workspace: {size: 1Gi}
+""",
+        encoding="utf-8",
+    )
+    run_id = "Root-X"
+    resolved = resolve_environment(str(environment), workflow_dir=tmp_path)
+    manifest = compile_run_manifest(
+        load_config(workflow), workflow_path=workflow, environment=resolved
+    )
+    path = CheckpointManager.save_checkpoint(
+        workflow,
+        WorkflowContext(),
+        LimitEnforcer(),
+        "first",
+        None,
+        {},
+        trigger="periodic",
+        run_id=run_id,
+        workspace={
+            "policy": "on-failure",
+            "identities": {},
+            "executed_backends": [],
+            "kubernetes_target": None,
+            "kubernetes_reservation": reservation_name(run_id),
+        },
+        resume_contract={
+            "workflow_digest": manifest.workflow.digest,
+            "environment_name": resolved.name,
+            "environment_digest": resolved.digest,
+            "manifest_digest": manifest_semantic_digest(manifest),
+            "bundle_digest": None,
+        },
+    )
+    assert path is not None
+    data = json.loads(path.read_bytes())
+    workspace = data["workspace"]
+    match issue:
+        case "absent":
+            del data["run_id"]
+        case "missing-key":
+            del workspace["kubernetes_reservation"]
+        case "wrong-key":
+            workspace["kubernetes_reservation"] = reservation_name("other")
+        case "unconfirmed":
+            workspace["kubernetes_create_unconfirmed"] = True
+        case "empty" | "invalid" | "numeric" | "replaced":
+            data["run_id"] = {
+                "empty": "",
+                "invalid": "[red]bad[/red]",
+                "numeric": 42,
+                "replaced": run_id.lower(),
+            }[issue]
+        case unreachable:
+            assert_never(unreachable)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    before = path.read_bytes()
+
+    result = runner.invoke(
+        app, ["resume", "--from", str(path), "--environment", str(environment), "--no-interactive"]
+    )
+
+    assert result.exit_code == 1
+    assert reason in result.output.lower()
+    assert "[red]bad" not in result.output
+    assert not list(tmp_path.rglob("*.events.jsonl"))
+    assert not (Path(os.environ["CONDUCTOR_HOME"]) / "workspaces" / "claims").exists()
+    assert list(path.parent.iterdir()) == [path]
+    assert path.read_bytes() == before
 
 
 @pytest.fixture(autouse=True)
@@ -276,12 +404,15 @@ class TestCheckpointsDeprecatedAlias:
         import typer
 
         group = typer.main.get_command(app)
+        assert isinstance(group, click.Group)
         ctx = click.Context(group)
         alias = group.get_command(ctx, "checkpoints")
         assert alias is not None  # still invokable
         assert alias.hidden is True  # but out of --help
         # The canonical group stays visible.
-        assert group.get_command(ctx, "checkpoint").hidden is False
+        canonical = group.get_command(ctx, "checkpoint")
+        assert canonical is not None
+        assert canonical.hidden is False
 
 
 class TestContinuationCheckpointListing:

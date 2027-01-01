@@ -20,6 +20,8 @@ import pytest
 from conductor.engine.checkpoint import CheckpointManager
 from conductor.engine.context import WorkflowContext
 from conductor.engine.limits import LimitEnforcer
+from conductor.exceptions import CheckpointError
+from conductor.execution.kubernetes_workspace import reservation_name
 from conductor.redaction import REDACTED_MARKER, RunRedactor
 
 
@@ -452,6 +454,89 @@ class TestSaveCheckpointRedaction:
 
 
 class TestLifecycleProtocolKeysRedaction:
+    @pytest.mark.parametrize("field", ["run_id", "target", "reservation", "uid", "history"])
+    def test_kubernetes_control_redaction_keeps_previous_checkpoint(
+        self, tmp_path: Path, field: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # Requirement: never publish a masked reservation, owner identity or execution history.
+        run_id = "Root-X"
+        target = "sha256:" + "b" * 64
+        name = reservation_name(run_id)
+        uid = "volume-uid"
+        workspace = {
+            "policy": "durable",
+            "kubernetes_target": target,
+            "kubernetes_reservation": name,
+            "identities": {
+                "kubernetes": {
+                    "backend": "kubernetes",
+                    "lease_id": run_id,
+                    "incarnation": "original",
+                    "location": json.dumps({"uid": uid}),
+                }
+            },
+            "executed_backends": ["kubernetes"],
+        }
+        if field == "run_id":
+            workspace.update(identities={}, executed_backends=[])
+        redactor = RunRedactor()
+        entry = _write_workflow(tmp_path)
+
+        def save() -> Path | None:
+            return CheckpointManager.save_checkpoint(
+                entry,
+                _make_context(),
+                _make_limits(),
+                "step",
+                None,
+                {},
+                run_id=run_id,
+                workspace=workspace,
+                resume_contract={
+                    "workflow_digest": "source",
+                    "environment_digest": "env",
+                    "environment_name": "dev",
+                    "manifest_digest": "manifest",
+                },
+                trigger="periodic",
+                redactor=redactor,
+            )
+
+        previous = save()
+        assert previous is not None
+        before = previous.read_bytes()
+        values = {
+            "run_id": run_id,
+            "target": target,
+            "reservation": name,
+            "uid": uid,
+            "history": "kubernetes",
+        }
+        redactor.register([values[field]])
+        assert save() is None
+        assert "redaction" in caplog.text
+        assert list(previous.parent.iterdir()) == [previous]
+        assert previous.read_bytes() == before
+        assert CheckpointManager.load_checkpoint(previous).workspace == workspace
+
+    @pytest.mark.parametrize(
+        ("key", "invalid"),
+        [
+            ("kubernetes_target", "sha256:" + "a" * 63),
+            ("kubernetes_target", 7),
+            ("kubernetes_reservation", None),
+            ("kubernetes_create_unconfirmed", 1),
+            ("kubernetes_create_unconfirmed", "false"),
+        ],
+    )
+    def test_kubernetes_malformed_control_rejected(
+        self, tmp_path: Path, key: str, invalid: str | int | None
+    ) -> None:
+        # Requirement: malformed optional controls must not be interpreted as absent or false.
+        path = _save(tmp_path, workspace={key: invalid})
+        with pytest.raises(CheckpointError, match=key):
+            CheckpointManager.load_checkpoint(path)
+
     def test_lifecycle_key_names_survive_while_values_are_scrubbed(self, tmp_path: Path) -> None:
         # Requirement: lifecycle envelope keys survive secrets matching their names;
         # secret values in those blocks are scrubbed without changing digests.

@@ -48,6 +48,7 @@ class _WorkspaceRelease:
     errors: list[BaseException] = field(default_factory=list)
     started: bool = False
     released: bool = False
+    hooks_joined: bool = False
     root_uncertain: bool = False
     deadline: float | None = None
     redactor: RunRedactor | None = None
@@ -354,6 +355,7 @@ class ProviderRegistry:
             )
         state.started = True
         if not state.providers:
+            state.hooks_joined = True
             state.released = True
             return
         # The loop's quarantine outlives this registry if a native owner ignores
@@ -375,6 +377,8 @@ class ProviderRegistry:
             done, pending = await asyncio.wait(state.pending, timeout=timeout)
             for task in done:
                 state.observe(task)
+            # The error group alone cannot distinguish a cancelled hook from an API error.
+            state.hooks_joined = not pending and not any(task.cancelled() for task in done)
             if pending:
                 state.errors.append(
                     ProviderError("Workspace provider release deadline expired", is_retryable=False)
@@ -396,6 +400,10 @@ class ProviderRegistry:
                 "Managed workspace provider release failed", list(state.errors)
             )
         state.released = True
+
+    def workspace_hooks_joined(self, workspace_root: str) -> bool:
+        """Whether all hooks for this root finished in budget without cancellation."""
+        return self._workspace_releases[workspace_root].hooks_joined
 
     def account_workspace_cleanup(
         self,

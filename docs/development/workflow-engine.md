@@ -52,9 +52,9 @@ human-in-the-loop surfaces (gates and the Esc/Ctrl+G interrupt listener).
   same point the loader sets its base dir and file stack
   (`src/conductor/config/loader.py::load_config_with_graph`, `IncludedFilesGraph`). The bundle
   collector depends on this graph.
-- Validator-side checks for secrets and Docker profiles live in
+- Validator-side checks for secrets and backend profiles live in
   `src/conductor/config/validator.py::_validate_secret_references` and
-  `src/conductor/config/validator.py::_validate_docker_profiles`; their semantics are described in
+  `src/conductor/config/validator.py::_validate_backend_profiles`; their semantics are described in
   [execution backends](execution-backends.md).
 
 ### Context, routing and tool resolution

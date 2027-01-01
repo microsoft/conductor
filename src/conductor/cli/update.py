@@ -223,8 +223,8 @@ def check_for_update_hint(console: Console) -> None:
       for users who manage upgrades through a package manager and want
       to silence the nudge permanently.
 
-    Cache is read first; if the cache is stale or missing, a network fetch
-    is performed and the result is cached.
+    ``validate`` only uses a fresh cached hint. Other commands refresh
+    a stale or missing cache over the network.
 
     Args:
         console: The Rich console (stderr) used for output.
@@ -244,7 +244,8 @@ def check_for_update_hint(console: Console) -> None:
         return
 
     # Guard: 'update' subcommand or --help/--version
-    if _is_update_subcommand() or _is_help_or_version_invocation():
+    command = _invoked_subcommand()
+    if command == "update" or _is_help_or_version_invocation():
         return
 
     # Try cache first
@@ -255,7 +256,9 @@ def check_for_update_hint(console: Console) -> None:
             _print_hint(console, remote_version)
         return
 
-    # Cache miss — fetch from network
+    if command == "validate":
+        return
+
     result = fetch_latest_version()
     if result is None:
         return
@@ -273,14 +276,9 @@ def _update_check_disabled() -> bool:
     return val in {"1", "true", "yes"}
 
 
-def _is_update_subcommand() -> bool:
-    """Return ``True`` if the CLI was invoked with the ``update`` subcommand."""
-    args = sys.argv[1:]
-    # Skip global options to find the subcommand
-    for arg in args:
-        if not arg.startswith("-"):
-            return arg == "update"
-    return False
+def _invoked_subcommand() -> str | None:
+    """Return the first positional argument after the global flags."""
+    return next((arg for arg in sys.argv[1:] if not arg.startswith("-")), None)
 
 
 def _is_help_or_version_invocation() -> bool:

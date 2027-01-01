@@ -254,3 +254,107 @@ def test_profile_less_workflow_byte_identical_output(tmp_path: Path) -> None:
     assert before_code == after_code == 0
     discover.assert_not_called()
     assert after == before
+
+
+@pytest.fixture
+def cluster(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    root = _repo(tmp_path)
+    monkeypatch.setenv("KUBECONFIG", str(tmp_path / "absent"))
+    path = root / "cluster.yaml"
+    path.write_text(
+        """\
+default: batch
+kubernetes:
+  context: 'lab[/red]'
+  namespace: jobs
+  runner_image: helper:v1
+  workspace: {size: 8Gi, access_mode: ReadWriteMany, storage_class: fast}
+profiles:
+  shell: {backend: local}
+  batch:
+    backend: kubernetes
+    kubernetes:
+      image: build:v2
+      env: {PRIVATE_SETTING: hidden-literal}
+      resources: {requests: {cpu: 250m}, limits: {memory: 2Gi}}
+  verify: {backend: kubernetes, kubernetes: {image: check:v3}}
+""",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_offline_kubernetes_report(cluster: Path) -> None:
+    # Requirement: report the target and both profiles literally, even without Docker or SDK.
+    path = _write_workflow(cluster.parent, profile=None)
+    code, output = _invoke_validate(path, "--environment", str(cluster))
+    assert code == 0, output
+    for value in (
+        "lab[/red]",
+        "jobs",
+        "helper:v1",
+        "8Gi",
+        "ReadWriteMany",
+        "fast",
+        "build:v2",
+        "250m",
+        "2Gi",
+        "check:v3",
+    ):
+        assert value in output
+    assert "PRIVATE_SETTING" not in output and "hidden-literal" not in output
+    assert "no filesystem synchronization" not in output
+
+
+@pytest.mark.parametrize("profile", ["batch", "missing", "shell"])
+def test_offline_inline_child_profile(cluster: Path, profile: str) -> None:
+    # Requirement: a technical local invocation must not mask a child's own placement.
+    _write_workflow(cluster.parent, profile=profile)
+    path = cluster.parent / "root.yaml"
+    path.write_text(
+        """\
+workflow:
+  name: root
+  entry_point: prepare
+  input: {jobs: {type: array, default: [a, b]}}
+  defaults: {execution: {profile: shell}}
+agents:
+  - {name: prepare, type: script, command: echo, routes: [{to: items}]}
+for_each:
+  - name: items
+    type: for_each
+    source: workflow.input.jobs
+    as: item
+    agent: {name: worker, type: workflow, workflow: workflow.yaml}
+    routes: [{to: $end}]
+""",
+        encoding="utf-8",
+    )
+    code, output = _invoke_validate(path, "--environment", str(cluster))
+    if profile == "missing":
+        assert code == 1 and "inspect" in output and "missing" in output
+    else:
+        assert code == 0, output
+        assert "for_each.items.agent" in output
+        assert ("no filesystem synchronization" in output) == (profile == "batch")
+
+
+def test_offline_kubernetes_uncached_child(cluster: Path) -> None:
+    # Requirement: validation must not go online for a missing registry child.
+    path = cluster.parent / "root.yaml"
+    path.write_text(
+        """\
+workflow: {name: parent, entry_point: child}
+agents:
+  - name: child
+    type: workflow
+    workflow: child@example/workflows
+    execution: {profile: shell}
+    routes: [{to: $end}]
+""",
+        encoding="utf-8",
+    )
+    with patch("conductor.registry.cache.resolve_ref", side_effect=AssertionError("online")):
+        code, output = _invoke_validate(path, "--environment", str(cluster))
+    diagnostic = " ".join(output.replace("│", " ").split())
+    assert code == 1 and "network access is not permitted" in diagnostic, output

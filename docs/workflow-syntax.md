@@ -582,6 +582,7 @@ resolve from the same base:
 | Ordinary Local | Directory captured when the root run starts |
 | Retained Local or standalone OCI running locally | Root bundle directory in the writable projection |
 | Docker | Root bundle directory under `/workspace`, typically `/workspace/main` |
+| Kubernetes | Root bundle directory under `/workspace`, typically `/workspace/main` |
 
 An OCI bundle root of `.` means the projection root itself. Child workflows,
 including children invoked through `for_each`, share the base in their
@@ -3952,6 +3953,56 @@ consumers. Their files aren't synchronized, although context JSON outputs are
 passed between steps unchanged. An unused profile isn't a consumer. See
 [local retained workspaces](design/local-retained-workspace.md).
 
+### Kubernetes Profiles for Script Steps
+
+Save this workflow as `flow.yaml` next to the
+[example environment document](configuration.md#kubernetes-profiles) `env.yaml`.
+The `build` step runs in the .NET SDK image and `check` runs in the Python
+image. Both profiles use the same [workspace](#workspace-lifecycle).
+
+```yaml
+workflow:
+  name: kubernetes-build
+  entry_point: build
+agents:
+  - name: build
+    type: script
+    command: dotnet
+    args: ["--version"]
+    execution: {profile: build}
+    routes:
+      - to: check
+  - name: check
+    type: script
+    command: python
+    args: ["--version"]
+    execution: {profile: check}
+    routes:
+      - to: $end
+```
+
+From that directory, validate both profiles without reading kubeconfig or
+contacting the cluster:
+
+```sh
+conductor validate flow.yaml --environment ./env.yaml
+```
+
+The `./` makes `env.yaml` a path. Without it, Conductor treats `env.yaml`
+as an environment name, and names can't contain dots.
+
+Only `type: script` steps can run on Kubernetes. A `type: workflow` call
+must resolve to Local, but scripts inside the child can use Kubernetes.
+The step image needs the command and its dependencies. Conductor doesn't
+require a shell, Python, tar or Conductor in that image.
+
+If neither the step nor its workflow specifies `working_dir`, the script
+starts in the root bundle directory, even in a child workflow. Relative
+paths resolve from that directory and can't escape it. To start beside
+the current workflow's staged YAML, use `working_dir: "{{ workflow.dir }}"`.
+Absolute paths must stay under `/workspace`. Windows drive paths and
+backslashes are rejected.
+
 ### Execution Profiles on Agent Steps
 
 Agent steps (`type: agent` or default untagged steps) can run inside remote execution realms when assigned to a profile with `backend: docker` (with `runner_image` configured) or `backend: aca`.
@@ -3960,15 +4011,15 @@ Agent steps (`type: agent` or default untagged steps) can run inside remote exec
 
 The following table summarizes step type support across execution backends:
 
-| Step Type | `local` | `docker` | `aca` |
-|---|---|---|---|
-| `agent` | Supported | Supported (requires `runner_image`) | Supported |
-| `script` | Supported | Supported (uses `image`) | Rejected |
-| `mcp` | Supported | Supported (uses `image`) | Rejected |
-| `workflow` | Supported | Rejected | Rejected |
+| Step Type | `local` | `docker` | `aca` | `kubernetes` |
+|---|---|---|---|---|
+| `agent` | Supported | Supported (requires `runner_image`) | Supported | Rejected |
+| `script` | Supported | Supported (uses `image`) | Rejected | Supported (uses `image`) |
+| `mcp` | Supported | Supported (uses `image`) | Rejected | Rejected |
+| `workflow` | Supported | Rejected | Rejected | Rejected |
 
-Direct MCP steps accept local or Docker profiles. ACA doesn't provide the
-direct stdio capability and is rejected before dispatch. Sub-workflow steps
+Direct MCP steps accept local or Docker profiles. ACA and Kubernetes lack
+the direct stdio capability and are rejected before dispatch. Sub-workflow steps
 (`type: workflow`) require the local backend. Assigning a sub-workflow step
 to a remote backend fails validation and manifest compilation:
 
@@ -4665,7 +4716,7 @@ output:
 ## Workspace Lifecycle
 
 Workflows can retain workspace files across steps and resumptions with the
-local or Docker backend. Retained local execution uses a mutable copy of the
+local, Docker or Kubernetes backend. Retained local execution uses a mutable copy of the
 selected run bundle, not the source files or the bundle cache.
 
 ### Configuration (`workflow.workspace`)
@@ -4683,12 +4734,21 @@ workflow:
 #### Fields and Defaults
 
 * **`mode`** (default `shared`): Steps share one workspace per backend realm.
-  Local and Docker don't share a filesystem. `isolated` is reserved.
+  Local, Docker and Kubernetes don't share a filesystem. `isolated` is reserved.
 * **`persistence`** (default `ephemeral`): Defines retention when the workflow concludes:
   * `ephemeral`: Retained local execution is disabled. Local steps keep their
-    existing host-local behavior; Docker's ephemeral workspace is cleaned up.
+    existing host-local behavior; Docker and Kubernetes clean up ephemeral workspaces.
   * `durable`: The workspace is retained after the run finishes, whether it succeeds, fails, or is cancelled.
   * `on-failure`: The workspace is retained if the workflow fails or is cancelled. If the workflow completes cleanly (including intentional exits via `type: terminate` with `status: success` or `status: failed`), the workspace is removed.
+
+Kubernetes scripts in the root workflow and its children share one persistent
+volume claim (PVC) per run. `ReadWriteOnce` places script Pods on the same
+node as the workspace Pod. `ReadWriteMany` doesn't impose that restriction.
+On resume, Conductor checks the retained claim's identity and ownership
+and verifies the staged workspace before running scripts. If ownership is
+uncertain, it refuses to proceed. Unconfirmed cleanup can leave resources
+in the cluster. Deleting a PVC doesn't guarantee physical data deletion.
+See the [operator guide](design/kubernetes-backend.md) for recovery steps.
 
 Local retention requires an actual local script, agent, or direct MCP file
 consumer. The copied tree is shared by participating local steps, but it isn't
@@ -4746,6 +4806,12 @@ agents:
 * **`rerun`** (default): If the step was interrupted mid-execution, re-run it from the beginning upon resume.
 * **`fail`**: If the step was interrupted mid-execution, fail immediately upon resume. Use this for non-idempotent steps, such as deploying artifacts or firing external webhooks.
 * **`reuse`**: Reserved for future step-level caching and output reuse.
+
+If Conductor loses confirmation after dispatching a Kubernetes command,
+it reports an unknown outcome rather than retrying automatically. For
+example, a publish command may already have uploaded an artifact. Check
+the destination before an explicit `resume`: `rerun` can publish it again.
+Set `restart.mode: fail` to prevent rerunning the interrupted step on resume.
 
 #### Step Groups
 

@@ -1309,15 +1309,88 @@ secrets:
 | `default` | string (optional) | Profile assigned to executable steps without an explicit `execution.profile`. When set, it must match one of the keys in `profiles`. |
 | `profiles` | mapping (required) | Non-empty dictionary of profile names. Each profile specifies a `backend` name from available runners (such as `local`) and an optional `inherit_control_environment` flag. |
 | `secrets` | mapping (optional) | Dictionary of logical secret names mapped to source definitions and consumer access rules. |
+| `kubernetes` | object (conditional) | Shared cluster and storage settings. Required when any profile uses Kubernetes and rejected otherwise. |
 
 #### Profile Settings
 
 Each profile under `profiles` supports:
 
-- `backend` (required): The runner backend implementing this profile (`local`, `docker`, or `aca`).
+- `backend` (required): The runner backend implementing this profile (`local`, `docker`, `kubernetes`, or `aca`).
 - `inherit_control_environment` (optional, boolean): Controls environment inheritance for script subprocesses and for direct MCP servers on Docker profiles. When omitted (`None`), the local subprocess runner defaults to effective `true`, while the Docker container payload defaults to effective `false`. Setting `inherit_control_environment: true` on a Docker profile triggers a validation warning because it copies the full host environment into container metadata visible to daemon administrators. Docker agent runners never inherit the host control environment through this flag. For local profiles, this flag applies only to script steps; local agent runtimes and direct MCP consumers use provider/SDK-specific environment inheritance and explicit overrides instead.
 - `docker` (optional, object): Configuration options required when `backend: docker` is selected. Rejected when `backend` is not `docker`.
+- `kubernetes` (conditional, object): Step image and options. Required for `backend: kubernetes` and rejected otherwise.
 - `aca` (optional, object): Configuration options required when `backend: aca` is selected. Rejected when `backend` is not `aca`.
+
+#### Kubernetes Profiles
+
+To run script steps on Kubernetes, install the `kubernetes` extra. Pass
+`--extras kubernetes` to `install.sh` or `-Extras kubernetes` to `install.ps1`.
+From a source checkout, run:
+
+```sh
+uv sync --locked --extra kubernetes
+```
+
+Save this **environment document** as `env.yaml` alongside the
+[example workflow](workflow-syntax.md#kubernetes-profiles-for-script-steps).
+The top-level `kubernetes` block selects one target for the run. Each
+Kubernetes profile selects its own script image.
+
+```yaml
+default: build
+kubernetes:
+  context: development
+  namespace: conductor
+  runner_image: registry.example.org/conductor-runner:compatible
+  workspace:
+    size: 10Gi
+    storage_class: standard
+    access_mode: ReadWriteOnce
+  run_as_user: 1000
+  run_as_group: 1000
+profiles:
+  build:
+    backend: kubernetes
+    kubernetes:
+      image: mcr.microsoft.com/dotnet/sdk:10.0
+      resources:
+        requests: {cpu: "1", memory: 2Gi}
+        limits: {cpu: "4", memory: 8Gi}
+  check:
+    backend: kubernetes
+    kubernetes:
+      image: python:3.13-alpine
+      env: {FORMAT: json}
+  host:
+    backend: local
+```
+
+Before running, replace the example `runner_image` with a compatible runner
+image and choose a `context` from a trusted kubeconfig on the CLI host.
+Keep credentials out of the document. See the
+[operator guide](design/kubernetes-backend.md) for image and access requirements.
+
+- The target requires `context`, `namespace`, `runner_image` and `workspace.size`.
+  Use a DNS label for `namespace`. Set `workspace.storage_class` to a DNS
+  subdomain or omit it to let the cluster choose its default. Set
+  `workspace.access_mode` to `ReadWriteOnce` (default) or `ReadWriteMany`.
+  Supply both `run_as_user` and `run_as_group` or neither. Each must be an
+  integer from 1 to 2,147,483,647.
+- Each Kubernetes profile requires `kubernetes.image`. Optional
+  `resources.requests` and `resources.limits` accept `cpu` and `memory`.
+  Specify CPU as a positive string in cores (up to three decimal places)
+  or integer millicores (for example, `"250m"`). Memory and workspace size
+  take positive integers with a `Mi`, `Gi` or `Ti` suffix. A request can't
+  exceed the corresponding limit.
+- `env` maps shell variable names to literal single-line strings. Conductor
+  doesn't expand variables or render templates in these values. Use
+  [secret bindings](#secret-bindings) for secrets. Kubernetes profiles
+  reject `inherit_control_environment: true`.
+
+Only script steps can use a Kubernetes profile. Since `build` is the default
+here, select `host` explicitly for a local step such as a sub-workflow call.
+See [workspace lifecycle](workflow-syntax.md#workspace-lifecycle) for retention
+and resume behavior.
 
 #### Retained local workspaces
 

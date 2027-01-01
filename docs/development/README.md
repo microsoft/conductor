@@ -69,18 +69,21 @@ make test-install-scripts   # opt-in install.sh/install.ps1 end-to-end tests (sl
 ```
 
 - `make test` runs `uv run pytest -n $(PYTEST_WORKERS) --dist loadfile -m "not real_api and not
-  install_scripts and not performance and not docker_integration"`. `PYTEST_WORKERS` defaults
-  to `4`; `0` disables xdist. `--dist loadfile` keeps all tests of one file on one worker.
-- A bare `uv run pytest` applies no `-m` filter. `real_api` and `install_scripts` tests still
-  auto-skip (hook in `tests/conftest.py`), `docker_integration` tests skip when no Docker daemon
-  answers, but `performance` tests run. Use `make test` or pass `-m` for the full suite; target
-  paths with `path::Class::test` for quick loops. See [testing.md](testing.md) for markers.
+  install_scripts and not performance and not docker_integration and not
+  kubernetes_integration"`. This filter deselects tests during collection, as does `make test-cov`.
+  `PYTEST_WORKERS` defaults to `4`; `0` disables xdist. `--dist loadfile` keeps all tests
+  of one file on one worker.
+- A bare `uv run pytest` applies no `-m` filter. It collects `real_api`, `install_scripts`
+  and `kubernetes_integration` tests but skips them via `tests/conftest.py`. In contrast,
+  `docker_integration` tests skip when no Docker daemon answers, and `performance` tests run.
+  Use `make test` for the isolated suite or `path::Class::test` for quick loops.
+  See [testing.md](testing.md) for markers.
 - Windows has no `make`; use uv directly:
 
 ```powershell
 uv sync --group dev   # make dev; `uv sync --all-extras` also installs every optional extra
-uv run pytest -n 4 --dist loadfile -m "not real_api and not install_scripts and not performance and not docker_integration"
-uv run pytest -n 0 -m "not real_api and not install_scripts and not performance and not docker_integration"
+uv run pytest -n 4 --dist loadfile -m "not real_api and not install_scripts and not performance and not docker_integration and not kubernetes_integration"
+uv run pytest -n 0 -m "not real_api and not install_scripts and not performance and not docker_integration and not kubernetes_integration"
 uv run ruff check src tests; uv run ruff format --check src tests
 uv run ty check src
 ```

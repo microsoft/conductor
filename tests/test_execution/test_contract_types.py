@@ -106,6 +106,25 @@ class TestDefaults:
         assert spec.inherit_control_environment is True
         assert spec.stdin is None
         assert spec.timeout is None
+        assert spec.kubernetes is None
+
+    def test_command_spec_env_is_hidden_from_repr(self) -> None:
+        # Requirement: declared environment values remain delivered but never enter object reprs.
+        sentinel = "qa-secret-sentinel"
+        spec = CommandSpec(command="echo", env={"QA_TOKEN": sentinel})
+
+        assert spec.env == {"QA_TOKEN": sentinel}
+        assert sentinel not in repr(spec)
+
+    def test_outcome_unknown_has_no_fabricated_result(self) -> None:
+        # Requirement: uncertain execution has empty outputs and no exit or start-failure data.
+        result = CommandResult(outcome="outcome_unknown")
+
+        assert result.outcome == "outcome_unknown"
+        assert result.stdout == ""
+        assert result.stderr == ""
+        assert result.exit_code is None
+        assert result.start_error is None
 
     def test_command_result_defaults(self) -> None:
         # Requirement: an outcome-only result implies empty output, no exit
@@ -128,6 +147,7 @@ class TestDefaults:
         # Requirement: lease location and workflow name are optional hints.
         assert WorkspaceLease(lease_id="r1", backend="local", incarnation="i1").location is None
         assert RunSpec(run_id="r1").workflow_name is None
+        assert RunSpec(run_id="r1").kubernetes is None
 
 
 class TestLocalWorkspaceContracts:
@@ -178,6 +198,7 @@ class TestLocalWorkspaceContracts:
             "bundle": None,
             "workspace_persistence": None,
             "local_workspace_root": None,
+            "kubernetes": None,
         }
         managed = dataclasses.replace(legacy, local_workspace_root="/owned")
         assert managed.local_workspace_root == "/owned"
@@ -467,12 +488,13 @@ class TestLiteralVocabularies:
     """Requirement: outcome/kind vocabularies are Literals in house style."""
 
     def test_command_outcome_values(self) -> None:
-        # Requirement: the four command outcomes, and no more.
+        # Requirement: the five command outcomes, and no more.
         assert get_args(CommandOutcome) == (
             "completed",
             "command_not_found",
             "start_failed",
             "timed_out",
+            "outcome_unknown",
         )
 
     def test_run_outcome_values(self) -> None:
@@ -572,10 +594,12 @@ async def test_mcp_contracts_hide_secrets_and_reject_unsupported_backends() -> N
     assert target.cwd is None
     assert {
         name: factory().capabilities().mcp_stdio for name, factory in BACKEND_FACTORIES.items()
-    } == {"local": False, "docker": True, "aca": False}
+    } == {"local": False, "docker": True, "aca": False, "kubernetes": False}
     for backend in (LocalRunnerBackend(), AcaRunnerBackend()):
         with pytest.raises(ExecutionSpecError, match="open_mcp_stdio"):
             await backend.open_mcp_stdio(spec, None)
+    with pytest.raises(ExecutionSpecError, match="Kubernetes does not support MCP stdio"):
+        await BACKEND_FACTORIES["kubernetes"]().open_mcp_stdio(spec, None)
 
 
 @pytest.mark.asyncio
@@ -693,6 +717,58 @@ class TestResolvedExecutionSpecAndBundleRef:
             populated_spec.execution = None  # type: ignore[misc]
         with pytest.raises(dataclasses.FrozenInstanceError):
             populated_spec.name = "step-2"  # type: ignore[misc]
+
+    def test_kubernetes_specs_are_frozen_and_preserve_legacy_positional_fields(self) -> None:
+        # Requirement: frozen run/step contracts append optional payloads without moving old fields.
+        from conductor.execution.types import KubernetesRunSpec, KubernetesStepSpec
+
+        run_kubernetes = KubernetesRunSpec(
+            "development", "conductor", "runner:test", "10Gi", run_as_user=1, run_as_group=1
+        )
+        step_kubernetes = KubernetesStepSpec(
+            "python:3.13-alpine",
+            {"FORMAT": "json"},
+            {"cpu": "1", "memory": "2Gi"},
+            {"cpu": "4", "memory": "8Gi"},
+        )
+        assert run_kubernetes.access_mode == "ReadWriteOnce"
+        assert run_kubernetes.storage_class is None
+        assert step_kubernetes.env == {"FORMAT": "json"}
+        assert step_kubernetes.requests == {"cpu": "1", "memory": "2Gi"}
+        assert step_kubernetes.limits == {"cpu": "4", "memory": "8Gi"}
+        for value, attribute in ((run_kubernetes, "context"), (step_kubernetes, "image")):
+            with pytest.raises(dataclasses.FrozenInstanceError):
+                setattr(value, attribute, "changed")
+
+        legacy_run = RunSpec("run", "workflow", None, None, None)
+        assert legacy_run.kubernetes is None
+        assert RunSpec(
+            "run",
+            "workflow",
+            None,
+            None,
+            None,
+            KubernetesRunSpec("development", "conductor", "runner:test", "10Gi"),
+        ).kubernetes == KubernetesRunSpec("development", "conductor", "runner:test", "10Gi")
+
+        legacy_command = CommandSpec(
+            "printf", ("literal",), "/work", {}, False, b"", 1.5, None, "step", "attempt"
+        )
+        assert legacy_command.kubernetes is None
+        populated_command = CommandSpec(
+            "printf",
+            ("literal",),
+            "/work",
+            {},
+            False,
+            b"",
+            1.5,
+            None,
+            "step",
+            "attempt",
+            step_kubernetes,
+        )
+        assert populated_command.kubernetes == step_kubernetes
 
     def test_run_spec_bundle_default_and_population(self) -> None:
         # Requirement: RunSpec bundle field defaults to None and accepts BundleRef.

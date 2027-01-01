@@ -647,20 +647,15 @@ class TestExecutionSpecThreading:
         name=step, so the container backend receives everything the profile
         promised without re-reading the manifest."""
 
-        # Requirement: stay off the filesystem bundle path -- this test pins
-        # the kwargs threading, not bundle collection (covered in test_engine).
-        async def no_bundle(*args: Any, **kwargs: Any) -> None:
-            return None
-
-        monkeypatch.setattr("conductor.engine.workflow.prepare_run_bundle", no_bundle)
         backend = RecordingBackend()
         monkeypatch.setitem(
             execution_resolution_module.BACKEND_FACTORIES, "docker", lambda: backend
         )
+        config = self._docker_script_config()
         workflow_path = tmp_path / "workflow.yaml"
-        workflow_path.write_text("dummy", encoding="utf-8")
+        workflow_path.write_text(config.model_dump_json(by_alias=True), encoding="utf-8")
         engine = WorkflowEngine(
-            self._docker_script_config(),
+            config,
             MagicMock(),
             workflow_path=workflow_path,
             execution_environment=self._docker_environment(),
@@ -795,9 +790,6 @@ class TestExecutionSpecThreading:
             ),
             encoding="utf-8",
         )
-        parent_path = tmp_path / "parent.yaml"
-        parent_path.write_text("dummy", encoding="utf-8")
-
         config = WorkflowConfig(
             workflow=WorkflowDef(
                 name="parent",
@@ -821,11 +813,8 @@ class TestExecutionSpecThreading:
             output={"result": "{{ child.output.result }}"},
         )
 
-        async def no_bundle(*args: Any, **kwargs: Any) -> None:
-            return None
-
-        monkeypatch.setattr("conductor.engine.workflow.prepare_run_bundle", no_bundle)
-        monkeypatch.setattr(execution_resolution_module, "materialize_run_bundle", no_bundle)
+        parent_path = tmp_path / "parent.yaml"
+        parent_path.write_text(config.model_dump_json(by_alias=True), encoding="utf-8")
         backend = RecordingBackend()
         monkeypatch.setitem(
             execution_resolution_module.BACKEND_FACTORIES, "docker", lambda: backend

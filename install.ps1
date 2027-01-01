@@ -50,8 +50,8 @@
 #       shell and so ignores UV_NO_MODIFY_PATH).
 #   -Extras <a,b>             OR   $env:CONDUCTOR_INSTALL_EXTRAS
 #       Comma-separated optional extras to install (tui, aca,
-#       claude-agent-sdk, pricing, service). These are *added to* the extras already recorded in
-#       the existing install's uv receipt, which are preserved automatically --
+#       claude-agent-sdk, kubernetes, telemetry, pricing, service).
+#       These are *added to* the extras in the uv receipt, preserved automatically --
 #       `uv tool install --force` rewrites the tool's whole requirement set, so
 #       an upgrade that named no extras used to silently uninstall
 #       `[tui]`/`[aca]` (issue #441).
@@ -187,11 +187,12 @@ function Test-ExtrasKnown {
     # nothing and reports success.
     param([string]$ExtrasList)
     if (-not $ExtrasList) { return }
+    $known = @('tui', 'aca', 'claude-agent-sdk', 'kubernetes', 'telemetry', 'pricing', 'service')
     foreach ($name in ($ExtrasList -split ',')) {
         $trimmed = $name.Trim()
         if (-not $trimmed) { continue }
-        if (@('tui', 'aca', 'claude-agent-sdk', 'pricing', 'service') -notcontains $trimmed) {
-            Write-Err "unknown extra '$trimmed' (available: tui, aca, claude-agent-sdk, pricing, service)"
+        if ($known -notcontains $trimmed) {
+            Write-Err "unknown extra '$trimmed' (available: $($known -join ', '))"
         }
     }
 }

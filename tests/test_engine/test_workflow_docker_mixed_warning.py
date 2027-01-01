@@ -97,7 +97,6 @@ async def test_root_run_logs_mixed_backend_warning(
     # Requirement: a root run warns exactly once when its script steps span
     # local and docker backends, before any step executes.
     workflow_path = tmp_path / "workflow.yaml"
-    workflow_path.write_text("workflow: mixed\n", encoding="utf-8")
     environment = ResolvedEnvironment(
         document=EnvironmentDocument(
             profiles={
@@ -120,14 +119,11 @@ async def test_root_run_logs_mixed_backend_warning(
             _script("box", "container", "$end"),
         ],
     )
+    workflow_path.write_text(config.model_dump_json(by_alias=True), encoding="utf-8")
     backend = _DockerBackend()
     monkeypatch.setitem(BACKEND_CAPABILITY_PROVIDERS, "docker", backend)
     monkeypatch.setitem(BACKEND_FACTORIES, "docker", lambda: backend)
 
-    async def fake_prepare(*args, **kwargs):
-        return None
-
-    monkeypatch.setattr("conductor.engine.workflow.prepare_run_bundle", fake_prepare)
     caplog.set_level(logging.WARNING, logger="conductor.engine.workflow")
 
     engine = WorkflowEngine(
@@ -177,7 +173,6 @@ async def test_agent_plus_docker_script_is_not_mixed(
     # an agent(local) + script(docker) workflow must NOT raise the mixed
     # script-backend warning — its scripts uniformly run on Docker.
     workflow_path = tmp_path / "workflow.yaml"
-    workflow_path.write_text("workflow: uniform\n", encoding="utf-8")
     environment = ResolvedEnvironment(
         document=EnvironmentDocument(
             profiles={
@@ -211,14 +206,11 @@ async def test_agent_plus_docker_script_is_not_mixed(
         workflow=WorkflowDef(name="uniform", entry_point="researcher"),
         agents=steps,
     )
+    workflow_path.write_text(config.model_dump_json(by_alias=True), encoding="utf-8")
     backend = _DockerBackend()
     monkeypatch.setitem(BACKEND_CAPABILITY_PROVIDERS, "docker", backend)
     monkeypatch.setitem(BACKEND_FACTORIES, "docker", lambda: backend)
 
-    async def fake_prepare(*args, **kwargs):
-        return None
-
-    monkeypatch.setattr("conductor.engine.workflow.prepare_run_bundle", fake_prepare)
     caplog.set_level(logging.WARNING, logger="conductor.engine.workflow")
 
     engine = WorkflowEngine(
