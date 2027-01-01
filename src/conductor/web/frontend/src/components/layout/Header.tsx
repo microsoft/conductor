@@ -1,9 +1,19 @@
 import { useState, useEffect } from 'react';
-import { Activity, Square, Play, X, Download, FileCode, MessageSquarePlus } from 'lucide-react';
+import {
+  Activity,
+  Square,
+  Play,
+  X,
+  Download,
+  FileCode,
+  MessageSquarePlus,
+  ListChecks,
+} from 'lucide-react';
 import { useWorkflowStore } from '@/stores/workflow-store';
 import { YamlViewer } from '@/components/layout/YamlViewer';
 import { GuidanceModal } from '@/components/dialogs/GuidanceModal';
 import { authHeaders } from '@/lib/auth';
+import { usePendingDecisions } from '@/hooks/use-pending-decisions';
 
 export function Header() {
   const workflowName = useWorkflowStore((s) => s.workflowName);
@@ -15,6 +25,9 @@ export function Header() {
   const generation = useWorkflowStore((s) => s.generation);
   const continuationEnabled = useWorkflowStore((s) => s.continuationEnabled);
   const lastContinuation = useWorkflowStore((s) => s.lastContinuation);
+  const pendingPanelCollapsed = useWorkflowStore((s) => s.pendingPanelCollapsed);
+  const setPendingPanelCollapsed = useWorkflowStore((s) => s.setPendingPanelCollapsed);
+  const pendingCount = usePendingDecisions().length;
   const [stopping, setStopping] = useState(false);
   const [resuming, setResuming] = useState(false);
   const [killing, setKilling] = useState(false);
@@ -103,6 +116,23 @@ export function Header() {
         )}
       </div>
       <div className="flex items-center gap-3">
+        {pendingCount > 0 && (
+          <button
+            type="button"
+            onClick={() => setPendingPanelCollapsed(!pendingPanelCollapsed)}
+            className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded
+              bg-amber-500/10 text-[var(--waiting)] border border-amber-500/30
+              hover:bg-amber-500/20 hover:border-amber-500/40 transition-colors
+              focus-visible:outline-2 focus-visible:outline-offset-2
+              focus-visible:outline-[var(--waiting)]"
+            aria-expanded={!pendingPanelCollapsed}
+            aria-controls="pending-decisions-panel"
+            title={pendingPanelCollapsed ? 'Show pending decisions' : 'Hide pending decisions'}
+          >
+            <ListChecks className="w-3 h-3" />
+            {pendingCount} pending
+          </button>
+        )}
         {controlError && (
           <span className="text-xs text-red-400" role="alert">
             {controlError}

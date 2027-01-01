@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import {
   ReactFlow,
   ReactFlowProvider,
@@ -19,10 +19,11 @@ import '@xyflow/react/dist/style.css';
 import { useWorkflowStore, type SubworkflowContext } from '@/stores/workflow-store';
 import { useViewedGraphData } from '@/hooks/use-viewed-context';
 import { useDeepLink } from '@/hooks/use-deep-link';
-import { buildGraphElements, collectExpandableContextKeys, type GraphNodeData, type GraphContextInput } from './graph-layout';
+import { buildGraphElements, collectExpandableContextKeys, hasGraphTopology, type GraphNodeData, type GraphContextInput } from './graph-layout';
 import { nodeKey, parseNodeKey, isGroupExpansionKey, parseForEachSlotKey } from '@/lib/node-id';
 import { anchoredViewport, nextAnchorHint, type AnchorHintResult } from '@/lib/graph-anchor';
 import { claimCameraForAnimation, isCameraAnimating } from '@/lib/camera-authority';
+import { revealAndCenter } from '@/lib/reveal-node';
 import { AgentNode } from './AgentNode';
 import { ScriptNode } from './ScriptNode';
 import { SetNode } from './SetNode';
@@ -143,6 +144,7 @@ function WorkflowGraphInner() {
   const viewContextPath = useWorkflowStore((s) => s.viewContextPath);
   const selectNode = useWorkflowStore((s) => s.selectNode);
   const selectedNode = useWorkflowStore((s) => s.selectedNode);
+  const cancelPendingDeepLink = useWorkflowStore((s) => s.cancelPendingDeepLink);
   const workflowStatus = useWorkflowStore((s) => s.workflowStatus);
   const wsStatus = useWorkflowStore((s) => s.wsStatus);
   const workflowFailedAgent = useWorkflowStore((s) => s.workflowFailedAgent);
@@ -194,7 +196,9 @@ function WorkflowGraphInner() {
   // newly-arrived expanded child DAG. Status-only updates leave this stable so
   // the layout doesn't jitter; those are applied incrementally below.
   const structureKey = useMemo(() => {
-    const parts = [`${viewPathKey}#${agents.map((a) => a.name).join(',')}`];
+    const parts = [
+      `${viewPathKey}#${agents.map((a) => a.name).join(',')}#${parallelGroups.map((g) => `${g.name}:${g.agents.join(',')}`).join('|')}#${forEachGroups.map((g) => g.name).join(',')}`,
+    ];
     for (const key of [...expandedContexts].sort()) {
       if (isGroupExpansionKey(key)) {
         // Expanded for_each-of-workflow group: its rendered iteration pills come
@@ -209,19 +213,19 @@ function WorkflowGraphInner() {
             const p = parseForEachSlotKey(c.slotKey);
             return p != null && p.group === name;
           })
-          .map((c) => `${c.slotKey}:${c.entryPoint ?? ''}:${c.agents.map((a) => a.name).join(',')}`);
+          .map((c) => `${c.slotKey}:${c.entryPoint ?? ''}:${c.agents.map((a) => a.name).join(',')}:${c.parallelGroups.map((g) => `${g.name}:${g.agents.join(',')}`).join('|')}:${c.forEachGroups.map((g) => g.name).join(',')}`);
         parts.push(`${key}=>${iters.join('|')}`);
         continue;
       }
       const path = key.split('.').filter(Boolean).map(Number);
       const ctx = resolveContextByPath(rootSubContexts, path);
-      parts.push(`${key}:${ctx?.entryPoint ?? ''}:${ctx?.agents.map((a) => a.name).join(',') ?? ''}`);
+      parts.push(`${key}:${ctx?.entryPoint ?? ''}:${ctx?.agents.map((a) => a.name).join(',') ?? ''}:${ctx?.parallelGroups.map((g) => `${g.name}:${g.agents.join(',')}`).join('|') ?? ''}:${ctx?.forEachGroups.map((g) => g.name).join(',') ?? ''}`);
     }
     return parts.join('||');
-  }, [viewPathKey, agents, expandedContexts, rootSubContexts]);
+  }, [viewPathKey, agents, parallelGroups, forEachGroups, expandedContexts, rootSubContexts]);
 
   useEffect(() => {
-    if (agents.length === 0) {
+    if (!hasGraphTopology({ agents, parallelGroups, forEachGroups })) {
       // Clear stale graph elements when navigated to an empty context
       if (prevBuildKey.current !== structureKey) {
         prevBuildKey.current = structureKey;
@@ -268,7 +272,7 @@ function WorkflowGraphInner() {
     const { nodes, edges } = buildGraphElements(base, basePath, expandedContexts);
     const prevNodes = builtNodesRef.current;
     builtNodesRef.current = nodes;
-    setFlowNodes(nodes);
+    setFlowNodes(nodes.map((node) => ({ ...node, selected: node.id === useWorkflowStore.getState().selectedNode })));
     setFlowEdges(edges);
 
     // Compensate the camera for the layout's origin shift so the graph grows
@@ -394,9 +398,10 @@ function WorkflowGraphInner() {
         const nodeData = node.data as GraphNodeData;
         if (nodeData.type !== 'for_each_group') return;
       }
+      cancelPendingDeepLink();
       selectNode(node.id);
     },
-    [selectNode],
+    [cancelPendingDeepLink, selectNode],
   );
 
   // Double-click on a workflow node to drill into (focus) its subworkflow.
@@ -443,7 +448,7 @@ function WorkflowGraphInner() {
     }
   }, [workflowStatus, workflowFailedAgent, selectNode]);
 
-  const showEmptyState = workflowStatus === 'pending' && agents.length === 0;
+  const showEmptyState = workflowStatus === 'pending' && !hasGraphTopology({ agents, parallelGroups, forEachGroups });
 
   // Better empty state message based on ws status
   const emptyMessage = (() => {
@@ -494,6 +499,7 @@ function WorkflowGraphInner() {
         minZoom={0.2}
         maxZoom={2}
         proOptions={{ hideAttribution: true }}
+        deleteKeyCode={null}
         nodesDraggable
         nodesConnectable={false}
         elementsSelectable={true}
@@ -512,6 +518,7 @@ function WorkflowGraphInner() {
         </Controls>
         <FitViewKeyboardShortcut />
         <FitViewOnContextSwitch viewPathKey={viewPathKey} />
+        <RevealRequestHandler />
         <DeepLinkHandler />
       </ReactFlow>
     </div>
@@ -570,6 +577,7 @@ function ExpandCollapseAllButton() {
   // Keyboard shortcut: E toggles expand/collapse-all (mirrors F for fit-view).
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (useWorkflowStore.getState().dialogEngaged) return;
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.key === 'e' && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -602,6 +610,7 @@ function FitViewKeyboardShortcut() {
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (useWorkflowStore.getState().dialogEngaged) return;
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.key === 'f' && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -619,15 +628,35 @@ function FitViewKeyboardShortcut() {
 function FitViewOnContextSwitch({ viewPathKey }: { viewPathKey: string }) {
   const { fitView } = useReactFlow();
   const prevKey = useRef(viewPathKey);
+  const revealRequest = useWorkflowStore((state) => state.revealRequest);
+
+  useLayoutEffect(() => {
+    const contextSwitched = prevKey.current !== viewPathKey;
+    prevKey.current = viewPathKey;
+    if (!contextSwitched || revealRequest) return;
+    // Claim across the delay too, so a rebuild in the gap can't pan first.
+    claimCameraForAnimation(FIT_VIEW_DELAY_MS + FIT_VIEW_DURATION_MS);
+    const timer = setTimeout(() => {
+      if (!useWorkflowStore.getState().revealRequest) claimedFitView(fitView);
+    }, FIT_VIEW_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [viewPathKey, fitView, revealRequest]);
+
+  return null;
+}
+
+function RevealRequestHandler() {
+  const request = useWorkflowStore((state) => state.revealRequest);
+  const { fitView, getInternalNode } = useReactFlow();
 
   useEffect(() => {
-    if (prevKey.current !== viewPathKey) {
-      prevKey.current = viewPathKey;
-      // Claim across the delay too, so a rebuild in the gap can't pan first.
-      claimCameraForAnimation(FIT_VIEW_DELAY_MS + FIT_VIEW_DURATION_MS);
-      setTimeout(() => claimedFitView(fitView), FIT_VIEW_DELAY_MS);
-    }
-  }, [viewPathKey, fitView]);
+    if (!request) return undefined;
+    return revealAndCenter(
+      request,
+      { fitView, getInternalNode },
+      () => useWorkflowStore.getState().clearNodeReveal(request.id),
+    );
+  }, [request, fitView, getInternalNode]);
 
   return null;
 }

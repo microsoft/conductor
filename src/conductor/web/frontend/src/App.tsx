@@ -8,6 +8,7 @@ import { IterationLimitModal } from '@/components/dialogs/IterationLimitModal';
 import { useWebSocket } from '@/hooks/use-websocket';
 import { useReplay } from '@/hooks/use-replay';
 import { useWorkflowStore } from '@/stores/workflow-store';
+import { usePendingDecisions } from '@/hooks/use-pending-decisions';
 
 function LiveMode() {
   useWebSocket();
@@ -24,6 +25,7 @@ export default function App() {
   const replayMode = useWorkflowStore((s) => s.replayMode);
   const selectNode = useWorkflowStore((s) => s.selectNode);
   const workflowName = useWorkflowStore((s) => s.workflowName);
+  const pendingCount = usePendingDecisions().length;
 
   // Detect replay mode on mount
   useEffect(() => {
@@ -37,8 +39,9 @@ export default function App() {
 
   // Update document title
   useEffect(() => {
-    document.title = workflowName ? `Conductor — ${workflowName}` : 'Conductor Dashboard';
-  }, [workflowName]);
+    const title = workflowName ? `Conductor — ${workflowName}` : 'Conductor Dashboard';
+    document.title = pendingCount > 0 ? `(${pendingCount}) ${title}` : title;
+  }, [workflowName, pendingCount]);
 
   // Keyboard shortcuts
   useEffect(() => {

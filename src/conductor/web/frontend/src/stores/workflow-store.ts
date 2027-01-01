@@ -179,6 +179,8 @@ export interface NodeData {
   set_output_keys?: string[];
   set_value_repr?: string;
   // Gate-specific
+  /** A pause is not a human prompt, even when it leaves a gate status as waiting. */
+  paused?: boolean;
   options?: string[];
   option_details?: GateOptionDetail[];
   /** Staleness token of the currently-presented prompt (questions nodes). */
@@ -281,6 +283,16 @@ export interface ForEachGroup {
 
 export type WorkflowStatus = 'pending' | 'running' | 'completed' | 'failed';
 export type WsStatus = 'connecting' | 'connected' | 'disconnected' | 'reconnecting';
+
+export interface NodeRevealTarget {
+  contextPath: number[];
+  selectedNodeId: string | null;
+  centerNodeId: string | null;
+}
+
+export interface NodeRevealRequest extends NodeRevealTarget {
+  id: number;
+}
 
 /** A single subworkflow execution context — isolated state for one invocation. */
 export interface SubworkflowContext {
@@ -488,6 +500,13 @@ interface WorkflowState {
    */
   expandedContexts: Set<string>;
 
+  /** A reveal originating outside ReactFlow (for example, the decisions panel). */
+  revealRequest: NodeRevealRequest | null;
+  /** User-controlled panel preference for the current page session. */
+  pendingPanelCollapsed: boolean;
+  /** Increments only for user navigation; pending deep links must yield to it. */
+  userSelectionVersion: number;
+
   // Replay mode state
   replayMode: boolean;
   replayEvents: WorkflowEvent[];
@@ -500,6 +519,7 @@ interface WorkflowState {
   processEvent: (event: WorkflowEvent) => void;
   replayState: (events: WorkflowEvent[]) => void;
   selectNode: (name: string | null) => void;
+  cancelPendingDeepLink: () => void;
   setWsStatus: (status: WsStatus) => void;
   setWsAuthFailed: (failed: boolean) => void;
   setWsSendFailed: (failed: boolean) => void;
@@ -519,6 +539,11 @@ interface WorkflowState {
 
   /** Collapse a set of subworkflow context keys (difference). */
   collapseContexts: (contextKeys: string[]) => void;
+
+  /** Queue a root-framed reveal for the graph to consume. */
+  requestNodeReveal: (target: NodeRevealTarget) => void;
+  clearNodeReveal: (requestId: number) => void;
+  setPendingPanelCollapsed: (collapsed: boolean) => void;
 
   // Computed: get the currently viewed context's data
   getViewedContext: () => {
@@ -550,6 +575,7 @@ interface WorkflowState {
   activeDialog: { agentName: string; dialogId: string } | null;
   dialogEngaged: boolean;
   engageDialog: () => void;
+  disengageDialog: () => void;
   sendDialogMessage: (agentName: string, dialogId: string, message: string) => void;
   sendDialogDecline: (agentName: string, dialogId: string) => void;
   /**
@@ -954,6 +980,9 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
   activeContextPath: [],
   viewContextPath: [],
   expandedContexts: new Set<string>(),
+  revealRequest: null,
+  pendingPanelCollapsed: false,
+  userSelectionVersion: 0,
   replayMode: false,
   replayEvents: [],
   replayPosition: 0,
@@ -992,6 +1021,9 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
 
   engageDialog: () => {
     set({ dialogEngaged: true });
+  },
+  disengageDialog: () => {
+    set({ dialogEngaged: false });
   },
 
   sendDialogMessage: (agentName, dialogId, message) => {
@@ -1151,6 +1183,10 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
     set({ selectedNode: name });
   },
 
+  cancelPendingDeepLink: () => {
+    set((state) => ({ userSelectionVersion: state.userSelectionVersion + 1 }));
+  },
+
   toggleContextExpanded: (contextKey: string) => {
     set((state) => {
       const next = new Set(state.expandedContexts);
@@ -1188,6 +1224,27 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
       }
       return changed ? { expandedContexts: next } : {};
     });
+  },
+
+  requestNodeReveal: (target) => {
+    set((state) => ({
+      revealRequest: {
+        ...target,
+        id: (state.revealRequest?.id ?? 0) + 1,
+      },
+    }));
+  },
+
+  clearNodeReveal: (requestId) => {
+    set((state) =>
+      state.revealRequest?.id === requestId
+        ? { revealRequest: null }
+        : {},
+    );
+  },
+
+  setPendingPanelCollapsed: (collapsed) => {
+    set({ pendingPanelCollapsed: collapsed });
   },
 
   // Latch replay mode without waiting on the event payload. `setReplayMode`
@@ -1472,6 +1529,7 @@ function activeTarget(
   state: MutableState,
   data?: Record<string, unknown>,
 ): {
+  agents: WorkflowAgent[];
   nodes: Record<string, NodeData>;
   groupProgress: Record<string, GroupProgress>;
   routes: RouteEdge[];
@@ -1490,6 +1548,7 @@ function activeTarget(
   if (ctx) {
     const ctxRef = ctx;
     return {
+      agents: ctxRef.agents,
       nodes: ctxRef.nodes,
       groupProgress: ctxRef.groupProgress,
       routes: ctxRef.routes,
@@ -1505,6 +1564,7 @@ function activeTarget(
     };
   }
   return {
+    agents: state.agents,
     nodes: state.nodes,
     groupProgress: state.groupProgress,
     routes: state.routes,
@@ -1811,6 +1871,15 @@ const eventHandlers: Record<string, (state: MutableState, data: Record<string, u
     const data = _data as unknown as AgentStartedData;
     const t = activeTarget(state, _data);
     const nd = ensureNode(t.nodes, data.agent_name);
+    const declared = t.agents.find((a) => a.name === data.agent_name);
+    if (declared) nd.type = (declared.type || 'agent') as NodeType;
+    else if (data.agent_type && [
+      'agent', 'decision', 'script', 'set', 'mcp', 'human_gate', 'questions',
+      'parallel_group', 'for_each_group', 'workflow', 'wait', 'terminate',
+    ].includes(data.agent_type)) {
+      nd.type = data.agent_type as NodeType;
+    }
+    nd.paused = false;
 
     // Snapshot previous iteration before clearing
     if (nd.iteration != null && (nd.output != null || nd.error_type != null)) {
@@ -2260,10 +2329,18 @@ const eventHandlers: Record<string, (state: MutableState, data: Record<string, u
     const data = _data as unknown as GatePresentedData;
     const t = activeTarget(state, _data);
     const nd = ensureNode(t.nodes, data.agent_name);
+    if (data.step_type === 'questions' || data.step_type === 'human_gate') {
+      nd.type = data.step_type;
+    } else {
+      const declared = t.agents.find((a) => a.name === data.agent_name);
+      if (declared) nd.type = (declared.type || 'agent') as NodeType;
+      else if (nd.type !== 'questions') nd.type = 'human_gate';
+    }
     nd.status = 'waiting';
+    nd.paused = false;
     nd.options = data.options;
     nd.option_details = data.option_details;
-    nd.prompt = data.prompt;
+    nd.prompt = typeof data.prompt === 'string' ? data.prompt : undefined;
     nd.gate_prompt_id = data.prompt_id ?? null;
     resetGateTimeout(nd, data);
     nd.gate_activation_id = data.activation_id ?? null;
@@ -2282,7 +2359,7 @@ const eventHandlers: Record<string, (state: MutableState, data: Record<string, u
     if (data.prompt_id && nd.gate_prompt_id && data.prompt_id !== nd.gate_prompt_id) {
       return;
     }
-    if (data.step_type === 'questions' || nd.type === 'questions') {
+    if (data.step_type === 'questions' || (!data.step_type && nd.type === 'questions')) {
       // One question of a questions step closed; the step itself completes
       // only on `questions_completed`, which carries the authoritative counts.
       if (data.resolved_by === 'timeout') nd.resolved_by = 'timeout';
@@ -2320,7 +2397,12 @@ const eventHandlers: Record<string, (state: MutableState, data: Record<string, u
     const data = _data as unknown as QuestionsPresentedData;
     const t = activeTarget(state, _data);
     const nd = ensureNode(t.nodes, data.agent_name, 'questions');
+    nd.type = 'questions';
     nd.status = 'waiting';
+    nd.paused = false;
+    nd.prompt = typeof data.prompt === 'string'
+      ? data.prompt
+      : data.prompt == null ? nd.prompt : undefined;
     nd.questions_total = data.total;
     nd.questions_answered_count = 0;
     nd.questions_skipped_count = 0;
@@ -2819,22 +2901,26 @@ const eventHandlers: Record<string, (state: MutableState, data: Record<string, u
 
   agent_paused: (state, _data) => {
     const data = _data as unknown as AgentPausedData;
-    const nd = ensureNode(state.nodes, data.agent_name);
+    const t = activeTarget(state, _data);
+    const nd = ensureNode(t.nodes, data.agent_name);
     nd.status = 'waiting';
+    nd.paused = true;
     nd.activity.push({
       type: 'agent_paused',
       icon: '⏸',
       label: 'Paused',
       text: 'Agent paused — click Resume to re-execute',
     });
-    replaceNode(state.nodes, data.agent_name);
+    replaceNode(t.nodes, data.agent_name);
     state.isPaused = true;
   },
 
   agent_resumed: (state, _data) => {
     const data = _data as unknown as AgentResumedData;
-    const nd = ensureNode(state.nodes, data.agent_name);
+    const t = activeTarget(state, _data);
+    const nd = ensureNode(t.nodes, data.agent_name);
     nd.status = 'running';
+    nd.paused = false;
     nd.activity.push({
       type: 'agent_resumed',
       icon: '▶',
@@ -2843,7 +2929,7 @@ const eventHandlers: Record<string, (state: MutableState, data: Record<string, u
         ? 'Agent resumed with guidance — re-executing'
         : 'Agent resumed — re-executing',
     });
-    replaceNode(state.nodes, data.agent_name);
+    replaceNode(t.nodes, data.agent_name);
     state.isPaused = false;
   },
 

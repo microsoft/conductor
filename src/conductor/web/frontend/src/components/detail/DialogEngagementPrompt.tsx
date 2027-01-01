@@ -12,10 +12,11 @@ export function DialogEngagementPrompt({ node }: DialogEngagementPromptProps) {
   const engageDialog = useWorkflowStore((s) => s.engageDialog);
   const sendDialogDecline = useWorkflowStore((s) => s.sendDialogDecline);
   const wsStatus = useWorkflowStore((s) => s.wsStatus);
+  const replayMode = useWorkflowStore((s) => s.replayMode);
 
   const dialogId = node.dialog_id || '';
   const messages = node.dialog_messages || [];
-  const canAct = wsStatus === 'connected';
+  const canAct = !replayMode && wsStatus === 'connected';
 
   // Show the first agent message (opening message)
   const openingMessage = messages.find((m) => m.role === 'agent');
@@ -53,7 +54,7 @@ export function DialogEngagementPrompt({ node }: DialogEngagementPromptProps) {
       )}
 
       {/* Engagement choice */}
-      <div className="space-y-2">
+      {!replayMode && <div className="space-y-2">
         <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)] font-semibold">
           How would you like to proceed?
         </div>
@@ -75,7 +76,7 @@ export function DialogEngagementPrompt({ node }: DialogEngagementPromptProps) {
             ✕ Skip & continue
           </button>
         </div>
-      </div>
+      </div>}
     </div>
   );
 }

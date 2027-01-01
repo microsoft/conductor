@@ -7,6 +7,7 @@ import type { NodeData } from '@/stores/workflow-store';
 
 interface DialogDetailProps {
   node: NodeData;
+  visible: boolean;
 }
 
 function DialogMarkdown({ text }: { text: string }) {
@@ -79,22 +80,28 @@ function DialogMarkdown({ text }: { text: string }) {
   );
 }
 
-export function DialogDetail({ node }: DialogDetailProps) {
+export function DialogDetail({ node, visible }: DialogDetailProps) {
   const sendDialogMessage = useWorkflowStore((s) => s.sendDialogMessage);
   const wsStatus = useWorkflowStore((s) => s.wsStatus);
+  const replayMode = useWorkflowStore((s) => s.replayMode);
 
   const [inputValue, setInputValue] = useState('');
+  const inputRef = useRef<HTMLInputElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   const isActive = node.dialog_active === true;
   const dialogId = node.dialog_id || '';
   const messages = node.dialog_messages || [];
-  const canSend = isActive && wsStatus === 'connected';
+  const canSend = !replayMode && isActive && wsStatus === 'connected';
 
   // Auto-scroll to bottom on new messages
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, node.dialog_awaiting_response]);
+    if (visible) messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [visible, messages.length, node.dialog_awaiting_response]);
+
+  useEffect(() => {
+    if (visible && !replayMode) inputRef.current?.focus();
+  }, [visible, replayMode]);
 
   const handleSend = () => {
     if (!inputValue.trim() || !canSend) return;
@@ -174,10 +181,11 @@ export function DialogDetail({ node }: DialogDetailProps) {
       </div>
 
       {/* Input area (shown when dialog is active) */}
-      {isActive && (
+      {isActive && !replayMode && (
         <div className="flex-shrink-0 border-t border-[var(--border)] pt-3">
           <div className="flex gap-2">
             <input
+              ref={inputRef}
               type="text"
               value={inputValue}
               onChange={(e) => setInputValue(e.target.value)}
@@ -185,7 +193,6 @@ export function DialogDetail({ node }: DialogDetailProps) {
               placeholder="Type your message..."
               className="flex-1 text-xs px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--text)] outline-none focus:border-fuchsia-400 transition-colors"
               disabled={!canSend}
-              autoFocus
             />
             <button
               onClick={handleSend}

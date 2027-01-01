@@ -241,6 +241,7 @@ export interface WorkflowFailedData {
 
 export interface AgentStartedData {
   agent_name: string;
+  agent_type?: string;
   iteration?: number;
   context_window_max?: number;
 }
