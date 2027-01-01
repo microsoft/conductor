@@ -70,6 +70,7 @@ describe('applyRevealTarget', () => {
 
     const targetId = nodeKey([0, 0], 'approval');
     useWorkflowStore.setState({ viewContextPath: [0, 0] });
+    expect(useWorkflowStore.getState().expandedContexts).toEqual(new Set());
     const expansionKeys = applyRevealTarget({
       contextPath: [0, 0],
       selectedNodeId: targetId,
@@ -78,6 +79,7 @@ describe('applyRevealTarget', () => {
 
     const state = useWorkflowStore.getState();
     expect(expansionKeys).toEqual(['0', '0.0']);
+    expect(state.expandedContexts).toEqual(new Set(['0', '0.0']));
     expect(state.viewContextPath).toEqual([]);
     expect(state.selectedNode).toBe(targetId);
   });

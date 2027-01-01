@@ -27,7 +27,13 @@ export function firstPromptLine(prompt: string | null | undefined): string {
     .find(Boolean);
   if (!line) return '';
 
-  const plain = line
+  // Protect inline code before stripping formatting, including literal emphasis and spacing.
+  const codeSpans: string[] = [];
+  const protectedLine = line.replace(/(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)/g, (_, _ticks: string, code: string) => {
+    const index = codeSpans.push(code) - 1;
+    return `\u0000${index}\u0000`;
+  });
+  const plain = protectedLine
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
     .replace(/^#{1,6}\s+/, '')
@@ -36,9 +42,9 @@ export function firstPromptLine(prompt: string | null | undefined): string {
     // Paired markers only: names such as release_v2, *.ts and <branch> are content.
     .replace(/(\*\*?|~~)(?=\S)(.+?)(?<=\S)\1/g, '$2')
     .replace(/(?<!\w)(__?)(?=\S)(.+?)(?<=\S)\1(?!\w)/g, '$2')
-    .replace(/`([^`]+)`/g, '$1')
     .replace(/\s+/g, ' ')
-    .trim();
+    .trim()
+    .replace(/\u0000(\d+)\u0000/g, (token, index: string) => codeSpans[Number(index)] ?? token);
 
   if (plain.length <= PENDING_PROMPT_MAX_LENGTH) return plain;
   return `${plain.slice(0, PENDING_PROMPT_MAX_LENGTH - 1).trimEnd()}…`;

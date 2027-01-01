@@ -1,8 +1,48 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { firstPromptLine, pendingDecisions, PENDING_PROMPT_MAX_LENGTH } from './pending-decisions';
 import { useWorkflowStore } from '@/stores/workflow-store';
 import type { WorkflowEvent } from '@/types/events';
 import { nodeKey } from '@/lib/node-id';
+import { ResizableLayout } from '@/components/layout/ResizableLayout';
+
+// SSR has no DOM: capture the real close button's handler while rendering the layout.
+const capture = vi.hoisted(() => ({ close: undefined as (() => void) | undefined }));
+
+function recordButton(type: unknown, props: unknown) {
+  if (type === 'button' && typeof props === 'object' && props !== null &&
+      'aria-label' in props && props['aria-label'] === 'Close pending decisions panel' &&
+      'onClick' in props && typeof props.onClick === 'function') {
+    capture.close = props.onClick as () => void;
+  }
+}
+
+vi.mock('react/jsx-runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react/jsx-runtime')>();
+  return {
+    ...actual,
+    jsx: (...args: Parameters<typeof actual.jsx>) => {
+      recordButton(args[0], args[1]);
+      return actual.jsx(...args);
+    },
+    jsxs: (...args: Parameters<typeof actual.jsxs>) => {
+      recordButton(args[0], args[1]);
+      return actual.jsxs(...args);
+    },
+  };
+});
+vi.mock('react/jsx-dev-runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react/jsx-dev-runtime')>();
+  return {
+    ...actual,
+    jsxDEV: (...args: Parameters<typeof actual.jsxDEV>) => {
+      recordButton(args[0], args[1]);
+      return actual.jsxDEV(...args);
+    },
+  };
+});
+vi.mock('@/components/graph/WorkflowGraph', () => ({ WorkflowGraph: () => null }));
 
 function event(
   type: WorkflowEvent['type'],
@@ -65,6 +105,20 @@ function decisions() {
 beforeEach(() => {
   useWorkflowStore.setState(useWorkflowStore.getInitialState(), true);
 });
+
+const snapshot = useWorkflowStore.getInitialState();
+const pristine = { ...snapshot };
+
+afterEach(() => {
+  Object.assign(snapshot, pristine);
+  capture.close = undefined;
+});
+
+// React SSR reads Zustand's initial snapshot, so mirror real event updates for each render.
+function renderLayout(): string {
+  Object.assign(snapshot, useWorkflowStore.getState());
+  return renderToStaticMarkup(createElement(ResizableLayout));
+}
 
 describe('pendingDecisions', () => {
   it('finds a root human gate with a root node id and no path', () => {
@@ -339,14 +393,29 @@ describe('pending decisions panel preference', () => {
       { name: 'first', type: 'human_gate' },
       { name: 'second', type: 'human_gate' },
     ]);
-    const { processEvent, setPendingPanelCollapsed } = useWorkflowStore.getState();
+    const { processEvent } = useWorkflowStore.getState();
     processEvent(event('gate_presented', { agent_name: 'first', prompt: 'First?' }));
-    setPendingPanelCollapsed(true);
+    expect(renderLayout()).toContain('id="pending-decisions-panel"');
+    expect(renderLayout()).toContain('aria-label="Close pending decisions panel"');
+    expect(capture.close).toBeTypeOf('function');
+    capture.close!();
+    expect(renderLayout()).not.toContain('id="pending-decisions-panel"');
+
     processEvent(event('gate_resolved', { agent_name: 'first' }));
+    expect(renderLayout()).not.toContain('id="pending-decisions-panel"');
     processEvent(event('gate_presented', { agent_name: 'second', prompt: 'Second?' }));
 
     expect(decisions()).toHaveLength(1);
-    expect(useWorkflowStore.getState().pendingPanelCollapsed).toBe(true);
+    const hidden = renderLayout();
+    expect(hidden).not.toContain('id="pending-decisions-panel"');
+    expect(hidden).not.toContain('Second?');
+    processEvent(event('gate_presented', { agent_name: 'first', prompt: 'First again?' }));
+    expect(decisions()).toHaveLength(2);
+    expect(renderLayout()).not.toContain('id="pending-decisions-panel"');
+    useWorkflowStore.getState().setPendingPanelCollapsed(false);
+    const reopened = renderLayout();
+    expect(reopened).toContain('Second?');
+    expect(reopened).toContain('First again?');
   });
 });
 
@@ -355,6 +424,9 @@ describe('firstPromptLine', () => {
     ['Merge release_v2_final into <branch>?', 'Merge release_v2_final into <branch>?'],
     ['Delete *.ts files? 2 * 3 * 4', 'Delete *.ts files? 2 * 3 * 4'],
     ['## **Approve** _this_ `npm_token` ~~old~~ change', 'Approve this npm_token old change'],
+    ['Use `a*b*c` and `__literal__` alongside **bold**', 'Use a*b*c and __literal__ alongside bold'],
+    ['Use ``a`b*c`` here', 'Use a`b*c here'],
+    ['Keep `a  b` spacing', 'Keep a  b spacing'],
   ])('removes formatting but keeps literal characters: %s', (prompt, expected) => {
     expect(firstPromptLine(prompt)).toBe(expected);
   });
