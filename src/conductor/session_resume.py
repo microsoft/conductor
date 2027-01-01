@@ -36,7 +36,16 @@ scoped, so they cannot claim or overwrite the primary call's session.
 CLAUDE_SESSION_KEY_NAMESPACE: Final[str] = "claude-agent-sdk:"
 """Prefix of explicit ``session_key`` continuity entries in the legacy session map."""
 
-_EXPLICIT_SESSION_PREFIXES: Final[tuple[str, ...]] = (CLAUDE_SESSION_KEY_NAMESPACE,)
+COPILOT_SESSION_KEY_NAMESPACE: Final[str] = "copilot:"
+"""Prefix of explicit Copilot ``session_key`` continuity entries in the legacy session map.
+
+Entries are ``copilot:["<session_key>", "<cwd>", "<access fingerprint>"]``.
+"""
+
+_EXPLICIT_SESSION_PREFIXES: Final[tuple[str, ...]] = (
+    CLAUDE_SESSION_KEY_NAMESPACE,
+    COPILOT_SESSION_KEY_NAMESPACE,
+)
 
 _IDENTITY_FIELDS: Final[frozenset[str]] = frozenset(
     {"workflow", "generation", "step", "iteration", "member", "item_key", "item_index", "phase"}

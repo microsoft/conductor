@@ -47,6 +47,7 @@ from conductor.providers.capabilities import (
 from conductor.providers.copilot_routing import (
     COPILOT_FALLBACK_MODEL,
     RoutingPreferenceError,
+    accepts_routing_tier,
     check_preference_compatibility,
     is_auto_model,
     is_fusion_model,
@@ -3651,6 +3652,89 @@ def _references_loop_variable(template: str, loop_var: str) -> bool:
     return bool(undeclared & {loop_var, "_index", "_key"})
 
 
+def _effective_working_dir(agent: AgentDef, config: WorkflowConfig) -> str | None:
+    """Return the (unrendered) working directory ``agent`` runs in, if declared."""
+    return agent.working_dir or config.workflow.runtime.working_dir
+
+
+def _copilot_session_key_access_errors(config: WorkflowConfig, default_provider: str) -> list[str]:
+    """Refuse a Copilot ``session_key`` shared by agents with different access.
+
+    A continued Copilot session can keep the tools, MCP servers and skills it
+    was created with, so every agent sharing one ``(session_key, working_dir)``
+    must declare the same tools, skills and plugins. Prompt, system prompt and
+    model may differ: each resume re-sends them. A resume cannot clear the
+    reasoning effort, so either all of them set one or none does, nor a Fusion or
+    Auto tier, so once one agent sets a tier every routed agent must. The provider
+    enforces the same rules at run time, where sub-workflows are visible too.
+
+    Args:
+        config: The workflow being validated.
+        default_provider: Provider of agents that do not override it.
+
+    Returns:
+        One error per difference from the first agent on the same session.
+    """
+    errors: list[str] = []
+    runtime = config.workflow.runtime
+    first_by_slot: dict[tuple[str, str | None], tuple[str, object]] = {}
+    effort_by_slot: dict[tuple[str, str | None], tuple[str, bool]] = {}
+    tiered_by_slot: dict[tuple[str, str | None], str] = {}
+    untiered: list[tuple[tuple[str, str | None], str]] = []
+    for agent in [*config.agents, *(fe.agent for fe in config.for_each)]:
+        if not _is_llm_agent(agent) or agent.session_key is None:
+            continue
+        if _resolved_provider_name(agent, default_provider) != "copilot":
+            continue
+        tools = agent.tools if agent.tools is not None else config.tools
+        skills = agent.skills if agent.skills is not None else runtime.skills
+        plugins = agent.plugins if agent.plugins is not None else runtime.plugins
+        access = (
+            # ``None`` is the CLI's default catalog, distinct from ``[]``.
+            None if agent.tools is None and not config.tools else sorted(tools),
+            sorted(skills),
+            sorted(plugin.model_dump_json() for plugin in plugins),
+        )
+        slot = (agent.session_key, _effective_working_dir(agent, config))
+        first_name, first_access = first_by_slot.setdefault(slot, (agent.name, access))
+        if first_access != access:
+            errors.append(
+                f"Agent '{agent.name}' shares session_key '{agent.session_key}' with "
+                f"agent '{first_name}' on the copilot provider, but their tools, skills or "
+                f"plugins differ. A continued Copilot session can keep the access it was "
+                f"created with, so agents sharing a key must declare the same tools, "
+                f"skills and plugins (prompt, system prompt and model may differ). Align "
+                f"them, or give the agents different session_key values."
+            )
+        sets_effort = agent.reasoning is not None or runtime.default_reasoning_effort is not None
+        first_name, first_sets_effort = effort_by_slot.setdefault(slot, (agent.name, sets_effort))
+        if first_sets_effort != sets_effort:
+            errors.append(
+                f"Agent '{agent.name}' shares session_key '{agent.session_key}' with "
+                f"agent '{first_name}' on the copilot provider, but only one of them sets "
+                f"reasoning.effort. A continued Copilot session keeps the effort of the "
+                f"earlier agent when the next one sets none. Set reasoning.effort on both "
+                f"or on neither, or give the agents different session_key values."
+            )
+        model = agent.model or runtime.default_model
+        default_tier = (runtime.default_fusion_tier and is_fusion_model(model)) or (
+            runtime.default_auto_tier and is_auto_model(model)
+        )
+        if agent.fusion_tier or agent.auto_tier or default_tier:
+            tiered_by_slot.setdefault(slot, agent.name)
+        elif accepts_routing_tier(model):
+            untiered.append((slot, agent.name))
+    errors.extend(
+        f"Agent '{name}' shares session_key '{slot[0]}' with agent '{tiered_by_slot[slot]}' "
+        f"on the copilot provider, but sets no fusion_tier or auto_tier while the other "
+        f"agent sets one. A continued Copilot session keeps that tier. Set a tier on both, "
+        f"or give the agents different session_key values."
+        for slot, name in untiered
+        if slot in tiered_by_slot
+    )
+    return errors
+
+
 def _validate_provider_capabilities(
     config: WorkflowConfig,
     workflow_path: Path | None = None,
@@ -4816,24 +4900,26 @@ def _validate_provider_capabilities(
                 f"This provider is not safe to run in parallel."
             )
 
+    # ----- A Copilot session_key must not carry access between agents -----
+    errors.extend(_copilot_session_key_access_errors(config, default_provider))
+
     # ----- Concurrent executions must not share a session -----
     # Two executions resuming one session leaves two CLI processes appending to
-    # one transcript. Sessions are scoped to (session_key, working directory),
-    # so different directories are already distinct sessions and are not
-    # flagged — that is what makes multi-worktree fan-out legal.
-    # ``runtime_working_dir`` is bound at the top of this function.
-
-    def _effective_working_dir(agent: AgentDef) -> str | None:
-        return agent.working_dir or runtime_working_dir
-
+    # one transcript. Each provider scopes sessions to (session_key, working
+    # directory), so different providers or directories are already distinct
+    # sessions and are not flagged — that is what makes multi-worktree fan-out legal.
     for pg in config.parallel:
-        # (session_key, effective working_dir) -> first agent claiming it
-        claimed: dict[tuple[str, str | None], str] = {}
+        # (provider, session_key, effective working_dir) -> first agent claiming it
+        claimed: dict[tuple[str, str, str | None], str] = {}
         for member_name in pg.agents:
             member = agent_by_name.get(member_name)
             if member is None or not _is_llm_agent(member) or member.session_key is None:
                 continue
-            slot = (member.session_key, _effective_working_dir(member))
+            slot = (
+                _resolved_provider_name(member, default_provider),
+                member.session_key,
+                _effective_working_dir(member, config),
+            )
             first = claimed.get(slot)
             if first is not None:
                 errors.append(
@@ -4855,7 +4941,7 @@ def _validate_provider_capabilities(
         # a directory shared by every iteration is unsafe.
         if not _is_llm_agent(fe.agent):
             continue
-        working_dir = _effective_working_dir(fe.agent) or ""
+        working_dir = _effective_working_dir(fe.agent, config) or ""
         if _references_loop_variable(working_dir, fe.as_):
             continue
         errors.append(

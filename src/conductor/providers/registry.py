@@ -19,6 +19,7 @@ from conductor.providers.base import AgentProvider
 from conductor.providers.capabilities import generation_reset_supported
 from conductor.providers.factory import create_provider
 from conductor.providers.resolution import provider_type_for_agent
+from conductor.session_resume import partition_legacy_session_map
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -551,6 +552,19 @@ class ProviderRegistry:
         for provider in self._providers.values():
             if hasattr(provider, "set_resume_session_ids"):
                 provider.set_resume_session_ids(ids)  # type: ignore[union-attr]
+
+    def pending_resume_session_ids(self) -> dict[str, str]:
+        """Return restored ``session_key`` entries of providers not created yet.
+
+        A checkpoint written before such a provider runs must keep them. An
+        active provider exports its own entries, so they are left out here.
+        """
+        explicit, _ = partition_legacy_session_map(self._resume_session_ids)
+        return {
+            key: session_id
+            for key, session_id in explicit.items()
+            if key.partition(":")[0] not in self._providers
+        }
 
     def set_resume_session_cwds(self, cwds: dict[str, str]) -> None:
         """Store session working directories restored from a checkpoint.

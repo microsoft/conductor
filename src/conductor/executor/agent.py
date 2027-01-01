@@ -1931,7 +1931,7 @@ class AgentExecutor:
             agent_name=agent.name,
             suggestion=(
                 "Remove the session_key, or override the agent to a provider that "
-                "continues sessions (claude-agent-sdk). 'conductor validate' "
+                "continues sessions (copilot or claude-agent-sdk). 'conductor validate' "
                 "reports this before a run starts."
             ),
         )

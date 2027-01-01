@@ -2056,6 +2056,24 @@ class TestSharedSessionKeyConcurrency:
         with pytest.raises(ConfigurationError, match="Concurrent executions cannot share"):
             validate_workflow_config(config)
 
+    def test_parallel_members_on_different_providers_pass(self, patch_caps: Any) -> None:
+        """Each provider keeps its own sessions, so one key names two of them."""
+        patch_caps(
+            {
+                "copilot": _caps(session_continuity=True),
+                "claude-agent-sdk": _caps(session_continuity=True),
+            }
+        )
+        config = _build_workflow(
+            agents=[
+                AgentDef(name="a", prompt="hi", session_key="shared"),
+                AgentDef(name="b", prompt="hi", session_key="shared", provider="claude-agent-sdk"),
+            ],
+            parallel=[ParallelGroup(name="grp", agents=["a", "b"])],
+        )
+        config.workflow.entry_point = "grp"
+        validate_workflow_config(config)
+
     def test_parallel_members_with_distinct_keys_pass(self, patch_caps: Any) -> None:
         patch_caps({"copilot": _caps(session_continuity=True)})
         config = _build_workflow(

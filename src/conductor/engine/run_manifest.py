@@ -881,6 +881,13 @@ def _require_agent_backend_capability(
         )
     if backend_name != "local" and agent.dialog is not None:
         raise ConfigurationError(remote_dialog_error(key, backend_name))
+    if backend_name != "local" and agent.session_key is not None:
+        raise ConfigurationError(
+            f"Agent step '{key}' cannot use session_key on remote backend '{backend_name}': "
+            "the runner does not receive the key, so every execution would start a fresh "
+            "session.",
+            suggestion="Run this agent on a local profile, or remove the session_key.",
+        )
     if (
         backend_name != "local"
         and effective_provider == "copilot"

@@ -135,6 +135,47 @@ class ScriptedCopilotClient:
         session.emit(_event("session.idle"))
 
 
+class MetadataClient(ScriptedCopilotClient):
+    """Scripted client that also answers ``get_session_metadata``.
+
+    Every session it created or resumed is known; ``forget`` drops one, as the
+    runtime does when a session is deleted or pruned. ``metadata_error`` makes
+    the lookup itself fail, like an auth or transport error would.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.known: set[str] = set()
+        self.metadata_calls: list[str] = []
+        self.metadata_error: Exception | None = None
+        # Markers whose next send is accepted but never answered, so only an
+        # interrupt (abort) ends the turn.
+        self.silent_once: set[str] = set()
+
+    def forget(self, session_id: str) -> None:
+        self.known.discard(session_id)
+
+    async def create_session(self, **kwargs: Any) -> ScriptedSession:
+        session = await super().create_session(**kwargs)
+        self.known.add(session.session_id)
+        return session
+
+    async def respond(self, session: ScriptedSession, prompt: str) -> None:
+        marker = next((m for m in self.silent_once if f"TASK:{m}" in prompt), None)
+        if marker is not None:
+            self.silent_once.discard(marker)
+            return
+        await super().respond(session, prompt)
+
+    async def get_session_metadata(self, session_id: str) -> Any | None:
+        self.metadata_calls.append(session_id)
+        if self.metadata_error is not None:
+            raise self.metadata_error
+        if session_id not in self.known:
+            return None
+        return {"sessionId": session_id}
+
+
 def scripted_provider(
     client: ScriptedCopilotClient, monkeypatch: pytest.MonkeyPatch, **kwargs: Any
 ) -> CopilotProvider:

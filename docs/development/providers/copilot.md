@@ -86,6 +86,58 @@ runtime, dead-runtime recovery, usage and pricing, and per-agent tool allowlists
   `tests/test_providers/test_copilot_working_dir.py`,
   `tests/test_integration/test_checkpoint_session_isolation.py`.
 
+### Session continuity (`session_key`, #665)
+
+- Keyed sessions live in `_keyed_sessions` (this run, wins) and `_keyed_resume_sessions` (restored),
+  keyed by `(session_key, cwd)` and never by agent name. A keyed call never uses
+  `_take_resume_session` or the recovery ledger, so checkpoint recovery and explicit continuity
+  cannot cross.
+- `_claim_keyed_slot` holds the `(session_key, cwd)` slot and refuses a second claim: the static
+  validator cannot see a keyed agent inside a concurrent `type: workflow` step. `execute()` holds it
+  across retries, backoff and managed teardown, and `send_followup()` until the session disconnected.
+- Access isolation (the main risk): on a warm resume SDK 2.x keeps the previous value of any omitted
+  option and cannot stop MCP servers already running. An execution whose `_access_fingerprint`
+  (tools, MCP servers, skills, plugin agents) differs from the session's is refused before any SDK
+  call; `config/validator.py::_copilot_session_key_access_errors` applies the rule to declarations.
+  Only the digest is checkpointed.
+- The fingerprint MUST leave out MCP header and env **values** (`_mcp_server_identity`; names count):
+  a renewed token is not a change of access. Servers that differ only in such a value therefore
+  count as the same one, and the resume re-sends the current agent's value.
+- `_keyed_resume_options` re-sends every resolved create option, and MUST send the access options and
+  `system_message` even when empty. `available_tools` is omitted only for the default catalog.
+- The runtime restores an omitted effort and tier, even after a disconnect and with another model
+  (checked live). An unset tier is therefore sent as `default`. No resume option clears an effort,
+  and a model without efforts then fails the turn, so the fingerprint and the validator refuse a key
+  where only some executions set one.
+- A Fusion tier is restored the same way, also when the next model is `auto`, and
+  `set_auto_tier(None)` takes the session out of Fusion (checked live).
+  `_KeyedSession.has_routing_tier` records that some execution set a tier, and a later `fusion` or
+  `auto` agent without one is refused. It is checkpointed as a `+tier` suffix of `<access>`.
+- `get_session_metadata()` returning `None` logs a warning and creates a fresh session. Any other
+  lookup or resume failure propagates; the keyed path never silently starts over.
+- A retry resumes the keyed session and sends the prompt into it again (an unkeyed retry creates a
+  new session): starting over would drop the turns of earlier agents.
+- `_attached_keyed_sessions` keeps every keyed handle until its `disconnect()` succeeds. One is left
+  over after a failed or cancelled disconnect, or an interrupt that no guidance follow-up claims. The
+  next keyed execution disconnects it first (`_release_attached_session`); if that keeps failing the
+  agent fails, because the session's tools and MCP servers may still be running. Repeating a
+  `session.detach` is safe: the runtime reports success for a session it no longer holds (checked
+  against SDK 2.0.1). A runtime restart drops the handles, since the dead process held them.
+- Checked against a live runtime: an interrupted prompt stays in the history and the partial text
+  does not, so the next agent may also finish that request.
+- Managed workspaces own a fresh client per call, so every keyed resume there is cold; the same map,
+  checks and re-send apply.
+- Checkpoint entries are `copilot:["<key>", "<cwd>", "<access>"]`, restored ones included.
+  Malformed entries are skipped, and `reset_for_generation()` clears both maps.
+- Usage is per execution: a resumed session's earlier calls are not billed again. `aca` keeps
+  `session_continuity=False` (ephemeral sandboxes). The capability describes the provider, not the
+  placement: `run_manifest.py::_require_agent_backend_capability` refuses a keyed agent on a remote
+  backend, because `AgentSpec` does not carry the key.
+- Tests: `tests/test_providers/test_copilot_session_key.py`,
+  `tests/test_providers/test_copilot_session_key_managed.py`,
+  `tests/test_config/test_validator_session_key_access.py`,
+  `tests/test_integration/test_copilot_session_key_continuity.py`.
+
 ### BYOK model budgets (`model_limits`, #603)
 
 - `ProviderSettings.model_limits` maps exact model IDs to complete `CopilotModelLimits` profiles
@@ -288,7 +340,8 @@ runtime, dead-runtime recovery, usage and pricing, and per-agent tool allowlists
 - [ ] Model-entry change (`byok_model`, `byok_model_limits`) re-sent on create, resume, failed-resume
       fallback, dialog and managed continuation, and pinned to `ProviderModelConfig`.
 - [ ] Session kwargs change applied to create, resume, and dialog paths, and mapped to its SDK
-      option group in `_sdk_session_options`.
+      option group in `_sdk_session_options`. An access-relevant option also joins
+      `_access_fingerprint`, and `_keyed_resume_options` sends it even when empty.
 - [ ] Anything touching `_client`/`_started` keeps the invalidate-before-rebuild order and
       invalidates the decision-model catalog.
 - [ ] Allowlist change covered in `tests/test_providers/test_copilot_tools_allowlist.py` for both
@@ -328,5 +381,5 @@ repeated event double-billed.
 - [Configuration: Copilot Fusion and Auto
   routing](../../configuration.md#copilot-fusion-and-auto-routing)
 - Examples: `examples/copilot-local-llm.yaml`, `examples/copilot-existing-runtime.yaml`,
-  `examples/copilot-fusion.yaml`
+  `examples/copilot-fusion.yaml`, `examples/copilot-session-key.yaml`
 - [Providers (shared contract)](../providers.md)

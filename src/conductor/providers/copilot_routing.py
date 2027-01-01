@@ -64,6 +64,11 @@ def is_auto_model(model: str | None) -> bool:
     return normalize_model(model) == AUTO_MODEL
 
 
+def accepts_routing_tier(model: str | None) -> bool:
+    """Whether a ``fusion_tier`` or ``auto_tier`` can apply to ``model``."""
+    return is_fusion_model(model) or is_auto_model(model)
+
+
 def is_routing_selector(model: str | None) -> bool:
     """Whether ``model`` names a runtime routing selector rather than one model."""
     return normalize_model(model) in ROUTING_SELECTOR_MODELS
@@ -150,7 +155,7 @@ def check_preference_compatibility(
             f"{subject} sets both fusion_tier and auto_tier; they are mutually exclusive"
         )
     described = f"its model is {model!r}" if model is not None else "it has no model set"
-    if fusion_tier is not None and not (is_fusion_model(model) or is_auto_model(model)):
+    if fusion_tier is not None and not accepts_routing_tier(model):
         raise RoutingPreferenceError(
             f"{subject} sets fusion_tier={fusion_tier!r} but {described}; "
             f"fusion_tier requires model '{FUSION_MODEL}' (or '{AUTO_MODEL}')"

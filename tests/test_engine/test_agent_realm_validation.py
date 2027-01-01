@@ -456,6 +456,30 @@ def test_remote_dialog_rejected_by_validate_and_manifest(kind: str) -> None:
         WorkflowEngine(config, execution_environment=environment)
 
 
+@pytest.mark.parametrize("kind", ["docker", "aca"])
+def test_remote_session_key_rejected_by_validate_and_manifest(kind: str) -> None:
+    # Requirement: a key the remote runner never receives must not start fresh sessions silently.
+    config = _config()
+    config.agents[0] = config.agents[0].model_copy(update={"session_key": "investigation"})
+    environment = _environment(kind)
+    with pytest.raises(ConfigurationError, match="session_key.*remote"):
+        _validate(config, environment)
+    with pytest.raises(ConfigurationError, match="session_key.*remote"):
+        compile_run_manifest(config, workflow_path=None, environment=environment)
+    with pytest.raises(ConfigurationError, match="session_key.*remote"):
+        WorkflowEngine(config, execution_environment=environment)
+
+
+def test_local_profile_accepts_session_key() -> None:
+    # Requirement: only remote placement loses the key; a local profile keeps continuity.
+    config = _config()
+    config.agents[0] = config.agents[0].model_copy(
+        update={"session_key": "investigation", "execution": None}
+    )
+    _validate(config, _environment("local"))
+    compile_run_manifest(config, workflow_path=None, environment=_environment("local"))
+
+
 @pytest.mark.parametrize(
     "name",
     [
