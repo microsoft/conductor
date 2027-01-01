@@ -2026,6 +2026,119 @@ class TestStaleGateClosing:
         assert summary.status == "running"
 
 
+class TestConcurrentGateSummary:
+    """RunSummary retains every open presentation while exposing the newest."""
+
+    @pytest.mark.parametrize("resolve_first", ["batch[0]", "batch[1]"])
+    def test_resolving_one_gate_keeps_the_other_open(
+        self, tmp_path: Path, resolve_first: str
+    ) -> None:
+        path = tmp_path / "run.events.jsonl"
+        presentations = [
+            _event("workflow_started", {"workflow_name": "wf"}),
+            _event(
+                "gate_presented",
+                {
+                    "agent_name": "review",
+                    "prompt_id": "shared-token",
+                    "prompt": "First?",
+                    "subworkflow_path": ["batch[0]"],
+                },
+            ),
+            _event(
+                "gate_presented",
+                {
+                    "agent_name": "review",
+                    "prompt_id": "shared-token",
+                    "prompt": "Second?",
+                    "subworkflow_path": ["batch[1]"],
+                },
+            ),
+        ]
+        other = "batch[1]" if resolve_first == "batch[0]" else "batch[0]"
+        first_resolution = _event(
+            "gate_resolved",
+            {
+                "agent_name": "review",
+                "prompt_id": "shared-token",
+                "subworkflow_path": [resolve_first],
+            },
+        )
+        _write_jsonl(path, [*presentations, first_resolution])
+
+        summary = derive_run_summary(_make_record(tmp_path))
+
+        assert summary.status == "at-gate"
+        assert summary.gate is not None
+        assert summary.gate.subworkflow_path == [other]
+        assert summary.gate.prompt == ("Second?" if other == "batch[1]" else "First?")
+
+        _write_jsonl(
+            path,
+            [
+                *presentations,
+                first_resolution,
+                _event(
+                    "gate_resolved",
+                    {
+                        "agent_name": "review",
+                        "prompt_id": "shared-token",
+                        "subworkflow_path": [other],
+                    },
+                ),
+            ],
+        )
+        completed = derive_run_summary(_make_record(tmp_path))
+        assert completed.gate is None
+        assert completed.status == "running"
+
+    @pytest.mark.parametrize("closing_type", ["subworkflow_completed", "subworkflow_failed"])
+    @pytest.mark.parametrize("closing_slot", ["batch[0]", "batch[1]"])
+    def test_parent_close_clears_only_its_child_slot(
+        self, tmp_path: Path, closing_type: str, closing_slot: str
+    ) -> None:
+        path = tmp_path / "run.events.jsonl"
+        _write_jsonl(
+            path,
+            [
+                _event("workflow_started", {"workflow_name": "wf"}),
+                _event(
+                    "gate_presented",
+                    {
+                        "agent_name": "review",
+                        "prompt_id": "review:0",
+                        "prompt": "First?",
+                        "subworkflow_path": ["batch[0]"],
+                    },
+                ),
+                _event(
+                    "gate_presented",
+                    {
+                        "agent_name": "review",
+                        "prompt_id": "review:1",
+                        "prompt": "Second?",
+                        "subworkflow_path": ["batch[1]"],
+                    },
+                ),
+                _event(
+                    closing_type,
+                    {
+                        "agent_name": "batch",
+                        "parent_path": [],
+                        "slot_key": closing_slot,
+                    },
+                ),
+            ],
+        )
+
+        summary = derive_run_summary(_make_record(tmp_path))
+
+        assert summary.status == "at-gate"
+        assert summary.gate is not None
+        sibling = "batch[1]" if closing_slot == "batch[0]" else "batch[0]"
+        assert summary.gate.subworkflow_path == [sibling]
+
+
 class TestQuestionsNodeCloses:
     """A `questions` node closes with `questions_completed`, not
     `agent_completed` -- so it showed as "running" for the rest of the run,

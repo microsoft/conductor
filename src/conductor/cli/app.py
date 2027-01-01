@@ -3337,6 +3337,13 @@ def gate_respond(
             help="Additional input text for the gate response.",
         ),
     ] = None,
+    prompt_id: Annotated[
+        str | None,
+        typer.Option(
+            "--prompt-id",
+            help="Exact presentation token when multiple gates are open.",
+        ),
+    ] = None,
     token: Annotated[
         str | None,
         typer.Option(
@@ -3354,7 +3361,7 @@ def gate_respond(
     )
     from conductor.cli.gate import _gate_respond_impl
 
-    _gate_respond_impl(port, choice, agent, input_text, token)
+    _gate_respond_impl(port, choice, agent, input_text, token, prompt_id=prompt_id)
 
 
 @app.command(rich_help_panel="Environment")

@@ -77,17 +77,24 @@ exists.
 
 - The engine registers each presentation (`WebDashboard.register_gate`, a
   `conductor.gate_resolution.GateRegistration`) before it emits `gate_presented`, and
-  `unregister_gate` clears it only if it is still the current registration, so cleanup from an
-  older waiter can never clear a newer prompt.
+  the dashboard retains every registration in presentation order. `unregister_gate` removes
+  only that registration object, so resolving one concurrent gate cannot clear another.
+  Each registration carries the engine's slot-key `subworkflow_path` (empty at the root).
 - WebSocket `gate_response` and `POST /api/gate-respond` share `submit_gate_response`: target
-  validation, then the registration's `submit`, which validates the choice (and, for a timed
-  choice with `prompt_for`, its text) and claims it at ingress. HTTP returns 200 only when the
-  response won, 409 when the gate is closed, stale, already answered or past its deadline, and
-  422 for an invalid or incomplete response; a refused WebSocket response gets a
+  selection, then that registration's `submit`, which validates the choice (and, for a timed
+  choice with `prompt_for`, its text) and claims it at ingress. A `prompt_id` selects exactly
+  that registration and must agree with its agent name. Without one, the response is accepted
+  only when exactly one registration matches the agent and it is untimed; an ambiguous response
+  is never guessed. HTTP returns 200 only when the response won, 409 when the gate is closed, stale,
+  already answered or past its deadline, and 422 for an invalid or incomplete response; a
+  refused WebSocket response gets a
   `gate_response_rejected` message on that socket only, scoped by `prompt_id`. A timed prompt
   requires `prompt_id`; an untimed one still accepts token-less legacy responses.
 - `/api/gate-status` adds `step_type`, `timed` and, when timed, `deadline`, a freshly computed
-  `remaining_seconds` and the declared `timeout` fallback.
+  `remaining_seconds` and the declared `timeout` fallback. Its legacy top-level fields describe
+  the most recently presented open gate, while `gates` lists every open gate in presentation
+  order with the per-gate fields and `subworkflow_path`. `waiting` stays true until all
+  registrations close.
 - The store keeps `gate_deadline`, `gate_activation_id`, `gate_timeout`, `gate_timed_out` and
   `resolved_by` per node, resets them on every presentation, and ignores a `gate_resolved` /
   `gate_timed_out` whose `prompt_id` is not the open prompt. `gate_timed_out` is explanatory and

@@ -194,6 +194,13 @@ records, and retention are in [CLI and runs](cli-and-runs.md); user-facing behav
 - `RunSummary.gate_resolvable` is computed once in `src/conductor/fleet/summary.py` (true iff the
   record has a dashboard port). A gate on a plain foreground (`fg`) run is displayed but cannot be
   resolved from the TUI; screens read the flag rather than re-deriving it from `mode`.
+- `RunSummary` keeps only one public `gate` field, but the scanner must retain every open
+  registration internally. The field names the most recently presented gate that remains open;
+  resolving it advances to the next open one, and the run stays `at-gate` until none remain.
+  Resolve events match `prompt_id` plus `subworkflow_path`, not agent name alone. A later step or
+  completion still closes an old unpaired `gate_presented` event from legacy logs, scoped to that
+  same path and agent. A parent `subworkflow_completed`/`subworkflow_failed` also closes gates
+  below its emitted `slot_key`, without affecting sibling slots.
 - Collect before submit (#620): `src/conductor/fleet/tui/actions.py::resolve_gate` MUST NOT post
   a choice whose `option_details` entry declares a nonempty `prompt_for` until
   `GateInputModal` returns confirmed text, which is forwarded verbatim as `_gate_respond_impl`'s
@@ -223,17 +230,17 @@ records, and retention are in [CLI and runs](cli-and-runs.md); user-facing behav
   any event type `_scan_events` starts branching on to `_SUMMARY_EVENT_TYPES`
   (`tests/test_fleet/test_summary.py::TestScanAgentDetailsPrefilterEquivalence`).
 - `src/conductor/fleet/summary.py::_scan_events` is generation-aware: each root `workflow_started`
-  (a resume always writes another) resets status, gate, and open steps and replaces topology, name,
-  cwd, and inputs, but does NOT reset token/cost totals, which accumulate across generations
-  (`tests/test_fleet/test_summary.py::TestResumedRunGenerations`).
+  (a resume always writes another) resets status, all open gates, and open steps and replaces
+  topology, name, cwd, and inputs, but does NOT reset token/cost totals, which accumulate across
+  generations (`tests/test_fleet/test_summary.py::TestResumedRunGenerations`).
 - Continue-as-new (#669): a root `run_continued` marker (in `_SUMMARY_EVENT_TYPES`) starts the
-  next generation in the same process. `_scan_events` resets status, gate, and open steps but keeps
-  topology, name, cwd, and inputs; `_scan_agent_details` also resets every row's status to
-  `pending`, and `_scan_step_events` drops the step's stale prompt, output, and activity. Lifetime
-  tokens, cost, and billing still come only from summing completion events: NEVER add the marker's
-  `lifetime_usage`, which restates them. `RunSummary.generation` and `HistoryEntry.generation` come
-  only from root `workflow_started`/`run_continued` `data.generation` (`None` for an unannotated
-  log), so the prefiltered and unfiltered scans agree
+  next generation in the same process. `_scan_events` resets status, all open gates, and open
+  steps but keeps topology, name, cwd, and inputs; `_scan_agent_details` also resets every row's
+  status to `pending`, and `_scan_step_events` drops the step's stale prompt, output, and
+  activity. Lifetime tokens, cost, and billing still come only from summing completion events:
+  NEVER add the marker's `lifetime_usage`, which restates them. `RunSummary.generation` and
+  `HistoryEntry.generation` come only from root `workflow_started`/`run_continued`
+  `data.generation` (`None` for an unannotated log), so the prefiltered and unfiltered scans agree
   (`tests/test_fleet/test_summary.py::TestContinuedRunGenerations`).
 - Status comes only from explicit markers (`gate_presented`, `gate_resolved`,
   `workflow_completed`, `workflow_failed`), never from timing.

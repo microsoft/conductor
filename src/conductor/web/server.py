@@ -127,14 +127,11 @@ class WebDashboard:
         self._client_tasks: dict[WebSocket, asyncio.Task[None]] = {}
         self._closing_tasks: set[asyncio.Task[None]] = set()
 
-        # The prompt currently open for dashboard/HTTP responses, registered
-        # by the engine BEFORE it publishes ``gate_presented``. Every response,
-        # WebSocket or HTTP, is validated and claimed against it at ingress
-        # (single winner, see ``conductor.gate_resolution``), so a duplicate,
-        # stale or late response is refused rather than acknowledged and
-        # dropped. Its ``prompt_id`` distinguishes successive prompts under one
-        # name (a ``questions`` node, a loop-back), see issue #376.
-        self._gate_registration: GateRegistration | None = None
+        # Prompts open for dashboard/HTTP responses, in presentation order.
+        # Each engine registers before publishing ``gate_presented``. Every
+        # response is selected by its prompt identity and claimed at ingress
+        # against that registration's resolver.
+        self._gate_registrations: list[GateRegistration] = []
 
         # Dialog response channel (web client → engine)
         self._dialog_response_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
@@ -1617,27 +1614,29 @@ class WebDashboard:
     def register_gate(self, registration: GateRegistration) -> None:
         """Open a prompt for dashboard and HTTP responses.
 
-        Called by the engine before it publishes ``gate_presented``. Replaces
-        any previous registration: only one prompt is open at a time.
+        Called by the engine before it publishes ``gate_presented``.
         """
-        self._gate_registration = registration
+        self._gate_registrations.append(registration)
 
     def unregister_gate(self, registration: GateRegistration) -> None:
-        """Close ``registration`` if it is still the open prompt.
+        """Remove exactly ``registration`` by identity.
 
-        A no-op otherwise, so cleanup from an older waiter can never clear a
-        newer prompt's registration.
+        A no-op when it is already gone, so duplicate cleanup cannot affect a
+        different presentation.
         """
-        if self._gate_registration is registration:
-            self._gate_registration = None
+        for index, open_registration in enumerate(self._gate_registrations):
+            if open_registration is registration:
+                del self._gate_registrations[index]
+                return
 
     def gate_status_payload(self) -> dict[str, Any]:
-        """The ``/api/gate-status`` body for the currently open prompt."""
-        reg = self._gate_registration
+        """The ``/api/gate-status`` body for all open prompts."""
+        reg = self._gate_registrations[-1] if self._gate_registrations else None
         payload: dict[str, Any] = {
             "waiting": reg is not None,
             "agent_name": reg.agent_name if reg is not None else None,
             "prompt_id": reg.prompt_id if reg is not None else None,
+            "gates": [self._gate_status_entry(open_reg) for open_reg in self._gate_registrations],
         }
         if reg is not None:
             payload["step_type"] = reg.step_type
@@ -1649,8 +1648,27 @@ class WebDashboard:
                 payload["timeout"] = dict(reg.timeout or {})
         return payload
 
-    def _validate_gate_target(self, agent_name: str, prompt_id: str | None = None) -> str | None:
-        """Validate that a gate response targets the currently-waiting prompt.
+    @staticmethod
+    def _gate_status_entry(registration: GateRegistration) -> dict[str, Any]:
+        """Serialize one open gate for ``/api/gate-status``."""
+        payload: dict[str, Any] = {
+            "agent_name": registration.agent_name,
+            "prompt_id": registration.prompt_id,
+            "step_type": registration.step_type,
+            "timed": registration.timed,
+            "subworkflow_path": list(registration.subworkflow_path),
+        }
+        if registration.timed:
+            payload["activation_id"] = registration.activation_id
+            payload["deadline"] = registration.deadline
+            payload["remaining_seconds"] = remaining_seconds(registration.deadline, time.time())
+            payload["timeout"] = dict(registration.timeout or {})
+        return payload
+
+    def _select_gate_registration(
+        self, agent_name: str, prompt_id: str | None = None
+    ) -> tuple[GateRegistration | None, str | None]:
+        """Select the one registration an incoming response may claim.
 
         Args:
             agent_name: The agent name the response is addressed to.
@@ -1659,29 +1677,84 @@ class WebDashboard:
                 without a token (legacy clients); a timed prompt requires it.
 
         Returns:
-            An error message string if no gate is waiting, the name does not
-            match, the response targets a prompt that has already moved on,
-            or a timed prompt's token is missing; otherwise None.
+            The selected registration and no error, or ``(None, error)``.
         """
-        reg = self._gate_registration
-        if reg is None:
-            return "No human gate is currently waiting for a response"
-        if agent_name != reg.agent_name:
-            return (
-                f"Gate response targets agent {agent_name!r} but the "
-                f"waiting gate is {reg.agent_name!r}"
+        registrations = self._gate_registrations
+        if not registrations:
+            return None, "No human gate is currently waiting for a response"
+
+        if len(registrations) == 1:
+            registration = registrations[0]
+            if agent_name != registration.agent_name:
+                return None, (
+                    f"Gate response targets agent {agent_name!r} but the "
+                    f"waiting gate is {registration.agent_name!r}"
+                )
+            if (
+                prompt_id is not None
+                and registration.prompt_id is not None
+                and prompt_id != registration.prompt_id
+            ):
+                return None, (
+                    f"Gate response targets prompt {prompt_id!r} but the "
+                    f"waiting prompt is {registration.prompt_id!r}"
+                )
+            if registration.timed and prompt_id is None:
+                return None, (
+                    f"Gate {registration.agent_name!r} has a deadline, so a response must "
+                    "name its prompt_id (read it from /api/gate-status)"
+                )
+            return registration, None
+
+        if prompt_id is not None:
+            matches = [
+                registration
+                for registration in registrations
+                if registration.prompt_id == prompt_id
+            ]
+            if not matches:
+                return None, (
+                    f"Gate response targets prompt {prompt_id!r}, but no open gate has "
+                    "that prompt_id"
+                )
+            if len(matches) > 1:
+                return None, (
+                    f"Multiple open gates use prompt_id {prompt_id!r}; the response is ambiguous"
+                )
+            registration = matches[0]
+            if agent_name != registration.agent_name:
+                return None, (
+                    f"Gate response targets agent {agent_name!r} but the "
+                    f"waiting gate is {registration.agent_name!r}"
+                )
+            return registration, None
+
+        matches = [
+            registration for registration in registrations if registration.agent_name == agent_name
+        ]
+        if len(matches) == 1 and not matches[0].timed:
+            return matches[0], None
+        if len(matches) > 1:
+            return None, (
+                f"Multiple human gates are waiting for agent {agent_name!r}; "
+                "supply prompt_id to select one"
             )
-        if prompt_id is not None and reg.prompt_id is not None and prompt_id != reg.prompt_id:
-            return (
-                f"Gate response targets prompt {prompt_id!r} but the "
-                f"waiting prompt is {reg.prompt_id!r}"
+
+        if len(matches) == 1:
+            registration = matches[0]
+            return None, (
+                f"Gate {registration.agent_name!r} has a deadline, so a response must "
+                "name its prompt_id (read it from /api/gate-status)"
             )
-        if reg.timed and prompt_id is None:
-            return (
-                f"Gate {reg.agent_name!r} has a deadline, so a response must name its "
-                "prompt_id (read it from /api/gate-status)"
-            )
-        return None
+        names = ", ".join(repr(registration.agent_name) for registration in registrations)
+        return None, (
+            f"Gate response targets agent {agent_name!r}, but the waiting gates are {names}"
+        )
+
+    def _validate_gate_target(self, agent_name: str, prompt_id: str | None = None) -> str | None:
+        """Validate a response target, retaining the single-gate error contract."""
+        _, error = self._select_gate_registration(agent_name, prompt_id)
+        return error
 
     def submit_gate_response(self, msg: dict[str, Any]) -> GateSubmitOutcome:
         """Validate and claim one response; shared by the WebSocket and HTTP paths.
@@ -1694,13 +1767,14 @@ class WebDashboard:
         prompt_id = msg.get("prompt_id")
         if prompt_id is not None and not isinstance(prompt_id, str):
             return GateSubmitOutcome(False, 422, "prompt_id must be a string")
-        target_error = self._validate_gate_target(str(msg.get("agent_name", "")), prompt_id)
+        registration, target_error = self._select_gate_registration(
+            str(msg.get("agent_name", "")), prompt_id
+        )
         if target_error is not None:
             return GateSubmitOutcome(False, 409, target_error)
-        reg = self._gate_registration
-        assert reg is not None  # noqa: S101 — validated above
+        assert registration is not None  # noqa: S101 — validated above
         try:
-            return reg.submit(msg)
+            return registration.submit(msg)
         except Exception as exc:  # noqa: BLE001 — a bad response must not crash the server
             logger.warning("Gate response handler failed", exc_info=True)
             return GateSubmitOutcome(False, 422, f"Invalid gate response: {exc}")

@@ -2474,6 +2474,111 @@ class TestSubWorkflowDashboardPath:
             ("batch[2]",),
         }
 
+    async def test_concurrent_for_each_subworkflow_gates_answer_oldest_first(
+        self, tmp_workflow_dir: Path
+    ) -> None:
+        """A real dashboard routes answers to concurrent child resolvers."""
+        from conductor.engine.workflow import RunContext
+        from conductor.web.server import WebDashboard
+
+        _write_yaml(
+            tmp_workflow_dir / "child.yaml",
+            """\
+            workflow:
+              name: child
+              entry_point: review
+              runtime:
+                provider: copilot
+              input:
+                item: {type: string}
+              limits:
+                max_iterations: 5
+            agents:
+              - name: review
+                type: human_gate
+                prompt: "Review {{ workflow.input.item }}?"
+                options:
+                  - {label: Approve, value: approve, route: "$end"}
+                  - {label: Reject, value: reject, route: "$end"}
+            output:
+              item: "{{ workflow.input.item }}"
+              decision: "{{ review.output.selected }}"
+            """,
+        )
+        parent_path = tmp_workflow_dir / "parent.yaml"
+        parent_path.write_text("dummy", encoding="utf-8")
+        config = WorkflowConfig(
+            workflow=WorkflowDef(
+                name="parent-gates",
+                entry_point="batch",
+                runtime=RuntimeConfig(provider="copilot"),
+                input={"items": InputDef(type="array", default=["oldest", "newest"])},
+                limits=LimitsConfig(max_iterations=10),
+            ),
+            agents=[],
+            for_each=[
+                ForEachDef(
+                    name="batch",
+                    type="for_each",
+                    source="workflow.input.items",
+                    **{"as": "item"},
+                    max_concurrent=2,
+                    agent=WorkflowStepDef(
+                        name="runner",
+                        workflow="child.yaml",
+                        input_mapping={"item": "{{ item }}"},
+                    ),
+                    routes=[RouteDef(to="$end")],
+                )
+            ],
+            output={
+                "first_decision": "{{ batch.outputs[0].decision }}",
+                "second_decision": "{{ batch.outputs[1].decision }}",
+            },
+        )
+        emitter = WorkflowEventEmitter()
+        dashboard = WebDashboard(emitter, host="127.0.0.1", port=0)
+        engine = WorkflowEngine(
+            config,
+            CopilotProvider(mock_handler=lambda *args: {}),
+            workflow_path=parent_path,
+            event_emitter=emitter,
+            web_dashboard=dashboard,
+            run_context=RunContext(bg_mode=True),
+        )
+
+        run = asyncio.create_task(engine.run({}))
+        for _ in range(500):
+            status = dashboard.gate_status_payload()
+            if len(status["gates"]) == 2:
+                break
+            await asyncio.sleep(0.01)
+        else:
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+            pytest.fail("two concurrent human gates were not presented")
+
+        gates = status["gates"]
+        assert [gate["subworkflow_path"] for gate in gates] == [["batch[0]"], ["batch[1]"]]
+        answers = {"batch[0]": "reject", "batch[1]": "approve"}
+        for gate in gates:
+            path = gate["subworkflow_path"][0]
+            outcome = dashboard.submit_gate_response(
+                {
+                    "agent_name": gate["agent_name"],
+                    "selected_value": answers[path],
+                    "prompt_id": gate["prompt_id"],
+                }
+            )
+            assert outcome.accepted
+
+        result = await asyncio.wait_for(run, timeout=5)
+        assert result == {
+            "first_decision": "reject",
+            "second_decision": "approve",
+        }
+        assert dashboard.gate_status_payload()["waiting"] is False
+
 
 class TestRegistrySubWorkflowResolution:
     """Tests for _resolve_subworkflow_path with registry references."""

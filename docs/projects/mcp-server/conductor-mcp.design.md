@@ -1148,8 +1148,9 @@ nobody is watching. Three things make that visible rather than silent:
 - Every status query reports `status: "at-gate"` with the gate's prompt, its
   options, and the dashboard approval URL — `GateInfo` already carries
   `agent_name` / `prompt` / `options` / `option_details` parsed from
-  `gate_presented`, which is strictly richer than the live `GET
-  /api/gate-status`'s `{waiting, agent_name, prompt_id}`.
+  `gate_presented`. Live `GET /api/gate-status` keeps those top-level fields
+  for the newest presentation and also returns every open registration through
+  its ordered `gates` array.
 - `conductor_await_run` returns on reaching a gate rather than burning its
   budget waiting for one to resolve itself; its timeout text names the approval
   URL as the next action.

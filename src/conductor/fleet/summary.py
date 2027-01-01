@@ -170,6 +170,8 @@ class GateInfo:
     """Declared fallback (``choose``, ``choose_label``, ``description``)."""
     step_type: str | None = None
     """``"questions"`` for one question of a questions step."""
+    subworkflow_path: list[str] = field(default_factory=list)
+    """Slot-key path locating the gate inside concurrent sub-workflows."""
 
 
 @dataclass(frozen=True)
@@ -634,6 +636,7 @@ class _ScanResult:
 
     status: RunStatus = "running"
     gate: GateInfo | None = None
+    open_gates: list[GateInfo] = field(default_factory=list)
     open_steps: list[tuple[str, str, float]] = field(default_factory=list)
     total_tokens: int = 0
     total_cost_usd: float | None = None
@@ -690,6 +693,35 @@ def _extract_topology(data: dict[str, Any]) -> RunTopology:
     return RunTopology(entry_point=data.get("entry_point"), agents=agents)
 
 
+def _event_context_path(data: dict[str, Any]) -> tuple[str, ...]:
+    """Return a normalized slot-key context path from an event payload."""
+    raw = data.get("subworkflow_path")
+    if not isinstance(raw, list) or not all(isinstance(part, str) for part in raw):
+        return ()
+    return tuple(raw)
+
+
+def _same_gate(gate: GateInfo, data: dict[str, Any], *, context: tuple[str, ...]) -> bool:
+    """Match a gate event by prompt identity and sub-workflow path."""
+    if tuple(gate.subworkflow_path) != context:
+        return False
+    prompt_id = data.get("prompt_id")
+    if isinstance(prompt_id, str) and gate.prompt_id is not None:
+        return prompt_id == gate.prompt_id
+    if isinstance(gate.prompt_id, str) and prompt_id is not None:
+        return False
+    return gate.agent_name == str(data.get("agent_name", ""))
+
+
+def _refresh_open_gate(result: _ScanResult) -> None:
+    """Expose the newest open gate and keep aggregate status at-gate."""
+    result.gate = result.open_gates[-1] if result.open_gates else None
+    if result.gate is not None:
+        result.status = "at-gate"
+    elif result.status == "at-gate":
+        result.status = "running"
+
+
 def _scan_events(events: Iterable[dict[str, Any]]) -> _ScanResult:
     """Single pass over event dicts deriving status, gate, current step, and totals.
 
@@ -735,16 +767,96 @@ def _scan_events(events: Iterable[dict[str, Any]]) -> _ScanResult:
         data = evt.get("data")
         if not isinstance(data, dict):
             data = {}
-        # `_dashboard_context_path`-stamped events (`engine/workflow.py`)
-        # originate from a nested sub-workflow engine, not the root run.
-        # A nested agent can share a root agent's name, so scanning these
-        # would corrupt the root agent's status/timing/usage -- skip
-        # anything outside the root context. This is also what keeps a
-        # nested sub-workflow's own `workflow_started` from being mistaken
-        # for a resume boundary.
-        if data.get("subworkflow_path"):
-            continue
+        context = _event_context_path(data)
         ts = evt.get("timestamp")
+        gate_closed_by_step = False
+
+        if etype == "gate_presented":
+            name = str(data.get("agent_name", ""))
+            result.open_gates = [
+                gate
+                for gate in result.open_gates
+                if not (tuple(gate.subworkflow_path) == context and gate.agent_name == name)
+            ]
+            prompt_id = data.get("prompt_id")
+            activation_id = data.get("activation_id")
+            deadline = _finite_float(data.get("deadline"))
+            timeout = data.get("timeout")
+            step_type = data.get("step_type")
+            result.open_gates.append(
+                GateInfo(
+                    agent_name=name,
+                    prompt=str(data.get("prompt", "")),
+                    options=[str(o) for o in (data.get("options") or [])],
+                    option_details=[
+                        o for o in (data.get("option_details") or []) if isinstance(o, dict)
+                    ],
+                    prompt_id=prompt_id if isinstance(prompt_id, str) else None,
+                    activation_id=activation_id if isinstance(activation_id, str) else None,
+                    deadline=deadline,
+                    timeout=dict(timeout) if isinstance(timeout, dict) else None,
+                    step_type=step_type if isinstance(step_type, str) else None,
+                    subworkflow_path=list(context),
+                )
+            )
+        elif etype in ("gate_resolved", "gate_timed_out"):
+            result.open_gates = [
+                gate for gate in result.open_gates if not _same_gate(gate, data, context=context)
+            ]
+        elif etype == "questions_completed":
+            name = str(data.get("agent_name", ""))
+            result.open_gates = [
+                gate
+                for gate in result.open_gates
+                if not (tuple(gate.subworkflow_path) == context and gate.agent_name == name)
+            ]
+        elif etype in (
+            "workflow_started",
+            "run_continued",
+            "workflow_completed",
+            "workflow_failed",
+        ):
+            if not context:
+                result.open_gates = []
+            else:
+                result.open_gates = [
+                    gate
+                    for gate in result.open_gates
+                    if tuple(gate.subworkflow_path)[: len(context)] != context
+                ]
+        elif etype in ("agent_started", "parallel_agent_started"):
+            name = str(data.get("agent_name", ""))
+            result.open_gates = [
+                gate
+                for gate in result.open_gates
+                if not (tuple(gate.subworkflow_path) == context and name != gate.agent_name)
+            ]
+        elif etype in _AGENT_CLOSE_EVENT_TYPES | _AGENT_FAILED_EVENT_TYPES:
+            name = str(data.get("agent_name", ""))
+            gate_closed_by_step = any(
+                tuple(gate.subworkflow_path) == context and name == gate.agent_name
+                for gate in result.open_gates
+            )
+            result.open_gates = [
+                gate
+                for gate in result.open_gates
+                if not (tuple(gate.subworkflow_path) == context and name == gate.agent_name)
+            ]
+            if etype in ("subworkflow_completed", "subworkflow_failed"):
+                slot_key = data.get("slot_key")
+                if isinstance(slot_key, str):
+                    child_context = (*context, slot_key)
+                    result.open_gates = [
+                        gate
+                        for gate in result.open_gates
+                        if tuple(gate.subworkflow_path)[: len(child_context)] != child_context
+                    ]
+        _refresh_open_gate(result)
+
+        # Nested events are relevant to open gates, but otherwise must not
+        # affect root step/usage accounting or generation state.
+        if context:
+            continue
 
         if etype in ("workflow_started", "run_continued"):
             # Only the two generation markers set this, so the prefiltered
@@ -756,6 +868,7 @@ def _scan_events(events: Iterable[dict[str, Any]]) -> _ScanResult:
         if etype == "run_continued":
             result.status = "running"
             result.gate = None
+            result.open_gates = []
             result.open_steps = []
             continue
 
@@ -787,6 +900,7 @@ def _scan_events(events: Iterable[dict[str, Any]]) -> _ScanResult:
             # deliberately untouched -- see the docstring.
             result.status = "running"
             result.gate = None
+            result.open_gates = []
             result.open_steps = []
             continue
 
@@ -800,32 +914,21 @@ def _scan_events(events: Iterable[dict[str, Any]]) -> _ScanResult:
                 result.open_steps.append(("agent", str(name), float(ts)))
             if result.status == "paused":
                 result.status = "running"
-            # A step starting means the run is executing, not waiting on a
-            # human -- so any gate still on record is stale. Needed because
-            # `gate_resolved` is not guaranteed: a `questions` node emitted
-            # only `gate_presented` until the engine was fixed to pair them,
-            # and every log written before that fix still has the unpaired
-            # events in it. Without this, such a run shows "at gate" forever.
-            if result.gate is not None and str(name) != result.gate.agent_name:
-                result.gate = None
-                if result.status == "at-gate":
-                    result.status = "running"
+            # The pre-processing branch above closes a same-context legacy
+            # unpaired gate when a different step starts. Nested gates have a
+            # different context and remain open.
 
         elif etype in _AGENT_CLOSE_EVENT_TYPES:
             name = data.get("agent_name")
             if name is not None:
                 _close_step(result.open_steps, "agent", str(name))
             if etype == "gate_resolved":
-                result.status = "running"
-                result.gate = None
-            elif (
-                result.gate is not None and name is not None and str(name) == result.gate.agent_name
-            ):
+                _refresh_open_gate(result)
+            elif gate_closed_by_step:
                 # The agent that presented the gate has finished, so the gate
                 # went with it even if no `gate_resolved` was ever written
                 # (see the note in the `agent_started` branch above).
-                result.gate = None
-                if result.status == "at-gate":
+                if result.gate is None and result.status == "at-gate":
                     result.status = "running"
             elif etype in _USAGE_COMPLETION_EVENT_TYPES:
                 tokens = _finite_float(data.get("tokens"))
@@ -866,56 +969,27 @@ def _scan_events(events: Iterable[dict[str, Any]]) -> _ScanResult:
             if name is not None:
                 _close_step(result.open_steps, "for_each", str(name))
 
-        elif etype == "gate_presented":
-            result.status = "at-gate"
-            prompt_id = data.get("prompt_id")
-            activation_id = data.get("activation_id")
-            deadline = _finite_float(data.get("deadline"))
-            timeout = data.get("timeout")
-            step_type = data.get("step_type")
-            result.gate = GateInfo(
-                agent_name=str(data.get("agent_name", "")),
-                prompt=str(data.get("prompt", "")),
-                options=[str(o) for o in (data.get("options") or [])],
-                option_details=[
-                    o for o in (data.get("option_details") or []) if isinstance(o, dict)
-                ],
-                prompt_id=prompt_id if isinstance(prompt_id, str) else None,
-                activation_id=activation_id if isinstance(activation_id, str) else None,
-                deadline=deadline,
-                timeout=dict(timeout) if isinstance(timeout, dict) else None,
-                step_type=step_type if isinstance(step_type, str) else None,
-            )
-
-        elif etype == "gate_timed_out":
-            # The deadline decided the open prompt. Close it only if it is the
-            # one on record (a matching or legacy token-less gate); the paired
-            # `gate_resolved` that follows closes it again harmlessly. Status
-            # comes from these events, never from a countdown reaching zero.
-            gate = result.gate
-            prompt_id = data.get("prompt_id")
-            if gate is not None and (
-                gate.prompt_id is None or prompt_id is None or gate.prompt_id == prompt_id
-            ):
-                result.gate = None
-                if result.status == "at-gate":
-                    result.status = "running"
+        elif etype in ("gate_presented", "gate_timed_out"):
+            _refresh_open_gate(result)
 
         elif etype == "agent_paused":
-            result.status = "paused"
+            if not result.open_gates:
+                result.status = "paused"
 
         elif etype == "agent_resumed":
             # Guarded so a late resume can't mask a gate or terminal outcome.
-            if result.status == "paused":
+            if result.status == "paused" and not result.open_gates:
                 result.status = "running"
 
         elif etype == "workflow_completed":
             result.status = "completed"
             result.gate = None
+            result.open_gates = []
 
         elif etype == "workflow_failed":
             result.status = "failed"
             result.gate = None
+            result.open_gates = []
             # A plain agent's unhandled exception has no per-agent failure
             # event of its own -- it propagates straight here. Close the
             # matching open step (if any) via `workflow_failed`'s own

@@ -242,7 +242,7 @@ is not set), Conductor prints a notice with the dashboard URL and the
 
 - Resolve each gate from the dashboard's decision modal, or
 - Run `conductor gate respond --port <port> --choice <value>` (optionally
-  `--agent <name>` and `--input "<text>"`), or
+  `--agent <name>`, `--prompt-id <id>` and `--input "<text>"`), or
 - Pass `--skip-gates` to auto-select the first option at every gate.
 
 The same behavior applies to `conductor resume --web-bg`.
@@ -1262,6 +1262,7 @@ conductor gate respond [OPTIONS]
 | `--choice VALUE` | `-c` | Selected gate option value (**required**) |
 | `--agent NAME` | `-a` | Gate agent name (auto-discovered via `/api/gate-status` when omitted) |
 | `--input TEXT` | | Additional free-text input for the gate response |
+| `--prompt-id ID` | | Exact gate presentation to answer when multiple gates are open |
 | `--token SECRET` | | Auth token (also reads from `CONDUCTOR_GATE_TOKEN` env var) |
 
 ### Authentication
@@ -1287,17 +1288,28 @@ once an earlier one supplies a value.
 
 ### Auto-Discovery
 
-When `--agent` is omitted, `conductor gate respond` queries `GET /api/gate-status` on the specified port. If a gate is currently waiting, its agent name is used automatically and printed to the console. If no gate is waiting, the command exits with code 1.
+The command queries `GET /api/gate-status` before sending a response. With one
+open gate, the existing auto-discovery behavior is unchanged. With several
+open gates:
 
-The status is read even when `--agent` is given, and the waiting prompt's
-`prompt_id` is sent back with the response. A `questions` step (or a gate
-reached again through a loop-back) presents several prompts under one name, so
-the token makes sure the answer lands on the prompt that was open when you ran
-the command; if the run has moved on, the response is refused instead of being
-applied to a later prompt.
-If status discovery fails, the command exits 1 with the original error and
-retry guidance, even with `--agent`; it never sends a response without
-discovering the waiting prompt.
+- `--prompt-id` selects exactly that presentation; `--agent` must match it if
+  supplied.
+- Otherwise `--agent` may select a gate only when exactly one open gate has
+  that name.
+- If no gate matches, the command reports that specifically; if several
+  match, it reports an ambiguous selection. Either case sends nothing, exits
+  1, and lists each open gate's sub-workflow path, agent name, and `prompt_id`.
+
+The selected `prompt_id` is sent with the response. A `questions` step (or a
+gate reached again through a loop-back) may present several prompts under one
+name, and concurrent sub-workflows may expose several at once, so the token
+prevents an answer from landing on a different prompt. If the run has moved
+on, the response is refused rather than applied to a later prompt.
+
+An older server without the `gates` array remains supported: the command uses
+the legacy top-level gate fields as a single open gate. If status discovery
+fails, the command exits 1 with the original error and retry guidance and
+does not send a response.
 
 ### Gate timeouts
 
@@ -1325,6 +1337,9 @@ conductor gate respond --port 8080 --choice approve
 
 # Resolve a specific named gate
 conductor gate respond -p 8080 -c reject --agent review-gate
+
+# Resolve an exact presentation among concurrent gates
+conductor gate respond -p 8080 -c approve --prompt-id review-gate:abc123
 
 # Pass additional free-text input
 conductor gate respond -p 8080 -c approve --input "Looks good, ship it"

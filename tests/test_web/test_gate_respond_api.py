@@ -295,6 +295,7 @@ class TestGateStatus:
             data = resp.json()
             assert data["waiting"] is False
             assert data["agent_name"] is None
+            assert data["gates"] == []
 
     def test_gate_waiting(self) -> None:
         _, dashboard = _make_dashboard()
@@ -306,6 +307,35 @@ class TestGateStatus:
             data = resp.json()
             assert data["waiting"] is True
             assert data["agent_name"] == "review-gate"
+            assert [gate["agent_name"] for gate in data["gates"]] == ["review-gate"]
+            assert data["gates"][0]["subworkflow_path"] == []
+
+    def test_two_gate_status_uses_newest_at_top_level_and_preserves_order(self) -> None:
+        _, dashboard = _make_dashboard()
+        park_gate(
+            dashboard,
+            "old",
+            "old:1",
+            subworkflow_path=["batch[0]"],
+        )
+        park_gate(
+            dashboard,
+            "new",
+            "new:1",
+            subworkflow_path=["batch[1]"],
+        )
+
+        with make_client(dashboard) as client:
+            data = client.get("/api/gate-status").json()
+
+        assert data["waiting"] is True
+        assert (data["agent_name"], data["prompt_id"]) == ("new", "new:1")
+        assert [gate["prompt_id"] for gate in data["gates"]] == ["old:1", "new:1"]
+        assert [gate["subworkflow_path"] for gate in data["gates"]] == [
+            ["batch[0]"],
+            ["batch[1]"],
+        ]
+        assert "gates" not in data["gates"][0]
 
     def test_gate_cleared_after_response(self) -> None:
         """wait_for_gate_response unregisters its prompt on return."""

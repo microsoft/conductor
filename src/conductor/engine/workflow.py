@@ -7842,6 +7842,7 @@ class WorkflowEngine:
                 agent_name=gate_prompt.name,
                 prompt_id=gate_prompt.prompt_id,
                 submit=_submit,
+                subworkflow_path=list(self._dashboard_context_path),
                 timed=timeout is not None,
                 deadline=timeout.deadline if timeout is not None else None,
                 activation_id=timeout.activation_id if timeout is not None else None,
