@@ -23,6 +23,7 @@ import { buildGraphElements, collectExpandableContextKeys, type GraphNodeData, t
 import { nodeKey, parseNodeKey, isGroupExpansionKey, parseForEachSlotKey } from '@/lib/node-id';
 import { anchoredViewport, nextAnchorHint, type AnchorHintResult } from '@/lib/graph-anchor';
 import { claimCameraForAnimation, isCameraAnimating } from '@/lib/camera-authority';
+import { revealAndCenter } from '@/lib/reveal-node';
 import { AgentNode } from './AgentNode';
 import { ScriptNode } from './ScriptNode';
 import { SetNode } from './SetNode';
@@ -512,6 +513,7 @@ function WorkflowGraphInner() {
         </Controls>
         <FitViewKeyboardShortcut />
         <FitViewOnContextSwitch viewPathKey={viewPathKey} />
+        <RevealRequestHandler />
         <DeepLinkHandler />
       </ReactFlow>
     </div>
@@ -628,6 +630,22 @@ function FitViewOnContextSwitch({ viewPathKey }: { viewPathKey: string }) {
       setTimeout(() => claimedFitView(fitView), FIT_VIEW_DELAY_MS);
     }
   }, [viewPathKey, fitView]);
+
+  return null;
+}
+
+function RevealRequestHandler() {
+  const request = useWorkflowStore((state) => state.revealRequest);
+  const { fitView, getInternalNode } = useReactFlow();
+
+  useEffect(() => {
+    if (!request) return undefined;
+    return revealAndCenter(
+      request,
+      { fitView, getInternalNode },
+      () => useWorkflowStore.getState().clearNodeReveal(request.id),
+    );
+  }, [request, fitView, getInternalNode]);
 
   return null;
 }

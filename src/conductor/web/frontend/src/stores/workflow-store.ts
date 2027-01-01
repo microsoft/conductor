@@ -282,6 +282,16 @@ export interface ForEachGroup {
 export type WorkflowStatus = 'pending' | 'running' | 'completed' | 'failed';
 export type WsStatus = 'connecting' | 'connected' | 'disconnected' | 'reconnecting';
 
+export interface NodeRevealTarget {
+  contextPath: number[];
+  selectedNodeId: string | null;
+  centerNodeId: string | null;
+}
+
+export interface NodeRevealRequest extends NodeRevealTarget {
+  id: number;
+}
+
 /** A single subworkflow execution context — isolated state for one invocation. */
 export interface SubworkflowContext {
   /** Agent in the parent that triggered this subworkflow */
@@ -488,6 +498,11 @@ interface WorkflowState {
    */
   expandedContexts: Set<string>;
 
+  /** A reveal originating outside ReactFlow (for example, the decisions panel). */
+  revealRequest: NodeRevealRequest | null;
+  /** User-controlled panel preference for the current page session. */
+  pendingPanelCollapsed: boolean;
+
   // Replay mode state
   replayMode: boolean;
   replayEvents: WorkflowEvent[];
@@ -519,6 +534,11 @@ interface WorkflowState {
 
   /** Collapse a set of subworkflow context keys (difference). */
   collapseContexts: (contextKeys: string[]) => void;
+
+  /** Queue a root-framed reveal for the graph to consume. */
+  requestNodeReveal: (target: NodeRevealTarget) => void;
+  clearNodeReveal: (requestId: number) => void;
+  setPendingPanelCollapsed: (collapsed: boolean) => void;
 
   // Computed: get the currently viewed context's data
   getViewedContext: () => {
@@ -954,6 +974,8 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
   activeContextPath: [],
   viewContextPath: [],
   expandedContexts: new Set<string>(),
+  revealRequest: null,
+  pendingPanelCollapsed: false,
   replayMode: false,
   replayEvents: [],
   replayPosition: 0,
@@ -1188,6 +1210,27 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
       }
       return changed ? { expandedContexts: next } : {};
     });
+  },
+
+  requestNodeReveal: (target) => {
+    set((state) => ({
+      revealRequest: {
+        ...target,
+        id: (state.revealRequest?.id ?? 0) + 1,
+      },
+    }));
+  },
+
+  clearNodeReveal: (requestId) => {
+    set((state) =>
+      state.revealRequest?.id === requestId
+        ? { revealRequest: null }
+        : {},
+    );
+  },
+
+  setPendingPanelCollapsed: (collapsed) => {
+    set({ pendingPanelCollapsed: collapsed });
   },
 
   // Latch replay mode without waiting on the event payload. `setReplayMode`
@@ -2260,6 +2303,10 @@ const eventHandlers: Record<string, (state: MutableState, data: Record<string, u
     const data = _data as unknown as GatePresentedData;
     const t = activeTarget(state, _data);
     const nd = ensureNode(t.nodes, data.agent_name);
+    nd.type =
+      data.step_type === 'questions' || nd.type === 'questions'
+        ? 'questions'
+        : 'human_gate';
     nd.status = 'waiting';
     nd.options = data.options;
     nd.option_details = data.option_details;
@@ -2320,7 +2367,9 @@ const eventHandlers: Record<string, (state: MutableState, data: Record<string, u
     const data = _data as unknown as QuestionsPresentedData;
     const t = activeTarget(state, _data);
     const nd = ensureNode(t.nodes, data.agent_name, 'questions');
+    nd.type = 'questions';
     nd.status = 'waiting';
+    nd.prompt = data.prompt ?? nd.prompt;
     nd.questions_total = data.total;
     nd.questions_answered_count = 0;
     nd.questions_skipped_count = 0;

@@ -170,6 +170,10 @@ The `--web` flag starts a real-time browser dashboard showing:
 - DAG visualization of the workflow graph with live node state updates
 - Agent detail panel with rendered prompt, reasoning, tool calls, and output
 - Streaming activity as agents execute (reasoning chunks, tool invocations)
+- A pending-decisions panel for every waiting `human_gate` and `questions` step,
+  including decisions inside deeply nested sub-workflows. Selecting a row
+  expands its ancestor containers, selects the graph node, and centers it
+  without leaving the root workflow.
 
 The `--web-bg` flag is a convenience shortcut: it forks a background process running the workflow with the dashboard, prints the URL, and exits the CLI immediately. The background process shuts down automatically after the workflow completes and all browser clients disconnect.
 
@@ -244,6 +248,12 @@ is not set), Conductor prints a notice with the dashboard URL and the
 - Run `conductor gate respond --port <port> --choice <value>` (optionally
   `--agent <name>` and `--input "<text>"`), or
 - Pass `--skip-gates` to auto-select the first option at every gate.
+
+The dashboard header shows the number of pending decisions while a decision is
+open. The panel opens automatically for the first decision on the page; after
+you close it, it stays closed until you reopen it with that header button. The
+same panel follows the scrubbed position in replay mode, but replay decisions
+remain read-only.
 
 The same behavior applies to `conductor resume --web-bg`.
 
