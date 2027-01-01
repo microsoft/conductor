@@ -11,6 +11,70 @@ Pending changes are collected as fragment files in [`changelog.d/`](changelog.d/
 and compiled into this file at release time.
 
 <!-- towncrier release notes start -->
+## [0.1.62] - 2027-01-01
+
+### Added
+
+- **Experimental Apple provider**: use `provider: apple` for on-device text
+  and structured output on Apple Silicon with macOS 27 or later. No API key or
+  cloud fallback is used. Explicitly configured MCP tools can use stdio,
+  Streamable HTTP or SSE; tools and downstream steps can still send data off
+  device. Resuming interrupted work can repeat tool actions.
+
+  Enable Apple Intelligence, let the model assets download, and install the
+  version-matched signed and notarized helper with the release installer. For
+  wheel or standalone installs, follow the [manual helper installation steps](docs/providers/apple.md#install-and-check-readiness).
+  Check readiness with `conductor doctor --provider apple --check`. If a workflow
+  was started with `--provider apple`, omit the provider override on resume or
+  specify `apple` again; start a new run to change the default. (#783)
+- **Dashboard pending decisions**: a left-side panel lists waiting human gates
+  and questions, including those in nested workflows and parallel iterations.
+  Each row shows the path and a prompt preview, plus a countdown for timed gates.
+  Select a row to expand and center its node without leaving the root workflow.
+  The header and browser tab show the pending count. The panel remembers being
+  collapsed for the page session. Paused gates are excluded; replay is read-only
+  and shows recorded deadlines instead of live countdowns. (#785)
+
+### Fixed
+
+- **Output diagnostics**: redact registered secrets before formatting or
+  truncating output-validation errors. Warnings about unwrapped output no
+  longer echo the selected value or discarded field names. (#784)
+- **MCP connection cleanup**: preserve the original startup error or
+  cancellation when teardown also fails or times out. Runs that require
+  confirmed cleanup no longer report success when a partially opened connection
+  could not be verified closed. (#784)
+- **Provider diagnostics**: `conductor doctor` prints provider repair
+  suggestions on consoles that cannot display the suggestion emoji. (#784)
+- **Updates from prerelease wheels**: `conductor update` recognizes installed
+  versions such as `0.3.0b1` and can offer the stable release of the same version. (#784)
+- **Dashboard dialogs**: hide and reopen a live dialog without losing its unsent
+  draft or resetting the graph view. Selecting a pending decision also preserves
+  the draft. Replay shows dialog transcripts without reply or engagement controls. (#785)
+- **Dashboard deep links**: a link that is still waiting for its target no
+  longer overrides a newer node selection or shows a stale error after you
+  select a node in the graph or pending-decisions panel. (#785)
+- **Dashboard graphs**: workflows containing only parallel or `for_each` groups
+  now render and expand correctly, including nested workflows. Deep links no
+  longer mistake a group-only root for an empty graph. (#785)
+- **Concurrent human gates**: answer open gates independently and in any order,
+  including gates in nested workflows. Fleet keeps the run `at-gate` while any
+  gate is open and shows nested paths. `GET /api/gate-status` adds a `gates` list
+  with each gate's `subworkflow_path`; its existing top-level fields still
+  represent the newest open gate.
+
+  For automation that previously relied on the newest gate, pass `--prompt-id`
+  to `conductor gate respond` or its deprecated `gate-respond` alias. A unique
+  `--agent` match also works. If no gate or more than one matches, the CLI lists
+  the open gates, sends no response and exits with status 1. Single-gate CLI
+  discovery and legacy status payloads remain supported. Direct API responses
+  without a prompt ID still require exactly one matching untimed gate. (#786)
+- **Parallel iteration paths**: duplicate `for_each` keys, including keys that
+  look identical after secret redaction, now get distinct sub-workflow paths.
+  Dashboard links and Fleet can distinguish their gates without exposing raw
+  secrets. Iteration output keys are unchanged. (#786)
+
+
 ## [0.1.61] - 2027-01-01
 
 ### Fixed
