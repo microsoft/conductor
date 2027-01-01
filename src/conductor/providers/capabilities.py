@@ -398,6 +398,8 @@ _PROVIDER_CLASS_PATHS: Final[dict[str, str]] = {
     "hermes": "conductor.providers.hermes:HermesProvider",
     "aca": "conductor.providers.aca:AcaRuntimeProvider",
     "apple": "conductor.providers.apple:AppleProvider",
+    "cursor": "conductor.providers.cursor:CursorProvider",
+    "antigravity": "conductor.providers.antigravity:AntigravityProvider",
 }
 
 # Provider names that appear in the schema / factory but are not yet

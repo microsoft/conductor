@@ -2234,7 +2234,8 @@ def _validate_secret_references(
     local_mcp_consumer = any(
         isinstance(step, AgentDef)
         and step.tools != []
-        and provider_type_for_agent(step, config.workflow.runtime.provider.name) != "hermes"
+        and provider_type_for_agent(step, config.workflow.runtime.provider.name)
+        not in {"hermes", "cursor", "antigravity"}
         and backend_for(key, step) == "local"
         for key, step in _executable_steps(config)
     )
@@ -2396,7 +2397,8 @@ def _validate_secret_references(
         if (
             isinstance(step, AgentDef)
             and step.tools != []
-            and provider_type_for_agent(step, config.workflow.runtime.provider.name) != "hermes"
+            and provider_type_for_agent(step, config.workflow.runtime.provider.name)
+            not in {"hermes", "cursor", "antigravity"}
         ):
             step_secrets = (
                 [secret for secret in step.execution.secrets if secret.scope == "agent"]

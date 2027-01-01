@@ -122,6 +122,15 @@ _CREDENTIAL_SPECS: dict[str, _CredentialSpec] = {
     "apple": _CredentialSpec(
         optional_auth_note="On-device; no API credentials. Requires Apple Silicon and macOS 27+."
     ),
+    "cursor": _CredentialSpec(
+        env_vars=("CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"),
+        optional_auth_note=(
+            "authenticates via `agent login`; CURSOR_API_KEY / CURSOR_AUTH_TOKEN are optional"
+        ),
+    ),
+    "antigravity": _CredentialSpec(
+        optional_auth_note="authenticates via Antigravity CLI login (`agy`)",
+    ),
 }
 
 # Update-check opt-out env var (mirrors cli/update.py so diagnostics does not
@@ -508,6 +517,14 @@ def _sdk_available(name: str) -> bool:
             from conductor.providers._apple.installation import helper_installed
 
             return helper_installed()
+        if name == "cursor":
+            from conductor.providers.cursor import is_cursor_cli_available
+
+            return is_cursor_cli_available()
+        if name == "antigravity":
+            from conductor.providers.antigravity import is_antigravity_cli_available
+
+            return is_antigravity_cli_available()
     except Exception:  # noqa: BLE001 - diagnostics must never raise
         return False
     return False

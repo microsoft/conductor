@@ -1123,7 +1123,8 @@ def _compile_mcp_secret_uses(
     local_consumer = any(
         isinstance(step, AgentDef)
         and step.tools != []
-        and provider_type_for_agent(step, config.workflow.runtime.provider.name) != "hermes"
+        and provider_type_for_agent(step, config.workflow.runtime.provider.name)
+        not in {"hermes", "cursor", "antigravity"}
         and profiles[key].backend == "local"
         for key, step in _iter_executable_steps(config)
     )
@@ -1216,7 +1217,8 @@ def _compile_mcp_secret_uses(
         if (
             isinstance(step, AgentDef)
             and step.tools != []
-            and provider_type_for_agent(step, config.workflow.runtime.provider.name) != "hermes"
+            and provider_type_for_agent(step, config.workflow.runtime.provider.name)
+            not in {"hermes", "cursor", "antigravity"}
         ):
             step_secrets = (
                 [secret for secret in step.execution.secrets if secret.scope == "agent"]

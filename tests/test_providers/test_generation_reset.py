@@ -150,7 +150,9 @@ def test_registered_provider_refusal_uses_yaml_name() -> None:
 
 
 def test_capability_declarations() -> None:
-    for name in ("copilot", "claude", "openai", "claude-agent-sdk", "hermes", "apple"):
+    for name in (
+        "copilot", "claude", "openai", "claude-agent-sdk", "hermes", "apple", "cursor", "antigravity"
+    ):
         assert get_capabilities(name).generation_reset is True
     assert get_capabilities("aca").generation_reset is False
 

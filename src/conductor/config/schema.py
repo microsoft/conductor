@@ -1405,7 +1405,17 @@ def _validate_skill_entries(entries: list[str]) -> list[str]:
     return entries
 
 
-ProviderName = Literal["copilot", "openai", "claude", "claude-agent-sdk", "hermes", "aca", "apple"]
+ProviderName = Literal[
+    "copilot",
+    "openai",
+    "claude",
+    "claude-agent-sdk",
+    "hermes",
+    "aca",
+    "apple",
+    "cursor",
+    "antigravity",
+]
 """Canonical set of supported agent provider names.
 
 Used by :attr:`AgentDef.provider` and :attr:`ProviderSettings.name` so the
@@ -2760,6 +2770,48 @@ class ProviderSettings(BaseModel):
     Set to ``True`` to explicitly disable context file loading.
     """
 
+    cli_path: str | None = None
+    """Explicit path to the CLI executable. Supported by ``cursor`` and ``antigravity``."""
+
+    cursor_mode: Literal["agent", "plan", "ask"] | None = None
+    """Execution mode for Cursor CLI (``agent`` default, ``plan``, or ``ask``). Cursor-only."""
+
+    cursor_force: bool | None = None
+    """Pass ``--force`` to Cursor CLI for non-interactive tool execution.
+
+    Defaults to ``True``. Cursor-only.
+    """
+
+    cursor_sandbox: Literal["enabled", "disabled"] | None = None
+    """Pass ``--sandbox enabled|disabled`` to Cursor CLI. Cursor-only."""
+
+    cursor_trust: bool | None = None
+    """Pass ``--trust`` to Cursor CLI to skip workspace trust prompts.
+
+    Defaults to ``True``. Cursor-only.
+    """
+
+    cursor_approve_mcps: bool | None = None
+    """Pass ``--approve-mcps`` to Cursor CLI to auto-approve ambient MCP servers. Cursor-only."""
+
+    agy_mode: Literal["auto", "accept-edits", "plan"] | None = None
+    """Execution mode for Antigravity CLI (``auto``, ``accept-edits``, or ``plan``).
+
+    Antigravity-only.
+    """
+
+    agy_sandbox: bool | None = None
+    """Pass ``--sandbox`` to Antigravity CLI for terminal restrictions. Antigravity-only."""
+
+    agy_skip_permissions: bool | None = None
+    """Pass ``--dangerously-skip-permissions`` to Antigravity CLI.
+
+    Defaults to ``True``. Antigravity-only.
+    """
+
+    agy_disable_slash_commands: bool | None = None
+    """Pass ``--disable-slash-commands`` to Antigravity CLI (default ``True``). Antigravity-only."""
+
     pool_endpoint: str | None = None
     """Azure Container Apps dynamic-sessions pool management endpoint. Aca-only.
 
@@ -2864,7 +2916,7 @@ class ProviderSettings(BaseModel):
                     f"Provider fields {extras} are only supported when name='copilot'. "
                     "Structured provider config for other providers is not yet implemented."
                 )
-        if self.name not in ("copilot", "openai", "claude", "hermes") and (
+        if self.name not in ("copilot", "openai", "claude", "hermes", "cursor") and (
             self.base_url is not None or self.api_key is not None
         ):
             raise ValueError(
@@ -2918,6 +2970,36 @@ class ProviderSettings(BaseModel):
 
         if self.hermes_skip_context_files is not None and self.name != "hermes":
             raise ValueError("'hermes_skip_context_files' is only supported when name='hermes'.")
+
+        if self.cli_path is not None and self.name not in ("cursor", "antigravity"):
+            raise ValueError(
+                "'cli_path' is only supported when name='cursor' or name='antigravity'."
+            )
+
+        cursor_only_fields = {
+            "cursor_mode": self.cursor_mode,
+            "cursor_force": self.cursor_force,
+            "cursor_sandbox": self.cursor_sandbox,
+            "cursor_trust": self.cursor_trust,
+            "cursor_approve_mcps": self.cursor_approve_mcps,
+        }
+        if self.name != "cursor":
+            extras = sorted(k for k, v in cursor_only_fields.items() if v is not None)
+            if extras:
+                raise ValueError(f"Provider fields {extras} are only supported when name='cursor'.")
+
+        agy_only_fields = {
+            "agy_mode": self.agy_mode,
+            "agy_sandbox": self.agy_sandbox,
+            "agy_skip_permissions": self.agy_skip_permissions,
+            "agy_disable_slash_commands": self.agy_disable_slash_commands,
+        }
+        if self.name != "antigravity":
+            extras = sorted(k for k, v in agy_only_fields.items() if v is not None)
+            if extras:
+                raise ValueError(
+                    f"Provider fields {extras} are only supported when name='antigravity'."
+                )
 
         if self.azure is not None and self.type != "azure":
             raise ValueError("'azure' options require type='azure'")

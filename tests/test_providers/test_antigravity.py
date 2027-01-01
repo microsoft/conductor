@@ -1,0 +1,454 @@
+"""Unit tests for AntigravityProvider (Antigravity CLI `agy`)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from conductor.config.schema import (
+    AgentDef,
+    OutputField,
+    ProviderSettings,
+    ReasoningConfig,
+)
+from conductor.exceptions import ProviderError, ValidationError, failure_kind_of
+from conductor.execution.types import ManagedWorkspaceContext
+from conductor.providers._cli_subprocess import SubprocessStreamResult
+from conductor.providers.antigravity import AntigravityProvider
+from conductor.providers.capabilities import get_capabilities
+from conductor.providers.factory import create_provider
+from conductor.session_resume import InvocationIdentity, invocation_scope
+
+
+def _make_ndjson(events: list[dict[str, Any]]) -> list[str]:
+    return [json.dumps(e) for e in events]
+
+
+def _fake_stream(
+    lines: list[str],
+    *,
+    returncode: int = 0,
+    stderr: str = "",
+    interrupted: bool = False,
+    timed_out: bool = False,
+    captured: list[dict[str, Any]] | None = None,
+) -> Any:
+    async def _runner(
+        cmd: list[str],
+        *,
+        stdin_payload: bytes,
+        cwd: str,
+        env: dict[str, str] | None,
+        on_line: Any,
+        interrupt_signal: asyncio.Event | None = None,
+        timeout_seconds: float | None = None,
+        provider_name: str,
+    ) -> SubprocessStreamResult:
+        if captured is not None:
+            captured.append(
+                {
+                    "cmd": list(cmd),
+                    "stdin": stdin_payload.decode("utf-8"),
+                    "cwd": cwd,
+                    "timeout_seconds": timeout_seconds,
+                }
+            )
+        for line in lines:
+            on_line(line)
+        return SubprocessStreamResult(
+            returncode=returncode,
+            stderr=stderr,
+            interrupted=interrupted,
+            timed_out=timed_out,
+        )
+
+    return _runner
+
+
+@pytest.fixture
+def agy_provider() -> AntigravityProvider:
+    with patch(
+        "conductor.providers.antigravity.resolve_cli_binary", return_value="/usr/local/bin/agy"
+    ):
+        return AntigravityProvider()
+
+
+class TestAntigravityCapabilitiesAndInit:
+    def test_capabilities_contract(self) -> None:
+        caps = get_capabilities("antigravity")
+        assert caps.tier == "experimental"
+        assert caps.mcp_tools is False
+        assert caps.workflow_tools_passthrough is False
+        assert caps.streaming_events is True
+        assert caps.agent_reasoning_events is False
+        assert caps.reasoning_effort == ("low", "medium", "high", "xhigh", "max")
+        assert caps.structured_output == "native"
+        assert caps.interrupt is True
+        assert caps.max_session_seconds is True
+        assert caps.checkpoint_resume is True
+        assert caps.session_continuity is True
+        assert caps.generation_reset is True
+        assert caps.usage_tracking is True
+        assert caps.concurrent_safe is True
+        assert caps.working_dir is True
+        assert caps.skills is True
+        assert caps.plugins is False
+
+    def test_missing_binary_raises(self) -> None:
+        with (
+            patch("conductor.providers.antigravity.resolve_cli_binary", return_value=None),
+            pytest.raises(ProviderError, match="Antigravity CLI"),
+        ):
+            AntigravityProvider()
+
+    @pytest.mark.asyncio
+    async def test_factory_rejects_temperature_and_max_tokens(self) -> None:
+        with patch(
+            "conductor.providers.antigravity.resolve_cli_binary", return_value="/usr/local/bin/agy"
+        ):
+            with pytest.raises(ProviderError, match="temperature"):
+                await create_provider("antigravity", validate=False, temperature=0.3)
+            with pytest.raises(ProviderError, match="max_tokens"):
+                await create_provider("antigravity", validate=False, max_tokens=256)
+
+    def test_provider_settings_field_compatibility(self) -> None:
+        ps = ProviderSettings(
+            name="antigravity",
+            cli_path="/custom/agy",
+            agy_mode="accept-edits",
+            agy_sandbox=True,
+            agy_skip_permissions=False,
+            agy_disable_slash_commands=True,
+        )
+        assert ps.name == "antigravity"
+        assert ps.agy_mode == "accept-edits"
+
+        with pytest.raises(ValueError, match="only supported when name='antigravity'"):
+            ProviderSettings(name="cursor", agy_sandbox=True)
+
+
+class TestAntigravityExecution:
+    @pytest.mark.asyncio
+    async def test_streaming_events_effort_and_usage(
+        self, agy_provider: AntigravityProvider, tmp_path: Path
+    ) -> None:
+        events_seen: list[tuple[str, dict[str, Any]]] = []
+        captured: list[dict[str, Any]] = []
+        lines = _make_ndjson(
+            [
+                {"event": "init", "conversation_id": "conv-1", "init": {"cwd": str(tmp_path)}},
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": "conv-1",
+                        "step_index": 0,
+                        "state": "DONE",
+                        "step_type": "user_input",
+                    },
+                },
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": "conv-1",
+                        "step_index": 1,
+                        "state": "ACTIVE",
+                        "step_type": "read_file",
+                    },
+                },
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": "conv-1",
+                        "step_index": 1,
+                        "state": "DONE",
+                        "step_type": "read_file",
+                    },
+                },
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": "conv-1",
+                        "step_index": 2,
+                        "state": "ACTIVE",
+                        "step_type": "agent_response",
+                        "text_delta": "PONG",
+                    },
+                },
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": "conv-1",
+                        "step_index": 2,
+                        "state": "DONE",
+                        "step_type": "agent_response",
+                        "text_delta": "\n",
+                        "usage": {
+                            "input_tokens": 1200,
+                            "output_tokens": 20,
+                            "thinking_tokens": 10,
+                            "cache_read_tokens": 300,
+                            "total_tokens": 1220,
+                        },
+                    },
+                },
+                {
+                    "event": "result",
+                    "result": {
+                        "conversation_id": "conv-1",
+                        "status": "SUCCESS",
+                        "response": "PONG\n",
+                        "num_turns": 1,
+                        "usage": {
+                            "input_tokens": 1200,
+                            "output_tokens": 20,
+                            "thinking_tokens": 10,
+                            "cache_read_tokens": 300,
+                            "total_tokens": 1220,
+                        },
+                    },
+                },
+            ]
+        )
+
+        agent = AgentDef(
+            name="pinger",
+            model="gemini-4-neon-high",
+            prompt="Say PONG",
+            system_prompt="Keep it short.",
+            working_dir=str(tmp_path),
+            reasoning=ReasoningConfig(effort="high"),
+        )
+        with patch(
+            "conductor.providers.antigravity.run_streaming_subprocess",
+            new=_fake_stream(lines, captured=captured),
+        ):
+            output = await agy_provider.execute(
+                agent,
+                {},
+                "Say PONG",
+                event_callback=lambda et, data: events_seen.append((et, data)),
+            )
+
+        assert output.content == {"text": "PONG\n"}
+        assert output.model == "gemini-4-neon-high"
+        assert output.input_tokens == 1200
+        assert output.output_tokens == 20
+        assert output.cache_read_tokens == 300
+        assert output.tokens_used == 1220
+        assert output.last_call_input_tokens == 1200
+        assert output.continuation_state == "conv-1"
+
+        cmd = captured[0]["cmd"]
+        assert "--input-format" in cmd
+        assert "--output-format" in cmd
+        assert "--effort" in cmd and cmd[cmd.index("--effort") + 1] == "high"
+        assert "--model" in cmd and cmd[cmd.index("--model") + 1] == "gemini-4-neon-high"
+        assert "--disable-slash-commands" in cmd
+        assert cmd[-2:] == ["-p", ""]
+
+        stdin_obj = json.loads(captured[0]["stdin"])
+        assert stdin_obj["event"] == "user"
+        assert "<system>" in stdin_obj["message"]["content"]
+        assert "Say PONG" in stdin_obj["message"]["content"]
+
+        event_types = [t for t, _ in events_seen]
+        assert "agent_turn_start" in event_types
+        assert "agent_tool_start" in event_types
+        assert "agent_tool_complete" in event_types
+        assert "agent_message" in event_types
+
+    @pytest.mark.asyncio
+    async def test_native_json_schema_structured_output(
+        self, agy_provider: AntigravityProvider, tmp_path: Path
+    ) -> None:
+        captured: list[dict[str, Any]] = []
+        lines = _make_ndjson(
+            [
+                {"event": "init", "conversation_id": "conv-json"},
+                {
+                    "event": "result",
+                    "result": {
+                        "conversation_id": "conv-json",
+                        "status": "SUCCESS",
+                        "response": '{"word":"PONG"}',
+                        "structured_output": {"word": "PONG"},
+                        "usage": {"input_tokens": 500, "output_tokens": 15, "total_tokens": 515},
+                    },
+                },
+            ]
+        )
+        agent = AgentDef(
+            name="structured",
+            prompt="Return word",
+            working_dir=str(tmp_path),
+            output={"word": OutputField(type="string")},
+        )
+        with patch(
+            "conductor.providers.antigravity.run_streaming_subprocess",
+            new=_fake_stream(lines, captured=captured),
+        ):
+            output = await agy_provider.execute(agent, {}, "Return word")
+
+        assert output.content == {"word": "PONG"}
+        cmd = captured[0]["cmd"]
+        assert "--json-schema" in cmd
+        schema = json.loads(cmd[cmd.index("--json-schema") + 1])
+        assert schema["type"] == "object"
+        assert "word" in schema["properties"]
+        assert schema["required"] == ["word"]
+
+    @pytest.mark.asyncio
+    async def test_structured_output_recovery_on_schema_violation(
+        self, agy_provider: AntigravityProvider, tmp_path: Path
+    ) -> None:
+        calls: list[dict[str, Any]] = []
+        responses = [
+            _make_ndjson(
+                [
+                    {"event": "init", "conversation_id": "conv-rec"},
+                    {
+                        "event": "result",
+                        "result": {
+                            "conversation_id": "conv-rec",
+                            "status": "SUCCESS",
+                            "response": '{"word": 123}',
+                            "structured_output": {"word": 123},
+                            "usage": {
+                                "input_tokens": 100,
+                                "output_tokens": 10,
+                                "total_tokens": 110,
+                            },
+                        },
+                    },
+                ]
+            ),
+            _make_ndjson(
+                [
+                    {
+                        "event": "result",
+                        "result": {
+                            "conversation_id": "conv-rec",
+                            "status": "SUCCESS",
+                            "response": '{"word": "fixed"}',
+                            "structured_output": {"word": "fixed"},
+                            "usage": {
+                                "input_tokens": 120,
+                                "output_tokens": 12,
+                                "total_tokens": 132,
+                            },
+                        },
+                    },
+                ]
+            ),
+        ]
+        idx = 0
+
+        async def _multi_runner(cmd: list[str], **kwargs: Any) -> SubprocessStreamResult:
+            nonlocal idx
+            calls.append({"cmd": list(cmd)})
+            for line in responses[idx]:
+                kwargs["on_line"](line)
+            idx += 1
+            return SubprocessStreamResult(returncode=0, stderr="")
+
+        agent = AgentDef(
+            name="structured",
+            prompt="Return word",
+            working_dir=str(tmp_path),
+            output={"word": OutputField(type="string")},
+        )
+        with patch("conductor.providers.antigravity.run_streaming_subprocess", new=_multi_runner):
+            output = await agy_provider.execute(agent, {}, "Return word")
+
+        assert output.content == {"word": "fixed"}
+        assert output.input_tokens == 220
+        assert output.output_tokens == 22
+        assert "--conversation" in calls[1]["cmd"]
+        assert "conv-rec" in calls[1]["cmd"]
+
+        # Exhausted schema error raises ValidationError classified as schema_error
+        agent_strict = AgentDef(
+            name="strict",
+            prompt="Return word",
+            working_dir=str(tmp_path),
+            output={"word": OutputField(type="string")},
+            retry={"max_parse_recovery_attempts": 0},
+        )
+        with (
+            patch(
+                "conductor.providers.antigravity.run_streaming_subprocess",
+                new=_fake_stream(responses[0]),
+            ),
+            pytest.raises(ValidationError) as exc_info,
+        ):
+            await agy_provider.execute(agent_strict, {}, "Return word")
+        assert failure_kind_of(exc_info.value) == "schema_error"
+
+    @pytest.mark.asyncio
+    async def test_refuses_managed_workspace_and_non_empty_tools(
+        self, agy_provider: AntigravityProvider, tmp_path: Path
+    ) -> None:
+        ctx = ManagedWorkspaceContext(str(tmp_path), "agy-inc", MagicMock())
+        agent = AgentDef(name="a", prompt="hi", working_dir=str(tmp_path))
+
+        with pytest.raises(ProviderError, match="managed local workspaces") as exc_info:
+            await agy_provider.execute(agent, {}, "hi", managed_workspace=ctx)
+        assert exc_info.value.is_retryable is False
+
+        with pytest.raises(ProviderError, match="tool allowlists") as exc_info2:
+            await agy_provider.execute(agent, {}, "hi", tools=["read_file"])
+        assert exc_info2.value.is_retryable is False
+
+    @pytest.mark.asyncio
+    async def test_interrupt_and_recovery_and_session_key_reset(
+        self, agy_provider: AntigravityProvider, tmp_path: Path
+    ) -> None:
+        lines = _make_ndjson(
+            [
+                {"event": "init", "conversation_id": "conv-int"},
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": "conv-int",
+                        "step_index": 1,
+                        "state": "ACTIVE",
+                        "step_type": "agent_response",
+                        "text_delta": "partial text",
+                    },
+                },
+            ]
+        )
+        agent = AgentDef(
+            name="worker",
+            prompt="Work",
+            working_dir=str(tmp_path),
+            session_key="k1",
+        )
+        identity = InvocationIdentity(workflow="wf", generation=1, step="worker", iteration=0)
+
+        with (
+            invocation_scope(identity),
+            patch(
+                "conductor.providers.antigravity.run_streaming_subprocess",
+                new=_fake_stream(lines, interrupted=True),
+            ),
+        ):
+            output = await agy_provider.execute(agent, {}, "Work")
+
+        assert output.partial is True
+        assert output.content == {"text": "partial text"}
+        records = agy_provider.get_resume_records()
+        assert len(records) == 1
+        assert records[0].session == "conv-int"
+
+        exported = agy_provider.get_session_ids()
+        assert any(k.startswith("antigravity:") and v == "conv-int" for k, v in exported.items())
+
+        await agy_provider.reset_for_generation()
+        assert agy_provider.get_session_ids() == {}
+        assert agy_provider.get_resume_records() == []
