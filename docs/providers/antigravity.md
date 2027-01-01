@@ -39,6 +39,9 @@ restrictions; use a separate isolation boundary when stronger guarantees are
 required. `--no-server` selects an embedded server rather than starting or
 attaching to a shared server that outlives the client.
 
+Reported costs are Gemini API list-price estimates, not Antigravity plan usage
+or invoice amounts. Fast variants without a published exact rate remain unpriced.
+
 ## Capabilities & Known Gaps
 
 - **Supported**: native `--json-schema` structured output (with in-session

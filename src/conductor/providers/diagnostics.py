@@ -701,7 +701,7 @@ def gather_mcp_serve() -> McpServeDiagnostic:
 
 
 async def _resolve_model_pricing(
-    provider: Any, model_id: str
+    provider: Any, model_id: str, provider_name: str | None = None
 ) -> tuple[float | None, float | None, PricingSource | None]:
     """Resolve a model's per-Mtok rates and where they came from (never raises).
 
@@ -754,7 +754,9 @@ async def _resolve_model_pricing(
     if provider_pricing is not None:
         return provider_pricing.input_per_mtok, provider_pricing.output_per_mtok, "provider"
 
-    table_pricing = get_pricing(model_id, host=provider_pricing_host(provider))
+    table_pricing = get_pricing(
+        model_id, host=provider_pricing_host(provider), provider=provider_name
+    )
     if table_pricing is not None:
         return table_pricing.input_per_mtok, table_pricing.output_per_mtok, "table"
 
@@ -764,7 +766,9 @@ async def _resolve_model_pricing(
     return None, None, "none"
 
 
-async def _build_model_diagnostics(provider: Any, model_ids: list[str]) -> list[ModelDiagnostic]:
+async def _build_model_diagnostics(
+    provider: Any, model_ids: list[str], provider_name: str | None = None
+) -> list[ModelDiagnostic]:
     """Build a :class:`ModelDiagnostic` per model id (never raises).
 
     Calls ``provider.get_model_capabilities(model_id)`` for each id. A
@@ -785,7 +789,7 @@ async def _build_model_diagnostics(provider: Any, model_ids: list[str]) -> list[
     result: list[ModelDiagnostic] = []
     for model_id in model_ids:
         input_per_mtok, output_per_mtok, pricing_source = await _resolve_model_pricing(
-            provider, model_id
+            provider, model_id, provider_name
         )
         pricing_fields: dict[str, Any] = {
             "input_per_mtok": input_per_mtok,
@@ -941,7 +945,7 @@ async def gather_provider(
             try:
                 model_ids = await provider.list_models()
                 diag.models = (
-                    await _build_model_diagnostics(provider, model_ids)
+                    await _build_model_diagnostics(provider, model_ids, name)
                     if model_ids is not None
                     else None
                 )

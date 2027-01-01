@@ -23,6 +23,75 @@ def without_llm_prices(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "llm_prices", None)
 
 
+@pytest.mark.parametrize(
+    ("model", "input_rate", "cache_rate", "output_rate"),
+    [
+        ("gemini-4-neon", 3.0, 0.15, 15.0),
+        ("gemini-4-carbon", 4.0, 0.20, 20.0),
+        ("gemini-4-hydrogen", 1.50, 0.075, 7.50),
+        ("gemini-helium", 1.50, 0.075, 7.50),
+    ],
+)
+def test_antigravity_gemini_rates_and_effort_ids(
+    model: str, input_rate: float, cache_rate: float, output_rate: float
+) -> None:
+    expected = ModelPricing(input_rate, output_rate, cache_read_per_mtok=cache_rate)
+    assert get_pricing(model, provider="antigravity") == expected
+    for effort in ("high", "xhigh", "low", "medium", "max"):
+        assert get_pricing(f"{model}-{effort}", provider="antigravity") == expected
+    assert calculate_cost(
+        model + "-high", 1_000_000, 1_000_000, cache_read_tokens=500_000, provider="antigravity"
+    ) == pytest.approx(input_rate / 2 + cache_rate / 2 + output_rate)
+
+
+@pytest.mark.parametrize(
+    ("model", "canonical"),
+    [
+        ("claude-4.6-opus", "claude-opus-4.6"),
+        ("claude-4.6-opus-high", "claude-opus-4.6"),
+        ("claude-4.6-sonnet", "claude-sonnet-4.6"),
+        ("claude-4.6-sonnet-low", "claude-sonnet-4.6"),
+        ("claude-4.5-opus", "claude-opus-4.5"),
+        ("claude-4.5-opus-xhigh", "claude-opus-4.5"),
+        ("claude-4-sonnet", "claude-sonnet-4"),
+        ("claude-4-sonnet-thinking", "claude-sonnet-4"),
+        ("claude-4-sonnet-20250514", "claude-sonnet-4"),
+        ("claude-4.6-opus[effort=high]", "claude-opus-4.6"),
+    ],
+)
+def test_cursor_aliases_price_canonical_rows(model: str, canonical: str) -> None:
+    assert get_pricing(model, provider="cursor") == get_pricing(canonical)
+    assert get_pricing(model) == get_pricing(canonical)
+    assert get_pricing(model, provider="copilot") is None
+
+
+@pytest.mark.parametrize("provider", ["cursor", "antigravity"])
+def test_cli_fast_models_do_not_inherit_standard_price(
+    provider: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for model in ("claude-4.6-opus-fast", "claude-sonnet-4-fast", "gemini-4-neon-fast"):
+        assert get_pricing(model, provider=provider) is None
+        assert calculate_cost(model, 1_000_000, 1_000_000, provider=provider) is None
+    model = "claude-sonnet-4-fast"
+    assert get_pricing(model, provider="copilot") == get_pricing("claude-sonnet-4")
+    assert get_pricing(model) == get_pricing("claude-sonnet-4")
+    assert get_pricing("claude-4.6-opus-fast") is None
+    assert get_pricing("claude-4-sonnet-fast") is None
+    explicit = ModelPricing(9.0, 18.0)
+    monkeypatch.setitem(DEFAULT_PRICING, model, explicit)
+    assert get_pricing(model, provider=provider) == explicit
+    assert get_pricing(model, {model: explicit}, provider=provider) == explicit
+    assert get_pricing(model, provider_pricing={model: explicit}, provider=provider) == explicit
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["gemini-pro-orchestrator", "gemini-pro-orchestrator-high", "gemini-pro-orchestrator-xhigh"],
+)
+def test_antigravity_orchestrator_remains_unpriced(model: str) -> None:
+    assert get_pricing(model, provider="antigravity") is None
+
+
 class TestModelPricing:
     """Tests for the ModelPricing dataclass."""
 
@@ -974,6 +1043,11 @@ class TestLlmPricesLookup:
         for model, row in DEFAULT_PRICING.items():
             published = llm_prices.lookup(model)
             if published is None:
+                continue
+            # The pinned package lists Carbon at 2/10, but Google's Standard tier
+            # (https://aistudio.google.com/docs/pricing#gemini-4-carbon) is 4/20.
+            # Only exempt that known stale pair; any new mismatch still fails.
+            if model == "gemini-4-carbon" and (published.input, published.output) == (2.0, 10.0):
                 continue
             if (row.input_per_mtok, row.output_per_mtok) != (published.input, published.output):
                 drifted.append(

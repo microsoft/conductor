@@ -578,7 +578,72 @@ DEFAULT_PRICING: dict[str, ModelPricing] = {
         input_per_mtok=0.30,
         output_per_mtok=2.50,
     ),
+    "gemini-4-neon": ModelPricing(
+        input_per_mtok=3.00,
+        output_per_mtok=15.00,
+        cache_read_per_mtok=0.15,
+    ),
+    "gemini-4-carbon": ModelPricing(
+        input_per_mtok=4.00,
+        output_per_mtok=20.00,
+        cache_read_per_mtok=0.20,
+    ),
+    "gemini-4-hydrogen": ModelPricing(
+        input_per_mtok=1.50,
+        output_per_mtok=7.50,
+        cache_read_per_mtok=0.075,
+    ),
+    "gemini-helium": ModelPricing(
+        input_per_mtok=1.50,
+        output_per_mtok=7.50,
+        cache_read_per_mtok=0.075,
+    ),
 }
+
+_CURSOR_MODEL_ALIASES = {
+    "claude-4.6-opus": "claude-opus-4.6",
+    "claude-4.6-sonnet": "claude-sonnet-4.6",
+    "claude-4.5-opus": "claude-opus-4.5",
+    "claude-4-sonnet": "claude-sonnet-4",
+}
+_CLI_MODEL_EFFORTS = {"low", "medium", "high", "xhigh", "max", "thinking"}
+
+
+def _cli_model_alias(model: str, provider: str | None) -> str | None:
+    """Normalize only known Cursor spellings, preserving any suffix for matching."""
+    if provider not in (None, "cursor"):
+        return None
+    for cli_name, canonical in _CURSOR_MODEL_ALIASES.items():
+        if (
+            model == cli_name
+            or model.startswith(cli_name + "-")
+            or model.startswith(cli_name + "[")
+        ):
+            return canonical + model[len(cli_name) :]
+    return None
+
+
+def _cli_effort_base(model: str, provider: str | None) -> str | None:
+    """Return an exact static key for published CLI effort variants."""
+    if provider not in (None, "cursor", "antigravity"):
+        return None
+    base, bracket, parameter = model.partition("[")
+    if (
+        bracket
+        and parameter.startswith("effort=")
+        and parameter.endswith("]")
+        and parameter[7:-1] in _CLI_MODEL_EFFORTS
+        and base in _CURSOR_MODEL_ALIASES.values()
+    ):
+        return base if base in DEFAULT_PRICING and provider != "antigravity" else None
+    base, separator, effort = model.rpartition("-")
+    if not separator or effort not in _CLI_MODEL_EFFORTS:
+        return None
+    if base in {"gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-helium"}:
+        return base if base in DEFAULT_PRICING else None
+    if provider != "antigravity" and base in _CURSOR_MODEL_ALIASES.values():
+        return base if base in DEFAULT_PRICING else None
+    return None
 
 
 def get_pricing(
@@ -587,6 +652,7 @@ def get_pricing(
     *,
     provider_pricing: dict[str, ModelPricing] | None = None,
     host: str | None = None,
+    provider: str | None = None,
 ) -> ModelPricing | None:
     """Get pricing for a model.
 
@@ -620,6 +686,7 @@ def get_pricing(
         host: The llm-prices name of the host that served the request (see
             :meth:`AgentProvider.pricing_host`). ``None`` skips llm-prices, so
             an unknown endpoint is never priced from another host's rates.
+        provider: The serving Conductor provider name for CLI-specific price rules.
 
     Returns:
         ModelPricing if found, None otherwise.
@@ -646,13 +713,31 @@ def get_pricing(
     if model in DEFAULT_PRICING:
         return DEFAULT_PRICING[model]
 
+    # Cursor/Antigravity fast variants have no published standard rate. An exact
+    # row/override above still wins; do not borrow a slower model's suffix price.
+    is_fast = "fast" in model.split("[", 1)[0].split("-")
+    if is_fast and (
+        provider in ("cursor", "antigravity")
+        or (provider is None and _cli_model_alias(model, "cursor") is not None)
+    ):
+        return None
+
+    alias = _cli_model_alias(model, provider)
+    lookup_model = alias or model
+    if alias is not None and alias in DEFAULT_PRICING:
+        return DEFAULT_PRICING[alias]
+
+    effort_base = _cli_effort_base(lookup_model, provider)
+    if effort_base is not None:
+        return DEFAULT_PRICING[effort_base]
+
     # Versioned-name match: requested name must extend a known key with a
     # `-` delimiter. Sort keys longest-first so e.g. `o1-mini` matches before
     # `o1`. The delimiter check prevents cross-family bleed like
     # `claude-opus-4.7-high` matching `claude-opus-4` (#137).
     sorted_keys = sorted(DEFAULT_PRICING.keys(), key=lambda k: len(k), reverse=True)
     for known_model in sorted_keys:
-        if model.startswith(known_model + "-"):
+        if lookup_model.startswith(known_model + "-"):
             _warn_fuzzy_match(model, known_model, "versioned-suffix")
             return DEFAULT_PRICING[known_model]
 
@@ -666,6 +751,8 @@ def calculate_cost(
     cache_read_tokens: int = 0,
     cache_write_tokens: int = 0,
     pricing: ModelPricing | None = None,
+    *,
+    provider: str | None = None,
 ) -> float | None:
     """Calculate cost in USD for a model execution.
 
@@ -701,12 +788,13 @@ def calculate_cost(
             ``input_tokens``.
         pricing: Optional pre-fetched pricing. If not provided,
                  pricing is looked up from the default table.
+        provider: Serving Conductor provider name for CLI-specific price rules.
 
     Returns:
         Cost in USD if pricing is available, None otherwise.
     """
     if pricing is None:
-        pricing = get_pricing(model)
+        pricing = get_pricing(model, provider=provider)
 
     if pricing is None:
         return None

@@ -9,6 +9,7 @@ silently dropped) when neither the provider nor the table can price it.
 from __future__ import annotations
 
 import asyncio
+from typing import Literal
 
 import pytest
 
@@ -18,15 +19,19 @@ from conductor.config.schema import (
     LimitsConfig,
     OutputField,
     ParallelGroup,
+    ProviderSettings,
     RouteDef,
+    RuntimeConfig,
     WorkflowConfig,
     WorkflowDef,
 )
 from conductor.engine.pricing import ModelPricing
 from conductor.engine.workflow import WorkflowEngine
 from conductor.exceptions import BudgetExceededError
+from conductor.providers.antigravity import AntigravityProvider
 from conductor.providers.base import AgentOutput, AgentProvider
 from conductor.providers.copilot import CopilotProvider
+from conductor.providers.cursor import CursorProvider
 
 # A model deliberately absent from DEFAULT_PRICING so only the provider hook
 # (or its absence) determines whether cost is computed.
@@ -84,6 +89,51 @@ def _make_output() -> AgentOutput:
         output_tokens=1_000_000,
         model=_UNPRICED_MODEL,
     )
+
+
+@pytest.mark.parametrize(
+    ("provider_name", "model", "cost"),
+    [
+        ("cursor", "claude-4.6-opus-high", 30.0),
+        ("cursor", "claude-sonnet-4-fast", None),
+        ("antigravity", "gemini-4-neon-high", 18.0),
+        ("antigravity", "gemini-4-neon-fast", None),
+    ],
+)
+async def test_cli_pricing_rules_reach_workflow_usage(
+    provider_name: Literal["cursor", "antigravity"],
+    model: str,
+    cost: float | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if provider_name == "cursor":
+        monkeypatch.setattr(
+            "conductor.providers.cursor.resolve_cli_binary", lambda *a, **k: "/fake"
+        )
+        provider: AgentProvider = CursorProvider()
+    else:
+        monkeypatch.setattr(
+            "conductor.providers.antigravity.resolve_cli_binary", lambda *a, **k: "/fake"
+        )
+        provider = AntigravityProvider()
+
+    async def fake_execute(*_args: object, **_kwargs: object) -> AgentOutput:
+        return AgentOutput(
+            content={"result": "ok"},
+            raw_response="{}",
+            model=model,
+            input_tokens=1_000_000,
+            output_tokens=1_000_000,
+        )
+
+    monkeypatch.setattr(provider, "execute", fake_execute)
+    config = _make_config()
+    config.workflow.runtime = RuntimeConfig(provider=ProviderSettings(name=provider_name))
+    engine = WorkflowEngine(config, provider)
+    await engine.run({})
+    usage = engine.usage_tracker.get_summary().agents[0]
+    assert usage.model == model
+    assert usage.cost_usd == cost
 
 
 @pytest.mark.asyncio

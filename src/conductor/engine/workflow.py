@@ -4950,7 +4950,7 @@ class WorkflowEngine:
         if provider is None:
             # Unknown provider: no host and no hook rate, so this execution can
             # never borrow another provider's price for the same model id.
-            return PricingSource()
+            return PricingSource(provider=self._provider_name_for(agent))
         key = (id(provider), model)
         # Fast path: this provider was already asked about this model.
         cached = self._pricing_resolved.get(key)
@@ -5008,7 +5008,9 @@ class WorkflowEngine:
 
                 if type(provider).get_model_pricing is not _AgentProviderBase.get_model_pricing:
                     self._note_pricing_hook_result(model, pricing)
-            source = PricingSource(host=host, pricing=pricing)
+            source = PricingSource(
+                host=host, pricing=pricing, provider=self._provider_name_for(agent)
+            )
             # Cache only now, after the attempt completes, even on a failure or
             # ``None`` result, so the hook isn't retried on every record.
             self._pricing_resolved[key] = (provider, source)

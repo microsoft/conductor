@@ -640,3 +640,20 @@ async def test_cursor_deadline_only_when_configured(tmp_path: Path) -> None:
     ):
         await provider.execute(agent.model_copy(update={"max_session_seconds": 123}), {}, "hi")
     assert "approval" not in str(caught.value)
+
+
+async def test_cursor_alias_is_sent_unchanged_to_cli(tmp_path: Path) -> None:
+    model = "claude-4.6-opus-high"
+    agent = AgentDef(name="a", prompt="hi", model=model, working_dir=str(tmp_path))
+    captured: list[dict[str, Any]] = []
+    lines = _make_ndjson([{"type": "result", "result": "ok"}])
+    with patch("conductor.providers.cursor.resolve_cli_binary", return_value="/fake"):
+        provider = CursorProvider()
+    with patch(
+        "conductor.providers.cursor.run_streaming_subprocess",
+        new=_fake_stream(lines, captured=captured),
+    ):
+        output = await provider.execute(agent, {}, "hi")
+    cmd = captured[0]["cmd"]
+    assert cmd[cmd.index("--model") + 1] == model
+    assert output.model == model

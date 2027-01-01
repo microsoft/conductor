@@ -39,10 +39,12 @@ class PricingSource:
             is unknown, in which case llm-prices is skipped.
         pricing: The serving provider's own rate from
             :meth:`AgentProvider.get_model_pricing`, or ``None``.
+        provider: The serving Conductor provider name for CLI-specific price rules.
     """
 
     host: str | None = None
     pricing: ModelPricing | None = None
+    provider: str | None = None
 
 
 @dataclass
@@ -520,7 +522,9 @@ class UsageTracker:
                     self._pricing_overrides,
                     provider_pricing=provider_pricing,
                     host=host,
+                    provider=source.provider if source is not None else None,
                 ),
+                provider=source.provider if source is not None else None,
             )
 
         usage = AgentUsage(

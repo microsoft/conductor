@@ -45,6 +45,9 @@ use `cursor_sandbox: enabled` for Cursor's own sandbox, or a separate isolation
 boundary when that is required. A custom `base_url` requires an explicit
 `api_key`; ambient `CURSOR_API_KEY` / `CURSOR_AUTH_TOKEN` are not sent to it.
 
+Reported costs are API list-price estimates, not Cursor plan usage or invoice
+amounts. Fast variants without a published exact rate remain unpriced.
+
 ## Capabilities & Known Gaps
 
 - **Supported**: streaming text, reasoning (`thinking`) events, tool call start/complete

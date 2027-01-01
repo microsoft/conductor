@@ -212,6 +212,9 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
   implements the hook (see [copilot](providers/copilot.md)). Partial totals MUST surface
   `unpriced_agents` / `has_unpriced` from `src/conductor/engine/usage.py` (`~$X (N agents
   unpriced)`), never as complete.
+- Cursor and Antigravity pass the serving provider name to pricing so unpublished `-fast`
+  variants stay unpriced; other providers retain shared suffix matching. Cursor model spelling
+  aliases are pricing-only; Gemini 4 rows are API list-price estimates, not plan usage.
 
 ### Billing provenance (#573)
 

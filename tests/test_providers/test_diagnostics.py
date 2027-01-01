@@ -663,6 +663,19 @@ class TestGatherProviderAuthDiagnostic:
 class TestModelPricingDiagnostics:
     """Tests for per-model pricing resolution in ``--models`` (issue #386)."""
 
+    @pytest.mark.parametrize("name", ["cursor", "antigravity"])
+    async def test_cli_fast_ids_stay_unpriced(
+        self, name: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        provider = _fake_provider(ok=True, models=["claude-sonnet-4-fast"])
+        monkeypatch.setattr(d, "_sdk_available", lambda *_args, **_kwargs: True)
+        monkeypatch.setattr(
+            "conductor.providers.factory.create_provider", AsyncMock(return_value=provider)
+        )
+        diag = await d.gather_provider(name, list_models=True)
+        assert diag.models is not None
+        assert diag.models[0].pricing_source == "none"
+
     async def test_provider_hook_wins_over_table(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """The provider hook beats DEFAULT_PRICING, proven with a model id
         that is also in the static table at a different rate."""
