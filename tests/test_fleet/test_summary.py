@@ -2029,6 +2029,32 @@ class TestStaleGateClosing:
 class TestConcurrentGateSummary:
     """RunSummary retains every open presentation while exposing the newest."""
 
+    @pytest.mark.parametrize("context", [[], ["batch[0]"]], ids=["root", "nested"])
+    def test_new_presentation_replaces_the_old_gate_at_the_same_path_and_agent(
+        self, tmp_path: Path, context: list[str]
+    ) -> None:
+        path = tmp_path / "run.events.jsonl"
+        gate_data: dict[str, Any] = {"agent_name": "review"}
+        if context:
+            gate_data["subworkflow_path"] = context
+        events = [
+            _event("workflow_started", {"name": "root"}),
+            _event("gate_presented", {**gate_data, "prompt_id": "review:1"}),
+            _event("agent_started", gate_data),
+            _event("gate_presented", {**gate_data, "prompt_id": "review:2"}),
+        ]
+        _write_jsonl(path, events)
+        scan = _scan_events([json.loads(e) for e in events])
+        assert len(scan.open_gates) == 1
+        assert scan.gate is not None
+        assert scan.gate.prompt_id == "review:2"
+        events.append(_event("gate_resolved", {**gate_data, "prompt_id": "review:2"}))
+        _write_jsonl(path, events)
+        summary = derive_run_summary(_make_record(tmp_path))
+        assert summary.status == "running"
+        assert summary.gate is None
+        assert _scan_events([json.loads(e) for e in events]).open_gates == []
+
     @pytest.mark.parametrize("raw_path", [[0], ["child", 0], "child", {"slot": "child"}])
     @pytest.mark.parametrize(
         "event_type", ["workflow_completed", "workflow_failed", "workflow_started", "run_continued"]

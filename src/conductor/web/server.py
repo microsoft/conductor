@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import time
+import uuid
 from collections.abc import AsyncGenerator, Callable, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -1798,6 +1799,8 @@ class WebDashboard:
             The gate response payload dict with keys ``selected_value``
             and optionally ``additional_input``.
         """
+        if prompt_id is None:
+            prompt_id = f"{agent_name}:{uuid.uuid4().hex[:12]}"
         resolver = GateResolver(prompt_id=prompt_id)
         raw: dict[str, dict[str, Any]] = {}
 

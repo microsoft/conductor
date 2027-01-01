@@ -158,6 +158,7 @@ def _gate_respond_impl(
             gates,
             agent=agent,
             prompt_id=prompt_id,
+            legacy=not isinstance(status.get("gates"), list),
         )
         if selected is None:
             _print_gate_selection_error(gates, ambiguous=match_count > 1)
@@ -282,10 +283,10 @@ def _open_gates_from_status(status: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _select_status_gate(
-    gates: list[dict[str, Any]], *, agent: str | None, prompt_id: str | None
+    gates: list[dict[str, Any]], *, agent: str | None, prompt_id: str | None, legacy: bool = False
 ) -> tuple[dict[str, Any] | None, int]:
     """Return an exact status entry and the number of matching open gates."""
-    if len(gates) == 1:
+    if len(gates) == 1 and legacy:
         # A lone gate can still be discovered without selectors. Preserve
         # legacy wrong-agent reporting, but never retarget an explicit token.
         if prompt_id is None:

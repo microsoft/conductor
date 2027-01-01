@@ -467,6 +467,34 @@ class TestGateRespondAutoDiscovery:
             "prompt_id": "review:old",
         }
 
+    @pytest.mark.parametrize("modern", [True, False])
+    @patch("httpx.post")
+    @patch("httpx.get")
+    def test_wrong_agent_with_one_open_gate_only_posts_for_legacy_status(
+        self, mock_get: MagicMock, mock_post: MagicMock, modern: bool
+    ) -> None:
+        gate = {"agent_name": "A", "prompt_id": "A:1"}
+        status: dict[str, object] = {"waiting": True, **gate}
+        if modern:
+            status["gates"] = [gate]
+        mock_get.return_value = _mock_response(200, status)
+        mock_post.return_value = _mock_response(409, {"error": "wrong agent"})
+
+        result = runner.invoke(
+            app, ["gate", "respond", "-p", "8080", "-c", "approve", "--agent", "B"]
+        )
+
+        if modern:
+            assert result.exit_code == 1
+            assert "No response was sent" in " ".join(result.output.split())
+            mock_post.assert_not_called()
+        else:
+            assert result.exit_code == 1
+            assert mock_post.call_args.kwargs["json"] == {
+                "agent_name": "B",
+                "selected_value": "approve",
+            }
+
     @patch("httpx.post")
     @patch("httpx.get")
     def test_ambiguous_status_lists_gates_and_sends_nothing(

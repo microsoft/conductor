@@ -940,6 +940,32 @@ class TestProactorShutdownRace:
 class TestWaitForGateResponse:
     """Tests for WebDashboard.wait_for_gate_response and response arbitration."""
 
+    async def test_missing_waiter_id_is_generated_for_both_resolver_and_registration(self) -> None:
+        _, dashboard = _make_dashboard()
+        task = asyncio.create_task(dashboard.wait_for_gate_response("review"))
+        await asyncio.sleep(0)
+        try:
+            gate = dashboard.gate_status_payload()["gates"][0]
+            assert isinstance(gate["prompt_id"], str) and gate["prompt_id"]
+            assert (
+                dashboard.submit_gate_response(
+                    {"agent_name": "review", "selected_value": "stale", "prompt_id": "old"}
+                ).status
+                == 409
+            )
+            assert dashboard.submit_gate_response(
+                {
+                    "agent_name": "review",
+                    "selected_value": "approve",
+                    "prompt_id": gate["prompt_id"],
+                }
+            ).accepted
+            assert (await asyncio.wait_for(task, timeout=2))["selected_value"] == "approve"
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
     @pytest.mark.asyncio
     async def test_returns_matching_response(self) -> None:
         """Returns the message whose agent_name matches the awaited agent."""
@@ -1058,6 +1084,36 @@ class TestWaitForGateResponse:
         assert (outcome.accepted, outcome.status) == (False, 409)
         assert old.messages == []
         assert new.messages == []
+
+    def test_valid_token_for_wrong_open_agent_claims_neither(self) -> None:
+        _, dashboard = _make_dashboard()
+        first = park_gate(dashboard, "A", "A:1")
+        second = park_gate(dashboard, "B", "B:1")
+
+        outcome = dashboard.submit_gate_response(
+            {"agent_name": "B", "selected_value": "approve", "prompt_id": "A:1"}
+        )
+
+        assert (outcome.accepted, outcome.status) == (False, 409)
+        assert first.messages == second.messages == []
+        assert len(dashboard.gate_status_payload()["gates"]) == 2
+
+    def test_timed_gate_beside_differently_named_untimed_gate(self) -> None:
+        _, dashboard = _make_dashboard()
+        timed = park_gate(dashboard, "timed", "timed:1", deadline=time.time() + 60)
+        untimed = park_gate(dashboard, "untimed", "untimed:1")
+
+        missing = dashboard.submit_gate_response(
+            {"agent_name": "timed", "selected_value": "approve"}
+        )
+        assert (missing.accepted, missing.status) == (False, 409)
+        assert "prompt_id" in (missing.error or "")
+        assert timed.messages == untimed.messages == []
+        assert dashboard.submit_gate_response(
+            {"agent_name": "untimed", "selected_value": "approve"}
+        ).accepted
+        assert untimed.messages[0]["selected_value"] == "approve"
+        assert timed.messages == []
 
     def test_old_waiter_cleanup_keeps_newer_registration(self) -> None:
         """Unregistering one prompt leaves every other open prompt intact."""

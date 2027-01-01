@@ -769,6 +769,33 @@ def _gate_info(
 
 
 class TestGateOptionsModalMarkupSafety:
+    async def test_path_is_visible_literal_and_clipped(self, fleet_env: Path) -> None:
+        from textual.widgets import Static
+
+        from conductor.fleet.summary import GateInfo
+        from conductor.fleet.tui.actions import GateOptionsModal
+
+        gate = _gate_info()
+        gate = GateInfo(
+            gate.agent_name,
+            gate.prompt,
+            gate.options,
+            gate.option_details,
+            subworkflow_path=["batch[***redacted***]", "inner[key]"],
+        )
+        app = FleetApp()
+        async with app.run_test(size=(40, 20)) as pilot:
+            app.push_screen(GateOptionsModal(gate))
+            await pilot.pause()
+            widget = app.screen.query_one("#gate-path", Static)
+            assert "batch[***redacted***]/inner[key]" in str(widget.render())
+            assert widget.styles.text_overflow == "ellipsis"
+            line = "".join(segment.text for segment in widget.render_line(0))
+            assert line.endswith("…")
+            assert "inner[key]" not in line
+            app.pop_screen()
+            await pilot.pause()
+
     async def test_markup_like_prompt_and_labels_do_not_crash(self, fleet_env: Path) -> None:
         """A workflow-controlled gate prompt/option label containing Rich
         markup syntax (e.g. ``[/red]``) must render as literal text, never
