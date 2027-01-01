@@ -2779,7 +2779,8 @@ class ProviderSettings(BaseModel):
     cursor_force: bool | None = None
     """Opt in to ``--force`` (auto-approve CLI tool commands unless explicitly denied).
 
-    Defaults to ``False``. Does not sandbox the filesystem. Cursor-only.
+    Defaults to ``False``. Not needed for edits in a trusted workspace; does
+    not sandbox the filesystem. Cursor-only.
     """
 
     cursor_sandbox: Literal["enabled", "disabled"] | None = None
@@ -2788,7 +2789,8 @@ class ProviderSettings(BaseModel):
     cursor_trust: bool | None = None
     """Opt in to ``--trust`` (trust the workspace without prompting).
 
-    Defaults to ``False``. Does not sandbox the filesystem. Cursor-only.
+    Defaults to ``False``. Trusts the workspace, not individual tool calls; does
+    not sandbox the filesystem. Cursor-only.
     """
 
     cursor_approve_mcps: bool | None = None
@@ -2797,16 +2799,25 @@ class ProviderSettings(BaseModel):
     agy_mode: Literal["auto", "accept-edits", "plan"] | None = None
     """Execution mode for Antigravity CLI (``auto``, ``accept-edits``, or ``plan``).
 
-    Antigravity-only.
+    Unset uses the CLI's Default mode via per-session ``agentMode: ""``, honoring
+    saved permission grants. Explicit ``auto``/``accept-edits`` opt in to edits
+    and commands; explicit ``plan`` is read-only and wins over
+    ``agy_skip_permissions``. Antigravity-only.
     """
 
     agy_sandbox: bool | None = None
-    """Pass ``--sandbox`` to Antigravity CLI for terminal restrictions. Antigravity-only."""
+    """Pass ``--sandbox`` for terminal restrictions; not a permission opt-in.
+
+    In Antigravity 1.6.7 Auto mode still allowed workspace edits and shell
+    commands without asking, including with ``--sandbox``. Antigravity-only.
+    """
 
     agy_skip_permissions: bool | None = None
     """Opt in to auto-approve all Antigravity tool permission requests without prompting.
 
-    Defaults to ``False``; does not sandbox the filesystem. Antigravity-only.
+    Defaults to ``False``. ``True`` with mode unset selects Auto plus
+    ``--dangerously-skip-permissions``; explicit ``plan`` still wins.
+    Does not sandbox the filesystem. Antigravity-only.
     """
 
     agy_disable_slash_commands: bool | None = None

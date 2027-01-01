@@ -64,6 +64,14 @@ workflow:
     # context is loaded at run time instead of being baked into the YAML.
 ```
 
+For Antigravity, unset `agy_mode` uses CLI Default per session, not read-only;
+saved permission grants still apply. Set `agy_mode: plan` for read-only use
+(read-only tools remain); explicit `auto`/`accept-edits` opt in to edits and
+commands. `agy_skip_permissions: true` selects Auto when mode is unset; explicit
+Plan wins. `--sandbox` did not stop edits or shell commands in Auto (1.6.7).
+Cursor `cursor_trust` allowed file edits without `cursor_force` but blocked shell
+commands; `cursor_mode: ask` with trust blocked both.
+
 ### Periodic Checkpoints (`runtime.checkpoint`)
 
 Off by default — Conductor otherwise checkpoints only on failure, so a *stalled*

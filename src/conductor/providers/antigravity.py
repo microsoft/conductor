@@ -18,6 +18,7 @@ import json
 import logging
 import math
 import os
+import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -67,6 +68,25 @@ AntigravityMode = Literal["auto", "accept-edits", "plan"]
 
 _CLI_CANDIDATES: tuple[str, ...] = ("agy",)
 _CLI_ENV_VAR = "AGY_CLI_PATH"
+_DEFAULT_AGENT_MODE = '{"agentMode":""}'
+_DENIED_PERMISSION = re.compile(
+    r"""(?i)(?:required\s+the|requires?\s+the|denied\s+the|missing\s+the)\s+"""
+    r"""["'](?P<permission>[^"']+)["']\s+permission|"""
+    r"""(?:permission\s+["'](?P<named>[^"']+)["']|"""
+    r"""(?:permission\s+denied|denied\s+permission)\s*(?::|for)\s*["']?(?P<plain>[\w.-]+))"""
+)
+_SETTINGS_REJECTED = re.compile(
+    r"(?i)(?:unknown|unrecognized|unsupported|invalid|unexpected|not supported|not recognized|"
+    r"not defined|no such)\s+(?:(?:command.line\s+)?(?:flag|option|argument|field|key|setting)"
+    r"\s*[:=]?\s*)?[\"'`-]*(?:settings|agentMode)\b|"
+    r"(?:flag|option|field|key|setting)\s+[\"'`-]*(?:settings|agentMode)\b"
+    r"[\"'`]*\s*(?:is\s+)?(?:unknown|unrecognized|unsupported|invalid|unexpected|not supported|"
+    r"not recognized|not defined)|(?:settings|agentMode)[\"'`]*\s*(?:is\s+)?"
+    r"(?:unknown|unrecognized|unsupported|invalid|unexpected|not supported|not recognized)"
+)
+_DENIAL_DIAGNOSTIC = re.compile(
+    r"(?i)auto.denied|headless mode cannot prompt|permission denied|user denied permission"
+)
 
 
 def is_antigravity_cli_available(cli_path: str | None = None) -> bool:
@@ -94,6 +114,49 @@ class _AgyTurnState:
     tokens_used: int | None = None
     last_call_input_tokens: int | None = None
     raw_events: list[dict[str, Any]] = field(default_factory=list)
+    denied_permissions: list[str] = field(default_factory=list)
+    text_lines: list[str] = field(default_factory=list)
+
+
+def _denied_permissions(text: str) -> list[str]:
+    """Extract CLI permission names without treating ordinary model text as an error."""
+    permissions = []
+    for match in _DENIED_PERMISSION.finditer(text):
+        permission = match.group("permission") or match.group("named") or match.group("plain")
+        if permission and permission not in permissions:
+            permissions.append(permission)
+    return permissions
+
+
+def _add_denied_permission(permissions: list[str], permission: str) -> None:
+    """Keep a single canonical name for an action reported in more than one frame."""
+    if permission == "run_command":
+        permission = "command"
+    if permission not in permissions:
+        permissions.append(permission)
+
+
+def _deny_error(agent_name: str, permissions: list[str]) -> ProviderError:
+    """Return a deterministic error for headless tool denial when no output survives."""
+    names = ", ".join(permissions) if permissions else "tool permission (name not reported)"
+    return ProviderError(
+        f"Antigravity headless mode auto-denied permission {names} for agent '{agent_name}' "
+        "and produced no output. Set agy_skip_permissions: true, or explicitly set "
+        "agy_mode: auto / accept-edits; agy_mode: plan is read-only.",
+        provider_name="antigravity",
+        is_retryable=False,
+    )
+
+
+def _settings_error(agent_name: str, detail: str) -> ProviderError:
+    """Fail closed when an installed CLI cannot honor the Default-mode setting."""
+    return ProviderError(
+        f"Antigravity CLI could not apply --settings with agentMode for agent '{agent_name}': "
+        f"{sanitize_cli_stderr(detail)}. Upgrade agy to a version supporting --settings "
+        "and the agentMode key; Conductor will not fall back to Auto mode.",
+        provider_name="antigravity",
+        is_retryable=False,
+    )
 
 
 def _extract_agy_usage(
@@ -245,6 +308,10 @@ class AntigravityProvider(AgentProvider):
             cmd.extend(["--mode", "plan"])
         elif self._agy_mode is not None:
             cmd.extend(["--mode", self._agy_mode])
+        elif not self._agy_skip_permissions:
+            cmd.extend(["--settings", _DEFAULT_AGENT_MODE])
+        else:
+            cmd.extend(["--mode", "auto"])
 
         if self._agy_sandbox:
             cmd.append("--sandbox")
@@ -274,6 +341,8 @@ class AntigravityProvider(AgentProvider):
         try:
             obj = json.loads(line)
         except json.JSONDecodeError:
+            if line.strip():
+                state.text_lines.append(line)
             logger.debug("agy non-JSON stdout line: %s", line[:200])
             return
         if not isinstance(obj, dict):
@@ -283,6 +352,16 @@ class AntigravityProvider(AgentProvider):
 
         state.raw_events.append(obj)
         event_name = obj.get("event")
+        for key in ("error", "message"):
+            value = obj.get(key)
+            if isinstance(value, str) and _SETTINGS_REJECTED.search(value):
+                state.error_message = value
+            if isinstance(value, str):
+                state.denied_permissions.extend(
+                    item
+                    for item in _denied_permissions(value)
+                    if item not in state.denied_permissions
+                )
 
         cid = obj.get("conversation_id")
         if not cid and isinstance(obj.get("step_update"), dict):
@@ -300,6 +379,22 @@ class AntigravityProvider(AgentProvider):
                 return
             step_type = su.get("step_type")
             step_state = su.get("state")
+            if step_state == "ERROR" and isinstance(su.get("tool_info"), dict):
+                tool_error = su["tool_info"].get("error")
+                if isinstance(tool_error, dict):
+                    message = tool_error.get("message")
+                    if isinstance(message, str):
+                        state.denied_permissions.extend(
+                            item
+                            for item in _denied_permissions(message)
+                            if item not in state.denied_permissions
+                        )
+                        if re.search(
+                            r"(?i)(?:user\s+)?denied permission|permission denied", message
+                        ):
+                            tool = su.get("tool_name") or su["tool_info"].get("name")
+                            if isinstance(tool, str):
+                                _add_denied_permission(state.denied_permissions, tool)
 
             thinking_delta = su.get("thinking_delta")
             if isinstance(thinking_delta, str) and thinking_delta:
@@ -346,6 +441,15 @@ class AntigravityProvider(AgentProvider):
                 state.structured_output = res["structured_output"]
             if status.upper() != "SUCCESS":
                 state.error_message = str(res.get("error") or f"agy finished with status {status}")
+            denied = res.get("denied_actions")
+            if isinstance(denied, list):
+                for action in denied:
+                    if isinstance(action, dict):
+                        permission = action.get("action") or action.get("permission")
+                        if isinstance(permission, str):
+                            _add_denied_permission(state.denied_permissions, permission)
+                    elif isinstance(action, str):
+                        _add_denied_permission(state.denied_permissions, action)
             usage = res.get("usage")
             if isinstance(usage, dict):
                 in_tok, out_tok, cr_tok, total_tok = _extract_agy_usage(usage)
@@ -409,6 +513,39 @@ class AntigravityProvider(AgentProvider):
                 provider_name="antigravity",
                 is_retryable=True,
             )
+
+        diagnostics = [*state.text_lines, result.stderr]
+        if state.error_message:
+            diagnostics.append(state.error_message)
+        for diagnostic in diagnostics:
+            if _SETTINGS_REJECTED.search(diagnostic):
+                raise _settings_error(agent_name, diagnostic)
+            for permission in _denied_permissions(diagnostic):
+                _add_denied_permission(state.denied_permissions, permission)
+        plain_text = "\n".join(
+            line for line in state.text_lines if not _DENIAL_DIAGNOSTIC.search(line)
+        )
+        if not state.denied_permissions and any(
+            _DENIAL_DIAGNOSTIC.search(diagnostic) for diagnostic in diagnostics
+        ):
+            state.denied_permissions.append("tool permission (name not reported)")
+        output_present = bool(
+            (state.response_text and state.response_text.strip())
+            or any(chunk.strip() for chunk in state.streamed_chunks)
+            or state.structured_output
+            or plain_text.strip()
+        )
+        if state.denied_permissions and not output_present:
+            raise _deny_error(agent_name, state.denied_permissions)
+        if (
+            state.text_lines
+            and not state.terminal_seen
+            and result.returncode in (0, None)
+            and state.response_text is None
+            and plain_text
+        ):
+            state.response_text = plain_text
+            state.terminal_seen = True
 
         if state.error_message is not None:
             raise ProviderError(
@@ -484,8 +621,10 @@ class AntigravityProvider(AgentProvider):
 
         if agent.tools == [] and not suppress_mcp_servers:
             raise ProviderError(
-                f"Agent '{agent.name}' declares 'tools: []', but Antigravity's read-only mode "
-                "still retains built-in tools. Remove 'tools: []' or use another provider.",
+                f"Agent '{agent.name}' declares 'tools: []', but Antigravity's read-only "
+                "agy_mode: plan still retains built-in tools. Remove 'tools: []' and set "
+                "agy_mode: plan for read-only use, or choose another provider to disable "
+                "all tools.",
                 provider_name="antigravity",
                 is_retryable=False,
             )
@@ -494,7 +633,7 @@ class AntigravityProvider(AgentProvider):
             raise ProviderError(
                 f"Agent '{agent.name}' declares tools={tools!r}, but the Antigravity CLI "
                 "provider does not support per-agent workflow tool allowlists.",
-                suggestion=("Remove the 'tools:' field to use agy's default tools."),
+                suggestion=("Remove the 'tools:' field; use agy_mode: plan for read-only use."),
                 provider_name="antigravity",
                 is_retryable=False,
             )
@@ -624,7 +763,7 @@ class AntigravityProvider(AgentProvider):
 
             raw_text = (
                 state.response_text
-                if state.response_text is not None
+                if state.response_text and state.response_text.strip()
                 else "".join(state.streamed_chunks)
             )
 

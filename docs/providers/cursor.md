@@ -35,9 +35,13 @@ workflow:
 
 `cursor_force: true` passes `--force`: it auto-approves CLI tool commands unless
 explicitly denied. `cursor_trust: true` passes `--trust`: it trusts the workspace
-without prompting. `cursor_approve_mcps: true` auto-approves all ambient MCP
-servers. All three default to false; enable only for trusted workflows. A
-headless approval prompt is refused. Without `max_session_seconds`, runs have no
+without prompting; it is **not** a tool-approval flag. In live tests an untrusted
+folder was refused, but `--trust` **without** `--force` allowed a file edit and
+blocked a shell command. `--trust --mode ask` blocked both. `cursor_force` is
+not required for file edits; use `ask` or `plan` for read-only use.
+`cursor_approve_mcps: true` auto-approves all ambient MCP servers.
+All three default to false; enable only for trusted workflows. A headless
+approval prompt is refused. Without `max_session_seconds`, runs have no
 time limit; unattended runs should set it to bound their duration. Configured
 `cursor_mode: ask` or `plan` suppresses these permission flags; read-only tools
 remain available. `working_dir` is the process cwd and CLI workspace, **not a sandbox**;

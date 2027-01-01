@@ -121,4 +121,10 @@ For runtime config, context modes, limits, and cost tracking, see [references/au
 | `checkpoint` | Auto-saved on failure; resume with `conductor resume` (run-flag parity: `--provider`, `--metadata`, `--web`, `--web-bg`, `--web-port`) |
 | `registry` | Named workflow sources (GitHub repo or local dir); refs accept `name@registry@version` and `workflow#ref` (tag/branch/SHA) |
 
+Antigravity unset `agy_mode` uses CLI Default (`agentMode: ""`) for the session
+only, honoring saved permission grants; it is not read-only. Explicit `agy_mode:
+plan` is read-only (read-only tools remain); `auto`/`accept-edits` opt in to
+edits/commands. `--sandbox` did not stop them in Auto (1.6.7). Cursor `--trust`
+can allow file edits without `--force`, but blocked shell commands in live tests.
+
 For pattern examples (linear, loop, conditional, parallel, for-each, human gate) and template syntax, see [references/authoring.md](references/authoring.md).

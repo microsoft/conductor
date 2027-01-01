@@ -21,7 +21,7 @@ from conductor.exceptions import ProviderError, ValidationError, failure_kind_of
 from conductor.execution.types import ManagedWorkspaceContext
 from conductor.executor.agent import AgentExecutor
 from conductor.providers._cli_subprocess import SubprocessStreamResult
-from conductor.providers.antigravity import AntigravityProvider
+from conductor.providers.antigravity import AntigravityMode, AntigravityProvider
 from conductor.providers.capabilities import get_capabilities
 from conductor.providers.factory import create_provider
 from conductor.session_resume import InvocationIdentity, invocation_scope
@@ -135,7 +135,7 @@ class TestAntigravityCapabilitiesAndInit:
 
 
 class TestAntigravityExecution:
-    async def test_omitted_tools_from_executor_are_not_read_only(
+    async def test_omitted_tools_from_executor_use_cli_default_mode(
         self, agy_provider: AntigravityProvider, tmp_path: Path
     ) -> None:
         captured: list[dict[str, Any]] = []
@@ -150,6 +150,7 @@ class TestAntigravityExecution:
             assert (await AgentExecutor(agy_provider).execute(agent, {})).content == {"text": "ok"}
         cmd = captured[0]["cmd"]
         assert "--mode" not in cmd
+        assert cmd[cmd.index("--settings") + 1] == '{"agentMode":""}'
         assert "--dangerously-skip-permissions" not in cmd
         assert "--no-server" in cmd
         authored = agent.model_copy(update={"tools": []})
@@ -157,7 +158,7 @@ class TestAntigravityExecution:
             patch(
                 "conductor.providers.antigravity.run_streaming_subprocess", new=_fake_stream(lines)
             ),
-            pytest.raises(ProviderError, match="still retains built-in tools"),
+            pytest.raises(ProviderError, match="agy_mode: plan.*read-only"),
         ):
             await AgentExecutor(agy_provider).execute(authored, {})
         with patch(
@@ -584,6 +585,165 @@ def test_antigravity_permission_flag_is_explicit() -> None:
     )
     assert cmd[cmd.index("--mode") + 1] == "plan"
     assert "--dangerously-skip-permissions" not in cmd
+
+
+@pytest.mark.parametrize("mode", [None, "auto", "accept-edits", "plan"])
+@pytest.mark.parametrize("skip", [None, False, True])
+def test_antigravity_explicit_mode_and_skip_matrix(
+    mode: AntigravityMode | None, skip: bool | None
+) -> None:
+    with patch("conductor.providers.antigravity.resolve_cli_binary", return_value="/fake"):
+        provider = AntigravityProvider(agy_mode=mode, agy_skip_permissions=skip)
+    cmd = provider._build_command(
+        model=None,
+        effort=None,
+        resume_conversation_id=None,
+        json_schema=None,
+        disable_tools=False,
+        timeout_seconds=None,
+    )
+    if mode is None and not skip:
+        assert "--mode" not in cmd
+        assert cmd[cmd.index("--settings") + 1] == '{"agentMode":""}'
+    else:
+        assert "--settings" not in cmd
+        assert cmd[cmd.index("--mode") + 1] == (mode or "auto")
+    assert ("--dangerously-skip-permissions" in cmd) is (skip is True and mode != "plan")
+
+    if mode == "plan" or mode is None and not skip:
+        cmd = provider._build_command(
+            model=None,
+            effort=None,
+            resume_conversation_id=None,
+            json_schema=None,
+            disable_tools=True,
+            timeout_seconds=None,
+        )
+        assert cmd[cmd.index("--mode") + 1] == "plan"
+        assert "--settings" not in cmd
+        assert "--dangerously-skip-permissions" not in cmd
+
+
+async def test_antigravity_factory_preserves_explicit_auto() -> None:
+    with patch("conductor.providers.antigravity.resolve_cli_binary", return_value="/fake"):
+        default = await create_provider("antigravity", validate=False)
+        explicit = await create_provider(
+            "antigravity",
+            validate=False,
+            provider_settings=ProviderSettings(name="antigravity", agy_mode="auto"),
+        )
+    assert isinstance(default, AntigravityProvider)
+    assert isinstance(explicit, AntigravityProvider)
+    assert default._agy_mode is None
+    assert explicit._agy_mode == "auto"
+
+
+@pytest.mark.parametrize("path", ["stream", "stderr", "stdout", "terminal"])
+async def test_antigravity_exit_zero_denial_is_fatal_without_output(
+    path: str, agy_provider: AntigravityProvider, tmp_path: Path
+) -> None:
+    agent = AgentDef(name="a", prompt="write", working_dir=str(tmp_path))
+    denial = (
+        'agy: no output produced — a tool required the "write_file" permission '
+        "that headless mode cannot prompt for, so it was auto-denied."
+    )
+    lines = []
+    stderr = ""
+    if path == "stream":
+        lines = _make_ndjson(
+            [
+                {
+                    "event": "result",
+                    "result": {"status": "SUCCESS", "denied_actions": [{"action": "write_file"}]},
+                }
+            ]
+        )
+    elif path == "stderr":
+        lines = _make_ndjson([{"event": "result", "result": {"status": "SUCCESS", "response": ""}}])
+        stderr = denial
+    elif path == "stdout":
+        lines = [denial]
+    else:
+        lines = _make_ndjson(
+            [
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "state": "ERROR",
+                        "step_type": "tool",
+                        "tool_name": "write_file",
+                        "tool_info": {"error": {"message": "user denied permission to write"}},
+                    },
+                },
+                {"event": "result", "result": {"status": "SUCCESS", "response": ""}},
+            ]
+        )
+    with (
+        patch(
+            "conductor.providers.antigravity.run_streaming_subprocess",
+            new=_fake_stream(lines, stderr=stderr),
+        ),
+        pytest.raises(ProviderError, match="write_file.*no output") as caught,
+    ):
+        await agy_provider.execute(agent, {}, "write")
+    assert caught.value.is_retryable is False
+    assert "agy_skip_permissions: true" in str(caught.value)
+    assert "agy_mode: auto / accept-edits" in str(caught.value)
+
+
+async def test_antigravity_recovered_denial_keeps_answer(
+    agy_provider: AntigravityProvider, tmp_path: Path
+) -> None:
+    agent = AgentDef(name="a", prompt="write", working_dir=str(tmp_path))
+    lines = _make_ndjson(
+        [
+            {
+                "event": "result",
+                "result": {
+                    "status": "SUCCESS",
+                    "response": "I could not write, but here is an answer.",
+                    "denied_actions": [{"action": "write_file"}],
+                },
+            }
+        ]
+    )
+    with patch("conductor.providers.antigravity.run_streaming_subprocess", new=_fake_stream(lines)):
+        output = await agy_provider.execute(agent, {}, "write")
+    assert output.content == {"text": "I could not write, but here is an answer."}
+
+
+async def test_antigravity_recovered_denial_keeps_plain_text_answer(
+    agy_provider: AntigravityProvider, tmp_path: Path
+) -> None:
+    agent = AgentDef(name="a", prompt="write", working_dir=str(tmp_path))
+    with patch(
+        "conductor.providers.antigravity.run_streaming_subprocess",
+        new=_fake_stream(
+            ["I could not write, but here is an answer."],
+            stderr='agy: a tool required the "write_file" permission; it was auto-denied.',
+        ),
+    ):
+        output = await agy_provider.execute(agent, {}, "write")
+    assert output.content == {"text": "I could not write, but here is an answer."}
+
+
+@pytest.mark.parametrize(
+    "diagnostic",
+    ["unknown flag: --settings", 'unknown field "agentMode"', "invalid setting: agentMode"],
+)
+async def test_antigravity_rejects_unsupported_default_setting_without_fallback(
+    diagnostic: str, agy_provider: AntigravityProvider, tmp_path: Path
+) -> None:
+    agent = AgentDef(name="a", prompt="hi", working_dir=str(tmp_path))
+    with (
+        patch(
+            "conductor.providers.antigravity.run_streaming_subprocess",
+            new=_fake_stream([], stderr=diagnostic),
+        ),
+        pytest.raises(ProviderError, match="will not fall back to Auto") as caught,
+    ):
+        await agy_provider.execute(agent, {}, "hi")
+    assert caught.value.is_retryable is False
 
 
 async def test_antigravity_deadline_only_when_configured(tmp_path: Path) -> None:

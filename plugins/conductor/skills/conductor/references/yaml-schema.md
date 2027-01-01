@@ -925,7 +925,17 @@ runtime:
     runtime_token: string         # SecretStr; requires runtime_url (Copilot-only)
     hermes_home: string           # Path to Hermes home directory/profile (Hermes-only)
     hermes_toolsets: [string]     # Hermes toolset names to enable (Hermes-only; null=all, []=none)
+    agy_mode: string              # Antigravity: auto | accept-edits | plan; unset = CLI Default (not read-only)
+    agy_skip_permissions: boolean # Antigravity: true selects Auto when mode unset; explicit plan wins
+    agy_sandbox: boolean          # Antigravity: terminal restrictions only; did not stop edits/commands in Auto (1.6.7)
+    cursor_trust: boolean         # Cursor: trusted workspace; allows file edits without force, not shell commands
+    cursor_force: boolean         # Cursor: auto-approves shell commands unless explicitly denied
+    cursor_mode: string           # Cursor: agent | plan | ask; ask/plan are read-only
 ```
+
+Antigravity's Default Agent Mode is applied for the session only (`agentMode:
+""`), overriding a saved Agent Mode but honoring saved permission grants. For
+read-only use omit `tools: []` and set `agy_mode: plan`; read-only tools remain.
 
 ### Local OpenAI-compatible endpoint (Ollama)
 

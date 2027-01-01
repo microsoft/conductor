@@ -47,7 +47,8 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
   non-`None` `plugin_flavor` (model validator).
 - `empty_tools_supported=False` means authored `tools: []` is refused statically and at
   runtime; `cursor` and `antigravity` retain read-only tools even in ask/plan mode.
-  Internal MCP-free grader calls may still use that mode. Omitted tools use the CLI default.
+  Internal MCP-free grader calls may still use that mode. Antigravity omitted tools use its
+  Default mode (saved grants still apply); `agy_mode: plan` is the read-only choice.
 - Capability lookups that must not instantiate a provider go through `get_capabilities`,
   `uses_native_skills`, `uses_native_plugins`, `plugin_flavor_for`, which return `None` when the
   answer cannot be determined so callers skip rather than guess.
@@ -430,9 +431,12 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
   remains open after CLI exit. Any non-cancellation exception stops the group; a missing terminal
   result is an error, not empty success.
 - `cursor_force`, `cursor_trust`, and `agy_skip_permissions` default to false; explicit approval
-  requests are refused in headless mode. No implicit duration or silence limit is applied;
-  unattended runs should set `max_session_seconds`. Configured read-only modes suppress
-  permission flags but retain read-only tools.
+  requests cannot be answered in headless mode. Antigravity unset mode passes per-session
+  `agentMode: ""` (Default) unless skip-permissions is true, which selects Auto plus the skip flag;
+  explicit mode wins, and Plan suppresses skip. Default is not read-only; saved grants still
+  apply. A terminal headless denial with no output is a non-retryable failure, even at exit 0.
+  No implicit duration or silence limit is applied; unattended runs should set `max_session_seconds`.
+  Configured read-only modes suppress permission flags but retain read-only tools.
   `working_dir` is not a sandbox. Cursor's custom endpoint requires an explicit key and excludes
   ambient authentication variables; stderr is bounded and redacted.
 - `cursor` prefers `cursor-agent` to generic `agent` and reports configured model IDs over CLI

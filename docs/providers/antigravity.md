@@ -21,23 +21,39 @@ workflow:
       name: antigravity
       # Optional Antigravity CLI settings:
       # cli_path: /path/to/agy
-      # agy_mode: auto                    # auto | accept-edits | plan
+      # agy_mode: plan                    # optional; auto | accept-edits | plan
       # agy_sandbox: false                # pass --sandbox
       # agy_skip_permissions: false       # opt in to --dangerously-skip-permissions
       # agy_disable_slash_commands: true  # pass --disable-slash-commands (default true)
     default_model: gemini-4-neon-high
 ```
 
-`agy_skip_permissions: true` passes `--dangerously-skip-permissions`: it
-auto-approves all tool permission requests without prompting. It defaults to
-false; opt in only for trusted workflows. A headless approval prompt is
-refused. Without `max_session_seconds`, runs have no time limit; unattended
-runs should set it to bound their duration. Configured `agy_mode: plan`
-suppresses this permission flag; read-only tools remain available. `working_dir` is the process
-cwd, **not a sandbox**. `agy_sandbox: true` opts in to Antigravity's terminal
-restrictions; use a separate isolation boundary when stronger guarantees are
-required. `--no-server` selects an embedded server rather than starting or
-attaching to a shared server that outlives the client.
+With `agy_mode` unset and `agy_skip_permissions` not true, Conductor passes
+`--settings '{"agentMode":""}'`: the CLI uses its **Default** Agent Mode for
+that session only, regardless of the user's saved Agent Mode. It does not save
+the setting. The user's saved permission grants still apply; Default is **not**
+read-only. In `agy` 1.6.7, an unset saved Agent Mode means Auto, including in
+headless runs: Auto edited a workspace file and ran a shell command without
+asking. Explicit `--mode auto` and `--sandbox` did the same; the latter is
+not a permission boundary. `toolPermission: request-review` also did not
+prevent either action in Auto. Use `agy_mode: plan` for read-only use (it still
+retains read-only tools); explicit `plan` suppresses `agy_skip_permissions`.
+Explicit `agy_mode: auto` or `accept-edits` opts in to edits and commands.
+
+`agy_skip_permissions: true` opts in to `--dangerously-skip-permissions` for
+trusted workflows. With mode unset it also selects `--mode auto` so the flag
+works even if the user saved Plan. An explicit `plan` still wins. Headless
+permission requests cannot be answered; when a tool is auto-denied and no
+output is produced, Conductor reports the denied permission and exits with a
+non-retryable error (even if `agy` exits 0). If the model recovers and answers,
+the answer is kept. An older CLI that rejects `--settings` or `agentMode` fails
+clearly instead of falling back to Auto.
+
+Without `max_session_seconds`, runs have no time limit; unattended runs should
+set it. `working_dir` is the process cwd, **not a sandbox**. `agy_sandbox: true`
+only opts in to Antigravity's terminal restrictions; use a separate isolation
+boundary when stronger guarantees are required. `--no-server` selects an embedded
+server rather than starting or attaching to a shared server that outlives the client.
 
 Reported costs are Gemini API list-price estimates, not Antigravity plan usage
 or invoice amounts. Fast variants without a published exact rate remain unpriced.
@@ -58,7 +74,7 @@ or invoice amounts. Fast variants without a published exact rate remain unpriced
     workflow MCP isolation.
   - `workflow_tools_passthrough: false` — no per-agent tool allowlist flag. Authored
     `tools: []` is refused because `--mode plan` still retains read-only tools;
-    omit `tools:` for default tools or select `agy_mode: plan` explicitly.
+    omit `tools:` and set `agy_mode: plan` explicitly for read-only use.
   - `agent_reasoning_events: false` — `agy` reports `thinking_tokens` in usage
     but does not emit thinking text deltas in print-mode `stream-json`.
   - Default model reporting — `agy` `stream-json` `init` and `result` events do

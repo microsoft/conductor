@@ -40,6 +40,13 @@ conductor run <workflow.yaml> [OPTIONS]
 
 > **Note:** Full output is shown by default (prompts, tool calls, reasoning). Use `-q` for minimal output or `-s` for JSON-only. `--quiet` and `--silent` are mutually exclusive.
 
+Antigravity's unset `agy_mode` selects CLI Default for that session only and
+honors saved grants; it is not read-only. Use explicit `agy_mode: plan` for
+read-only tools, or `auto`/`accept-edits` to opt in to edits and commands.
+`--sandbox` did not stop either in Auto (1.6.7). Headless tool denials with no
+output fail rather than reporting empty success. Cursor trust alone allowed
+file edits but blocked shell commands; `cursor_mode: ask` with trust blocked both.
+
 **Examples:**
 
 ```bash

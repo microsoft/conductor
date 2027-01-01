@@ -3798,11 +3798,16 @@ def _validate_provider_capabilities(
           ``ProviderError``) rather than failing fast at validate.
         """
         if agent.tools == [] and not caps.empty_tools_supported:
+            remedy = (
+                "Remove 'tools: []' and set 'agy_mode: plan' for read-only use, "
+                "or choose a provider that can disable all tools."
+                if provider_name == "antigravity"
+                else "Remove 'tools: []' or choose a provider that can disable all tools."
+            )
             errors.append(
                 f"Agent '{agent.name}' declares 'tools: []' to disable all tools, but "
                 f"provider '{provider_name}' retains built-in tools even in its read-only mode "
-                f"(capabilities.empty_tools_supported=False). Remove 'tools: []' or choose "
-                "a provider that can disable all tools."
+                f"(capabilities.empty_tools_supported=False). {remedy}"
             )
         elif agent.tools is not None and not caps.workflow_tools_passthrough:
             if agent.tools:

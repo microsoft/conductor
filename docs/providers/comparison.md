@@ -46,6 +46,12 @@ resume. Both retain read-only tools, so authored `tools: []` is refused; neither
 supports workflow MCP injection or per-agent allowlists. Cursor enforces output
 through prompt injection; Antigravity supports native JSON Schema and reasoning
 effort. Their permission flags default to false; `working_dir` is not a sandbox.
+Antigravity unset mode uses its Default mode for the session (not read-only),
+honoring saved permission grants; `agy_mode: plan` is read-only and still
+retains read-only tools. In `agy` 1.6.7 an unset saved Agent Mode means Auto:
+Auto, `--sandbox` and `toolPermission: request-review` allowed edits and shell
+commands without asking. Cursor `--trust` allowed file edits without `--force`
+but blocked shell commands; `--trust --mode ask` blocked both.
 
 ## When to Use Copilot
 

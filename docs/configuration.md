@@ -290,17 +290,22 @@ environment variables belong under `runtime.mcp_servers`, not `provider`.
 | `cursor_mode` | Rejected | Rejected | Rejected | `agent` / `plan` / `ask` | Rejected |
 | `cursor_force` | Rejected | Rejected | Rejected | Default `false`; auto-approves tool commands | Rejected |
 | `cursor_sandbox` | Rejected | Rejected | Rejected | `enabled` / `disabled` | Rejected |
-| `cursor_trust` | Rejected | Rejected | Rejected | Default `false`; skips workspace trust prompt | Rejected |
+| `cursor_trust` | Rejected | Rejected | Rejected | Default `false`; trusts workspace; permits edits without `cursor_force`, not shell commands | Rejected |
 | `cursor_approve_mcps` | Rejected | Rejected | Rejected | Default `false`; auto-approves ambient MCP servers | Rejected |
-| `agy_mode` | Rejected | Rejected | Rejected | Rejected | `auto` / `accept-edits` / `plan` |
-| `agy_sandbox` | Rejected | Rejected | Rejected | Rejected | Default `false`; terminal restrictions |
-| `agy_skip_permissions` | Rejected | Rejected | Rejected | Rejected | Default `false`; auto-approves all tool requests |
+| `agy_mode` | Rejected | Rejected | Rejected | Rejected | Unset: CLI Default mode (not read-only); explicit `auto` / `accept-edits` / `plan` wins |
+| `agy_sandbox` | Rejected | Rejected | Rejected | Rejected | Default `false`; terminal restrictions; does not stop edits/commands in Auto |
+| `agy_skip_permissions` | Rejected | Rejected | Rejected | Rejected | Default `false`; `true` selects Auto when mode is unset and auto-approves tool requests; explicit `plan` wins |
 | `agy_disable_slash_commands` | Rejected | Rejected | Rejected | Rejected | Default `true` |
 
-Cursor and Antigravity permission flags are opt-in; a headless approval request
-is refused. Without `max_session_seconds` there is no time limit; unattended
-runs should set it to bound their duration. `working_dir` is not a
-sandbox. See [Cursor](providers/cursor.md) and [Antigravity](providers/antigravity.md).
+Cursor and Antigravity permission flags are opt-in; headless approval requests
+cannot be answered. Antigravity unset mode uses per-session `agentMode: ""`
+(Default), overriding a saved Agent Mode but honoring saved permission grants.
+In 1.6.7, an unset saved Agent Mode means Auto; Auto, `--sandbox` and
+`toolPermission: request-review` allowed edits and commands without asking.
+For read-only Antigravity use `agy_mode: plan` (read-only tools remain);
+authored `tools: []` is refused. Without `max_session_seconds` there is no
+time limit; unattended runs should set it. `working_dir` is not a sandbox.
+See [Cursor](providers/cursor.md) and [Antigravity](providers/antigravity.md).
 
 `native_tools` (`"none"` default / `"claude_code"`) selects which built-in
 Claude Code tools a `claude-agent-sdk` agent receives when it omits `tools:`.
