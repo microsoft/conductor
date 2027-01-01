@@ -383,8 +383,8 @@ class TestGateRespondAutoDiscovery:
             200,
             {
                 "waiting": True,
-                "agent_name": "review",
-                "prompt_id": "review:1",
+                "agent_name": "legacy",
+                "prompt_id": "legacy:1",
                 "gates": [
                     {
                         "agent_name": "review",
@@ -401,6 +401,71 @@ class TestGateRespondAutoDiscovery:
         assert result.exit_code == 0
         assert mock_post.call_args.kwargs["json"]["agent_name"] == "review"
         assert mock_post.call_args.kwargs["json"]["prompt_id"] == "review:1"
+
+    @pytest.mark.parametrize("gate_prompt_id", [None, "review:new"])
+    @pytest.mark.parametrize("status_shape", ["legacy", "array"])
+    @pytest.mark.parametrize("agent_args", [[], ["--agent", "review"]])
+    @patch("httpx.post")
+    @patch("httpx.get")
+    def test_explicit_prompt_id_must_match_the_lone_gate(
+        self,
+        mock_get: MagicMock,
+        mock_post: MagicMock,
+        gate_prompt_id: str | None,
+        status_shape: str,
+        agent_args: list[str],
+    ) -> None:
+        gate = {"agent_name": "review"}
+        if gate_prompt_id is not None:
+            gate["prompt_id"] = gate_prompt_id
+        status: dict[str, object] = {"waiting": True, **gate}
+        if status_shape == "array":
+            status = {
+                "waiting": True,
+                "agent_name": "legacy",
+                "prompt_id": "review:old",
+                "gates": [gate],
+            }
+        mock_get.return_value = _mock_response(200, status)
+
+        result = runner.invoke(
+            app,
+            ["gate", "respond", "-p", "8080", "-c", "approve", "--prompt-id", "review:old"]
+            + agent_args,
+        )
+
+        assert result.exit_code == 1
+        assert "No open gate matches" in " ".join(result.output.split())
+        assert "No response was sent" in " ".join(result.output.split())
+        mock_post.assert_not_called()
+
+    @patch("httpx.post")
+    @patch("httpx.get")
+    def test_explicit_prompt_id_matches_the_lone_gate(
+        self, mock_get: MagicMock, mock_post: MagicMock
+    ) -> None:
+        mock_get.return_value = _mock_response(
+            200,
+            {
+                "waiting": True,
+                "agent_name": "legacy",
+                "prompt_id": "legacy:1",
+                "gates": [{"agent_name": "review", "prompt_id": "review:old"}],
+            },
+        )
+        mock_post.return_value = _mock_response(200, {"status": "accepted"})
+
+        result = runner.invoke(
+            app,
+            ["gate", "respond", "-p", "8080", "-c", "approve", "--prompt-id", "review:old"],
+        )
+
+        assert result.exit_code == 0
+        assert mock_post.call_args.kwargs["json"] == {
+            "agent_name": "review",
+            "selected_value": "approve",
+            "prompt_id": "review:old",
+        }
 
     @patch("httpx.post")
     @patch("httpx.get")
@@ -707,7 +772,11 @@ class TestGateRespondDeprecatedAlias:
         assert "deprecated" not in canonical.output
 
     @patch("httpx.post")
-    def test_alias_accepts_prompt_id(self, mock_post: MagicMock) -> None:
+    @patch("httpx.get")
+    def test_alias_accepts_prompt_id(self, mock_get: MagicMock, mock_post: MagicMock) -> None:
+        mock_get.return_value = _mock_response(
+            200, {"waiting": True, "agent_name": "review", "prompt_id": "review:1"}
+        )
         mock_post.return_value = _mock_response(200, {"status": "accepted"})
 
         result = runner.invoke(

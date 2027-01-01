@@ -693,11 +693,13 @@ def _extract_topology(data: dict[str, Any]) -> RunTopology:
     return RunTopology(entry_point=data.get("entry_point"), agents=agents)
 
 
-def _event_context_path(data: dict[str, Any]) -> tuple[str, ...]:
-    """Return a normalized slot-key context path from an event payload."""
+def _event_context_path(data: dict[str, Any]) -> tuple[str, ...] | None:
+    """Return a slot-key context, or ``None`` for an untrusted path."""
     raw = data.get("subworkflow_path")
-    if not isinstance(raw, list) or not all(isinstance(part, str) for part in raw):
+    if raw is None:
         return ()
+    if not isinstance(raw, list) or not all(isinstance(part, str) for part in raw):
+        return None
     return tuple(raw)
 
 
@@ -768,6 +770,8 @@ def _scan_events(events: Iterable[dict[str, Any]]) -> _ScanResult:
         if not isinstance(data, dict):
             data = {}
         context = _event_context_path(data)
+        if context is None:
+            continue
         ts = evt.get("timestamp")
         gate_closed_by_step = False
 

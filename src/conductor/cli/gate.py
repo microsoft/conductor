@@ -286,9 +286,16 @@ def _select_status_gate(
 ) -> tuple[dict[str, Any] | None, int]:
     """Return an exact status entry and the number of matching open gates."""
     if len(gates) == 1:
-        # Preserve the single-gate contract: let the server report a wrong
-        # agent or prompt token just as it did before multi-gate status.
-        return gates[0], 1
+        # A lone gate can still be discovered without selectors. Preserve
+        # legacy wrong-agent reporting, but never retarget an explicit token.
+        if prompt_id is None:
+            return gates[0], 1
+        gate = gates[0]
+        if gate.get("prompt_id") == prompt_id and (
+            agent is None or gate.get("agent_name") == agent
+        ):
+            return gate, 1
+        return None, 0
 
     matches = gates
     if prompt_id is not None:
@@ -301,16 +308,19 @@ def _select_status_gate(
 def _print_gate_selection_error(gates: list[dict[str, Any]], *, ambiguous: bool) -> None:
     """List open gates without routing the user's answer to any of them."""
     if ambiguous:
-        message = (
-            "[bold red]Error:[/bold red] Gate selection is ambiguous; "
-            "supply --agent or --prompt-id. No response was sent."
+        console.print(
+            Text.from_markup(
+                "[bold red]Error:[/bold red] Gate selection is ambiguous; "
+                "supply --agent or --prompt-id. No response was sent."
+            )
         )
     else:
-        message = (
-            "[bold red]Error:[/bold red] No open gate matches the supplied "
-            "--agent or --prompt-id. No response was sent."
+        console.print(
+            Text.from_markup(
+                "[bold red]Error:[/bold red] No open gate matches the supplied "
+                "--agent or --prompt-id. No response was sent."
+            )
         )
-    console.print(Text.from_markup(message))
     for gate in gates:
         raw_path = gate.get("subworkflow_path")
         path = (
