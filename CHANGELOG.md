@@ -11,6 +11,17 @@ Pending changes are collected as fragment files in [`changelog.d/`](changelog.d/
 and compiled into this file at release time.
 
 <!-- towncrier release notes start -->
+## [0.1.61] - 2027-01-01
+
+### Fixed
+
+- Conductor now warns once per run when a cost budget excludes executions without
+  pricing, even if other executions are priced. Unpriced spend still does not count
+  toward the budget, even in enforce mode. No configuration migration is required.
+  If one rate applies to every execution of a model in the workflow, set it under
+  `cost.pricing`. (#780)
+
+
 ## [0.1.60] - 2026-12-31
 
 ### Fixed
