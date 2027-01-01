@@ -29,6 +29,25 @@ conductor run examples/agent-failure-routing.yaml --input topic="Rust async runt
 ```
 
 
+## Apple Foundation Models (experimental)
+
+These workflows [require native Apple Silicon, macOS 27+, Apple Intelligence and
+the matching helper](../docs/providers/apple.md) to run. `conductor validate`
+does not need a Mac.
+
+| Example | What runs |
+|---|---|
+| [apple-classifier.yaml](apple-classifier.yaml) | Local two-flag classifier. `set` sends ambiguous cases to review. No MCP or cloud provider. |
+| [apple-mixed.yaml](apple-mixed.yaml) | Local categorization, then a **cloud** Copilot call using only the category in its prompt. Requires Copilot authentication. |
+| [apple-mcp.yaml](apple-mcp.yaml) | One allowlisted stdio clock tool, then a tool-free agent. Install `mcp-server-time` separately and put it on `PATH`. |
+
+```bash
+conductor run examples/apple-classifier.yaml --input message="Export crashes. Please add PDF support too."
+conductor run examples/apple-mixed.yaml --input message="I cannot sign in."
+uv tool install mcp-server-time
+conductor run examples/apple-mcp.yaml
+```
+
 ## Parallel Execution Examples
 
 ### for-each-simple.yaml

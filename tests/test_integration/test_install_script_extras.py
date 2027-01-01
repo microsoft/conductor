@@ -726,8 +726,16 @@ class TestExtrasDecisionEndToEnd:
         bin_dir.mkdir()
         if system is not None:
             uname = bin_dir / "uname"
-            uname.write_text(f"#!/bin/sh\nprintf '%s\\n' '{system}'\n", encoding="utf-8")
+            uname.write_text(
+                '#!/bin/sh\nif [ "$1" = -m ]; then echo arm64; exit; fi\n'
+                f"printf '%s\\n' '{system}'\n",
+                encoding="utf-8",
+            )
             uname.chmod(0o755)
+            if system == "Darwin":
+                sw_vers = bin_dir / "sw_vers"
+                sw_vers.write_text("#!/bin/sh\necho 27.0\n", encoding="utf-8")
+                sw_vers.chmod(0o755)
         argv_log = tmp_path / "uv-argv.txt"
         fake_uv = bin_dir / "uv"
         fake_uv.write_text(
@@ -811,16 +819,27 @@ class TestExtrasDecisionEndToEnd:
         assert "Including extras: service,tui" in out
         assert spec == f"conductor-cli[service,tui] @ {tmp_path / 'src'}"
 
-    def test_requesting_service_at_the_same_version_preserves_tui(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        "system,source",
+        [
+            ("Linux", "git+https://github.com/microsoft/conductor.git@v1.2.3"),
+            (
+                "Darwin",
+                "https://github.com/microsoft/conductor/releases/download/v1.2.3/"
+                "conductor_cli-1.2.3-py3-none-any.whl",
+            ),
+        ],
+    )
+    def test_requesting_service_at_the_same_version_preserves_tui(
+        self, tmp_path: Path, system: str, source: str
+    ) -> None:
         out, spec = self.run_installer(
-            tmp_path, RECEIPT_TUI, "--extras", "service", installed_version="1.2.3"
+            tmp_path, RECEIPT_TUI, "--extras", "service", installed_version="1.2.3", system=system
         )
 
         assert "already installed and up to date" not in out
         assert "Including extras: service,tui" in out
-        assert spec == (
-            "conductor-cli[service,tui] @ git+https://github.com/microsoft/conductor.git@v1.2.3"
-        )
+        assert spec == f"conductor-cli[service,tui] @ {source}"
 
     def test_native_unit_absence_allows_a_linux_upgrade(self, tmp_path: Path) -> None:
         out, spec = self.run_installer(tmp_path, RECEIPT_TUI, system="Linux")

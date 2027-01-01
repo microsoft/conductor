@@ -12,6 +12,7 @@
 #         only, the report that is uploaded
 # - validate-examples: Validates all example workflow YAML files
 # - build: Verifies the package builds correctly
+# - apple-native: Builds the arm64 helper and runs offline Swift fixtures
 # - frontend: Type-checks, tests (Vitest), and builds the web dashboard
 # - install-scripts: End-to-end exercise of install.ps1 / install.sh on
 #                    Windows + Ubuntu (opt-in pytest marker; ~90s)
@@ -37,6 +38,34 @@ env:
   NODE_VERSION: "20"
 
 jobs:
+  apple-native:
+    name: Apple helper (unsigned, offline fixtures)
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    steps:
+      - name: Check hosted runner for macOS 27 and the macOS 27 SDK
+        id: sdk
+        run: |
+          os=$(sw_vers -productVersion)
+          sdk=$(xcrun --sdk macosx --show-sdk-version || true)
+          if [[ "$(uname -m)" == arm64 && "${os%%.*}" -ge 27 && "${sdk%%.*}" -ge 27 ]]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Native fixtures NOT RUN: need arm64 macOS 27+ with SDK 27+; hosted runner has $(uname -m) macOS $os, SDK ${sdk:-unavailable}. Release builds remain mandatory."
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.sdk.outputs.available == 'true'
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: steps.sdk.outputs.available == 'true'
+        with:
+          enable-cache: false
+      - run: uv run --frozen --no-dev --python "$PYTHON_VERSION" python .github/scripts/apple-release.py
+        if: steps.sdk.outputs.available == 'true'
+
   lint:
     name: Lint
     runs-on: ubuntu-latest

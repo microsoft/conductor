@@ -269,6 +269,7 @@ class TestSuppressMcpServersContract:
         ("claude-agent-sdk", "conductor.providers.claude_agent_sdk", "ClaudeAgentSdkProvider"),
         ("hermes", "conductor.providers.hermes", "HermesProvider"),
         ("aca", "conductor.providers.aca", "AcaRuntimeProvider"),
+        ("apple", "conductor.providers.apple", "AppleProvider"),
     )
 
     @pytest.mark.parametrize(("name", "module", "cls_name"), _PROVIDERS)

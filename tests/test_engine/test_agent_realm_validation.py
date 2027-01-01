@@ -484,7 +484,7 @@ def test_reserved_agent_delivery_names_are_rejected_before_execution(
         compile_run_manifest(config, workflow_path=None, environment=environment)
 
 
-@pytest.mark.parametrize("provider", ["claude-agent-sdk", "hermes"])
+@pytest.mark.parametrize("provider", ["claude-agent-sdk", "hermes", "apple"])
 def test_unsupported_inner_provider_override_fails_both_static_gates(
     provider: ProviderName,
 ) -> None:
@@ -527,7 +527,7 @@ def test_script_only_manifest_omits_agent_realm_fields() -> None:
     assert profile == {"profile": "realm", "backend": "local", "inherit_control_environment": True}
 
 
-@pytest.mark.parametrize("provider", ["claude-agent-sdk", "hermes"])
+@pytest.mark.parametrize("provider", ["claude-agent-sdk", "hermes", "apple"])
 def test_unsupported_workflow_default_provider_fails_remote_compile(
     provider: ProviderName,
 ) -> None:

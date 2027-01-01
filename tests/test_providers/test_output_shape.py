@@ -67,6 +67,15 @@ class TestUnwrapMatches:
 
         assert unwrap_scalar_wrappers(content, schema) == {"decision": "APPROVE"}
 
+    def test_unwrap_warning_omits_model_supplied_keys_and_values(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        content = {"answer": {"value": "private\nvalue", "private-key": "metadata"}}
+        result = unwrap_scalar_wrappers(content, {"answer": OutputField(type="string")})
+        assert result == {"answer": "private\nvalue"}
+        assert "answer" in caplog.text
+        assert "private" not in caplog.text
+
     def test_generic_result_key(self) -> None:
         schema = {"answer": OutputField(type="string")}
         content = {"answer": {"result": "42"}}

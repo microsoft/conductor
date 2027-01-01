@@ -2,6 +2,7 @@
 
 This module provides the MCPManager class that handles:
 - Spawning MCP server processes using stdio transport
+- Opening explicitly requested Streamable HTTP and SSE connections
 - Collecting tools from connected servers
 - Executing tool calls and returning results
 - Managing server lifecycle (connect, close)
@@ -16,6 +17,7 @@ part of the returned string.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -24,8 +26,8 @@ import stat
 import sys
 import tempfile
 import uuid
-from collections.abc import Awaitable
-from contextlib import AsyncExitStack, suppress
+from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -104,6 +106,14 @@ class _ConnectionOwner:
     finished_at: float | None = None
     invocation_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     connected: bool = False
+    remote: bool = False
+
+    async def enter[T](self, context: AbstractAsyncContextManager[T]) -> T:
+        """Keep handles until the owner has proved cleanup, even on partial entry."""
+        self.resources.append(context)
+        resource = await self.stack.enter_async_context(context)
+        self.resources.append(resource)
+        return resource
 
 
 def _scrub_log_value(obj: Any) -> Any:
@@ -112,6 +122,32 @@ def _scrub_log_value(obj: Any) -> Any:
     if active is None:
         return obj
     return active.scrub(obj)
+
+
+def _scrub_json_block(text: str, scrubber: redaction.RunRedactor) -> str:
+    """Scrub JSON values, including text blocks mirroring structured content."""
+    if text.lstrip().startswith(("{", "[", '"')):
+        try:
+            value = json.loads(text)
+        except json.JSONDecodeError:
+            # An MCP text block can be arbitrary prose, not necessarily JSON.
+            return text
+        safe = scrubber.scrub(value)
+        if safe != value:
+            return json.dumps(safe, ensure_ascii=False)
+    return text
+
+
+def _agent_event_text(text: str, blocks: list[str], structured: dict[str, Any] | None) -> str:
+    """Scrub decoded values and exact matches spanning the joined text blocks."""
+    scrubber = redaction.current()
+    if scrubber is None or not scrubber.active:
+        return text
+    if structured is not None:
+        text = json.dumps(scrubber.scrub(structured), ensure_ascii=False)
+    else:
+        text = "\n".join(_scrub_json_block(part, scrubber) for part in blocks)
+    return scrubber.scrub(text)
 
 
 async def _list_all_tools(session: Session) -> list[Tool]:
@@ -170,7 +206,7 @@ class MCPManager:
     """Manages MCP server connections and tool execution.
 
     This class handles the lifecycle of MCP server processes, including:
-    - Connecting to servers via stdio transport
+    - Connecting to servers via stdio, Streamable HTTP or SSE
     - Collecting available tools from servers
     - Routing tool calls to the appropriate server
     - Cleaning up connections on close
@@ -268,6 +304,12 @@ class MCPManager:
         if self._cleanup_uncertain:
             raise RuntimeError("MCP managed cleanup is unconfirmed")
 
+    def _check_connectable(self, name: str) -> None:
+        if name in self._connection_tasks:
+            raise RuntimeError(f"MCP server '{name}' is already connected or connecting")
+        if self._strict_closed:
+            raise RuntimeError("MCP manager has been strictly closed")
+
     async def connect_server(
         self,
         name: str,
@@ -319,16 +361,11 @@ class MCPManager:
         """
         if not MCP_SDK_AVAILABLE:
             raise RuntimeError("MCP SDK not available")
+        self._check_connectable(name)
         assert StdioServerParameters is not None
         assert stdio_client is not None
-        assert ClientSession is not None
         server_parameters_type = StdioServerParameters
         open_stdio = stdio_client
-        session_type = ClientSession
-        if name in self._connection_tasks:
-            raise RuntimeError(f"MCP server '{name}' is already connected or connecting")
-        if self._strict_closed:
-            raise RuntimeError("MCP manager has been strictly closed")
 
         if self._managed_workspace is None and not safe_transport_diagnostics:
             logger.info(
@@ -338,7 +375,7 @@ class MCPManager:
                 _scrub_log_value(args or []),
             )
         else:
-            logger.info("Connecting to managed MCP server '%s'", name)
+            logger.info("Connecting to stdio MCP server '%s'", name)
 
         # Build server parameters
         server_params = server_parameters_type(
@@ -348,6 +385,110 @@ class MCPManager:
             cwd=cwd,
         )
 
+        async def open_streams(owner: _ConnectionOwner) -> tuple[Any, Any]:
+            params = server_params
+            managed = self._managed_workspace
+            if managed is not None:
+                # Match the native SDK's filtered inheritance and overlay;
+                # never substitute the controller's ambient environment.
+                from mcp.client.stdio import DEFAULT_INHERITED_ENV_VARS, get_default_environment
+
+                if (
+                    cwd is None
+                    or not Path(cwd).is_absolute()
+                    or not Path(cwd).resolve().is_relative_to(Path(managed.root).resolve())
+                ):
+                    raise ExecutionSpecError(
+                        "Managed MCP requires an absolute mapped workspace cwd"
+                    )
+                inherited_env = get_default_environment()
+                effective_env = (
+                    merge_windows_environment(
+                        inherited_env,
+                        env or {},
+                        canonical_names=DEFAULT_INHERITED_ENV_VARS,
+                    )
+                    if sys.platform == "win32"
+                    else {**inherited_env, **(env or {})}
+                )
+                executable = command
+                if sys.platform != "win32" and not os.path.dirname(command):
+                    executable = (
+                        shutil.which(command, path=effective_env.get("PATH", os.defpath)) or command
+                    )
+                launch = await managed.process_scopes.wrap_stdio(
+                    owner.invocation_id,
+                    ProcessLaunchSpec((executable, *(args or [])), effective_env, cwd),
+                )
+                params = server_parameters_type(
+                    command=launch.argv[0],
+                    args=list(launch.argv[1:]),
+                    env=dict(launch.env),
+                    cwd=launch.working_dir,
+                )
+            if owner.safe_transport_diagnostics:
+                sink = owner.stack.enter_context(
+                    os.fdopen(os.open(os.devnull, os.O_WRONLY), "w", encoding="utf-8")
+                )
+                return await owner.enter(open_stdio(params, errlog=sink))
+            return await owner.enter(open_stdio(params))
+
+        return await self._connect(
+            name,
+            open_streams,
+            timeout,
+            remote=False,
+            redact_errors=redact_errors,
+            safe_transport_diagnostics=safe_transport_diagnostics,
+        )
+
+    async def connect_remote_server(
+        self,
+        name: str,
+        transport: str,
+        url: str,
+        headers: dict[str, str] | None = None,
+        timeout: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Open one Streamable HTTP or SSE server and discover its complete tool list.
+
+        The millisecond timeout covers transport setup and discovery together,
+        then applies separately to each call. Credentials stay in this connection.
+        """
+        if transport not in ("http", "sse"):
+            raise ValueError("Remote MCP transport must be 'http' or 'sse'")
+        if self._managed_workspace is not None:
+            raise RuntimeError("Managed MCP workspaces support only stdio")
+        self._check_connectable(name)
+        from conductor.mcp.remote import remote_client
+
+        resolved_headers = dict(headers or {})
+
+        async def open_streams(owner: _ConnectionOwner) -> tuple[Any, Any]:
+            return await owner.enter(remote_client(transport, url, resolved_headers, timeout))
+
+        return await self._connect(
+            name,
+            open_streams,
+            timeout,
+            remote=True,
+            redact_errors=True,
+            safe_transport_diagnostics=True,
+        )
+
+    async def _connect(
+        self,
+        name: str,
+        open_streams: Callable[[_ConnectionOwner], Awaitable[tuple[Any, Any]]],
+        timeout: int | None,
+        *,
+        remote: bool,
+        redact_errors: bool,
+        safe_transport_diagnostics: bool,
+    ) -> list[dict[str, Any]]:
+        """Open, use and unwind every SDK context on the same owner task."""
+        assert ClientSession is not None
+        session_type = ClientSession
         ready: asyncio.Future[list[dict[str, Any]]] = asyncio.get_running_loop().create_future()
         stop = asyncio.Event()
         owner = _ConnectionOwner(
@@ -355,6 +496,7 @@ class MCPManager:
             stop=stop,
             redact_errors=redact_errors,
             safe_transport_diagnostics=safe_transport_diagnostics,
+            remote=remote,
         )
         self._safe_transport_diagnostics[name] = safe_transport_diagnostics
         if timeout is not None and timeout > 0:
@@ -363,95 +505,44 @@ class MCPManager:
             self._timeouts_ms.pop(name, None)
         registered = asyncio.Event()
 
+        async def open_session() -> tuple[Session, Any]:
+            read_stream, write_stream = await open_streams(owner)
+            session = await owner.enter(session_type(read_stream, write_stream))
+            return session, read_stream
+
+        async def discover(session: Session) -> list[dict[str, Any]]:
+            await session.initialize()
+            return [
+                {
+                    "name": f"{name}__{tool.name}",
+                    "description": tool.description or "",
+                    "input_schema": tool.input_schema,
+                    "server": name,
+                    "original_name": tool.name,
+                }
+                for tool in await _list_all_tools(session)
+            ]
+
+        async def start_remote() -> tuple[Session, list[dict[str, Any]]]:
+            session, _ = await open_session()
+            return session, await discover(session)
+
         async def own_connection_lifecycle() -> None:
             await registered.wait()
             token = SAFE_TRANSPORT_DIAGNOSTICS.set(owner.safe_transport_diagnostics)
             try:
                 async with owner.stack as stack:
                     try:
-                        params = server_params
                         managed = self._managed_workspace
-                        if managed is not None:
-                            # Match the native SDK's filtered inheritance and overlay;
-                            # never substitute the controller's ambient environment.
-                            from mcp.client.stdio import (
-                                DEFAULT_INHERITED_ENV_VARS,
-                                get_default_environment,
-                            )
-
-                            if (
-                                cwd is None
-                                or not Path(cwd).is_absolute()
-                                or not Path(cwd)
-                                .resolve()
-                                .is_relative_to(Path(managed.root).resolve())
-                            ):
-                                raise ExecutionSpecError(
-                                    "Managed MCP requires an absolute mapped workspace cwd"
-                                )
-                            inherited_env = get_default_environment()
-                            effective_env = (
-                                merge_windows_environment(
-                                    inherited_env,
-                                    env or {},
-                                    canonical_names=DEFAULT_INHERITED_ENV_VARS,
-                                )
-                                if sys.platform == "win32"
-                                else {**inherited_env, **(env or {})}
-                            )
-                            executable = command
-                            if sys.platform != "win32" and not os.path.dirname(command):
-                                executable = (
-                                    shutil.which(
-                                        command, path=effective_env.get("PATH", os.defpath)
-                                    )
-                                    or command
-                                )
-                            launch = await managed.process_scopes.wrap_stdio(
-                                owner.invocation_id,
-                                ProcessLaunchSpec((executable, *(args or [])), effective_env, cwd),
-                            )
-                            params = server_parameters_type(
-                                command=launch.argv[0],
-                                args=list(launch.argv[1:]),
-                                env=dict(launch.env),
-                                cwd=launch.working_dir,
-                            )
-                        if owner.safe_transport_diagnostics:
-                            sink = stack.enter_context(
-                                os.fdopen(os.open(os.devnull, os.O_WRONLY), "w", encoding="utf-8")
-                            )
-                            transport_context = open_stdio(params, errlog=sink)
-                        else:
-                            transport_context = open_stdio(params)
                         stack.enter_context(without_mcp_baggage())
-                        owner.resources.append(transport_context)
-                        transport = await stack.enter_async_context(transport_context)
-                        owner.resources.append(transport)
-                        read_stream, write_stream = transport
-                        session_context = session_type(read_stream, write_stream)
-                        owner.resources.append(session_context)
-                        session = await stack.enter_async_context(session_context)
-                        owner.resources.append(session)
-
-                        async def start() -> list[dict[str, Any]]:
-                            await session.initialize()
-
-                            tools: list[dict[str, Any]] = []
-                            for tool in await _list_all_tools(session):
-                                prefixed_name = f"{name}__{tool.name}"
-                                tools.append(
-                                    {
-                                        "name": prefixed_name,
-                                        "description": tool.description or "",
-                                        "input_schema": tool.input_schema,
-                                        "server": name,
-                                        "original_name": tool.name,
-                                    }
-                                )
-                            return tools
-
-                        tools = await self._bounded(name, start())
+                        if stop.is_set():
+                            raise asyncio.CancelledError
+                        if remote:
+                            session, tools = await self._bounded(name, start_remote())
+                        else:
+                            # Preserve the stdio budget: it starts after process launch.
+                            session, read_stream = await open_session()
+                            tools = await self._bounded(name, discover(session))
 
                         if stop.is_set() or (
                             managed is not None
@@ -460,8 +551,13 @@ class MCPManager:
                             )
                         ):
                             raise asyncio.CancelledError
+                        if remote:
+                            names = {tool["name"] for tool in tools}
+                            if len(names) != len(tools) or names.intersection(self.tool_to_server):
+                                raise RuntimeError("Ambiguous MCP tool name")
+                        else:
+                            self._stdio[name] = StdioHealth(read_stream)
                         self.sessions[name] = session
-                        self._stdio[name] = StdioHealth(read_stream)
                         self.tools[name] = tools
                         for tool in tools:
                             self.tool_to_server[tool["name"]] = name
@@ -560,8 +656,15 @@ class MCPManager:
             # Other startup failures keep their primary error through cancellation.
             if cancelled and isinstance(exc, McpTimeoutError):
                 raise asyncio.CancelledError from exc
+            if remote:
+                message = f"Failed to connect to remote MCP server '{name}'"
+                if isinstance(exc, McpTimeoutError):
+                    raise McpTimeoutError(
+                        f"{message}: timed out after {exc.timeout_ms} ms", timeout_ms=exc.timeout_ms
+                    ) from None
+                raise RuntimeError(f"{message}; check its URL, authorization and tools") from None
             if safe_transport_diagnostics:
-                logger.error("Docker MCP startup failed; stderr suppressed for secrets")
+                logger.error("Stdio MCP startup failed; stderr suppressed for secrets")
             elif redact_errors:
                 logger.error(
                     "Failed to connect to MCP server '%s' "
@@ -579,12 +682,12 @@ class MCPManager:
             if safe_transport_diagnostics:
                 if isinstance(exc, McpTimeoutError):
                     raise McpTimeoutError(
-                        f"Docker MCP startup failed for server '{name}': {exc}; "
+                        f"Stdio MCP startup failed for server '{name}': {exc}; "
                         "stderr suppressed for secrets",
                         timeout_ms=exc.timeout_ms,
                     ) from None
                 raise RuntimeError(
-                    f"Docker MCP startup failed for server '{name}'; stderr suppressed for secrets"
+                    f"Stdio MCP startup failed for server '{name}'; stderr suppressed for secrets"
                 ) from None
             if isinstance(exc, McpTimeoutError):
                 raise McpTimeoutError(
@@ -594,8 +697,15 @@ class MCPManager:
                 f"Failed to connect to MCP server '{name}': {_scrub_log_value(str(exc))}"
             ) from exc
 
+        if remote:
+            logger.info(
+                "Connected to remote MCP server '%s' with %d tools",
+                _scrub_log_value(name),
+                len(tools),
+            )
+            return tools
         if safe_transport_diagnostics:
-            logger.info("Connected to Docker MCP server '%s'", name)
+            logger.info("Connected to stdio MCP server '%s'", name)
             return tools
         logger.info(
             f"Connected to MCP server '{name}' with {len(tools)} tools: "
@@ -743,6 +853,84 @@ class MCPManager:
                     timeout_ms=e.timeout_ms,
                 ) from e
             raise RuntimeError(f"MCP tool call failed: {prefixed_name}: {scrubbed_error}") from e
+
+    async def call_agent_tool(
+        self,
+        server_name: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        on_event_text: Callable[[str], None] | None = None,
+    ) -> tuple[str, bool, bool]:
+        """Call a discovered pair once, returning (model text, is_error, truncated).
+
+        Unlike the legacy string-only API, this never splits an identifier or
+        infers an error or truncation from server-authored text. A transport
+        failure or timeout raises rather than synthesizing a tool response.
+        ``on_event_text`` receives a separate, scrubbed copy before model
+        truncation can split a registered secret. Spill files stay raw.
+        """
+        from httpx2 import TransportError
+        from mcp import ConnectionClosedError, SessionNotFoundError
+
+        session = self.sessions.get(server_name)
+        if session is None:
+            raise McpTransportError(f"No active MCP session for server '{server_name}'")
+        flattened = f"{server_name}__{tool_name}"
+        matches = [
+            (tool["server"], tool["original_name"])
+            for tool in self.get_all_tools()
+            if tool["name"] == flattened
+        ]
+        if matches != [(server_name, tool_name)]:
+            raise ValueError("Unknown or ambiguous MCP tool identity")
+
+        token = SAFE_TRANSPORT_DIAGNOSTICS.set(True)
+        try:
+            with without_mcp_baggage():
+                result = await self._bounded(
+                    server_name, session.call_tool(tool_name, arguments=arguments)
+                )
+            blocks = [
+                block.text if block.type == "text" else block.model_dump_json(by_alias=True)
+                for block in result.content
+            ]
+            text = "\n".join(blocks)
+            structured = result.structured_content if not text else None
+            if structured is not None:
+                text = json.dumps(structured, ensure_ascii=False, allow_nan=False)
+            if on_event_text is not None and not result.is_error:
+                try:
+                    on_event_text(_agent_event_text(text, blocks, structured))
+                except Exception:
+                    logger.warning("Failed to prepare MCP tool event preview")
+            delivered = self._maybe_truncate_response(text, server_name, tool_name)
+            return delivered, result.is_error, delivered != text
+        except McpTimeoutError:
+            raise
+        except (
+            ConnectionClosedError,
+            SessionNotFoundError,
+            anyio.EndOfStream,
+            anyio.BrokenResourceError,
+            anyio.ClosedResourceError,
+            ConnectionError,
+            TransportError,
+        ):
+            # HTTP keeps its SDK tasks alive to report a per-request failure.
+            # Retire that session before another invocation can reuse its catalog.
+            if self.sessions.get(server_name) is session:
+                task = self._connection_tasks.get(server_name)
+                if task is not None:
+                    self._begin_cleanup(self._owners[task])
+                self._discard_server_state(server_name)
+            raise McpTransportError(
+                f"MCP transport lost for server '{server_name}'; tool outcome unknown"
+            ) from None
+        except Exception:
+            raise RuntimeError(f"MCP tool exchange failed for server '{server_name}'") from None
+        finally:
+            SAFE_TRANSPORT_DIAGNOSTICS.reset(token)
 
     async def call_tool_structured(
         self,
@@ -1322,7 +1510,11 @@ class MCPManager:
             self._strict_closed = True
         tasks = list(self._owners)
         for task in tasks:
-            self._begin_cleanup(self._owners[task])
+            owner = self._owners[task]
+            if owner.remote and owner.resources and not owner.connected and not owner.stop.is_set():
+                # A remote endpoint may never finish the initial handshake.
+                task.cancel()
+            self._begin_cleanup(owner)
         cancelled = await self._join_owners(tasks)
         if strict and cancelled:
             raise asyncio.CancelledError

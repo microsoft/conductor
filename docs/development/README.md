@@ -33,6 +33,7 @@ release rules, how coding agents load instructions, and how to keep these guides
 | [console-output.md](console-output.md) | Anything printed through Rich or Textual, Typer help text |
 | [workflow-engine.md](workflow-engine.md) | Schema, loader, validator, engine loop, executors, routing, checkpoints, gates |
 | [providers.md](providers.md) | Any provider, capability declarations, provider parity |
+| [apple-protocol.md](apple-protocol.md) | Apple Foundation Models helper, invocation ownership and MCP callbacks |
 | [providers/copilot.md](providers/copilot.md) | The Copilot provider in depth |
 | [providers/claude-agent-sdk.md](providers/claude-agent-sdk.md) | The claude-agent-sdk provider in depth |
 | [cli-and-runs.md](cli-and-runs.md) | CLI commands, run/resume parity, `--web-bg`, run records, stop, update, registries |

@@ -64,11 +64,17 @@ class GuidanceChannel:
     def __init__(self) -> None:
         self._pending: list[str] = []
         self._event = asyncio.Event()
+        self._next_submission = asyncio.Event()
 
     @property
     def event(self) -> asyncio.Event:
         """The event set whenever new guidance is submitted."""
         return self._event
+
+    @property
+    def next_submission(self) -> asyncio.Event:
+        """Capture a one-shot signal for the next submission, ignoring queued text."""
+        return self._next_submission
 
     @property
     def pending(self) -> int:
@@ -86,6 +92,8 @@ class GuidanceChannel:
         """
         self._pending.append(text)
         self._event.set()
+        self._next_submission.set()
+        self._next_submission = asyncio.Event()
         return len(self._pending)
 
     def drain(self) -> list[str]:

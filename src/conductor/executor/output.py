@@ -11,6 +11,7 @@ import logging
 import re
 from typing import Any
 
+from conductor import redaction
 from conductor.config.schema import PATTERN_MATCH_TIMEOUT_SECONDS, OutputField
 from conductor.exceptions import ValidationError
 
@@ -21,6 +22,12 @@ _CONTAINER_START = re.compile(r"[{\[]")
 # A bracketed run that closes without any JSON structure, such as ``{x}`` or
 # ``[see docs]``. Anything else that fails to decode is a malformed payload.
 _PROSE_FRAGMENT = re.compile(r"""\{[^{}\[\]:'"]*\}|\[(?!\s*['"])[^{}\[\]]*\]""")
+
+
+def _diagnostic_value(value: Any) -> Any:
+    """Scrub before repr or slicing can hide a registered value from the run redactor."""
+    scrubber = redaction.current()
+    return scrubber.scrub(value) if scrubber is not None else value
 
 
 def validate_output(
@@ -74,7 +81,7 @@ def validate_output(
             logger.warning(
                 "Output contains undeclared fields not present in the output schema: %s — "
                 "check for typos against the declared output fields",
-                undeclared_keys,
+                _diagnostic_value(undeclared_keys),
             )
 
 
@@ -85,9 +92,11 @@ def _check_constraints(field_name: str, value: Any, field_def: OutputField) -> N
     ``field_def.type``. Raises ``ValidationError`` with a suggestion on failure.
     """
     if field_def.enum is not None and value not in field_def.enum:
+        choices = _diagnostic_value(field_def.enum)
         raise ValidationError(
-            f"Output field '{field_name}' must be one of {field_def.enum!r}, got {value!r}",
-            suggestion=f"Ensure '{field_name}' is one of {field_def.enum!r}",
+            f"Output field '{field_name}' must be one of {choices!r}, "
+            f"got {_diagnostic_value(value)!r}",
+            suggestion=f"Ensure '{field_name}' is one of {choices!r}",
         )
 
     if field_def.type == "array":
@@ -234,11 +243,11 @@ def _describe_value(value: Any, max_chars: int = 200) -> str:
     """
     if isinstance(value, dict):
         keys = sorted(str(k) for k in value)
-        rendered = f"object with keys {keys}"
+        rendered = f"object with keys {_diagnostic_value(keys)}"
     elif isinstance(value, list):
         return f"array of {len(value)} item(s)"
     else:
-        rendered = repr(value)
+        rendered = repr(_diagnostic_value(value))
 
     if len(rendered) > max_chars:
         return rendered[:max_chars] + "..."

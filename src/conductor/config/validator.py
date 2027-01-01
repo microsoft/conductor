@@ -33,10 +33,11 @@ from conductor.config.schema import (
     gate_timeout_is_literal_enabled,
     on_failure_errors,
 )
-from conductor.exceptions import ConfigurationError
+from conductor.exceptions import ConfigurationError, ValidationError
 from conductor.plugins.errors import PluginError, PluginSourceUnavailableError
 from conductor.plugins.manifest import PluginFlavor
 from conductor.plugins.registry import describe_dropped_components, resolve_plugins
+from conductor.providers._apple import policy as apple_policy
 from conductor.providers.capabilities import (
     ProviderCapabilities,
     generation_reset_supported,
@@ -661,6 +662,11 @@ def validate_workflow_config(
     # sub-workflows). The engine enforces the same rule at run time.
     errors.extend(_validate_decision_steps(config, _root_runtime))
 
+    try:
+        apple_policy.check_workflow(config, _root_runtime)
+    except (ValidationError, ConfigurationError) as exc:
+        errors.append(str(exc))
+
     # Continue-as-new routes: carried inputs, scope, and placement. The engine
     # enforces the scope rules again at run time.
     cont_errors, cont_warnings = _validate_continuation(
@@ -675,6 +681,7 @@ def validate_workflow_config(
     cap_errors, cap_warnings = _validate_provider_capabilities(
         config,
         workflow_path,
+        root_runtime=_root_runtime,
         oci_files=oci_files,
         oci_provider=_oci_provider,
         unavailable_oci_marketplaces=oci_marketplaces if oci_files is None else frozenset(),
@@ -3564,7 +3571,7 @@ def _is_llm_agent(agent: StepDef) -> TypeGuard[AgentDef]:
     return isinstance(agent, AgentDef)
 
 
-def _project_tier_enabled(config: WorkflowConfig, agent: AgentDef) -> bool:
+def _project_tier_enabled(runtime: RuntimeConfig, agent: AgentDef) -> bool:
     """True iff this agent's session will enable the ``project`` settings tier.
 
     ``settings_dir`` feeds the ``project`` tier and nothing else, so any tier
@@ -3579,11 +3586,11 @@ def _project_tier_enabled(config: WorkflowConfig, agent: AgentDef) -> bool:
     """
     if agent.skills == []:
         return False
-    provider = config.workflow.runtime.provider
+    provider = runtime.provider
     return "project" in (getattr(provider, "setting_sources", None) or [])
 
 
-def _claude_agent_sdk_native_tools(config: WorkflowConfig) -> str:
+def _claude_agent_sdk_native_tools(runtime: RuntimeConfig) -> str:
     """The ``native_tools`` a ``claude-agent-sdk`` agent will actually run under.
 
     Mirrors ``ProviderRegistry``: the workflow-level ``runtime.provider``
@@ -3592,13 +3599,13 @@ def _claude_agent_sdk_native_tools(config: WorkflowConfig) -> str:
     settings and therefore the secure fallback — ``"none"``, the same value
     ``create_provider`` uses when ``provider_settings`` is ``None``.
     """
-    provider = config.workflow.runtime.provider
+    provider = runtime.provider
     if provider.name == "claude-agent-sdk" and provider.native_tools is not None:
         return provider.native_tools
     return "none"
 
 
-def _claude_agent_sdk_denies_unapproved(config: WorkflowConfig, agent: AgentDef) -> bool:
+def _claude_agent_sdk_denies_unapproved(runtime: RuntimeConfig, agent: AgentDef) -> bool:
     """True iff this claude-agent-sdk agent runs with no built-in tools.
 
     Mirrors ``ClaudeAgentSdkProvider._resolve_tool_config``: an explicit
@@ -3609,7 +3616,7 @@ def _claude_agent_sdk_denies_unapproved(config: WorkflowConfig, agent: AgentDef)
     """
     if agent.tools == []:
         return True
-    return agent.tools is None and _claude_agent_sdk_native_tools(config) == "none"
+    return agent.tools is None and _claude_agent_sdk_native_tools(runtime) == "none"
 
 
 def _resolved_provider_name(agent: AgentDef, default: str) -> str:
@@ -3655,6 +3662,7 @@ def _validate_provider_capabilities(
     config: WorkflowConfig,
     workflow_path: Path | None = None,
     *,
+    root_runtime: RuntimeConfig,
     oci_files: OciWorkflowFiles | None = None,
     oci_provider: ProviderName | None = None,
     unavailable_oci_marketplaces: frozenset[str] = frozenset(),
@@ -3680,6 +3688,7 @@ def _validate_provider_capabilities(
 
     Args:
         config: The workflow configuration to check.
+        root_runtime: Provider settings shared by the root and all child workflows.
         workflow_path: Path of the workflow file, used as the base directory
             for relative skill paths. When ``None``, checks needing the
             filesystem are skipped with a warning rather than falling back to
@@ -3690,28 +3699,25 @@ def _validate_provider_capabilities(
     errors: list[str] = []
     warnings: list[str] = []
 
-    default_provider = oci_provider or config.workflow.runtime.provider.name
+    default_provider = oci_provider or root_runtime.provider.name
     oci_owner = (
         oci_files.owner(workflow_path)
         if oci_files is not None and workflow_path is not None
         else None
     )
-    workflow_mcp_servers = config.workflow.runtime.mcp_servers
-    # Workflow-wide reasoning-effort / session-timeout defaults. Bound at the
-    # top of the function — above the nested helpers that consume them — so
-    # ``_check_agent_capabilities`` (which reads ``runtime_default_effort`` as a
-    # closure free-variable) can never be invoked before the name is assigned,
-    # no matter where future call sites are added.
-    runtime_default_effort = config.workflow.runtime.default_reasoning_effort
-    runtime_default_model = config.workflow.runtime.default_model
-    runtime_max_session_seconds = config.workflow.runtime.max_session_seconds
-    runtime_idle_timeout_seconds = config.workflow.runtime.idle_timeout_seconds
-    runtime_max_idle_recovery_attempts = config.workflow.runtime.max_idle_recovery_attempts
+    # The registry builds providers from the root runtime, but each child
+    # executor still resolves its own tools, working directory, skills and plugins.
+    workflow_mcp_servers = root_runtime.mcp_servers
+    runtime_default_effort = root_runtime.default_reasoning_effort
+    runtime_default_model = root_runtime.default_model
+    runtime_max_session_seconds = root_runtime.max_session_seconds
+    runtime_idle_timeout_seconds = root_runtime.idle_timeout_seconds
+    runtime_max_idle_recovery_attempts = root_runtime.max_idle_recovery_attempts
+    runtime_temperature = root_runtime.temperature
     runtime_working_dir = config.workflow.runtime.working_dir
     runtime_skills = config.workflow.runtime.skills
     skill_limits = config.workflow.runtime.skill_injection
     discovery = config.workflow.runtime.skill_discovery
-    runtime_temperature = config.workflow.runtime.temperature
     skill_base_dir = workflow_path.resolve().parent if workflow_path is not None else None
     # Keyed by (entries, discovery sources, discovery excludes), so agents
     # sharing a skill list resolve once but an agent that overrides the list
@@ -3834,7 +3840,7 @@ def _validate_provider_capabilities(
         Under ``native_tools: claude_code`` no rule is built, and the name is
         harmless to permissions.
         """
-        if not _claude_agent_sdk_denies_unapproved(config, agent):
+        if not _claude_agent_sdk_denies_unapproved(root_runtime, agent):
             return
         from conductor.plugins.manifest import MCP_PERMISSION_SAFE_NAME
 
@@ -4093,7 +4099,7 @@ def _validate_provider_capabilities(
         for plugin in resolved:
             _report_dropped_components(agent, plugin, provider_name)
             for server in plugin.mcp_servers:
-                if server in config.workflow.runtime.mcp_servers:
+                if server in workflow_mcp_servers:
                     errors.append(
                         f"Agent '{agent.name}': plugin {plugin.source!r} declares an "
                         f"MCP server named {server!r}, which the workflow also "
@@ -4155,7 +4161,7 @@ def _validate_provider_capabilities(
         if agent.tools == []:
             cause = "sets 'tools: []'"
             grant = "Remove 'tools: []' and set 'runtime.provider.native_tools: claude_code'"
-        elif _claude_agent_sdk_native_tools(config) == "none":
+        elif _claude_agent_sdk_native_tools(root_runtime) == "none":
             cause = "runs under 'native_tools: none' (the claude-agent-sdk default)"
             grant = "Set 'runtime.provider.native_tools: claude_code'"
         else:
@@ -4412,7 +4418,7 @@ def _validate_provider_capabilities(
                 f"has a surface for it; use working_dir, or move this agent to "
                 f"that provider."
             )
-        elif agent.settings_dir is not None and not _project_tier_enabled(config, agent):
+        elif agent.settings_dir is not None and not _project_tier_enabled(root_runtime, agent):
             # A warning, not an error: the workflow is not broken, but the
             # skill discovery settings_dir is normally set for is a no-op
             # without the project tier enabled, and a green validate would
@@ -4426,7 +4432,8 @@ def _validate_provider_capabilities(
             # directory has no effect at all. Mirrors the provider's run-time
             # warning, which reads the same fact off the session it builds.
             grant_active = (
-                agent.tools is None and _claude_agent_sdk_native_tools(config) == "claude_code"
+                agent.tools is None
+                and _claude_agent_sdk_native_tools(root_runtime) == "claude_code"
             )
             policy = "its explicit 'tools: []'" if agent.tools == [] else "'native_tools: none'"
             effect = (
@@ -4541,7 +4548,7 @@ def _validate_provider_capabilities(
 
     def _routing_transport_conflict(provider_name: str) -> str | None:
         """Describe why a routing-capable provider cannot reach the Copilot router."""
-        settings = config.workflow.runtime.provider
+        settings = root_runtime.provider
         if provider_name != default_provider:
             # Structured runtime.provider settings apply to the default provider only.
             return None
@@ -4629,13 +4636,13 @@ def _validate_provider_capabilities(
     routing_defaults = [
         (name, value, matches)
         for name, value, matches in (
-            ("default_fusion_tier", config.workflow.runtime.default_fusion_tier, is_fusion_model),
-            ("default_auto_tier", config.workflow.runtime.default_auto_tier, is_auto_model),
+            ("default_fusion_tier", root_runtime.default_fusion_tier, is_fusion_model),
+            ("default_auto_tier", root_runtime.default_auto_tier, is_auto_model),
         )
         if value is not None
     ]
     for name, _value, matches in routing_defaults:
-        if default_provider == "copilot" and config.workflow.runtime.provider.has_custom_routing():
+        if default_provider == "copilot" and root_runtime.provider.has_custom_routing():
             errors.append(
                 f"Workflow declares 'runtime.{name}' but runtime.provider configures BYOK "
                 f"custom routing (base_url / type), whose endpoint cannot route Copilot "

@@ -43,6 +43,7 @@ class _Glyphs(NamedTuple):
     cross: Text
     dash: Text
     warn: Text
+    suggestion: str
     optional: str
     """Neutral glyph for an absent *optional* credential — deliberately not
     ``cross``, which is reserved for a genuinely missing required credential
@@ -71,6 +72,7 @@ def _resolve_glyphs(console: MarkupFreeConsole) -> _Glyphs:
         cross=styled("[red]{}[/red]", select_console_glyph(console, "✗", "X")),
         dash=styled("[dim]{}[/dim]", select_console_glyph(console, "—", "-")),
         warn=styled("[yellow]{}[/yellow]", select_console_glyph(console, "⚠", "!")),
+        suggestion=select_console_glyph(console, "💡 ", ""),
         optional=select_console_glyph(console, "○", "o"),
     )
 
@@ -137,8 +139,9 @@ def run_doctor(
     if report.env is not None:
         _render_env(report.env, console)
     if report.providers is not None:
-        _render_providers(report.providers, console, glyphs, check=check, models=models)
-        if models:
+        show_models = models or any(p.models or p.models_error for p in report.providers)
+        _render_providers(report.providers, console, glyphs, check=check, models=show_models)
+        if show_models:
             _render_models(report.providers, console, glyphs)
     if report.registries is not None:
         _render_registries(report.registries, console, glyphs)
@@ -320,14 +323,20 @@ def _connection_cell(diag: ProviderDiagnostic, glyphs: _Glyphs) -> Text:
         base = glyphs.dash
     elif diag.connection_ok and diag.connection_note:
         base = styled("{} {}", glyphs.warn, diag.connection_note)
+    elif diag.connection_ok and diag.name == "apple":
+        base = styled("{} ready", glyphs.check)
     elif diag.connection_ok:
         base = styled("{} connected", glyphs.check)
     elif diag.connection_error:
-        base = styled("{} [dim]{}[/dim]", glyphs.cross, diag.connection_error)
+        error = diag.connection_error.replace("💡 Suggestion:", glyphs.suggestion + "Suggestion:")
+        base = styled("{} [dim]{}[/dim]", glyphs.cross, error)
     else:
         base = styled("{} [dim]connection failed[/dim]", glyphs.cross)
     lines.append(base)
 
+    if diag.system_model:
+        for key, value in diag.system_model.items():
+            lines.append(styled("[dim]{}: {}[/dim]", key, value))
     auth = diag.auth_diagnostic
     if auth:
         inferred = auth.get("conductor_inferred") or {}
@@ -439,7 +448,7 @@ def _pricing_source_cell(model: ModelDiagnostic) -> Text:
 
 
 def _render_models(providers: list[ProviderDiagnostic], console: Console, glyphs: _Glyphs) -> None:
-    """Render a per-provider Models detail table (``--models`` only).
+    """Render models returned by ``--models`` or an on-device readiness probe.
 
     One table per provider that returned at least one model, with columns
     for reasoning-effort support, prompt/output/context token limits, and

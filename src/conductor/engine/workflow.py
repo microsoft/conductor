@@ -161,6 +161,7 @@ from conductor.gates.human import (
 )
 from conductor.gates.interrupt import InterruptAction, InterruptHandler, InterruptResult
 from conductor.mcp_auth import resolve_mcp_server_config
+from conductor.providers._apple import policy as apple_policy
 from conductor.providers.base import AgentOutput, EventCallback
 from conductor.providers.capabilities import get_capabilities, native_otel_spans_active
 from conductor.providers.copilot_decisions import (
@@ -443,8 +444,7 @@ class WebPauseOutcome:
     for how the caller tells these two ``False`` cases apart."""
 
     guidance: list[str] = field(default_factory=list)
-    """Guidance text(s) submitted while paused, in submission order. Empty
-    when the pause was resolved by a plain Resume click or disconnect."""
+    """Guidance applied at this pause, including queued text in submission order."""
 
     reason: Literal["resume", "guidance", "disconnect", "unavailable"] = "unavailable"
     """Why the pause resolved (or didn't). ``resume`` / ``guidance`` are
@@ -1124,6 +1124,8 @@ class WorkflowEngine:
         # Multi-provider support: registry takes precedence
         self._registry = registry
         self._single_provider = provider
+        self._provider_runtime = getattr(registry, "runtime", config.workflow.runtime)
+        self._apple_tools_enabled = False
 
         # Workspace instructions preamble (inherited by sub-workflows)
         self._instructions_preamble = instructions_preamble
@@ -2049,6 +2051,27 @@ class WorkflowEngine:
         if not update:
             return agent
         return agent.model_copy(update=update)
+
+    def _resolve_agent_for_execution(
+        self, agent: AgentDef, agent_context: dict[str, Any], realm: AgentRealm | None
+    ) -> AgentDef:
+        """Resolve the actual Apple selections before even a readiness probe can start."""
+        agent = self._resolve_agent_working_dir(agent, agent_context, realm)
+        if self._provider_name_for(agent) != "apple":
+            return agent
+        if agent.model is None:
+            agent = agent.model_copy(update={"model": self._provider_runtime.default_model})
+        agent = self._render_auxiliary_models(agent, self.renderer, agent_context)
+        apple_policy.check_agent(
+            agent,
+            model=agent.model,
+            tools_enabled=self._apple_tools_enabled and agent.tools != [],
+        )
+        if agent.validator is not None and agent.validator.model not in (None, "system"):
+            raise ValidationError(
+                f"Agent '{agent.name}' on 'apple' requires validator.model: system."
+            )
+        return agent
 
     def _ordinary_agent_for_dispatch(
         self, agent: AgentDef, executor: AgentExecutor, realm: AgentRealm | None
@@ -3371,6 +3394,31 @@ class WorkflowEngine:
                 suggestion="Use a Copilot root provider without custom routing, or replace "
                 "the decision step with an agent step",
             )
+
+    def _enforce_apple_policy(self) -> None:
+        """Check the same root defaults as the shared registry, including in children."""
+        runtime = self._provider_runtime
+        if self._subworkflow_depth == 0 and self._registry is not None:
+            default = getattr(self._registry, "default_provider_type", runtime.provider.name)
+            if default != self.config.workflow.runtime.provider.name:
+                raise ConfigurationError(
+                    "The root workflow's provider does not match the provider registry."
+                )
+        self._apple_tools_enabled = apple_policy.check_workflow(self.config, runtime)
+        if self._single_provider is None or self._registry is not None:
+            return
+        from conductor.providers.apple import AppleProvider
+        from conductor.providers.resolution import iter_provider_backed_agents
+
+        for agent in iter_provider_backed_agents(self.config):
+            selected = self._provider_name_for(agent)
+            if (selected == "apple") != isinstance(self._single_provider, AppleProvider):
+                raise ConfigurationError(
+                    f"Agent '{agent.name}' selects '{selected}', which does not match the "
+                    "injected provider. Use ProviderRegistry for mixed workflows."
+                )
+            if isinstance(self._single_provider, AppleProvider) and agent.tools != []:
+                self._single_provider.check_mcp_servers(runtime.mcp_servers)
 
     async def _acquire_decision_provider(self) -> DecisionProvider:
         """Resolve the root provider instance that answers decision steps."""
@@ -4715,6 +4763,7 @@ class WorkflowEngine:
         Returns:
             The child workflow's final output dict.
         """
+        child_engine._provider_runtime = self._provider_runtime
         try:
             return await child_engine.run(sub_inputs)
         except WorkflowTerminated as exc:
@@ -4762,6 +4811,8 @@ class WorkflowEngine:
         """Resolve provider identity through the same registry used for execution."""
         if self._registry is not None:
             return self._registry.provider_type_for(agent)
+        if self._provider_runtime.provider.name == "apple":
+            return agent.provider or "apple"
         root_provider = self._execution_session.root_provider_settings
         if self._oci_files is not None and root_provider is not None:
             return agent.provider or root_provider.name
@@ -4980,6 +5031,9 @@ class WorkflowEngine:
         metadata is best-effort and must never break workflow execution.
         """
         if realm is not None:
+            return None
+        if output is None and self._provider_name_for(agent) == "apple":
+            # A cold metadata probe would start the helper outside the session deadline.
             return None
         provider = await self._get_provider_for_agent(agent)
         if provider is None:
@@ -5335,6 +5389,7 @@ class WorkflowEngine:
                 self._oci_files.require_execution_supported()
             self._enforce_continuation_scope()
             self._enforce_decision_eligibility()
+            self._enforce_apple_policy()
             self._enforce_failure_routes()
             persistence = self._workspace_persistence()
             if self._subworkflow_depth == 0 and persistence is not None:
@@ -5458,6 +5513,11 @@ class WorkflowEngine:
         if checkpoint is not None:
             require_checkpoint_version(checkpoint.version, checkpoint.file_path)
             base = parse_working_dir_base(checkpoint.working_dir_base)
+            if (
+                checkpoint.required_default_provider is not None
+                and self._decision_root_provider_name() != checkpoint.required_default_provider
+            ):
+                raise CheckpointError("This checkpoint requires 'apple' as the default provider.")
         source = self.oci_identity
         checkpoint_source = checkpoint.workflow_source if checkpoint is not None else None
         if source != checkpoint_source or (
@@ -5524,6 +5584,7 @@ class WorkflowEngine:
                 self._oci_files.require_execution_supported()
             self._enforce_continuation_scope()
             self._enforce_decision_eligibility()
+            self._enforce_apple_policy()
             self._enforce_failure_routes()
             persistence = self._workspace_persistence()
             root_spec = self._execution_session._root_run_spec
@@ -5940,6 +6001,11 @@ class WorkflowEngine:
             copilot_session_ids=copilot_session_ids,
             copilot_session_cwds=copilot_session_cwds,
             provider_resume_sessions=resume_sessions,
+            required_default_provider=(
+                "apple"
+                if self.oci_identity is None and self._provider_runtime.provider.name == "apple"
+                else None
+            ),
             system_metadata=self._system_metadata,
             service_metadata=self.config.workflow.metadata,
             instructions_preamble=self._instructions_preamble,
@@ -8268,12 +8334,35 @@ class WorkflowEngine:
             case InterruptAction.CANCEL:
                 return current_agent_name
 
-    async def _resume_interrupted_step(self, step_name: str) -> str:
+    def _may_repeat_apple_tools(self, step_name: str) -> bool:
+        """Retrying a group also repeats members that finished before the interrupt."""
+        if not self._apple_tools_enabled:
+            return False
+        parallel = self._find_parallel_group(step_name)
+        for_each = self._find_for_each_group(step_name)
+        if parallel is not None:
+            members = [self._find_agent(name) for name in parallel.agents]
+        elif for_each is not None:
+            members = [for_each.agent]
+        else:
+            members = [self._find_agent(step_name)]
+        return any(
+            isinstance(member, AgentDef)
+            and member.tools != []
+            and self._provider_name_for(member) == "apple"
+            for member in members
+        )
+
+    async def _resume_interrupted_step(self, step_name: str, *, retrying: bool = True) -> str:
         """Pause an interrupted step that has no result to accept."""
         if self._interrupt_event is not None:
             self._interrupt_event.clear()
-        pause = await self._handle_web_pause(step_name, None)
-        if pause.handled and pause.reason != "disconnect":
+        pause = await self._handle_web_pause(
+            step_name,
+            None,
+            require_fresh_decision=retrying and self._may_repeat_apple_tools(step_name),
+        )
+        if pause.handled and pause.reason in ("resume", "guidance"):
             if self._interrupt_event is not None:
                 self._interrupt_event.clear()
             return step_name
@@ -8287,7 +8376,11 @@ class WorkflowEngine:
         raise InterruptError(agent_name=step_name)
 
     async def _handle_web_pause(
-        self, agent_name: str, partial_output: AgentOutput | None
+        self,
+        agent_name: str,
+        partial_output: AgentOutput | None,
+        *,
+        require_fresh_decision: bool = False,
     ) -> WebPauseOutcome:
         """Handle a mid-agent interrupt when the web dashboard is connected.
 
@@ -8305,6 +8398,8 @@ class WorkflowEngine:
                 ``None`` for a provider-free step (an interrupted ``type:
                 mcp`` call produces no partial content) — the pause preview
                 is then a fixed placeholder, never step data.
+            require_fresh_decision: Keep queued guidance for the retry, but
+                only a new submission or Resume may authorize that retry.
 
         Returns:
             A :class:`WebPauseOutcome`. ``handled=True`` means the pause was
@@ -8336,32 +8431,30 @@ class WorkflowEngine:
             except (TypeError, ValueError):
                 preview = str(partial_output.content)[:500]
 
+        resume_event = self._web_dashboard.resume_event
+        kill_event = self._web_dashboard.kill_event
+        disconnect_event = self._web_dashboard.disconnect_event
+
+        # Clear stale signals before publishing the new pause.
+        resume_event.clear()
+        kill_event.clear()
+        disconnect_event.clear()
+
+        # Arm before publishing the pause. Do not clear the shared guidance
+        # event: ordinary pauses still consume already queued text (#400).
+        guidance_event = (
+            self._guidance.next_submission if require_fresh_decision else self._guidance.event
+        )
         self._emit(
             "agent_paused",
             {"agent_name": agent_name, "partial_content": preview},
         )
         logger.info("Agent '%s' paused — waiting for dashboard resume", agent_name)
 
-        resume_event = self._web_dashboard.resume_event
-        kill_event = self._web_dashboard.kill_event
-        disconnect_event = self._web_dashboard.disconnect_event
-
-        # Clear stale signals from prior pause cycles, then create wait tasks.
-        # We must check is_set() after creating tasks to close the race window
-        # where an HTTP handler sets the event between clear() and wait().
-        resume_event.clear()
-        kill_event.clear()
-        disconnect_event.clear()
-
         resume_task = asyncio.create_task(resume_event.wait())
         kill_task = asyncio.create_task(kill_event.wait())
         disconnect_task = asyncio.create_task(disconnect_event.wait())
-        # Guidance is a fourth wait arm (issue #400). Deliberately NOT cleared
-        # first: if guidance was already queued (submitted while the agent
-        # was still executing, before this pause began) the event is already
-        # set, so this task resolves immediately — the queued text is applied
-        # without requiring a second submission.
-        guidance_task = asyncio.create_task(self._guidance.event.wait())
+        guidance_task = asyncio.create_task(guidance_event.wait())
         tasks = {resume_task, kill_task, disconnect_task, guidance_task}
 
         # In subworkflows, also watch the interrupt_event so that a second
@@ -8416,7 +8509,7 @@ class WorkflowEngine:
                         await t
             raise
 
-        if kill_task in done:
+        if kill_task in done or (require_fresh_decision and kill_event.is_set()):
             raise InterruptError(agent_name=agent_name)
 
         # Stop-while-paused in a subworkflow: treat as interrupt
@@ -8425,7 +8518,7 @@ class WorkflowEngine:
                 self._interrupt_event.clear()
             raise InterruptError(agent_name=agent_name)
 
-        if guidance_task in done:
+        if guidance_task in done or (require_fresh_decision and resume_task in done):
             texts = self._guidance.drain()
             # Concurrent for-each branches share one GuidanceChannel and all
             # wake on the same broadcast asyncio.Event, but drain() is
@@ -8448,7 +8541,13 @@ class WorkflowEngine:
                 resume_event.clear()
                 self._emit("agent_resumed", {"agent_name": agent_name, "with_guidance": True})
                 logger.info("Agent '%s' resumed with guidance — re-executing", agent_name)
-                return WebPauseOutcome(True, texts, reason="guidance")
+                return WebPauseOutcome(
+                    True, texts, reason="guidance" if guidance_task in done else "resume"
+                )
+            if self._apple_tools_enabled and partial_output is None and resume_task not in done:
+                # A sibling consumed this broadcast. It did not authorize a
+                # second attempt at this workflow's interrupted operation.
+                return WebPauseOutcome(False, [], reason="unavailable")
 
         if disconnect_task in done and resume_task not in done:
             # Deliberately NO agent_resumed on this arm: whether the
@@ -8625,7 +8724,7 @@ class WorkflowEngine:
 
     @staticmethod
     def _render_auxiliary_models(
-        agent: AgentDef, executor: AgentExecutor, agent_context: dict[str, Any]
+        agent: AgentDef, renderer: TemplateRenderer, agent_context: dict[str, Any]
     ) -> AgentDef:
         """Render templated model selections used by validator and dialog calls.
 
@@ -8635,11 +8734,11 @@ class WorkflowEngine:
         """
         update: dict[str, Any] = {}
         if is_jinja_template(agent.model):
-            update["model"] = executor.renderer.render(agent.model, agent_context)
+            update["model"] = renderer.render(agent.model, agent_context)
         validator = agent.validator
         if validator is not None and is_jinja_template(validator.model):
             update["validator"] = validator.model_copy(
-                update={"model": executor.renderer.render(validator.model, agent_context)}
+                update={"model": renderer.render(validator.model, agent_context)}
             )
         return agent.model_copy(update=update) if update else agent
 
@@ -8680,7 +8779,7 @@ class WorkflowEngine:
         # Configuration preflight, outside the fail-open boundary below: a
         # dialog model the provider cannot run is a configuration error, not
         # a skipped dialog.
-        agent = self._render_auxiliary_models(agent, executor, agent_context)
+        agent = self._render_auxiliary_models(agent, executor.renderer, agent_context)
         provider.validate_model(agent.model)
 
         # Suspend keyboard listener for interactive dialog
@@ -8808,9 +8907,18 @@ class WorkflowEngine:
         a step's first dispatch passes it; re-runs (guidance, dialog, validator
         retries) never do, so they cannot claim the primary's session.
         """
+        apple_tools = (
+            self._apple_tools_enabled
+            and agent.tools != []
+            and self._provider_name_for(agent) == "apple"
+        )
+        if apple_tools:
+            # Group members normally defer pauses until the whole group finishes.
+            # Stop admitting Apple callbacks immediately, including queued members.
+            interrupt_signal = self._interrupt_event
 
         async def primary(cycle: AgentValidationCycle | None = None) -> AgentOutput:
-            return await self._execute_with_agent_timeout(
+            output = await self._execute_with_agent_timeout(
                 agent,
                 executor.execute(
                     agent,
@@ -8828,6 +8936,11 @@ class WorkflowEngine:
                     ),
                 ),
             )
+            if apple_tools and output.partial:
+                # Reuse the explicit-decision path, which also drains a whole
+                # group before offering a retry and never accepts a partial.
+                raise ValidatorInterrupted
+            return output
 
         backend = self._validation_cycle_backend(agent, realm)
         if backend is None:
@@ -8938,7 +9051,7 @@ class WorkflowEngine:
         # Configuration preflight, outside the fail-open boundary below: a
         # grader model the provider cannot run is a configuration error, not
         # a passed validation.
-        agent = self._render_auxiliary_models(agent, executor, agent_context)
+        agent = self._render_auxiliary_models(agent, executor.renderer, agent_context)
         cfg = agent.validator
         assert cfg is not None
         if provider is not None:
@@ -9299,7 +9412,7 @@ class WorkflowEngine:
             and self._interrupt_event is not None
             and self._interrupt_event.is_set()
         ):
-            return await self._resume_interrupted_step(next_step)
+            return await self._resume_interrupted_step(next_step, retrying=False)
         interrupt_result = await self._check_interrupt(next_step)
         if interrupt_result is not None:
             next_step = await self._handle_interrupt_result(interrupt_result, next_step)
@@ -9581,7 +9694,7 @@ class WorkflowEngine:
                             self._agent_realm(agent.name) if isinstance(agent, AgentDef) else None
                         )
                         if isinstance(agent, AgentDef):
-                            resolved_agent = self._resolve_agent_working_dir(
+                            resolved_agent = self._resolve_agent_for_execution(
                                 agent, agent_context, agent_realm
                             )
                         event_provider = (
@@ -11839,7 +11952,7 @@ class WorkflowEngine:
                         "in a parallel group"
                     )
                 realm = self._agent_realm(agent.name)
-                resolved_agent = self._resolve_agent_working_dir(agent, agent_context, realm)
+                resolved_agent = self._resolve_agent_for_execution(agent, agent_context, realm)
 
                 # The per-member event can report a literal working_dir; the
                 # pre-context parallel_started envelope stays unchanged.
@@ -12550,7 +12663,7 @@ class WorkflowEngine:
                 # agent_context so a `{{ item }}` (or `{{ <as_> }}`) template in
                 # the path resolves to this iteration's value.
                 realm = self._agent_realm(inline_agent.name, for_each_group=for_each_group.name)
-                qualified_agent = self._resolve_agent_working_dir(
+                qualified_agent = self._resolve_agent_for_execution(
                     qualified_agent, agent_context, realm
                 )
                 if self._workspace_persistence() is not None:

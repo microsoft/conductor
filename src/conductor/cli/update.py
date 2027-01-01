@@ -25,6 +25,7 @@ import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
 
+from packaging.version import Version
 from rich.console import Console
 from rich.text import Text
 
@@ -110,8 +111,7 @@ def write_cache(version: str, tag_name: str, url: str) -> None:
 def parse_version(version_str: str) -> tuple[int, ...]:
     """Parse a version string into a comparable tuple of integers.
 
-    Leading ``v`` is stripped and any pre-release suffix (after ``-``) is
-    removed before splitting on ``.``.
+    Accept GitHub tags and their normalized wheel versions (e.g. ``0.3.0b1``).
 
     Args:
         version_str: A version like ``"0.1.0"``, ``"v0.2.0"``, or
@@ -120,17 +120,13 @@ def parse_version(version_str: str) -> tuple[int, ...]:
     Returns:
         A tuple of integers, e.g. ``(0, 3, 0)``.
     """
-    v = version_str.lstrip("v")
-    # Remove pre-release suffix
-    v = v.split("-", 1)[0]
-    return tuple(int(part) for part in v.split("."))
+    return Version(version_str.split("-", 1)[0]).release
 
 
 def has_prerelease(version_str: str) -> bool:
     """Return ``True`` if *version_str* contains a pre-release suffix.
 
-    A pre-release suffix is anything after a ``-`` in the version string
-    (after stripping a leading ``v``).
+    Release tags use a hyphen; installed wheels use PEP 440 suffixes.
 
     Args:
         version_str: A version string such as ``"0.3.0-beta.1"``.
@@ -138,8 +134,7 @@ def has_prerelease(version_str: str) -> bool:
     Returns:
         ``True`` if the version has a pre-release component.
     """
-    v = version_str.lstrip("v")
-    return "-" in v
+    return "-" in version_str or Version(version_str).is_prerelease
 
 
 def is_newer(remote: str, local: str) -> bool:

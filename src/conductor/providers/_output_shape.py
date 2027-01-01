@@ -111,14 +111,12 @@ def unwrap_scalar_wrappers(
         if unwrapped is None:
             unwrapped = dict(content)
         unwrapped[field_name] = candidate
-        discarded = sorted(k for k in value if value[k] is not candidate)
         logger.warning(
             "Unwrapped object returned for scalar output field '%s' "
-            "(expected %s); using inner value %r%s",
+            "(expected %s); discarded %d other field(s)",
             field_name,
             field_def.type,
-            candidate,
-            f", discarding keys {discarded}" if discarded else "",
+            len(value) - 1,
         )
 
     return unwrapped if unwrapped is not None else content

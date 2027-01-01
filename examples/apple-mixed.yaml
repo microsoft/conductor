@@ -1,0 +1,40 @@
+# This workflow is NOT offline. The Copilot prompt includes one fixed label.
+workflow:
+  name: apple-mixed
+  entry_point: classify
+  input:
+    message:
+      type: string
+      description: A short support message
+  runtime:
+    provider: copilot
+    default_model: gpt-5.2
+
+agents:
+  - name: classify
+    provider: apple
+    model: system
+    tools: []
+    input: [workflow.input.message]
+    prompt: |
+      Pick the closest support category for this message:
+      {{ workflow.input.message }}
+    output:
+      category: {type: string, enum: [billing, access, other]}
+    routes:
+      - to: draft
+
+  - name: draft
+    provider: copilot
+    tools: []
+    input: [classify.output.category]
+    prompt: |
+      Draft one generic clarifying question for a support case.
+      Category: {{ classify.output.category }}
+    output:
+      question: {type: string}
+    routes:
+      - to: $end
+
+output:
+  question: "{{ draft.output.question }}"

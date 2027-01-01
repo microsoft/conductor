@@ -16,7 +16,7 @@ Conductor makes multi-agent workflows — code review pipelines, research-then-s
 ## Features
 
 - **YAML-based workflows** - Define multi-agent workflows in readable YAML
-- **Multiple providers** - GitHub Copilot, Anthropic Claude, Claude Agent SDK (experimental), NousResearch Hermes (experimental), or Azure Container Apps sandboxed execution (experimental) with seamless switching
+- **Multiple providers** - GitHub Copilot, OpenAI and Anthropic Claude, plus experimental Apple Foundation Models, Claude Agent SDK, NousResearch Hermes and Azure Container Apps sandboxed execution
 - **Parallel execution** - Run agents concurrently (static groups or dynamic for-each)
 - **Sub-workflow composition** - Reusable sub-workflows with templated `input_mapping`, usable inside `for_each` groups for dynamic fan-out
 - **Script steps** - Run shell commands and route on exit code or parsed JSON stdout
@@ -454,14 +454,27 @@ A long-lived monitor gets exactly one `--web-bg` run, restarted with capped back
 
 Conductor supports multiple AI providers. Choose based on your needs:
 
-| Feature | Copilot | OpenAI | Claude | Claude Agent SDK | Hermes | ACA |
-|---------|---------|--------|--------|------------------|--------|-----|
-| **Tier** | Stable | Stable | Stable | Experimental | Experimental | Experimental |
-| **Pricing** | Subscription | Pay-per-token | Pay-per-token | Subscription | Pay-per-token (via hermes) | Subscription + ACA compute |
-| **Context Window** | Per-model | Per-model | Per-model | Per-model | Per-model | Per-model (inner Copilot) |
-| **Tool Support (MCP)** | Yes | Yes (stdio) | Yes (stdio) | Yes (built-in) | No (hermes internal tools) | Yes (always forwarded, not allowlisted) |
-| **Streaming** | Yes | Yes | Yes | Yes | No | Yes |
-| **Best For** | Heavy usage, tools | OpenAI ecosystem, pay-per-use | Large context, pay-per-use | Full Claude Code toolset | Multi-provider model access | Untrusted/isolation-sensitive agents |
+| Feature | Copilot | OpenAI | Claude | Claude Agent SDK | Hermes | ACA | Apple |
+|---------|---------|--------|--------|------------------|--------|-----|-------|
+| **Tier** | Stable | Stable | Stable | Experimental | Experimental | Experimental | Experimental |
+| **Pricing** | Subscription | Pay-per-token | Pay-per-token | Subscription | Pay-per-token (via hermes) | Subscription + ACA compute | No model API charge |
+| **Context Window** | Per-model | Per-model | Per-model | Per-model | Per-model | Per-model (inner Copilot) | Reported by macOS |
+| **Tool Support (MCP)** | Yes | Yes (stdio) | Yes (stdio) | Yes (built-in) | No (hermes internal tools) | Yes (always forwarded, not allowlisted) | Yes (stdio, HTTP, SSE) |
+| **Streaming** | Yes | Yes | Yes | Yes | No | Yes | No |
+| **Best For** | Heavy usage, tools | OpenAI ecosystem, pay-per-use | Large context, pay-per-use | Full Claude Code toolset | Multi-provider model access | Untrusted/isolation-sensitive agents | Short on-device tasks |
+
+### Using Apple Foundation Models (Experimental)
+
+On Apple Silicon with macOS 27+ and Apple Intelligence ready, use
+`workflow.runtime.provider: apple`. The system model runs on-device with no
+cloud fallback. MCP tools and other agents can still send data elsewhere.
+See [setup and repair](docs/providers/apple.md) and the
+[tool-free classifier](examples/apple-classifier.yaml).
+
+```bash
+conductor doctor --provider apple --check
+conductor run examples/apple-classifier.yaml --input message="Export crashes."
+```
 
 ### Using Copilot
 
@@ -672,6 +685,7 @@ See the [`examples/`](./examples/) directory for complete workflows:
 | [Parallel Execution](./docs/parallel-execution.md) | Static parallel groups |
 | [Dynamic Parallel](./docs/dynamic-parallel.md) | For-each groups and array processing |
 | [OpenAI Provider](./docs/providers/openai.md) | OpenAI setup and configuration |
+| [Apple Provider](./docs/providers/apple.md) | On-device model, MCP permissions and limits |
 | [Claude Provider](./docs/providers/claude-provider.md) | Claude setup and configuration |
 | [Hermes Provider](./docs/providers/hermes.md) | Hermes setup and configuration |
 | [ACA Provider](./docs/providers/aca.md) | Azure Container Apps sandboxed execution setup and configuration |

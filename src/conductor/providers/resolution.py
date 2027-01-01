@@ -25,9 +25,13 @@ def iter_provider_backed_agents(config: WorkflowConfig) -> Iterable[AgentDef]:
 def effective_mcp_consumer_providers(config: WorkflowConfig) -> frozenset[str]:
     """Return the effective providers of agents that consume workflow MCP servers."""
     default = config.workflow.runtime.provider.name
-    return frozenset(
-        provider_type_for_agent(agent, default) for agent in iter_provider_backed_agents(config)
-    )
+    consumers: set[str] = set()
+    for agent in iter_provider_backed_agents(config):
+        name = provider_type_for_agent(agent, default)
+        if name == "apple" and agent.tools == []:
+            continue
+        consumers.add(name)
+    return frozenset(consumers)
 
 
 def format_remote_mcp_stdio_only_error(

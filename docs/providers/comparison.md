@@ -1,38 +1,43 @@
-# Provider Comparison: Copilot vs OpenAI vs Claude vs Claude Agent SDK vs Hermes
+# Provider Comparison: Copilot vs OpenAI vs Claude vs Claude Agent SDK vs Hermes vs Apple
 
-This guide helps you choose between GitHub Copilot, OpenAI, Anthropic Claude, Claude Agent SDK, and NousResearch Hermes providers for your workflows.
+This guide compares GitHub Copilot, OpenAI, Anthropic Claude, Claude Agent SDK, NousResearch Hermes and Apple Foundation Models.
 
 ## Quick Comparison
 
-| Feature | Copilot | OpenAI | Claude | Claude Agent SDK | Hermes |
-|---------|---------|--------|--------|------------------|--------|
-| **Tier** | Stable | Stable | Stable | Experimental | Experimental |
-| **Context Window** | per-model (SDK-reported) | not reported | per-model (SDK-reported) | 200K | per-model |
-| **Pricing Model** | Subscription ($10-39/mo) | Pay-per-token | Pay-per-token | Via Claude Code CLI | Pay-per-token (via hermes) |
-| **Setup** | GitHub auth | API key | API key | `claude` CLI auth | API key (model-provider's key) |
-| **Model Selection** | GPT-5.2, o1 | GPT-4o, GPT-5-mini, o1, o3-mini | Haiku, Sonnet, Opus | Haiku, Sonnet, Opus | Any OpenRouter-style model |
-| **Streaming** | Yes | Yes | Yes | Yes | Yes |
-| **Tool Support** | Yes (MCP, all types) | Yes (MCP, stdio only) | Yes (MCP, stdio only) | Yes (MCP + built-in preset) | Yes (hermes toolsets) |
-| **MCP Servers** | Yes | Yes (stdio) | Yes (stdio) | Yes (all types) | No |
-| **Reasoning / Extended Thinking** | Yes (`reasoning_effort` on session) | Yes (`reasoning_effort` on o1/o3) | Yes (extended `thinking` budget) | Yes (`--effort` on the CLI) | Yes (`reasoning_config`) |
-| **Speed** | Fast | Fast | Fast | Fast | Depends on model |
-| **Output Quality** | Excellent | Excellent | Excellent | Excellent | Depends on model |
-| **Cost Predictability** | High (flat rate) | Variable (usage-based) | Variable (usage-based) | Variable | Variable (usage-based) |
-| **Multi-provider** | No | Yes (via custom base_url) | Yes (via Conductor) | No | Yes (native) |
-| **Agentic Loop** | SDK-managed | SDK-managed (Pydantic AI) | SDK-managed (Pydantic AI) | SDK-managed (delegated to CLI) | SDK-managed (delegated to hermes) |
-| **Structured Output** | Prompt injection | Native | Native | Prompt injection | Prompt injection |
-| **Session Resume** | Yes | No | No | No | Yes |
-| **Tool Output Limits** | native SDK spill (large_output) | conductor-side truncation+spill | conductor-side truncation+spill | native CLI env var | N/A |
-| **Native OpenTelemetry Spans** | Yes (HTTP only) | Yes | Yes | Depends on CLI | No |
+| Feature | Copilot | OpenAI | Claude | Claude Agent SDK | Hermes | [Apple](apple.md) |
+|---------|---------|--------|--------|------------------|--------|-------|
+| **Tier** | Stable | Stable | Stable | Experimental | Experimental | Experimental |
+| **Context Window** | per-model (SDK-reported) | not reported | per-model (SDK-reported) | 200K | per-model | Reported by macOS |
+| **Pricing Model** | Subscription ($10-39/mo) | Pay-per-token | Pay-per-token | Via Claude Code CLI | Pay-per-token (via hermes) | No model API charge |
+| **Setup** | GitHub auth | API key | API key | `claude` CLI auth | API key (model-provider's key) | Apple Silicon, macOS 27+, Apple Intelligence, signed helper |
+| **Model Selection** | GPT-5.2, o1 | GPT-4o, GPT-5-mini, o1, o3-mini | Haiku, Sonnet, Opus | Haiku, Sonnet, Opus | Any OpenRouter-style model | `system` only |
+| **Streaming** | Yes | Yes | Yes | Yes | Yes | No |
+| **Tool Support** | Yes (MCP, all types) | Yes (MCP, stdio only) | Yes (MCP, stdio only) | Yes (MCP + built-in preset) | Yes (hermes toolsets) | Declared MCP only |
+| **MCP Servers** | Yes | Yes (stdio) | Yes (stdio) | Yes (all types) | No | Yes (all types) |
+| **Reasoning / Extended Thinking** | Yes (`reasoning_effort` on session) | Yes (`reasoning_effort` on o1/o3) | Yes (extended `thinking` budget) | Yes (`--effort` on the CLI) | Yes (`reasoning_config`) | No |
+| **Speed** | Fast | Fast | Fast | Fast | Depends on model | Measure on target Mac |
+| **Output Quality** | Excellent | Excellent | Excellent | Excellent | Depends on model | Evaluate by task |
+| **Cost Predictability** | High (flat rate) | Variable (usage-based) | Variable (usage-based) | Variable | Variable (usage-based) | Tools priced separately |
+| **Multi-provider** | No | Yes (via custom base_url) | Yes (via Conductor) | No | Yes (native) | Via Conductor |
+| **Agentic Loop** | SDK-managed | SDK-managed (Pydantic AI) | SDK-managed (Pydantic AI) | SDK-managed (delegated to CLI) | SDK-managed (delegated to hermes) | Native callbacks to Conductor |
+| **Structured Output** | Prompt injection | Native | Native | Prompt injection | Prompt injection | Native subset + validation |
+| **Session Resume** | Yes | No | No | No | Yes | No |
+| **Tool Output Limits** | native SDK spill (large_output) | conductor-side truncation+spill | conductor-side truncation+spill | native CLI env var | N/A | Conductor truncation + spill |
+| **Native OpenTelemetry Spans** | Yes (HTTP only) | Yes | Yes | Depends on CLI | No | No |
 
-> **About the experimental tier.** `claude-agent-sdk` and `hermes` declare
+> **About the experimental tier.** `claude-agent-sdk`, `hermes` and `apple` declare
 > specific capability carve-outs (e.g. no per-agent tools allowlist). `conductor validate`
 > catches workflows that depend on those features against these providers,
 > and the CLI prints a one-time banner when the workflow runs. See
 > [docs/providers/experimental.md](./experimental.md) for the stability
 > policy and promotion criteria.
-> [docs/providers/experimental.md](./experimental.md) for the stability
-> policy and promotion criteria.
+
+## When to Use Apple
+
+Choose [Apple](apple.md) for short, local classification or extraction when
+you can test the result on the target Mac. It queues concurrent Apple calls
+and does not fall back to a cloud model. MCP servers and other providers can
+still transmit data. Start with the [classifier](../../examples/apple-classifier.yaml).
 
 ## When to Use Copilot
 

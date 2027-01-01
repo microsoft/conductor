@@ -352,6 +352,70 @@ def _schema_agent(recovery: int = 0) -> AgentDef:
     )
 
 
+class TestAppleClassification:
+    @pytest.mark.parametrize(
+        "code,expected",
+        [
+            ("refusal", "provider_error"),
+            ("timeout", "timeout"),
+            ("rate_limited", "provider_error"),
+            ("generation_failed", None),
+            ("context_overflow", None),
+            ("iteration_limit", None),
+            ("tool_failed", None),
+            ("transport", None),
+            ("protocol", None),
+        ],
+    )
+    async def test_only_explicit_model_status_is_routable(
+        self, code: str, expected: str | None, tmp_path: Path
+    ) -> None:
+        from conductor.providers._apple.protocol import AppleError
+        from conductor.providers.apple import AppleProvider
+
+        provider = AppleProvider()
+        peer = SimpleNamespace(
+            cwd=str(tmp_path),
+            description={"available": True, "context_size": 4096},
+            request=AsyncMock(side_effect=[{"tokens": 10}, AppleError(code)]),
+        )
+        with patch.object(provider._client, "lease") as lease:
+            lease.return_value.__aenter__.return_value = peer
+            with pytest.raises(ProviderError) as caught:
+                await provider.execute(AgentDef(name="reviewer"), {}, "review")
+        assert failure_kind_of(caught.value) == expected
+        assert caught.value.is_retryable == (code in ("timeout", "rate_limited"))
+
+    @pytest.mark.parametrize(
+        "text,kind",
+        [("not JSON", "parse_error"), ('{"decision":true}', "schema_error"), ("1", "schema_error")],
+    )
+    async def test_output_exhaustion(self, text: str, kind: str, tmp_path: Path) -> None:
+        from conductor.providers.apple import AppleProvider
+
+        provider = AppleProvider()
+        agent = _schema_agent(recovery=1).model_copy(update={"model": "system"})
+        usage = {
+            "input_tokens": 12,
+            "output_tokens": 4,
+            "cache_read_tokens": 0,
+            "last_call_input_tokens": 12,
+        }
+        peer = SimpleNamespace(
+            cwd=str(tmp_path),
+            description={"available": True, "context_size": 4096},
+            request=AsyncMock(side_effect=[{"tokens": 10}, {"text": text, "usage": usage}] * 2),
+        )
+        with patch.object(provider._client, "lease") as lease:
+            lease.return_value.__aenter__.return_value = peer
+            with pytest.raises(ValidationError if kind == "schema_error" else ProviderError) as e:
+                await provider.execute(agent, {}, "review")
+        assert failure_kind_of(e.value) == kind
+        assert peer.request.await_count == 4
+        if "decision" in text:
+            assert "decision" in str(e.value)
+
+
 class TestCopilotClassification:
     @pytest.mark.parametrize("status,expected", [(503, "provider_error"), (408, "timeout")])
     def test_session_error_is_api_failure(self, status: int, expected: str) -> None:

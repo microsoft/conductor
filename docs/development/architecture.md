@@ -63,6 +63,7 @@ Step semantics and their invariants live in [workflow-engine.md](workflow-engine
 | `gates/`, `interrupt/` | Human and dialog gates, Esc/Ctrl+G keyboard interrupt | [workflow-engine.md](workflow-engine.md) |
 | `execution/`, `bundle/` | Runner-backend seam (local, Docker), content-addressed run bundles | [execution-backends.md](execution-backends.md) |
 | `providers/` | `AgentProvider` implementations, capability descriptors, factory | [providers.md](providers.md) |
+| `providers/_apple/` | Apple helper lifecycle and host-side tool dispatch | [apple-protocol.md](apple-protocol.md) |
 | `runner/`, `aca_runner/` | Remote agent-runtime wire protocol and its reference runner | [providers.md](providers.md) |
 | `plugins/`, `skills/` | Plugin and skill resolution, plugin sources and fetching | [plugins-and-skills.md](plugins-and-skills.md) |
 | `mcp/` | MCP client used by providers, and `conductor mcp serve` | [mcp-server.md](mcp-server.md) |
