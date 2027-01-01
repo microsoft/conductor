@@ -400,6 +400,49 @@ class TestModelVerification:
 class TestConnectionValidation:
     """Tests for connection validation."""
 
+    async def test_sanitized_hints_for_rejected_key_no_key_network_and_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake = "sk-ant-fake-secret-never-print"
+        monkeypatch.setenv("ANTHROPIC_API_KEY", fake)
+        provider = ClaudeProvider()
+        request = httpx2.Request(
+            "GET", "https://example.com/v1/models", headers={"x-api-key": fake}
+        )
+        response = httpx2.Response(401, request=request, json={"error": fake})
+        failure = anthropic.AuthenticationError(fake, response=response, body={"error": fake})
+        monkeypatch.setattr(provider, "_fetch_all_model_infos", AsyncMock(side_effect=failure))
+        assert await provider.validate_connection() is False
+        hint = provider.connection_error_hint
+        assert hint is not None
+        assert "rejected" in hint
+        assert "auth_mode: subscription" in hint
+        assert fake not in hint
+        monkeypatch.delenv("ANTHROPIC_API_KEY")
+        monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+        assert await provider.validate_connection() is False
+        hint = provider.connection_error_hint
+        assert hint is not None and "No Anthropic credential" in hint
+        monkeypatch.setattr(
+            provider, "_fetch_all_model_infos", AsyncMock(side_effect=TimeoutError(fake))
+        )
+        assert await provider.validate_connection() is False
+        hint = provider.connection_error_hint
+        assert hint is not None and "timed out" in hint
+        assert fake not in hint
+        monkeypatch.setattr(
+            provider,
+            "_fetch_all_model_infos",
+            AsyncMock(side_effect=anthropic.APIConnectionError(request=request)),
+        )
+        assert await provider.validate_connection() is False
+        hint = provider.connection_error_hint
+        assert hint is not None and "network" in hint
+        assert fake not in hint
+        monkeypatch.setattr(provider, "_fetch_all_model_infos", AsyncMock(return_value=[]))
+        assert await provider.validate_connection() is True
+        assert provider.connection_error_hint is None
+
     @patch("conductor.providers.claude.ANTHROPIC_SDK_AVAILABLE", True)
     @patch("conductor.providers.claude.AsyncAnthropic")
     @patch("conductor.providers.claude.anthropic")

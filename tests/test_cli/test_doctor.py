@@ -12,6 +12,8 @@ import io
 import json
 from unittest.mock import AsyncMock
 
+import anthropic
+import httpx2
 import pytest
 import typer.main
 from rich.console import Console
@@ -36,6 +38,25 @@ from conductor.providers.diagnostics import (
 )
 
 runner = CliRunner()
+
+
+def test_direct_claude_401_never_prints_fake_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = "sk-ant-fake-doctor-never-print"
+    monkeypatch.setenv("ANTHROPIC_API_KEY", fake)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    request = httpx2.Request("GET", "https://example.com/v1/models", headers={"x-api-key": fake})
+    response = httpx2.Response(401, request=request, json={"error": fake})
+    failure = anthropic.AuthenticationError(fake, response=response, body={"error": fake})
+    monkeypatch.setattr(
+        "conductor.providers.claude.ClaudeProvider._fetch_all_model_infos",
+        AsyncMock(side_effect=failure),
+    )
+    result = runner.invoke(app, ["doctor", "providers", "--provider", "claude", "--check"])
+    assert result.exit_code == 1
+    assert "rejected" in result.output
+    assert "auth_mode: subscription" in result.output
+    assert fake not in result.output
+
 
 # The submodule ``conductor.cli.app`` is shadowed by the ``app`` Typer object
 # it exports (``conductor/cli/__init__.py`` does ``from conductor.cli.app

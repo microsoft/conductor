@@ -184,6 +184,12 @@ only fails when there is positive evidence of a broken setup:
   actually calls `/v1/messages`, and model-discovery-derived features (context-window reporting,
   `conductor doctor --models`) are unavailable since the model list could never be fetched.
 
+Doctor reports sanitized reasons for rejected credentials, missing credentials,
+network failures and timeouts; it never prints credential values or response
+bodies. If you have a Claude plan, the
+[Claude subscription guide](claude-subscription.md) documents using
+`claude-agent-sdk` with `auth_mode: subscription` instead of an API key.
+
 ### Security Warning
 
 Secrets must always use environment variable interpolation (such as `${ANTHROPIC_API_KEY}` or `${GATEWAY_TOKEN}`), never literal string values. Conductor embeds raw workflow source code inside the `yaml_source` attribute of `workflow_started` events. Hardcoding a literal secret key in YAML exposes it in JSONL event logs and the web dashboard.

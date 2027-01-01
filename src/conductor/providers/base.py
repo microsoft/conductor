@@ -120,6 +120,8 @@ class AgentOutput:
             of ``input_tokens``, not an addition to it.
         cache_write_tokens: Tokens written to cache (prompt caching). A subset
             of ``input_tokens``, not an addition to it.
+        cache_write_1h_tokens: One-hour writes, a subset of ``cache_write_tokens``.
+            ``None`` means the provider did not report a split.
         last_call_input_tokens: Prompt tokens of the most recent single API
             call in this execution. A point-in-time context measurement,
             unlike ``input_tokens`` which sums every call for billing.
@@ -201,6 +203,9 @@ class AgentOutput:
     ``claude-agent-sdk`` today) and renders exactly as before. ``"unknown"`` is an explicit
     "could not be proven". Never a credential, account, or free text.
     """
+
+    cache_write_1h_tokens: int | None = None
+    """One-hour cache writes; included in ``cache_write_tokens``, never added."""
 
 
 @dataclass(frozen=True)
@@ -389,6 +394,11 @@ class AgentProvider(ABC):
     @property
     def connection_error_hint(self) -> str | None:
         """Sanitized connection failure reason for conductor doctor --check."""
+        return None
+
+    @property
+    def model_listing_error_hint(self) -> str | None:
+        """Sanitized reason a supported model listing was unavailable, if known."""
         return None
 
     def __init_subclass__(cls, *, abstract: bool = False, **kwargs: Any) -> None:

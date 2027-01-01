@@ -261,6 +261,7 @@ async def stream_agent(
                     output_tokens=data.get("output_tokens"),
                     cache_read_tokens=data.get("cache_read_tokens"),
                     cache_write_tokens=data.get("cache_write_tokens"),
+                    cache_write_1h_tokens=data.get("cache_write_1h_tokens"),
                     last_call_input_tokens=data.get("last_call_input_tokens"),
                     session_seconds=data.get("session_seconds"),
                     partial=data.get("partial", False),

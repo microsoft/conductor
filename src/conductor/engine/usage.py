@@ -56,6 +56,7 @@ class AgentUsage:
         output_tokens: Number of output tokens generated.
         cache_read_tokens: Tokens read from cache; a subset of ``input_tokens``.
         cache_write_tokens: Tokens written to cache; a subset of ``input_tokens``.
+        cache_write_1h_tokens: One-hour writes; a subset of ``cache_write_tokens``.
         cost_usd: Estimated cost in USD (None if pricing unavailable).
         elapsed_seconds: Execution time in seconds.
         billing_mode: Billing provenance for this execution, or None when not stated.
@@ -70,6 +71,7 @@ class AgentUsage:
     cost_usd: float | None
     elapsed_seconds: float
     billing_mode: BillingMode | None = None
+    cache_write_1h_tokens: int | None = None
 
 
 MAX_UNPRICED_MODEL_SAMPLES = 20
@@ -134,6 +136,7 @@ class UsageTotals:
     elapsed_seconds: float = 0.0
     billing_counts: dict[BillingClass, int] = field(default_factory=dict)
     unpriced_model_samples: list[str] = field(default_factory=list)
+    cache_write_1h_tokens: int = 0
 
     def add_row(self, row: AgentUsage) -> None:
         """Fold one usage row into the totals."""
@@ -141,6 +144,7 @@ class UsageTotals:
         self.output_tokens += row.output_tokens
         self.cache_read_tokens += row.cache_read_tokens
         self.cache_write_tokens += row.cache_write_tokens
+        self.cache_write_1h_tokens += row.cache_write_1h_tokens or 0
         self.elapsed_seconds += row.elapsed_seconds
         self.row_count += 1
         if row.cost_usd is not None:
@@ -159,6 +163,7 @@ class UsageTotals:
         self.output_tokens += other.output_tokens
         self.cache_read_tokens += other.cache_read_tokens
         self.cache_write_tokens += other.cache_write_tokens
+        self.cache_write_1h_tokens += other.cache_write_1h_tokens
         self.priced_cost_usd += other.priced_cost_usd
         self.priced_count += other.priced_count
         self.unpriced_count += other.unpriced_count
@@ -195,6 +200,11 @@ class UsageTotals:
             "elapsed_seconds": self.elapsed_seconds,
             "billing_counts": dict(self.billing_counts),
             "unpriced_model_samples": list(self.unpriced_model_samples),
+            **(
+                {"cache_write_1h_tokens": self.cache_write_1h_tokens}
+                if self.cache_write_1h_tokens
+                else {}
+            ),
         }
 
     @classmethod
@@ -227,6 +237,11 @@ class UsageTotals:
             row_count=_non_negative_int(data, "row_count"),
             elapsed_seconds=_non_negative_float(data, "elapsed_seconds"),
             billing_counts=dict(validated.breakdown),
+            cache_write_1h_tokens=(
+                _non_negative_int(data, "cache_write_1h_tokens")
+                if "cache_write_1h_tokens" in data
+                else 0
+            ),
         )
         for model in samples:
             totals._sample_model(model)
@@ -244,6 +259,11 @@ def _row_to_dict(row: AgentUsage) -> dict[str, Any]:
         "cost_usd": row.cost_usd,
         "elapsed_seconds": row.elapsed_seconds,
         "billing_mode": row.billing_mode,
+        **(
+            {"cache_write_1h_tokens": row.cache_write_1h_tokens}
+            if row.cache_write_1h_tokens is not None
+            else {}
+        ),
     }
 
 
@@ -280,6 +300,11 @@ def _row_from_dict(data: Any) -> AgentUsage:
         cost_usd=_non_negative_float(data, "cost_usd") if cost is not None else None,
         elapsed_seconds=_non_negative_float(data, "elapsed_seconds"),
         billing_mode=coerce_billing_mode(data.get("billing_mode")),
+        cache_write_1h_tokens=(
+            _non_negative_int(data, "cache_write_1h_tokens")
+            if "cache_write_1h_tokens" in data
+            else None
+        ),
     )
 
 
@@ -323,6 +348,13 @@ class WorkflowUsage:
     def total_cache_write_tokens(self) -> int:
         """Total cache write tokens across all agents."""
         return self.lifetime.cache_write_tokens + sum(a.cache_write_tokens for a in self.agents)
+
+    @property
+    def total_cache_write_1h_tokens(self) -> int:
+        """Known one-hour cache writes across all agents."""
+        return self.lifetime.cache_write_1h_tokens + sum(
+            a.cache_write_1h_tokens or 0 for a in self.agents
+        )
 
     @property
     def total_cost_usd(self) -> float | None:
@@ -497,6 +529,9 @@ class UsageTracker:
             if isinstance(output.cache_write_tokens, int) and output.cache_write_tokens is not None
             else 0
         )
+        cache_write_1h = output.cache_write_1h_tokens
+        if not isinstance(cache_write_1h, int) or isinstance(cache_write_1h, bool):
+            cache_write_1h = None
 
         # A malformed name would break the sorted, joined list of unpriced models
         model = output.model if isinstance(output.model, str) else None
@@ -515,6 +550,7 @@ class UsageTracker:
                 output_tokens=output_tokens,
                 cache_read_tokens=cache_read,
                 cache_write_tokens=cache_write,
+                cache_write_1h_tokens=cache_write_1h,
                 pricing=get_pricing(
                     model,
                     self._pricing_overrides,
@@ -533,6 +569,7 @@ class UsageTracker:
             cost_usd=cost,
             elapsed_seconds=elapsed,
             billing_mode=coerce_billing_mode(getattr(output, "billing_mode", None)),
+            cache_write_1h_tokens=cache_write_1h,
         )
         self._agents.append(usage)
         return usage

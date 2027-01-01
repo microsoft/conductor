@@ -336,9 +336,31 @@ class ClaudeProvider(AgentProvider):
         self._connection_probe_note: str | None = None
         self._model_listing_unavailable = False
         self._model_listing_unavailable_warned = False
+        self._last_connection_error: str | None = None
 
         # Initialize the client (sync initialization)
         self._initialize_client()
+
+    @property
+    def connection_error_hint(self) -> str | None:
+        """Sanitized, actionable result of the most recent connection probe."""
+        return self._last_connection_error
+
+    def _has_credentials(self) -> bool:
+        """Check presence without reading, logging or returning credential values."""
+        if self._api_key is not None or self._auth_token is not None:
+            return bool(self._api_key or self._auth_token)
+        if self._resolve_environment and (
+            os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")
+        ):
+            return True
+        client = self._client
+        if client is None:
+            return False
+        sdk_credentials = getattr(client, "credentials", None)
+        return sdk_credentials is not None and type(sdk_credentials).__module__.startswith(
+            "anthropic."
+        )
 
     def _initialize_client(self) -> None:
         """Initialize the Anthropic client and log SDK version.
@@ -463,6 +485,7 @@ class ClaudeProvider(AgentProvider):
             True if connection successful (or the probe was inconclusive), False otherwise.
         """
         if self._client is None:
+            self._last_connection_error = "Anthropic client unavailable; check SDK installation"
             return False
 
         try:
@@ -471,6 +494,7 @@ class ClaudeProvider(AgentProvider):
             # Log available models for debugging
             self._report_available_models(models)
             self._connection_probe_note = None
+            self._last_connection_error = None
             self._model_listing_unavailable = False
             self._model_listing_unavailable_warned = False
             return True
@@ -483,6 +507,7 @@ class ClaudeProvider(AgentProvider):
             )
             self._report_available_models(e.models)
             self._connection_probe_note = None
+            self._last_connection_error = None
             self._model_listing_unavailable = False
             self._model_listing_unavailable_warned = False
             return True
@@ -502,7 +527,7 @@ class ClaudeProvider(AgentProvider):
             credentials are verified at the first agent execution instead.
         """
         if isinstance(exc, APIConnectionError):
-            logger.error(f"Connection validation failed: {exc}")
+            self._set_connection_failure(exc)
             return False
 
         if isinstance(exc, APIStatusError):
@@ -522,22 +547,65 @@ class ClaudeProvider(AgentProvider):
                 status_code = None
 
         if status_code is None:
-            logger.error(f"Connection validation failed: {exc}")
+            self._set_connection_failure(exc)
             return False
 
         if status_code in (401, 403):
-            logger.error(f"Connection validation failed: {exc}")
+            self._set_connection_failure(exc, status_code=status_code)
             return False
 
         logger.warning(
-            f"Could not verify connection via models.list() (HTTP {status_code}): {exc}. "
+            f"Could not verify connection via models.list() (HTTP {status_code}). "
             "This endpoint may not implement /v1/models. Continuing startup; credentials "
             "will be verified on the first agent call."
         )
+        self._last_connection_error = None
         self._connection_probe_note = f"unverified (HTTP {status_code})"
         self._model_listing_unavailable = True
         self._model_listing_unavailable_warned = False
         return True
+
+    def _set_connection_failure(self, exc: Exception, *, status_code: int | None = None) -> None:
+        """Record only fixed, actionable text; exceptions may contain secrets or bodies."""
+        cause: BaseException | None = exc
+        timeout = False
+        while cause is not None:
+            if isinstance(cause, TimeoutError) or "timeout" in type(cause).__name__.lower():
+                timeout = True
+                break
+            cause = cause.__cause__
+        if status_code in (401, 403):
+            if not self._has_credentials():
+                self._last_connection_error = (
+                    "No Anthropic credential configured; set ANTHROPIC_API_KEY or "
+                    "ANTHROPIC_AUTH_TOKEN. For a Claude plan, use claude-agent-sdk "
+                    "with auth_mode: subscription."
+                )
+            else:
+                self._last_connection_error = (
+                    f"Anthropic rejected the credential (HTTP {status_code}); "
+                    "check or replace ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN. "
+                    "For a Claude plan, use claude-agent-sdk with auth_mode: subscription."
+                )
+        elif timeout:
+            self._last_connection_error = (
+                "Anthropic connection timed out; check network access and retry"
+            )
+        elif isinstance(exc, APIConnectionError):
+            self._last_connection_error = (
+                "Cannot reach the Anthropic endpoint; check network access, DNS and the base URL"
+            )
+        elif not self._has_credentials():
+            self._last_connection_error = (
+                "No Anthropic credential configured; set ANTHROPIC_API_KEY or "
+                "ANTHROPIC_AUTH_TOKEN. For a Claude plan, use claude-agent-sdk "
+                "with auth_mode: subscription."
+            )
+        else:
+            self._last_connection_error = (
+                "Claude connection failed; check the endpoint and credentials"
+            )
+        logger.error("Connection validation failed: %s", self._last_connection_error)
 
     def _report_available_models(self, models: list[Any]) -> None:
         """Log available models and seed the metadata caches.

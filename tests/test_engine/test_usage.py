@@ -7,6 +7,43 @@ from conductor.engine.usage import AgentUsage, UsageTracker, WorkflowUsage
 from conductor.providers.base import AgentOutput
 
 
+def test_split_cache_usage_and_checkpoint_roundtrip() -> None:
+    """Only known 1-hour writes are recorded, without changing old rows or totals."""
+    tracker = UsageTracker(
+        pricing_overrides={
+            "custom": ModelPricing(
+                input_per_mtok=2.0,
+                output_per_mtok=10.0,
+                cache_write_per_mtok=2.5,
+                cache_write_1h_per_mtok=4.0,
+            ),
+        }
+    )
+    row = tracker.record(
+        "a",
+        AgentOutput(
+            content={},
+            raw_response=None,
+            model="custom",
+            input_tokens=100,
+            cache_write_tokens=80,
+            cache_write_1h_tokens=50,
+        ),
+        0.0,
+    )
+    assert row.cache_write_tokens == 80
+    assert row.cache_write_1h_tokens == 50
+    assert row.cost_usd == pytest.approx(0.000315)
+    state = tracker.to_dict()
+    assert state["agents"][0]["cache_write_1h_tokens"] == 50
+    restored = UsageTracker()
+    restored.restore(state)
+    assert restored.get_summary().agents[0] == row
+    restored.compact_generation()
+    assert restored.get_summary().total_cache_write_1h_tokens == 50
+    assert restored.to_dict()["lifetime"]["cache_write_1h_tokens"] == 50
+
+
 def _mk_usage(
     agent_name: str,
     model: str | None,

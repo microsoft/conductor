@@ -75,6 +75,44 @@ def _make_config() -> WorkflowConfig:
     )
 
 
+async def test_workflow_override_prices_split_cache_writes(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _make_config()
+    config = WorkflowConfig.model_validate(
+        {
+            **config.model_dump(),
+            "workflow": {
+                **config.workflow.model_dump(),
+                "cost": {
+                    "pricing": {
+                        _UNPRICED_MODEL: {
+                            "input_per_mtok": 2,
+                            "output_per_mtok": 10,
+                            "cache_write_per_mtok": 2.5,
+                            "cache_write_1h_per_mtok": 4,
+                        }
+                    }
+                },
+            },
+        }
+    )
+    provider = CopilotProvider(mock_handler=lambda *_a, **_kw: {})
+
+    async def fake_execute(*_args: object, **_kwargs: object) -> AgentOutput:
+        return AgentOutput(
+            content={"result": "hi"},
+            raw_response=None,
+            model=_UNPRICED_MODEL,
+            input_tokens=100,
+            cache_write_tokens=80,
+            cache_write_1h_tokens=50,
+        )
+
+    monkeypatch.setattr(provider, "execute", fake_execute)
+    engine = WorkflowEngine(config, provider)
+    await engine.run({})
+    assert engine.usage_tracker.get_summary().total_cost_usd == pytest.approx(0.000315)
+
+
 def _make_output() -> AgentOutput:
     """1M input + 1M output tokens on an otherwise-unpriced model."""
     return AgentOutput(

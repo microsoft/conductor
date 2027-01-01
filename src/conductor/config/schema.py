@@ -834,6 +834,9 @@ class PricingOverride(BaseModel):
     cache_write_per_mtok: float = Field(
         default=0.0, ge=0, description="Cost per million cache write tokens (USD)"
     )
+    cache_write_1h_per_mtok: float | None = Field(
+        default=None, ge=0, description="Cost per million 1-hour cache write tokens (USD)"
+    )
 
 
 class CostConfig(BaseModel):

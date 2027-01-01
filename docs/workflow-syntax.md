@@ -2887,8 +2887,15 @@ workflow:
         input_per_mtok: 3.00      # USD per million input tokens
         output_per_mtok: 15.00    # USD per million output tokens
         cache_read_per_mtok: 0.30 # optional
-        cache_write_per_mtok: 3.75 # optional
+        cache_write_per_mtok: 3.75 # optional: default write rate (Claude: 5m)
+        cache_write_1h_per_mtok: 6.00 # optional: Claude 1-hour writes
 ```
+
+The Claude providers split writes when the SDK reports a cache TTL. One-hour
+writes are a subset of total cache writes, not extra tokens. Without a split or
+a 1-hour rate, all writes retain the default write rate. Anthropic's
+[published 1-hour write price](https://platform.claude.com/docs/en/about-claude/pricing)
+is twice the base input price.
 
 ### Periodic Checkpoints
 

@@ -85,8 +85,9 @@ def run_usage_to_agent_output_fields(
 
     cache_read_tokens = _resolve_cache_read_tokens(usage)
     cache_write_tokens = _resolve_cache_write_tokens(usage)
+    cache_write_1h_tokens = _resolve_cache_write_1h_tokens(usage)
 
-    return {
+    fields = {
         "model": model,
         "tokens_used": usage.total_tokens if usage.total_tokens else None,
         "input_tokens": usage.input_tokens if usage.input_tokens else None,
@@ -94,6 +95,9 @@ def run_usage_to_agent_output_fields(
         "cache_read_tokens": cache_read_tokens,
         "cache_write_tokens": cache_write_tokens,
     }
+    if cache_write_1h_tokens is not None:
+        fields["cache_write_1h_tokens"] = cache_write_1h_tokens
+    return fields
 
 
 def build_agent_output(
@@ -134,6 +138,7 @@ def build_agent_output(
         output_tokens=fields["output_tokens"],
         cache_read_tokens=fields["cache_read_tokens"],
         cache_write_tokens=fields["cache_write_tokens"],
+        cache_write_1h_tokens=fields.get("cache_write_1h_tokens"),
         last_call_input_tokens=last_call_input_tokens,
         continuation_state=continuation_state,
     )
@@ -164,6 +169,27 @@ def _resolve_cache_write_tokens(usage: RunUsage) -> int | None:
         usage.details.get("cache_creation_input_tokens"),
         usage.details.get("cache_write_tokens"),
     )
+
+
+def _resolve_cache_write_1h_tokens(usage: RunUsage) -> int | None:
+    """Read Pydantic AI's 1-hour subset, including older detail-only versions."""
+    for value in (
+        getattr(usage, "cache_write_1h_tokens", None),
+        usage.details.get("ephemeral_1h_input_tokens"),
+        usage.details.get("cache_write_1h_tokens"),
+    ):
+        if isinstance(value, int) and value > 0:
+            return value
+    five_minutes = usage.details.get("ephemeral_5m_input_tokens")
+    total = _resolve_cache_write_tokens(usage)
+    if (
+        isinstance(five_minutes, int)
+        and not isinstance(five_minutes, bool)
+        and total is not None
+        and 0 <= five_minutes <= total
+    ):
+        return total - five_minutes
+    return None
 
 
 def _first_non_zero_int(*values: Any) -> int | None:

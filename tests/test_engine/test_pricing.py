@@ -650,14 +650,48 @@ def test_claude_5_5_models_do_not_inherit_claude_5_rates() -> None:
         output_per_mtok=20.00,
         cache_read_per_mtok=0.20,
         cache_write_per_mtok=5.00,
+        cache_write_1h_per_mtok=8.00,
     )
     assert get_pricing("claude-opus-5") == ModelPricing(
         input_per_mtok=5.00,
         output_per_mtok=25.00,
         cache_read_per_mtok=0.50,
         cache_write_per_mtok=6.25,
+        cache_write_1h_per_mtok=10.00,
     )
     assert calculate_cost("claude-opus-5-5", 1_000_000, 1_000_000) == 24.0
+
+
+@pytest.mark.usefixtures("without_llm_prices")
+def test_anthropic_split_cache_pricing_and_fallbacks() -> None:
+    """One-hour writes are a subset, with each part at its own confirmed rate."""
+    for name, default, one_hour in (
+        ("claude-opus-5-6", 5.0, 8.0),
+        ("claude-sonnet-5.6", 2.5, 4.0),
+        ("claude-haiku-4.5", 1.25, 2.0),
+        ("claude-opus-4", 18.75, 30.0),
+    ):
+        rate = get_pricing(name)
+        assert rate is not None
+        assert rate.cache_write_1h_per_mtok == one_hour
+        assert calculate_cost(name, 1_000_000, 0, cache_write_tokens=1_000_000) == default
+        assert calculate_cost(
+            name,
+            1_000_000,
+            0,
+            cache_write_tokens=1_000_000,
+            cache_write_1h_tokens=400_000,
+        ) == pytest.approx(default * 0.6 + one_hour * 0.4)
+    rate = ModelPricing(input_per_mtok=2.0, output_per_mtok=10.0, cache_write_per_mtok=2.5)
+    assert (
+        calculate_cost(
+            "custom", 100, 0, cache_write_tokens=80, pricing=rate, cache_write_1h_tokens=50
+        )
+        == 0.00024
+    )
+    assert calculate_cost("custom", 100, 0, cache_write_tokens=80, pricing=rate) == 0.00024
+    rate = get_pricing("claude-3-5-sonnet")
+    assert rate is not None and rate.cache_write_1h_per_mtok is None
 
 
 @pytest.mark.usefixtures("without_llm_prices")

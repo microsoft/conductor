@@ -1923,10 +1923,12 @@ Coverage varies by provider — every field degrades independently to `n/a` /
   none) and reports only `Prompt` (via the Anthropic API's
   `max_input_tokens`) — `Output` and `Context` are always `—` and `Default`
   is always `—` (Anthropic has no per-model default-effort concept).
-- **`claude-agent-sdk`** and **`hermes`** don't implement model
-  enumeration (`list_models`) at all, so `--models` shows `n/a` for them in
-  the Providers table and they get **no** Models detail table — there is
-  nothing to detail.
+- **`claude-agent-sdk`** lists resolved model IDs and advertised effort levels
+  from the Claude CLI handshake, without sending a model prompt. It reports a
+  reason when the handshake cannot provide a model list. Token limits are
+  shown only if advertised; the CLI does not normally provide them here.
+- **`hermes`** does not implement model enumeration, so `--models` shows
+  `n/a` and no Models detail table for it.
 
 In `--json`, each provider's `models` field is a list of objects (not plain
 id strings):

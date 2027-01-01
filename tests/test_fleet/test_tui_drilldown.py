@@ -22,6 +22,8 @@ import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import anthropic
+import httpx2
 import pytest
 from textual.widgets import DataTable, Input, Static
 
@@ -401,6 +403,41 @@ class TestProvidersExpansion:
 
 
 class TestProvidersErrors:
+    async def test_direct_claude_rejected_key_reason_reaches_fleet(
+        self, fleet_env: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from conductor.providers.diagnostics import gather_provider
+
+        fake = "sk-ant-fake-fleet-never-print"
+        monkeypatch.setenv("ANTHROPIC_API_KEY", fake)
+        request = httpx2.Request(
+            "GET", "https://example.com/v1/models", headers={"x-api-key": fake}
+        )
+        response = httpx2.Response(401, request=request, json={"error": fake})
+        failure = anthropic.AuthenticationError(fake, response=response, body={"error": fake})
+        monkeypatch.setattr(
+            "conductor.providers.claude.ClaudeProvider._fetch_all_model_infos",
+            AsyncMock(side_effect=failure),
+        )
+        with (
+            patch(
+                "conductor.fleet.tui.screens.providers.gather",
+                new=AsyncMock(return_value=_FakeReport([_diag("claude")])),
+            ),
+            patch("conductor.fleet.tui.screens.providers.gather_provider", new=gather_provider),
+        ):
+            app = FleetApp()
+            async with app.run_test() as pilot:
+                await _goto_providers(pilot)
+                table = app.screen.query_one(DataTable)
+                table.move_cursor(row=0)
+                await pilot.press("enter")
+                await settle(pilot)
+                text = " ".join(str(table.get_row_at(i)[0]) for i in range(table.row_count))
+                assert "rejected" in text
+                assert "auth_mode: subscription" in text
+                assert fake not in text
+
     async def test_connection_error_surfaced_in_collapsed_row(self, fleet_env: Path) -> None:
         with patch(
             "conductor.fleet.tui.screens.providers.gather",
