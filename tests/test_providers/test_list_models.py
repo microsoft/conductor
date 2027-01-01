@@ -16,7 +16,11 @@ import pytest
 
 from conductor.providers.base import AgentProvider
 from conductor.providers.claude import ClaudeProvider
-from conductor.providers.claude_agent_sdk import ClaudeAgentSdkProvider, SettingSource
+from conductor.providers.claude_agent_sdk import (
+    ClaudeAgentSdkProvider,
+    ClaudeAuthStatus,
+    SettingSource,
+)
 from conductor.providers.copilot import CopilotProvider
 
 
@@ -95,6 +99,16 @@ class TestClaudeListModels:
 
 
 class TestClaudeAgentSdkModelHandshake:
+    def _client(self, monkeypatch: pytest.MonkeyPatch, info: Any = None) -> Mock:
+        client = Mock()
+        client.connect = AsyncMock()
+        client.disconnect = AsyncMock()
+        client.get_server_info = AsyncMock(return_value=info)
+        monkeypatch.setattr(
+            "conductor.providers.claude_agent_sdk.ClaudeSDKClient", Mock(return_value=client)
+        )
+        return client
+
     async def test_resolved_ids_capabilities_and_no_tools_or_project_settings(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -137,7 +151,7 @@ class TestClaudeAgentSdkModelHandshake:
         assert caps is not None and caps.supported_reasoning_efforts == []
         assert await provider.get_model_capabilities("claude-sonnet-5-6") is None
         assert await provider.get_model_capabilities("missing") is None
-        client.connect.assert_awaited_once()
+        client.connect.assert_awaited_once_with()
         client.disconnect.assert_awaited_once()
         client.query.assert_not_called()
         options = factory.call_args.args[0]
@@ -146,6 +160,180 @@ class TestClaudeAgentSdkModelHandshake:
         assert options.strict_mcp_config is True and options.mcp_servers == {}
         assert options.env["ANTHROPIC_API_KEY"] == ""
         assert options.env["FAKE_SETTING"] == "forwarded"
+
+    async def test_cancelled_auth_can_be_retried(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = self._client(monkeypatch, {"models": [{"value": "claude-sonnet-5-6"}]})
+        provider = ClaudeAgentSdkProvider()
+        entered = asyncio.Event()
+
+        async def auth(**_kwargs: object) -> ClaudeAuthStatus:
+            entered.set()
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+        monkeypatch.setattr(provider, "_check_auth_readiness", auth)
+        attempt = asyncio.create_task(provider.list_models())
+        await entered.wait()
+        attempt.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await attempt
+        assert provider.model_listing_error_hint is None
+        monkeypatch.setattr(
+            provider,
+            "_check_auth_readiness",
+            AsyncMock(return_value=ClaudeAuthStatus("auto", "subscription", True)),
+        )
+        assert await provider.list_models() == ["claude-sonnet-5-6"]
+        client.connect.assert_awaited_once_with()
+
+    async def test_cancelled_handshake_can_be_retried(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = self._client(monkeypatch, {"models": [{"value": "claude-sonnet-5-6"}]})
+        provider = ClaudeAgentSdkProvider()
+        entered = asyncio.Event()
+
+        async def connect() -> None:
+            entered.set()
+            await asyncio.Event().wait()
+
+        client.connect.side_effect = connect
+        attempt = asyncio.create_task(provider.list_models())
+        await entered.wait()
+        attempt.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await attempt
+        client.disconnect.assert_awaited_once()
+        client.connect.side_effect = None
+        assert await provider.list_models() == ["claude-sonnet-5-6"]
+        assert provider.model_listing_error_hint is None
+        assert client.connect.await_count == 2
+
+    async def test_auth_timeout_is_reported(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("conductor.providers.claude_agent_sdk._MODEL_LISTING_TIMEOUT", 0.02)
+        client = self._client(monkeypatch)
+        provider = ClaudeAgentSdkProvider()
+
+        async def hang(**_kwargs: object) -> ClaudeAuthStatus:
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+        monkeypatch.setattr(provider, "_check_auth_readiness", hang)
+        assert await provider.list_models() is None
+        assert "timed out" in (provider.model_listing_error_hint or "")
+        client.connect.assert_not_called()
+
+    async def test_aliases_in_any_field_are_filtered(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = self._client(
+            monkeypatch,
+            {
+                "models": [
+                    {"id": "opusplan", "value": "opusplan"},
+                    {"id": "default", "value": "default"},
+                    {"id": "sonnet", "value": "claude-sonnet-5-6"},
+                    {"id": "claude-not-a-model", "value": "haiku"},
+                    {"id": "claude-not-a-model-5"},
+                    {"resolvedModel": "opusplan", "id": "claude-opus-5-6", "value": "opus"},
+                    {"resolvedModel": "claude-opus-5-6", "id": "opusplan"},
+                ]
+            },
+        )
+        provider = ClaudeAgentSdkProvider()
+        assert await provider.list_models() == ["claude-sonnet-5-6", "claude-opus-5-6"]
+        client.connect.assert_awaited_once_with()
+
+    async def test_disconnect_timeout_stops_process_and_clears_client(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "conductor.providers.claude_agent_sdk._MODEL_LISTING_CLEANUP_TIMEOUT", 0.02
+        )
+        client = self._client(monkeypatch, {"models": [{"value": "claude-sonnet-5-6"}]})
+        client._transport = Mock()
+        process = Mock()
+        process.pid = 123
+        process.returncode = None
+        process.kill.side_effect = lambda: setattr(process, "returncode", -9)
+        process.wait = AsyncMock()
+        client._transport._process = process
+
+        async def hang() -> None:
+            await asyncio.Event().wait()
+
+        client._transport.close = AsyncMock(side_effect=hang)
+        client.disconnect = AsyncMock(side_effect=hang)
+        provider = ClaudeAgentSdkProvider()
+        assert await asyncio.wait_for(provider.list_models(), 1) is None
+        assert "cleanup" in (provider.model_listing_error_hint or "")
+        process.kill.assert_called_once()
+        process.wait.assert_awaited_once()
+        assert client.disconnect.await_count == 1
+
+    async def test_caller_cancellation_during_disconnect_still_stops_process(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "conductor.providers.claude_agent_sdk._MODEL_LISTING_CLEANUP_TIMEOUT", 0.02
+        )
+        client = self._client(monkeypatch, {"models": [{"value": "claude-sonnet-5-6"}]})
+        client._transport = Mock()
+        process = Mock()
+        process.pid = 123
+        process.returncode = None
+        process.kill.side_effect = lambda: setattr(process, "returncode", -9)
+        process.wait = AsyncMock()
+        client._transport._process = process
+        entered = asyncio.Event()
+
+        async def hang() -> None:
+            entered.set()
+            await asyncio.Event().wait()
+
+        client.disconnect = AsyncMock(side_effect=hang)
+        provider = ClaudeAgentSdkProvider()
+        attempt = asyncio.create_task(provider.list_models())
+        await entered.wait()
+        attempt.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await attempt
+        process.kill.assert_called_once()
+        process.wait.assert_awaited_once()
+        assert provider.model_listing_error_hint is None
+
+    async def test_disconnect_timeout_reports_failure_without_process(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "conductor.providers.claude_agent_sdk._MODEL_LISTING_CLEANUP_TIMEOUT", 0.02
+        )
+        client = self._client(monkeypatch, {"models": [{"value": "claude-sonnet-5-6"}]})
+
+        async def hang() -> None:
+            await asyncio.Event().wait()
+
+        client.disconnect = AsyncMock(side_effect=hang)
+        provider = ClaudeAgentSdkProvider()
+        assert await asyncio.wait_for(provider.list_models(), 1) is None
+        assert "cleanup" in (provider.model_listing_error_hint or "")
+        assert provider._model_info is None
+
+    async def test_disconnect_failure_stops_a_still_owned_process(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = self._client(monkeypatch, {"models": [{"value": "claude-sonnet-5-6"}]})
+        client._transport = Mock()
+        process = Mock()
+        process.pid = 123
+        process.returncode = None
+        process.kill.side_effect = lambda: setattr(process, "returncode", -9)
+        process.wait = AsyncMock()
+        client._transport._process = process
+        client.disconnect = AsyncMock(side_effect=RuntimeError("private error"))
+        provider = ClaudeAgentSdkProvider()
+        assert await provider.list_models() is None
+        assert "cleanup" in (provider.model_listing_error_hint or "")
+        process.kill.assert_called_once()
+        process.wait.assert_awaited_once()
 
     @pytest.mark.claude_auth_readiness_mocked
     async def test_auto_mode_retains_only_configured_user_tier(

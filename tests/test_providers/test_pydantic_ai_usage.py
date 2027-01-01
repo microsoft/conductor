@@ -58,10 +58,21 @@ def test_detail_only_1h_split_is_supported_without_a_first_class_field() -> None
     assert run_usage_to_agent_output_fields(usage)["cache_write_1h_tokens"] == 25
 
 
-def test_detail_only_5m_split_identifies_the_remainder() -> None:
+def test_detail_only_5m_split_cannot_identify_an_aggregate_remainder() -> None:
     usage = RunUsage(
         input_tokens=100, cache_write_tokens=40, details={"ephemeral_5m_input_tokens": 15}
     )
+    assert "cache_write_1h_tokens" not in run_usage_to_agent_output_fields(usage)
+    usage = RunUsage(
+        input_tokens=100, cache_write_tokens=40, details={"ephemeral_5m_input_tokens": 40}
+    )
+    assert run_usage_to_agent_output_fields(usage)["cache_write_1h_tokens"] == 0
+
+
+def test_explicit_aggregate_one_hour_split_is_preserved() -> None:
+    usage = RunUsage(input_tokens=100)
+    usage.incr(RunUsage(cache_write_tokens=15, details={"ephemeral_5m_input_tokens": 15}))
+    usage.incr(RunUsage(cache_write_tokens=25, cache_write_1h_tokens=25))
     assert run_usage_to_agent_output_fields(usage)["cache_write_1h_tokens"] == 25
 
 

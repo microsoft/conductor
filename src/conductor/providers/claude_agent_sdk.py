@@ -283,6 +283,7 @@ def _derive_billing(
 
 _CLAUDE_AUTH_TIMEOUT: Final[float] = 5.0
 _MODEL_LISTING_TIMEOUT: Final[float] = 10.0
+_MODEL_LISTING_CLEANUP_TIMEOUT: Final[float] = 25.0
 _AUTH_STATUS_WHITELIST: Final[frozenset[str]] = frozenset(
     {"loggedIn", "authMethod", "apiProvider", "subscriptionType", "apiKeySource"}
 )
@@ -334,10 +335,16 @@ def _model_listing_id(row: Mapping[str, Any]) -> str | None:
     """Prefer a canonical wire ID, never a display name or an unresolved alias."""
     for key in ("resolvedModel", "id", "value"):
         value = row.get(key)
-        if isinstance(value, str) and value.strip():
-            value = value.strip()
-            if key != "value" or value not in {"default", "sonnet", "opus", "haiku"}:
-                return value
+        if (
+            isinstance(value, str)
+            and re.fullmatch(
+                r"claude-(?:(?:opus|sonnet|haiku|fable|instant)(?:[.-][a-z0-9]+)+|"
+                r"[0-9]+(?:[.-][a-z0-9]+)*)",
+                value.strip(),
+            )
+            and re.search(r"\d", value)
+        ):
+            return value.strip()
     return None
 
 
@@ -348,6 +355,89 @@ def _model_token_limit(row: Mapping[str, Any], *keys: str) -> int | None:
         if isinstance(value, int) and not isinstance(value, bool) and value > 0:
             return value
     return None
+
+
+async def _wait_for_listing_task(
+    task: asyncio.Task[Any], timeout: float
+) -> tuple[bool, asyncio.CancelledError | None]:
+    """Wait without forwarding cancellation to a task that owns SDK resources."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    cancellation = None
+    while not task.done():
+        remaining = max(0, deadline - asyncio.get_running_loop().time())
+        try:
+            await asyncio.wait({task}, timeout=remaining)
+        except asyncio.CancelledError as exc:
+            if cancellation is None:
+                cancellation = exc
+        if remaining == 0:
+            break
+    if not task.done():
+        return False, cancellation
+    if task.cancelled():
+        return False, cancellation
+    if cancellation is not None:
+        task.exception()
+    else:
+        await task
+    return True, cancellation
+
+
+async def _close_listing_client(client: Any) -> bool:
+    """Bound public teardown, then stop and reap a still-owned CLI if necessary."""
+    disconnect = asyncio.create_task(client.disconnect())
+    cancellation = None
+    try:
+        try:
+            done, cancellation = await _wait_for_listing_task(
+                disconnect, _MODEL_LISTING_CLEANUP_TIMEOUT
+            )
+        except Exception as exc:  # noqa: BLE001 - cleanup must be reported
+            logger.warning("Claude CLI model listing cleanup failed (%s)", type(exc).__name__)
+            done = False
+        if done:
+            return True
+        if not disconnect.done():
+            logger.warning("Claude CLI model listing cleanup timed out")
+        transport = getattr(client, "_transport", None)
+        process = getattr(transport, "_process", None)
+        if process is None or not isinstance(getattr(process, "pid", None), int):
+            return False
+        kill = getattr(process, "kill", None)
+        wait = getattr(process, "wait", None)
+        if not callable(kill) or not callable(wait):
+            return False
+        if getattr(process, "returncode", None) is None:
+            with contextlib.suppress(ProcessLookupError):
+                kill()
+        try:
+            wait_task = asyncio.create_task(wait())
+            reaped, wait_cancellation = await _wait_for_listing_task(wait_task, 5)
+            if cancellation is None:
+                cancellation = wait_cancellation
+            if not reaped:
+                logger.warning("Claude CLI model listing could not confirm process reaping")
+                wait_task.cancel()
+        except OSError as exc:
+            logger.warning(
+                "Claude CLI model listing process reaping failed (%s)", type(exc).__name__
+            )
+        if not disconnect.done():
+            await asyncio.sleep(0)
+        return False
+    except Exception as exc:  # noqa: BLE001 - cleanup must be reported
+        logger.warning("Claude CLI model listing cleanup failed (%s)", type(exc).__name__)
+        return False
+    finally:
+        if not disconnect.done():
+            disconnect.cancel()
+            _, later = await _wait_for_listing_task(disconnect, 1)
+            if cancellation is None:
+                cancellation = later
+        if disconnect.done() and not disconnect.cancelled():
+            disconnect.exception()
+        if cancellation is not None:
+            raise cancellation
 
 
 def _build_sdk_agents(custom_agents: list[dict[str, Any]] | None) -> dict[str, Any] | None:
@@ -1970,101 +2060,109 @@ class ClaudeAgentSdkProvider(AgentProvider):
         if self._model_info is not None:
             return list(self._model_info)
         async with self._model_listing_lock:
-            if self._model_info is not None:
-                return list(self._model_info)
-            if self._model_listing_attempted:
-                return None
-            self._model_listing_attempted = True
-            self._model_listing_error = None
-            if (
-                not CLAUDE_AGENT_SDK_AVAILABLE
-                or ClaudeSDKClient is None
-                or ClaudeAgentOptions is None
-            ):
-                self._model_listing_error = "Claude Agent SDK is not installed"
-                return None
             try:
-                context = self._capture_auth_context(os.getcwd())
-                context = dataclasses.replace(
-                    context,
-                    setting_sources=tuple(t for t in context.setting_sources if t == "user"),
-                )
-                status = await self._check_auth_readiness(context=context)
-                if not status.ready:
-                    self._model_listing_error = status.error or "Claude authentication is not ready"
-                    return None
-                client = ClaudeSDKClient(
-                    ClaudeAgentOptions(
-                        cwd=context.resolved_cwd,
-                        cli_path=context.cli_path,
-                        env=dict(context.finalized_child_env),
-                        setting_sources=list(context.setting_sources),
-                        tools=[],
-                        permission_mode="dontAsk",
-                        strict_mcp_config=True,
-                        skills=[],
-                    )
-                )
-            except Exception as exc:  # noqa: BLE001 - diagnostics must never raise
-                logger.warning("Claude CLI model listing setup failed (%s)", type(exc).__name__)
-                self._model_listing_error = "Could not prepare the Claude CLI model listing"
-                return None
+                return await self._list_models_locked()
+            except asyncio.CancelledError:
+                self._model_listing_attempted = False
+                self._model_listing_error = None
+                raise
 
-            connect: asyncio.Task[Any] | None = None
-            try:
-                async with asyncio.timeout(_MODEL_LISTING_TIMEOUT):
-                    connect = asyncio.create_task(client.connect())
-                    await asyncio.shield(connect)
-                    info = client.get_server_info()
-                    if inspect.isawaitable(info):
-                        info = await info
-                if not isinstance(info, Mapping) or not isinstance(info.get("models"), list):
-                    self._model_listing_error = "Claude CLI handshake returned no model information"
-                    return None
-                models: dict[str, dict[str, Any]] = {}
-                for row in info["models"]:
-                    if not isinstance(row, Mapping):
-                        continue
-                    model = _model_listing_id(row)
-                    if model is None:
-                        continue
-                    if model in models:
-                        models[model].update({k: v for k, v in row.items() if v is not None})
-                    else:
-                        models[model] = dict(row)
-                if not models:
-                    self._model_listing_error = "Claude CLI handshake returned no usable model IDs"
-                    return None
-                self._model_info = models
-            except TimeoutError:
-                self._model_listing_error = (
-                    "Claude CLI model listing timed out during the handshake"
-                )
+    async def _list_models_locked(self) -> list[str] | None:
+        """Perform one model-listing attempt while holding its per-provider lock."""
+        if self._model_info is not None:
+            return list(self._model_info)
+        if self._model_listing_attempted:
+            return None
+        self._model_listing_attempted = True
+        self._model_listing_error = None
+        if not CLAUDE_AGENT_SDK_AVAILABLE or ClaudeSDKClient is None or ClaudeAgentOptions is None:
+            self._model_listing_error = "Claude Agent SDK is not installed"
+            return None
+        try:
+            context = self._capture_auth_context(os.getcwd())
+            context = dataclasses.replace(
+                context,
+                setting_sources=tuple(t for t in context.setting_sources if t == "user"),
+            )
+            async with asyncio.timeout(_MODEL_LISTING_TIMEOUT):
+                status = await self._check_auth_readiness(context=context)
+            if not status.ready:
+                self._model_listing_error = status.error or "Claude authentication is not ready"
                 return None
-            except Exception as exc:  # noqa: BLE001 - diagnostics must never raise
-                logger.warning("Claude CLI model listing failed (%s)", type(exc).__name__)
-                self._model_listing_error = (
-                    "Claude CLI model handshake failed; check CLI authentication and connectivity"
+            client = ClaudeSDKClient(
+                ClaudeAgentOptions(
+                    cwd=context.resolved_cwd,
+                    cli_path=context.cli_path,
+                    env=dict(context.finalized_child_env),
+                    setting_sources=list(context.setting_sources),
+                    tools=[],
+                    permission_mode="dontAsk",
+                    strict_mcp_config=True,
+                    skills=[],
                 )
+            )
+        except TimeoutError:
+            self._model_listing_error = "Claude CLI model listing timed out during authentication"
+            return None
+        except Exception as exc:  # noqa: BLE001 - diagnostics must never raise
+            logger.warning("Claude CLI model listing setup failed (%s)", type(exc).__name__)
+            self._model_listing_error = "Could not prepare the Claude CLI model listing"
+            return None
+
+        connect: asyncio.Task[Any] | None = None
+        try:
+            async with asyncio.timeout(_MODEL_LISTING_TIMEOUT):
+                connect = asyncio.create_task(client.connect())
+                await asyncio.shield(connect)
+                info = client.get_server_info()
+                if inspect.isawaitable(info):
+                    info = await info
+            if not isinstance(info, Mapping) or not isinstance(info.get("models"), list):
+                self._model_listing_error = "Claude CLI handshake returned no model information"
                 return None
-            finally:
-                if connect is not None and not connect.done():
-                    connect.cancel()
-                try:
-                    await client.disconnect()
-                except Exception as exc:  # noqa: BLE001 - diagnostics must never raise
-                    logger.warning(
-                        "Claude CLI model listing cleanup failed (%s)", type(exc).__name__
-                    )
-                    if self._model_info is not None:
-                        self._model_info = None
-                        self._model_listing_error = "Claude CLI model listing cleanup failed"
-                if connect is not None:
-                    try:
-                        await _cancel_and_reap([connect])
-                    except asyncio.CancelledError:
-                        raise
-            return list(self._model_info) if self._model_info is not None else None
+            models: dict[str, dict[str, Any]] = {}
+            for row in info["models"]:
+                if not isinstance(row, Mapping):
+                    continue
+                model = _model_listing_id(row)
+                if model is None:
+                    continue
+                if model in models:
+                    models[model].update({k: v for k, v in row.items() if v is not None})
+                else:
+                    models[model] = dict(row)
+            if not models:
+                self._model_listing_error = "Claude CLI handshake returned no usable model IDs"
+                return None
+            self._model_info = models
+        except TimeoutError:
+            self._model_listing_error = "Claude CLI model listing timed out during the handshake"
+            return None
+        except Exception as exc:  # noqa: BLE001 - diagnostics must never raise
+            logger.warning("Claude CLI model listing failed (%s)", type(exc).__name__)
+            self._model_listing_error = (
+                "Claude CLI model handshake failed; check CLI authentication and connectivity"
+            )
+            return None
+        finally:
+            if connect is not None and not connect.done():
+                connect.cancel()
+                await asyncio.wait({connect}, timeout=0.1)
+            if not await _close_listing_client(client) and self._model_info is not None:
+                self._model_info = None
+                self._model_listing_error = "Claude CLI model listing cleanup failed"
+            if connect is not None and not connect.done():
+                connect.cancel()
+                await asyncio.wait({connect}, timeout=1)
+            if connect is not None and connect.done():
+                if not connect.cancelled():
+                    connect.exception()
+            elif connect is not None:
+                logger.warning("Claude CLI model listing could not stop its connection task")
+                connect.add_done_callback(
+                    lambda task: task.exception() if not task.cancelled() else None
+                )
+        return list(self._model_info) if self._model_info is not None else None
 
     async def get_model_capabilities(self, model: str) -> ModelCapabilityInfo | None:
         """Read the effort levels and any explicit token limits from the handshake."""

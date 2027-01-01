@@ -1925,8 +1925,9 @@ Coverage varies by provider — every field degrades independently to `n/a` /
   is always `—` (Anthropic has no per-model default-effort concept).
 - **`claude-agent-sdk`** lists resolved model IDs and advertised effort levels
   from the Claude CLI handshake, without sending a model prompt. It reports a
-  reason when the handshake cannot provide a model list. Token limits are
-  shown only if advertised; the CLI does not normally provide them here.
+  reason when the handshake cannot provide a model list or cleanup cannot be
+  confirmed. An interrupted probe can be retried. Token limits are shown only
+  if advertised; the CLI does not normally provide them here.
 - **`hermes`** does not implement model enumeration, so `--models` shows
   `n/a` and no Models detail table for it.
 

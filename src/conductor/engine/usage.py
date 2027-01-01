@@ -526,12 +526,20 @@ class UsageTracker:
         )
         cache_write = (
             output.cache_write_tokens
-            if isinstance(output.cache_write_tokens, int) and output.cache_write_tokens is not None
+            if isinstance(output.cache_write_tokens, int)
+            and not isinstance(output.cache_write_tokens, bool)
+            and output.cache_write_tokens >= 0
             else 0
         )
         cache_write_1h = output.cache_write_1h_tokens
-        if not isinstance(cache_write_1h, int) or isinstance(cache_write_1h, bool):
+        if (
+            not isinstance(cache_write_1h, int)
+            or isinstance(cache_write_1h, bool)
+            or cache_write_1h < 0
+        ):
             cache_write_1h = None
+        else:
+            cache_write_1h = min(cache_write_1h, cache_write)
 
         # A malformed name would break the sorted, joined list of unpriced models
         model = output.model if isinstance(output.model, str) else None

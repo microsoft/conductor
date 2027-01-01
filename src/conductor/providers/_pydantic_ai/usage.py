@@ -186,9 +186,9 @@ def _resolve_cache_write_1h_tokens(usage: RunUsage) -> int | None:
         isinstance(five_minutes, int)
         and not isinstance(five_minutes, bool)
         and total is not None
-        and 0 <= five_minutes <= total
+        and five_minutes == total
     ):
-        return total - five_minutes
+        return 0
     return None
 
 
