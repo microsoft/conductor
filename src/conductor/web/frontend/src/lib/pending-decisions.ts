@@ -63,6 +63,7 @@ export function pendingDecisions(state: PendingDecisionState): PendingDecision[]
     if (
       node &&
       node.status === 'waiting' &&
+      !node.paused &&
       (node.type === 'human_gate' || node.type === 'questions')
     ) {
       decisions.push({
@@ -85,6 +86,13 @@ export function pendingDecisions(state: PendingDecisionState): PendingDecision[]
   ): void => {
     const seenNodes = new Set<string>();
     const seenContexts = new Set<number>();
+    const newestContexts = new Map<string, number>();
+    for (let index = 0; index < contexts.length; index++) {
+      const child = contexts[index]!;
+      newestContexts.set(child.slotKey, index);
+    }
+    const visit = (child: SubworkflowContext, index: number) =>
+      newestContexts.get(child.slotKey) === index && child.status === 'running';
 
     for (const agent of agents) {
       appendPending(nodes[agent.name], path, slotKeys);
@@ -92,7 +100,7 @@ export function pendingDecisions(state: PendingDecisionState): PendingDecision[]
 
       for (let index = 0; index < contexts.length; index++) {
         const child = contexts[index]!;
-        if (child.parentAgent !== agent.name || child.status !== 'running') continue;
+        if (child.parentAgent !== agent.name || !visit(child, index)) continue;
         seenContexts.add(index);
         walk(
           child.agents,
@@ -107,7 +115,7 @@ export function pendingDecisions(state: PendingDecisionState): PendingDecision[]
     for (let index = 0; index < contexts.length; index++) {
       if (seenContexts.has(index)) continue;
       const child = contexts[index]!;
-      if (child.status !== 'running') continue;
+      if (!visit(child, index)) continue;
       walk(
         child.agents,
         child.nodes,

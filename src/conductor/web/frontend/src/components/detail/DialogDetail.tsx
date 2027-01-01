@@ -83,6 +83,7 @@ function DialogMarkdown({ text }: { text: string }) {
 export function DialogDetail({ node, visible }: DialogDetailProps) {
   const sendDialogMessage = useWorkflowStore((s) => s.sendDialogMessage);
   const wsStatus = useWorkflowStore((s) => s.wsStatus);
+  const replayMode = useWorkflowStore((s) => s.replayMode);
 
   const [inputValue, setInputValue] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
@@ -91,7 +92,7 @@ export function DialogDetail({ node, visible }: DialogDetailProps) {
   const isActive = node.dialog_active === true;
   const dialogId = node.dialog_id || '';
   const messages = node.dialog_messages || [];
-  const canSend = isActive && wsStatus === 'connected';
+  const canSend = !replayMode && isActive && wsStatus === 'connected';
 
   // Auto-scroll to bottom on new messages
   useEffect(() => {
@@ -99,8 +100,8 @@ export function DialogDetail({ node, visible }: DialogDetailProps) {
   }, [visible, messages.length, node.dialog_awaiting_response]);
 
   useEffect(() => {
-    if (visible) inputRef.current?.focus();
-  }, [visible]);
+    if (visible && !replayMode) inputRef.current?.focus();
+  }, [visible, replayMode]);
 
   const handleSend = () => {
     if (!inputValue.trim() || !canSend) return;
@@ -180,7 +181,7 @@ export function DialogDetail({ node, visible }: DialogDetailProps) {
       </div>
 
       {/* Input area (shown when dialog is active) */}
-      {isActive && (
+      {isActive && !replayMode && (
         <div className="flex-shrink-0 border-t border-[var(--border)] pt-3">
           <div className="flex gap-2">
             <input

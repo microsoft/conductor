@@ -4,7 +4,7 @@ import { formatDeadlineClock, gateCountdown } from '@/lib/gate-timeout';
 import { usePendingDecisions } from '@/hooks/use-pending-decisions';
 import { useWorkflowStore } from '@/stores/workflow-store';
 
-function PendingCountdown({ deadline }: { deadline: number }) {
+function PendingCountdown({ deadline, id }: { deadline: number; id: string }) {
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
@@ -17,6 +17,7 @@ function PendingCountdown({ deadline }: { deadline: number }) {
 
   return (
     <span
+      id={id}
       className="flex items-center gap-1 text-[10px] text-[var(--waiting)] tabular-nums"
       aria-label={`Time remaining: ${countdown.label}`}
     >
@@ -30,6 +31,7 @@ export function PendingDecisionsPanel() {
   const decisions = usePendingDecisions();
   const replayMode = useWorkflowStore((state) => state.replayMode);
   const requestNodeReveal = useWorkflowStore((state) => state.requestNodeReveal);
+  const cancelPendingDeepLink = useWorkflowStore((state) => state.cancelPendingDeepLink);
   const setPendingPanelCollapsed = useWorkflowStore(
     (state) => state.setPendingPanelCollapsed,
   );
@@ -75,6 +77,7 @@ export function PendingDecisionsPanel() {
             key={decision.id}
             type="button"
             onClick={() => {
+              cancelPendingDeepLink();
               disengageDialog();
               requestNodeReveal({
                 contextPath: decision.contextPath,
@@ -87,6 +90,7 @@ export function PendingDecisionsPanel() {
               hover:border-[var(--waiting-muted)] hover:bg-[var(--surface-hover)]
               transition-colors focus-visible:outline-2 focus-visible:outline-offset-1
               focus-visible:outline-[var(--waiting)]"
+            aria-describedby={decision.deadline != null ? `pending-decision-deadline-${encodeURIComponent(decision.id)}` : undefined}
             aria-label={[
               `Reveal pending decision ${decision.nodeName}`,
               decision.path,
@@ -117,11 +121,11 @@ export function PendingDecisionsPanel() {
               </p>
               {decision.deadline != null &&
                 (replayMode ? (
-                  <span className="text-[10px] text-[var(--waiting)]">
+                  <span id={`pending-decision-deadline-${encodeURIComponent(decision.id)}`} className="text-[10px] text-[var(--waiting)]">
                     Times out at {formatDeadlineClock(decision.deadline)}
                   </span>
                 ) : (
-                  <PendingCountdown deadline={decision.deadline} />
+                  <PendingCountdown deadline={decision.deadline} id={`pending-decision-deadline-${encodeURIComponent(decision.id)}`} />
                 ))}
             </div>
           </button>

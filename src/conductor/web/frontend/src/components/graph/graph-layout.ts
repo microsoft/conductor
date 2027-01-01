@@ -88,6 +88,11 @@ export interface GraphContextInput {
   children: SubworkflowContext[];
 }
 
+/** Whether a context has any topology that can be rendered. */
+export function hasGraphTopology(ctx: Pick<GraphContextInput, 'agents' | 'parallelGroups' | 'forEachGroups'>): boolean {
+  return ctx.agents.length > 0 || ctx.parallelGroups.length > 0 || ctx.forEachGroups.length > 0;
+}
+
 function contextToInput(c: SubworkflowContext): GraphContextInput {
   return {
     agents: c.agents,
@@ -125,7 +130,7 @@ export function buildGraphElements(
  * currently expanded). Used by the graph's Expand/Collapse-all control.
  *
  * Two kinds of keys are returned: a sequential `type: workflow` step yields its
- * child context key (`slotKey` equals the agent name, child must have ≥1 agent;
+ * child context key (`slotKey` equals the agent name, child must have drawable topology;
  * mirrors `canExpand` in {@link layoutContext}), and a `for_each`-of-workflow
  * group yields its group container key (see {@link forEachGroupKey}). Expanding
  * a group reveals its iterations as collapsed pills; individual iteration inner
@@ -161,7 +166,7 @@ export function collectExpandableContextKeys(
       }
       if (childIdx < 0) continue;
       const child = ctxChildren[childIdx]!;
-      if (child.agents.length === 0) continue;
+      if (!hasGraphTopology(child)) continue;
       keys.push(contextKey([...absPath, childIdx]));
       walk(child.agents, child.children, [...absPath, childIdx]);
     }
@@ -268,7 +273,7 @@ function layoutForEachIterations(
     const iterKey = contextKey(iterPath);
     const iterId = nodeKey(absPath, iterCtx.slotKey);
     const parsed = parseForEachSlotKey(iterCtx.slotKey);
-    const canExpand = iterCtx.agents.length > 0;
+    const canExpand = hasGraphTopology(iterCtx);
     const isExpanded = canExpand && expandedContexts.has(iterKey);
 
     const data: GraphNodeData = {
@@ -523,7 +528,7 @@ function layoutContext(
       }
       const child = childIdx >= 0 ? ctx.children[childIdx] : undefined;
       const childKey = childIdx >= 0 ? contextKey([...absPath, childIdx]) : undefined;
-      const canExpand = !!child && child.agents.length > 0;
+      const canExpand = !!child && hasGraphTopology(child);
       const isExpanded = canExpand && childKey != null && expandedContexts.has(childKey);
 
       if (isExpanded && child) {

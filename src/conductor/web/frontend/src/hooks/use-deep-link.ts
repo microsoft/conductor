@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useWorkflowStore } from '@/stores/workflow-store';
 import type { SubworkflowContext } from '@/stores/workflow-store';
 import { nodeKey } from '@/lib/node-id';
+import { hasGraphTopology } from '@/components/graph/graph-layout';
 
 /** Parse deep-link params from the current URL. */
 function getDeepLinkParams(): { subworkflowPath: string | null; agent: string | null } {
@@ -190,6 +191,7 @@ export function useDeepLink(): DeepLinkError | null {
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     let hardTimeout: ReturnType<typeof setTimeout> | null = null;
     let unsubscribe: (() => void) | null = null;
+    const selectionVersion = useWorkflowStore.getState().userSelectionVersion;
 
     const revealContext = (
       targetPath: number[],
@@ -211,7 +213,7 @@ export function useDeepLink(): DeepLinkError | null {
       if (unsubscribe) unsubscribe();
 
       const state = useWorkflowStore.getState();
-      if (state.agents.length === 0) {
+      if (!hasGraphTopology(state)) {
         setError({ message: 'Workflow state did not load.' });
         return;
       }
@@ -317,7 +319,7 @@ export function useDeepLink(): DeepLinkError | null {
      */
     const isResolved = (): boolean => {
       const state = useWorkflowStore.getState();
-      if (state.agents.length === 0) return false;
+      if (!hasGraphTopology(state)) return false;
 
       // If the workflow has ended, we have all the state we'll ever get.
       if (state.workflowStatus !== 'running' && state.workflowStatus !== 'pending') {
@@ -348,6 +350,13 @@ export function useDeepLink(): DeepLinkError | null {
     // Each time the store changes, debounce 200ms then check if we can apply.
     // The debounce gives the WS replay burst a chance to finish dispatching.
     const scheduleCheck = () => {
+      if (useWorkflowStore.getState().userSelectionVersion !== selectionVersion) {
+        applied.current = true;
+        if (debounceTimer) clearTimeout(debounceTimer);
+        if (hardTimeout) clearTimeout(hardTimeout);
+        if (unsubscribe) unsubscribe();
+        return;
+      }
       if (debounceTimer) clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
         if (applied.current) return;

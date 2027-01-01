@@ -63,7 +63,7 @@ function startRoot(
       routes: [],
       parallel_groups: [],
       for_each_groups: forEachGroups,
-      entry_point: agents[0]?.name ?? '',
+      entry_point: agents[0]?.name ?? forEachGroups[0]?.name ?? '',
     }),
   );
 }
@@ -169,10 +169,7 @@ describe('pendingDecisions', () => {
   });
 
   it('returns the same gate separately for two running for_each iterations', () => {
-    startRoot(
-      [{ name: 'review_each', type: 'workflow' }],
-      [{ name: 'review_each' }],
-    );
+    startRoot([], [{ name: 'review_each' }]);
     startChild('review_each', 'review_each[first]', [], [
       { name: 'approval', type: 'human_gate' },
     ]);

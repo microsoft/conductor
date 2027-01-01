@@ -174,6 +174,8 @@ The `--web` flag starts a real-time browser dashboard showing:
   including decisions inside deeply nested sub-workflows. Selecting a row
   expands its ancestor containers, selects the graph node, and centers it
   without leaving the root workflow.
+  When parallel sub-workflows wait at the same time, only the most recent
+  prompt can be answered from the dashboard or `conductor gate respond`.
 
 The `--web-bg` flag is a convenience shortcut: it forks a background process running the workflow with the dashboard, prints the URL, and exits the CLI immediately. The background process shuts down automatically after the workflow completes and all browser clients disconnect.
 
