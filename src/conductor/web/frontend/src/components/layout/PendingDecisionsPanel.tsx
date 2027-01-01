@@ -101,7 +101,7 @@ export function PendingDecisionsPanel() {
             </div>
             {decision.path && (
               <p
-                className="mt-0.5 text-[10px] text-[var(--text-muted)] truncate"
+                className="mt-0.5 text-[10px] text-[var(--text-secondary)] truncate"
                 title={decision.path}
               >
                 {decision.path}
