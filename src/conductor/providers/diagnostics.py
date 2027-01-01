@@ -490,7 +490,7 @@ def _format_error(exc: BaseException) -> str:
     return msg if msg else type(exc).__name__
 
 
-def _sdk_available(name: str) -> bool:
+def _sdk_available(name: str, cli_path: str | None = None) -> bool:
     """Return the provider's SDK-availability flag, or ``False`` on any error."""
     try:
         if name == "copilot":
@@ -520,11 +520,11 @@ def _sdk_available(name: str) -> bool:
         if name == "cursor":
             from conductor.providers.cursor import is_cursor_cli_available
 
-            return is_cursor_cli_available()
+            return is_cursor_cli_available(cli_path)
         if name == "antigravity":
             from conductor.providers.antigravity import is_antigravity_cli_available
 
-            return is_antigravity_cli_available()
+            return is_antigravity_cli_available(cli_path)
     except Exception:  # noqa: BLE001 - diagnostics must never raise
         return False
     return False
@@ -813,6 +813,7 @@ async def gather_provider(
     *,
     check: bool = False,
     list_models: bool = False,
+    cli_path: str | None = None,
 ) -> ProviderDiagnostic:
     """Gather diagnostics for a single provider (never raises).
 
@@ -831,7 +832,7 @@ async def gather_provider(
         A fully-populated :class:`ProviderDiagnostic`.
     """
     implemented = name not in _NOT_IMPLEMENTED and name not in _REMOVED_PROVIDER_NAMES
-    installed = _sdk_available(name) if implemented else False
+    installed = _sdk_available(name, cli_path) if implemented else False
     spec = _CREDENTIAL_SPECS.get(name, _CredentialSpec())
 
     if name in _REMOVED_PROVIDER_NAMES:
@@ -879,7 +880,17 @@ async def gather_provider(
 
     provider = None
     try:
-        provider = await create_provider(cast("ProviderType", name), validate=False)
+        if cli_path is not None and name in ("cursor", "antigravity"):
+            from conductor.config.schema import ProviderSettings
+
+            settings = ProviderSettings(
+                name="cursor" if name == "cursor" else "antigravity", cli_path=cli_path
+            )
+            provider = await create_provider(
+                cast("ProviderType", name), validate=False, provider_settings=settings
+            )
+        else:
+            provider = await create_provider(cast("ProviderType", name), validate=False)
     except Exception as e:  # noqa: BLE001 - diagnostics must never raise
         diag.connection_ok = False
         diag.connection_error = _format_error(e)
@@ -958,6 +969,7 @@ async def gather(
     provider: str | None = None,
     check: bool = False,
     list_models: bool = False,
+    cli_path: str | None = None,
 ) -> DoctorReport:
     """Gather a full :class:`DoctorReport` for the requested sections.
 
@@ -966,6 +978,7 @@ async def gather(
         provider: When set, scope the ``providers`` section to this one name.
         check: Probe provider connections (``providers`` section only).
         list_models: Enumerate provider models (implies ``check``).
+        cli_path: Optional explicit executable for a scoped CLI-backed provider.
 
     Returns:
         A :class:`DoctorReport`; sections not requested remain ``None``.
@@ -978,7 +991,13 @@ async def gather(
     if "providers" in sections:
         names = [provider] if provider is not None else list(known_provider_names())
         report.providers = [
-            await gather_provider(pname, check=check, list_models=list_models) for pname in names
+            await gather_provider(
+                pname,
+                check=check,
+                list_models=list_models,
+                **({"cli_path": cli_path} if cli_path is not None else {}),
+            )
+            for pname in names
         ]
 
     if "registries" in sections:

@@ -42,6 +42,7 @@ validator so the operator can plan accordingly.
 |---|---|
 | `mcp_tools` | Provider does not forward `runtime.mcp_servers`. Workflows that declare MCP servers against this provider fail validation. |
 | `workflow_tools_passthrough` | Provider does not honor per-agent `tools:` allowlists. Workflows that declare a non-empty allowlist against this provider fail validation. |
+| `empty_tools_supported` | Provider retains built-in tools even in a read-only mode; authored `tools: []` fails validation and at runtime (`cursor`, `antigravity`). |
 | `streaming_events` | Provider emits events only at completion (not incrementally). |
 | `agent_reasoning_events` | Provider does not surface thinking/reasoning content. |
 | `reasoning_effort` | Provider has no reasoning-effort concept; an agent declaring `reasoning.effort: <level>` fails validation. |

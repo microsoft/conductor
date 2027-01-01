@@ -23,19 +23,24 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from conductor.exceptions import ProviderError, ValidationError, classify_failure
 from conductor.providers._cli_subprocess import (
+    approval_refusal,
     as_optional_int,
     build_json_schema,
     build_prompt_schema,
     decode_session_key_map,
+    decode_session_owner_map,
     encode_session_key_map,
     fire_event,
     format_dialog_prompt,
+    is_approval_event,
     parse_and_validate_output,
     prepend_system_prompt,
     resolve_cli_binary,
     resolve_parse_recovery_attempts,
     resolve_working_dir,
+    run_cli_command,
     run_streaming_subprocess,
+    sanitize_cli_stderr,
     sum_optional_int,
 )
 from conductor.providers._event_format import emit_parse_recovery_event
@@ -81,6 +86,7 @@ class _AgyTurnState:
     structured_output: dict[str, Any] | None = None
     streamed_chunks: list[str] = field(default_factory=list)
     status: str | None = None
+    terminal_seen: bool = False
     error_message: str | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
@@ -136,6 +142,7 @@ class AntigravityProvider(AgentProvider):
         mcp_tools=False,
         # agy has no per-agent tool allowlist flag (only --mode and --sandbox).
         workflow_tools_passthrough=False,
+        empty_tools_supported=False,
         streaming_events=True,
         # agy counts thinking_tokens in usage but does not emit thinking text
         # deltas in print-mode stream-json output.
@@ -194,7 +201,7 @@ class AntigravityProvider(AgentProvider):
         self._default_model = model
         self._agy_mode = agy_mode
         self._agy_sandbox = bool(agy_sandbox) if agy_sandbox is not None else False
-        self._agy_skip_permissions = True if agy_skip_permissions is None else agy_skip_permissions
+        self._agy_skip_permissions = bool(agy_skip_permissions)
         self._agy_disable_slash_commands = (
             True if agy_disable_slash_commands is None else agy_disable_slash_commands
         )
@@ -205,6 +212,7 @@ class AntigravityProvider(AgentProvider):
         # Keyed session continuity: (session_key, cwd) -> conversation_id
         self._session_ids: dict[tuple[str, str], str] = {}
         self._resume_session_ids: dict[tuple[str, str], str] = {}
+        self._session_owners: dict[tuple[str, str], str] = {}
         self._active_session_keys: set[tuple[str, str]] = set()
         # Invocation-scoped checkpoint recovery ledger.
         self._recovery = RecoveryLedger("antigravity")
@@ -227,6 +235,7 @@ class AntigravityProvider(AgentProvider):
             "stream-json",
             "--output-format",
             "stream-json",
+            "--no-server",
         ]
         if model:
             cmd.extend(["--model", model])
@@ -239,7 +248,8 @@ class AntigravityProvider(AgentProvider):
 
         if self._agy_sandbox:
             cmd.append("--sandbox")
-        if not force_plan_mode and not disable_tools and self._agy_skip_permissions:
+        read_only = force_plan_mode or disable_tools or self._agy_mode == "plan"
+        if not read_only and self._agy_skip_permissions:
             cmd.append("--dangerously-skip-permissions")
         if self._agy_disable_slash_commands:
             cmd.append("--disable-slash-commands")
@@ -268,6 +278,8 @@ class AntigravityProvider(AgentProvider):
             return
         if not isinstance(obj, dict):
             return
+        if is_approval_event(obj):
+            raise approval_refusal("antigravity")
 
         state.raw_events.append(obj)
         event_name = obj.get("event")
@@ -312,17 +324,27 @@ class AntigravityProvider(AgentProvider):
                 elif step_state == "DONE":
                     fire_event(event_callback, "agent_tool_complete", payload)
         elif event_name == "result":
+            state.terminal_seen = True
             res = obj.get("result")
             if not isinstance(res, dict):
-                return
+                raise ProviderError(
+                    "Antigravity CLI emitted a non-object terminal result",
+                    provider_name="antigravity",
+                    is_retryable=False,
+                )
             status = res.get("status")
-            if isinstance(status, str):
-                state.status = status
+            if not isinstance(status, str):
+                raise ProviderError(
+                    "Antigravity CLI emitted a non-string terminal status",
+                    provider_name="antigravity",
+                    is_retryable=False,
+                )
+            state.status = status
             if isinstance(res.get("response"), str):
                 state.response_text = res["response"]
             if isinstance(res.get("structured_output"), dict):
                 state.structured_output = res["structured_output"]
-            if status and status.upper() != "SUCCESS":
+            if status.upper() != "SUCCESS":
                 state.error_message = str(res.get("error") or f"agy finished with status {status}")
             usage = res.get("usage")
             if isinstance(usage, dict):
@@ -382,16 +404,16 @@ class AntigravityProvider(AgentProvider):
 
         if result.timed_out:
             raise ProviderError(
-                f"Agent '{agent_name}' exceeded maximum session duration of {timeout_seconds:.0f}s"
-                if timeout_seconds is not None
-                else f"Agent '{agent_name}' timed out",
+                f"Agent '{agent_name}' timed out after {timeout_seconds} seconds "
+                "under the configured max_session_seconds limit.",
                 provider_name="antigravity",
                 is_retryable=True,
             )
 
         if state.error_message is not None:
             raise ProviderError(
-                f"Antigravity CLI execution failed for agent '{agent_name}': {state.error_message}",
+                f"Antigravity CLI execution failed for agent '{agent_name}': "
+                f"{sanitize_cli_stderr(state.error_message or '')}",
                 suggestion=(
                     "Verify Antigravity login (`agy models`) and model/effort configuration."
                 ),
@@ -400,7 +422,7 @@ class AntigravityProvider(AgentProvider):
             )
 
         if result.returncode not in (0, None):
-            detail = result.stderr or f"exit code {result.returncode}"
+            detail = sanitize_cli_stderr(result.stderr) or f"exit code {result.returncode}"
             raise ProviderError(
                 f"Antigravity CLI exited with code {result.returncode} "
                 f"for agent '{agent_name}': {detail}",
@@ -409,6 +431,13 @@ class AntigravityProvider(AgentProvider):
                 failure_kind="provider_error",
             )
 
+        if not state.terminal_seen:
+            raise ProviderError(
+                f"Antigravity CLI exited without a terminal result event for agent '{agent_name}'.",
+                suggestion="Check `agy models` and the configured model/permissions.",
+                provider_name="antigravity",
+                is_retryable=False,
+            )
         return state, False
 
     async def execute(
@@ -433,7 +462,7 @@ class AntigravityProvider(AgentProvider):
             agent: Agent definition from workflow config.
             context: Accumulated workflow context (already rendered into ``rendered_prompt``).
             rendered_prompt: Jinja2-rendered user prompt.
-            tools: Non-empty allowlists are refused; ``[]`` runs in read-only ``plan`` mode.
+            tools: Non-empty allowlists are refused; internal callers may request read-only mode.
             interrupt_signal: Monitored during streaming; sends SIGINT and returns partial output.
             event_callback: Receives streaming ``agent_turn_start``, ``agent_message``,
                 ``agent_tool_start``, and ``agent_tool_complete`` events.
@@ -451,15 +480,21 @@ class AntigravityProvider(AgentProvider):
                 provider_name="antigravity",
                 is_retryable=False,
             )
-        del context, skill_directories, custom_agents, extra_mcp_servers, suppress_mcp_servers
+        del context, skill_directories, custom_agents, extra_mcp_servers
+
+        if agent.tools == [] and not suppress_mcp_servers:
+            raise ProviderError(
+                f"Agent '{agent.name}' declares 'tools: []', but Antigravity's read-only mode "
+                "still retains built-in tools. Remove 'tools: []' or use another provider.",
+                provider_name="antigravity",
+                is_retryable=False,
+            )
 
         if tools:
             raise ProviderError(
                 f"Agent '{agent.name}' declares tools={tools!r}, but the Antigravity CLI "
                 "provider does not support per-agent workflow tool allowlists.",
-                suggestion=(
-                    "Remove the 'tools:' field to use agy's default tools, or set 'tools: []'."
-                ),
+                suggestion=("Remove the 'tools:' field to use agy's default tools."),
                 provider_name="antigravity",
                 is_retryable=False,
             )
@@ -471,7 +506,7 @@ class AntigravityProvider(AgentProvider):
             if agent.max_session_seconds is not None
             else self._default_max_session_seconds
         )
-        disable_tools = tools is not None and len(tools) == 0
+        disable_tools = agent.tools == [] and suppress_mcp_servers
 
         effort = resolve_reasoning_effort(agent, self._default_reasoning_effort)
         if effort is not None:
@@ -539,9 +574,10 @@ class AntigravityProvider(AgentProvider):
                 ) or self._resume_session_ids.get(slot)
                 is_continuing = resume_conversation_id is not None
 
+            new_owner = slot is not None and self._session_owners.get(slot) != agent.name
             prompt = (
                 rendered_prompt
-                if is_continuing
+                if is_continuing and not new_owner
                 else prepend_system_prompt(agent.system_prompt, rendered_prompt)
             )
             json_schema: dict[str, Any] | None = None
@@ -555,6 +591,7 @@ class AntigravityProvider(AgentProvider):
             def _track_conversation(cid: str) -> None:
                 if slot is not None:
                     self._session_ids[slot] = cid
+                    self._session_owners[slot] = agent.name
                 if scope is not None:
                     self._recovery.track(
                         ResumeRecord(
@@ -583,6 +620,7 @@ class AntigravityProvider(AgentProvider):
             final_conversation_id = state.conversation_id or resume_conversation_id
             if final_conversation_id and slot is not None:
                 self._session_ids[slot] = final_conversation_id
+                self._session_owners[slot] = agent.name
 
             raw_text = (
                 state.response_text
@@ -838,13 +876,9 @@ class AntigravityProvider(AgentProvider):
     async def list_models(self) -> list[str] | None:
         """Enumerate available models via ``agy models`` (best-effort, never raises)."""
         try:
-            proc = await asyncio.create_subprocess_exec(
-                self._binary,
-                "models",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+            proc, stdout, _ = await run_cli_command(
+                [self._binary, "--no-server", "models"], timeout=20.0
             )
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=20.0)
         except Exception:
             return None
         if proc.returncode != 0:
@@ -874,6 +908,7 @@ class AntigravityProvider(AgentProvider):
             )
         self._session_ids.clear()
         self._resume_session_ids.clear()
+        self._session_owners.clear()
         self._recovery.clear()
 
     def get_session_ids(self) -> dict[str, str]:
@@ -882,11 +917,13 @@ class AntigravityProvider(AgentProvider):
             ANTIGRAVITY_SESSION_KEY_NAMESPACE,
             self._resume_session_ids,
             self._session_ids,
+            self._session_owners,
         )
 
     def set_resume_session_ids(self, ids: dict[str, str]) -> None:
         """Restore namespaced ``(session_key, cwd)`` conversation IDs from checkpoints."""
         self._resume_session_ids = decode_session_key_map(ANTIGRAVITY_SESSION_KEY_NAMESPACE, ids)
+        self._session_owners = decode_session_owner_map(ANTIGRAVITY_SESSION_KEY_NAMESPACE, ids)
 
     def restore_resume_records(self, records: Iterable[ResumeRecord]) -> None:
         """Restore invocation-scoped recovery records from a checkpoint."""

@@ -10,10 +10,13 @@ import contextlib
 import json
 import logging
 import os
+import re
 import shutil
 import signal
+import subprocess
 import sys
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,6 +41,39 @@ MAX_PARSE_RECOVERY_ATTEMPTS = 3
 MAX_SCHEMA_DEPTH = 10
 _GRACEFUL_STOP_SECONDS = 3.0
 _TERMINATE_GRACE_SECONDS = 2.0
+_EXIT_POLL_SECONDS = 0.05
+_EXIT_DRAIN_SECONDS = 0.25
+_EXIT_DRAIN_MAX_SECONDS = 5.0
+_STDERR_LIMIT = 4096
+_CREDENTIAL_ENV = (
+    "CURSOR_API_KEY",
+    "CURSOR_AUTH_TOKEN",
+    "GROK_BUILD_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "COPILOT_PROVIDER_API_KEY",
+    "COPILOT_PROVIDER_BEARER_TOKEN",
+    "COPILOT_PROVIDER_RUNTIME_TOKEN",
+)
+_APPROVAL_PATTERN = re.compile(
+    r"(?im)(?:"
+    r"^\s*(?:approval|permission) (?:is )?required\b(?:[.!:]|$)|"
+    r"^\s*(?:waiting|awaiting) for (?:your )?(?:approval|permission)\b(?:[.!:]|$)|"
+    r"^\s*(?:this (?:action|operation|command) )?requires (?:your )?(?:approval|permission)"
+    r"\b(?:[.!:]|$)|"
+    r"^\s*do you want to proceed\s*\?|"
+    r"^\s*do you trust this (?:workspace|directory|folder)\s*\?|"
+    r"^\s*(?:trust this workspace|workspace trust(?: is)? required)\s*(?:[?!:]|$)|"
+    r"^\s*(?:this )?workspace is not trusted\b(?:[.!:]|$)|"
+    r"^\s*press enter to approve\b(?:[.!:]|$)|"
+    r"^\s*approve this (?:action|operation|command|workspace|request)\s*[?!.:]|"
+    r"^\s*(?:warning|error|notice):\s*(?:approval|permission) (?:is )?required\b(?:[.!:]|$)"
+    r")"
+)
 
 
 def resolve_cli_binary(
@@ -216,10 +252,15 @@ def encode_session_key_map(
     namespace: str,
     restored: dict[tuple[str, str], str],
     current: dict[tuple[str, str], str],
+    owners: dict[tuple[str, str], str] | None = None,
 ) -> dict[str, str]:
     """Encode ``(session_key, cwd) -> session_id`` entries with a provider prefix."""
     merged = {**restored, **current}
-    return {f"{namespace}{json.dumps([key, cwd])}": sid for (key, cwd), sid in merged.items()}
+    encoded = {f"{namespace}{json.dumps([key, cwd])}": sid for (key, cwd), sid in merged.items()}
+    for (key, cwd), owner in (owners or {}).items():
+        if (key, cwd) in merged:
+            encoded[f"{namespace}{json.dumps([key, cwd, 'owner'])}"] = owner
+    return encoded
 
 
 def decode_session_key_map(namespace: str, ids: dict[str, str]) -> dict[tuple[str, str], str]:
@@ -245,6 +286,103 @@ def decode_session_key_map(namespace: str, ids: dict[str, str]) -> dict[tuple[st
     return restored
 
 
+def decode_session_owner_map(namespace: str, ids: dict[str, str]) -> dict[tuple[str, str], str]:
+    """Decode optional agent-name ownership entries without changing legacy session keys."""
+    owners: dict[tuple[str, str], str] = {}
+    for raw_key, owner in ids.items():
+        if not raw_key.startswith(namespace) or not isinstance(owner, str):
+            continue
+        try:
+            parsed = json.loads(raw_key.removeprefix(namespace))
+        except (ValueError, TypeError):
+            continue
+        if (
+            isinstance(parsed, list)
+            and len(parsed) == 3
+            and parsed[2] == "owner"
+            and all(isinstance(part, str) for part in parsed[:2])
+        ):
+            owners[(parsed[0], parsed[1])] = owner
+    return owners
+
+
+def _credential_values(
+    configured_key: str | None = None, environment: dict[str, str] | None = None
+) -> list[str]:
+    """Get known child/ambient credentials in longest-first order."""
+    values: set[str] = {configured_key} if configured_key else set()
+    for name in _CREDENTIAL_ENV:
+        for source in (os.environ, environment or {}):
+            value = source.get(name)
+            if value:
+                values.add(value)
+    ordered = list(values)
+    ordered.sort(key=lambda value: len(value), reverse=True)
+    return ordered
+
+
+def sanitize_cli_stderr(
+    text: str, configured_key: str | None = None, *, environment: dict[str, str] | None = None
+) -> str:
+    """Redact known credentials before returning a bounded stderr tail."""
+    for value in _credential_values(configured_key, environment):
+        text = text.replace(value, "[REDACTED]")
+    tail = text.encode("utf-8", errors="replace")[-_STDERR_LIMIT:].decode("utf-8", errors="ignore")
+    return tail.strip()
+
+
+def approval_prompt(text: str) -> bool:
+    """Recognize explicit headless approval prompts without matching ordinary model text."""
+    return _APPROVAL_PATTERN.search(text) is not None
+
+
+def approval_refusal(provider_name: str) -> ProviderError:
+    """Explain how to opt in when a headless CLI asks for interactive approval."""
+    settings = (
+        "cursor_force: true (tool approval) or cursor_trust: true (workspace trust)"
+        if provider_name == "cursor"
+        else "agy_skip_permissions: true (tool approval)"
+    )
+    return ProviderError(
+        f"The {provider_name} CLI requested interactive approval in headless mode; "
+        f"Conductor cannot answer it. Enable {settings} only for trusted workflows.",
+        provider_name=provider_name,
+        is_retryable=False,
+    )
+
+
+def is_approval_event(obj: dict[str, Any]) -> bool:
+    """Recognize structured CLI permission requests, not text emitted by the model."""
+    event = str(obj.get("type") or obj.get("event") or "").lower()
+    subtype = str(obj.get("subtype") or "").lower()
+    if event in {
+        "permission_request",
+        "permission_required",
+        "approval_request",
+        "approval_required",
+    }:
+        return True
+    if subtype in {"permission_request", "approval_request", "requires_approval"}:
+        return True
+    for data in (obj, obj.get("step_update"), obj.get("result"), obj.get("tool_call")):
+        if isinstance(data, dict):
+            if any(
+                data.get(key) is True
+                for key in ("requires_approval", "approval_required", "requiresApproval")
+            ):
+                return True
+            if data.get("step_type") in ("permission_request", "approval_request"):
+                return True
+            state = data.get("state")
+            if isinstance(state, str) and state.lower() in {
+                "waiting_for_approval",
+                "awaiting_approval",
+                "requires_approval",
+            }:
+                return True
+    return False
+
+
 @dataclass
 class SubprocessStreamResult:
     """Outcome of running a streaming NDJSON CLI subprocess."""
@@ -256,28 +394,85 @@ class SubprocessStreamResult:
 
 
 async def stop_subprocess(proc: asyncio.subprocess.Process) -> None:
-    """Gracefully stop a subprocess (SIGINT → terminate → kill) and wait for exit."""
-    if proc.returncode is not None:
-        return
-    if sys.platform != "win32":
-        with contextlib.suppress(ProcessLookupError, OSError):
-            proc.send_signal(signal.SIGINT)
+    """Gracefully stop a subprocess group (SIGINT → terminate → kill) and reap the child."""
+
+    def _signal(sig: signal.Signals, *, force: bool = False) -> None:
+        if sys.platform == "win32":
+            if sig == signal.SIGINT:
+                with contextlib.suppress(OSError, ProcessLookupError):
+                    proc.send_signal(signal.CTRL_BREAK_EVENT)
+                return
+            if force and proc.returncode is None:
+                # taskkill's /T covers descendants even if they ignore CTRL_BREAK.
+                with contextlib.suppress(OSError):
+                    subprocess.run(
+                        ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=_TERMINATE_GRACE_SECONDS,
+                        check=False,
+                    )
+            with contextlib.suppress(OSError, ProcessLookupError):
+                proc.terminate()
+        else:
+            with contextlib.suppress(OSError, ProcessLookupError):
+                os.killpg(proc.pid, sig)
+
+    async def _wait(seconds: float) -> bool:
+        if proc.returncode is not None:
+            return True
         try:
-            await asyncio.wait_for(proc.wait(), timeout=_GRACEFUL_STOP_SECONDS)
-            return
+            await asyncio.wait_for(_watch_exit(proc), timeout=seconds)
         except TimeoutError:
-            pass
-    with contextlib.suppress(ProcessLookupError, OSError):
-        proc.terminate()
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=_TERMINATE_GRACE_SECONDS)
-        return
-    except TimeoutError:
-        pass
-    with contextlib.suppress(ProcessLookupError, OSError):
-        proc.kill()
+            return False
+        return True
+
+    _signal(signal.SIGINT)
+    if not await _wait(_GRACEFUL_STOP_SECONDS):
+        _signal(signal.SIGTERM)
+        if not await _wait(_TERMINATE_GRACE_SECONDS):
+            _signal(getattr(signal, "SIGKILL", signal.SIGTERM), force=True)
+    if sys.platform != "win32":
+        # The leader may exit on SIGINT while descendants still hold its pipes.
+        _signal(signal.SIGKILL)
     with contextlib.suppress(Exception):
-        await proc.wait()
+        await asyncio.wait_for(proc.wait(), timeout=_TERMINATE_GRACE_SECONDS)
+
+
+async def _watch_exit(proc: asyncio.subprocess.Process) -> None:
+    """Observe exit independently of stdout pipes inherited by grandchildren (also on 3.12)."""
+    while proc.returncode is None:
+        await asyncio.sleep(_EXIT_POLL_SECONDS)
+
+
+async def _cancel_task(task: asyncio.Task[Any] | None) -> None:
+    if task is not None and not task.done():
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+async def run_cli_command(
+    cmd: list[str], *, env: dict[str, str] | None = None, timeout: float
+) -> tuple[asyncio.subprocess.Process, bytes, bytes]:
+    """Run a short helper command without inheriting stdin; kill it on any failed wait."""
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
+        start_new_session=sys.platform != "win32",
+        creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        if sys.platform == "win32"
+        else 0,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        return proc, stdout, stderr
+    except BaseException:
+        await stop_subprocess(proc)
+        raise
 
 
 async def run_streaming_subprocess(
@@ -291,12 +486,7 @@ async def run_streaming_subprocess(
     timeout_seconds: float | None = None,
     provider_name: str,
 ) -> SubprocessStreamResult:
-    """Spawn a CLI subprocess, write stdin, and stream stdout lines as NDJSON.
-
-    Enforces ``interrupt_signal`` and ``timeout_seconds`` across the entire
-    read loop and guarantees the child process is terminated and reaped on
-    timeout, interrupt, or cancellation.
-    """
+    """Run a CLI group, enforcing deadlines and interrupts while writing and reading."""
     if interrupt_signal is not None and interrupt_signal.is_set():
         return SubprocessStreamResult(returncode=None, stderr="", interrupted=True)
 
@@ -309,6 +499,10 @@ async def run_streaming_subprocess(
             cwd=cwd,
             env=env,
             limit=16 * 1024 * 1024,  # 16 MiB line buffer for large tool/result JSON frames
+            start_new_session=sys.platform != "win32",
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            if sys.platform == "win32"
+            else 0,
         )
     except OSError as exc:
         raise ProviderError(
@@ -322,26 +516,35 @@ async def run_streaming_subprocess(
         ) from exc
 
     deadline = (time.monotonic() + timeout_seconds) if timeout_seconds is not None else None
-    stderr_chunks: list[bytes] = []
+    stderr_chunks: deque[bytes] = deque(maxlen=1)
+    approval = asyncio.Event()
+    credentials = _credential_values(environment=env)
+    stderr_overlap = max((len(value.encode("utf-8")) for value in credentials), default=1)
+    stderr_overlap = max(stderr_overlap, 1)
+    stderr_limit = _STDERR_LIMIT + stderr_overlap
 
     async def _drain_stderr() -> None:
         assert proc.stderr is not None
+        recent = b""
         while True:
             chunk = await proc.stderr.read(65536)
             if not chunk:
                 break
-            stderr_chunks.append(chunk)
+            recent = (recent + chunk)[-1024:]
+            if approval_prompt(recent.decode("utf-8", errors="replace")):
+                approval.set()
+            previous = stderr_chunks[0] if stderr_chunks else b""
+            stderr_chunks.clear()
+            stderr_chunks.append((previous + chunk)[-stderr_limit:])
 
     stderr_task = asyncio.create_task(_drain_stderr())
     interrupt_task: asyncio.Task[bool] | None = (
         asyncio.create_task(interrupt_signal.wait()) if interrupt_signal is not None else None
     )
+    exit_task = asyncio.create_task(_watch_exit(proc))
+    approval_task = asyncio.create_task(approval.wait())
 
-    interrupted = False
-    timed_out = False
-
-    try:
-        # Write stdin payload and close stdin so the CLI receives EOF.
+    async def _write_stdin() -> None:
         assert proc.stdin is not None
         try:
             proc.stdin.write(stdin_payload)
@@ -352,83 +555,129 @@ async def run_streaming_subprocess(
             with contextlib.suppress(OSError):
                 proc.stdin.close()
 
+    write_task = asyncio.create_task(_write_stdin())
+    read_task: asyncio.Task[bytes] | None = None
+    interrupted = False
+    timed_out = False
+    drain_deadline: float | None = None
+    drain_cap: float | None = None
+    exit_observed = False
+    try:
         assert proc.stdout is not None
         while True:
             if interrupt_signal is not None and interrupt_signal.is_set():
                 interrupted = True
                 break
-
-            remaining: float | None = None
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+            if approval.is_set():
+                raise approval_refusal(provider_name)
+            if proc.returncode is not None and drain_deadline is None:
+                drain_deadline = time.monotonic() + _EXIT_DRAIN_SECONDS
+                drain_cap = time.monotonic() + _EXIT_DRAIN_MAX_SECONDS
+            limits = [value for value in (deadline, drain_deadline, drain_cap) if value is not None]
+            remaining = max(0.0, min(limits) - time.monotonic()) if limits else None
+            if remaining == 0:
+                if deadline is not None and deadline <= time.monotonic():
                     timed_out = True
+                if (
+                    drain_cap is not None
+                    and drain_cap <= time.monotonic()
+                    or read_task is None
+                    or not read_task.done()
+                ):
                     break
-
-            read_task = asyncio.create_task(proc.stdout.readline())
-            waitables: list[asyncio.Task[Any]] = [read_task]
+            if read_task is None:
+                read_task = asyncio.create_task(proc.stdout.readline())
+            waitables: list[asyncio.Task[Any]] = [read_task, exit_task, write_task, approval_task]
             if interrupt_task is not None and not interrupt_task.done():
                 waitables.append(interrupt_task)
-
-            done, _ = await asyncio.wait(
-                waitables,
-                timeout=remaining,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-
-            if interrupt_task is not None and interrupt_task in done:
-                read_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await read_task
+            done = {task for task in (read_task, approval_task) if task.done()}
+            if exit_task.done() and not exit_observed:
+                done.add(exit_task)
+            if not done:
+                done, _ = await asyncio.wait(
+                    [task for task in waitables if not task.done()],
+                    timeout=remaining,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            if interrupt_task is not None and interrupt_task.done():
                 interrupted = True
                 break
-
-            if read_task not in done:
-                read_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await read_task
-                timed_out = True
-                break
-
-            raw_line = read_task.result()
-            if not raw_line:
-                break
-            text_line = raw_line.decode("utf-8", errors="replace").strip()
-            if text_line:
-                on_line(text_line)
-
+            if approval.is_set():
+                raise approval_refusal(provider_name)
+            if write_task.done():
+                write_task.result()
+            if read_task in done:
+                try:
+                    raw_line = read_task.result()
+                except ValueError as exc:
+                    raise ProviderError(
+                        f"{provider_name} CLI emitted an oversized stdout line (maximum 16 MiB)",
+                        provider_name=provider_name,
+                        is_retryable=False,
+                    ) from exc
+                read_task = None
+                if not raw_line:
+                    break
+                text_line = raw_line.decode("utf-8", errors="replace").strip()
+                if text_line:
+                    on_line(text_line)
+                if drain_deadline is not None:
+                    drain_deadline = time.monotonic() + _EXIT_DRAIN_SECONDS
+            if exit_task in done:
+                exit_task.result()
+                exit_observed = True
+            if proc.returncode is not None and drain_deadline is None:
+                drain_deadline = time.monotonic() + _EXIT_DRAIN_SECONDS
+                drain_cap = time.monotonic() + _EXIT_DRAIN_MAX_SECONDS
         if interrupted or timed_out:
             await stop_subprocess(proc)
         else:
-            if deadline is not None:
-                wait_rem = max(0.0, deadline - time.monotonic())
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=wait_rem)
-                except TimeoutError:
-                    timed_out = True
-                    await stop_subprocess(proc)
-            else:
-                await proc.wait()
+            if proc.returncode is None:
+                if deadline is not None:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    try:
+                        await asyncio.wait_for(_watch_exit(proc), timeout=remaining)
+                    except TimeoutError:
+                        timed_out = True
+                        await stop_subprocess(proc)
+                else:
+                    await _watch_exit(proc)
     except asyncio.CancelledError:
         await stop_subprocess(proc)
         raise
+    except ProviderError:
+        await stop_subprocess(proc)
+        raise
+    except Exception as exc:
+        await stop_subprocess(proc)
+        raise ProviderError(
+            f"{provider_name} CLI subprocess failed: {type(exc).__name__}",
+            provider_name=provider_name,
+            is_retryable=False,
+        ) from exc
+    except BaseException:
+        await stop_subprocess(proc)
+        raise
     finally:
-        if interrupt_task is not None and not interrupt_task.done():
-            interrupt_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await interrupt_task
+        await _cancel_task(interrupt_task)
+        await _cancel_task(exit_task)
+        await _cancel_task(approval_task)
+        await _cancel_task(read_task)
+        await _cancel_task(write_task)
+        if proc.stdin is not None:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
         if not stderr_task.done():
             try:
-                await asyncio.wait_for(stderr_task, timeout=1.0)
+                await asyncio.wait_for(stderr_task, timeout=_EXIT_DRAIN_SECONDS)
             except TimeoutError:
-                stderr_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await stderr_task
-        else:
-            with contextlib.suppress(Exception):
-                stderr_task.result()
+                await _cancel_task(stderr_task)
+        elif not stderr_task.cancelled():
+            stderr_task.result()
 
-    stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+    stderr_text = sanitize_cli_stderr(
+        b"".join(stderr_chunks).decode("utf-8", errors="replace"), environment=env
+    )
     return SubprocessStreamResult(
         returncode=proc.returncode,
         stderr=stderr_text,

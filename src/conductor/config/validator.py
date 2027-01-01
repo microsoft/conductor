@@ -3797,7 +3797,14 @@ def _validate_provider_capabilities(
           and hits the same refusal mid-run (now a ``resolves to tools=[...]``
           ``ProviderError``) rather than failing fast at validate.
         """
-        if agent.tools is not None and not caps.workflow_tools_passthrough:
+        if agent.tools == [] and not caps.empty_tools_supported:
+            errors.append(
+                f"Agent '{agent.name}' declares 'tools: []' to disable all tools, but "
+                f"provider '{provider_name}' retains built-in tools even in its read-only mode "
+                f"(capabilities.empty_tools_supported=False). Remove 'tools: []' or choose "
+                "a provider that can disable all tools."
+            )
+        elif agent.tools is not None and not caps.workflow_tools_passthrough:
             if agent.tools:
                 errors.append(
                     f"Agent '{agent.name}' declares tools={agent.tools!r} but provider "
@@ -3821,8 +3828,12 @@ def _validate_provider_capabilities(
                 f"'{provider_name}' does not honor tool allowlists "
                 f"(capabilities.workflow_tools_passthrough=False). Remove the "
                 f"workflow-level 'tools:' so omitting 'tools:' falls back to the "
-                f"provider's own built-in tool policy, or set this agent's "
-                f"'tools: []' to disable the built-in tools."
+                f"provider's own built-in tool policy"
+                + (
+                    ", or set this agent's 'tools: []' to disable the built-in tools."
+                    if caps.empty_tools_supported
+                    else "."
+                )
             )
 
         if provider_name == "claude-agent-sdk" and workflow_mcp_servers:

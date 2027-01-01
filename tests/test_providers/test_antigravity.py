@@ -15,9 +15,11 @@ from conductor.config.schema import (
     OutputField,
     ProviderSettings,
     ReasoningConfig,
+    RetryPolicy,
 )
 from conductor.exceptions import ProviderError, ValidationError, failure_kind_of
 from conductor.execution.types import ManagedWorkspaceContext
+from conductor.executor.agent import AgentExecutor
 from conductor.providers._cli_subprocess import SubprocessStreamResult
 from conductor.providers.antigravity import AntigravityProvider
 from conductor.providers.capabilities import get_capabilities
@@ -133,6 +135,39 @@ class TestAntigravityCapabilitiesAndInit:
 
 
 class TestAntigravityExecution:
+    async def test_omitted_tools_from_executor_are_not_read_only(
+        self, agy_provider: AntigravityProvider, tmp_path: Path
+    ) -> None:
+        captured: list[dict[str, Any]] = []
+        lines = _make_ndjson(
+            [{"event": "result", "result": {"status": "SUCCESS", "response": "ok"}}]
+        )
+        agent = AgentDef(name="a", prompt="hi", working_dir=str(tmp_path))
+        with patch(
+            "conductor.providers.antigravity.run_streaming_subprocess",
+            new=_fake_stream(lines, captured=captured),
+        ):
+            assert (await AgentExecutor(agy_provider).execute(agent, {})).content == {"text": "ok"}
+        cmd = captured[0]["cmd"]
+        assert "--mode" not in cmd
+        assert "--dangerously-skip-permissions" not in cmd
+        assert "--no-server" in cmd
+        authored = agent.model_copy(update={"tools": []})
+        with (
+            patch(
+                "conductor.providers.antigravity.run_streaming_subprocess", new=_fake_stream(lines)
+            ),
+            pytest.raises(ProviderError, match="still retains built-in tools"),
+        ):
+            await AgentExecutor(agy_provider).execute(authored, {})
+        with patch(
+            "conductor.providers.antigravity.run_streaming_subprocess",
+            new=_fake_stream(lines, captured=captured),
+        ):
+            await agy_provider.execute(authored, {}, "hi", tools=[], suppress_mcp_servers=True)
+        cmd = captured[1]["cmd"]
+        assert cmd[cmd.index("--mode") + 1] == "plan"
+
     @pytest.mark.asyncio
     async def test_streaming_events_effort_and_usage(
         self, agy_provider: AntigravityProvider, tmp_path: Path
@@ -377,7 +412,7 @@ class TestAntigravityExecution:
             prompt="Return word",
             working_dir=str(tmp_path),
             output={"word": OutputField(type="string")},
-            retry={"max_parse_recovery_attempts": 0},
+            retry=RetryPolicy(max_parse_recovery_attempts=0),
         )
         with (
             patch(
@@ -452,3 +487,125 @@ class TestAntigravityExecution:
         await agy_provider.reset_for_generation()
         assert agy_provider.get_session_ids() == {}
         assert agy_provider.get_resume_records() == []
+
+
+async def test_antigravity_terminal_status_and_shared_agent_prompt(
+    agy_provider: AntigravityProvider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = AgentDef(
+        name="a",
+        prompt="hi",
+        working_dir=str(tmp_path),
+        session_key="shared",
+        system_prompt="system a",
+    )
+    b = agent.model_copy(update={"name": "b", "system_prompt": "system b"})
+    captured: list[dict[str, Any]] = []
+    lines = _make_ndjson(
+        [
+            {
+                "event": "result",
+                "result": {
+                    "status": "SUCCESS",
+                    "response": "ok",
+                    "conversation_id": "c",
+                },
+            }
+        ]
+    )
+    with patch(
+        "conductor.providers.antigravity.run_streaming_subprocess",
+        new=_fake_stream(lines, captured=captured),
+    ):
+        await agy_provider.execute(agent, {}, "hi")
+        await agy_provider.execute(b, {}, "hi")
+        await agy_provider.execute(b, {}, "hi")
+    assert "system a" in captured[0]["stdin"]
+    assert "system b" in captured[1]["stdin"]
+    assert "system b" not in captured[2]["stdin"]
+    ids = agy_provider.get_session_ids()
+    await agy_provider.reset_for_generation()
+    agy_provider.set_resume_session_ids(ids)
+    with patch(
+        "conductor.providers.antigravity.run_streaming_subprocess",
+        new=_fake_stream(lines, captured=captured),
+    ):
+        await agy_provider.execute(b, {}, "hi")
+        await agy_provider.execute(agent, {}, "hi")
+    assert "system b" not in captured[3]["stdin"]
+    assert "system a" in captured[4]["stdin"]
+    for events, match in (
+        ([], "terminal result event"),
+        ([{"event": "result", "result": {"status": 123}}], "non-string terminal status"),
+        ([{"event": "result", "result": None}], "non-object terminal result"),
+    ):
+        with (
+            patch(
+                "conductor.providers.antigravity.run_streaming_subprocess",
+                new=_fake_stream(_make_ndjson(events)),
+            ),
+            pytest.raises(ProviderError, match=match),
+        ):
+            await agy_provider.execute(agent, {}, "hi")
+    monkeypatch.setenv("GITHUB_TOKEN", "ambient-secret")
+    with (
+        patch(
+            "conductor.providers.antigravity.run_streaming_subprocess",
+            new=_fake_stream([], returncode=2, stderr="prefix " * 1000 + "ambient-secret"),
+        ),
+        pytest.raises(ProviderError) as caught,
+    ):
+        await agy_provider.execute(agent, {}, "hi")
+    assert "ambient-secret" not in str(caught.value)
+    assert "prefix " * 900 not in str(caught.value)
+
+
+def test_antigravity_permission_flag_is_explicit() -> None:
+    with patch("conductor.providers.antigravity.resolve_cli_binary", return_value="/fake"):
+        provider = AntigravityProvider(agy_skip_permissions=True)
+    cmd = provider._build_command(
+        model=None,
+        effort=None,
+        resume_conversation_id=None,
+        json_schema=None,
+        disable_tools=False,
+        timeout_seconds=None,
+    )
+    assert "--dangerously-skip-permissions" in cmd
+    with patch("conductor.providers.antigravity.resolve_cli_binary", return_value="/fake"):
+        provider = AntigravityProvider(agy_mode="plan", agy_skip_permissions=True)
+    cmd = provider._build_command(
+        model=None,
+        effort=None,
+        resume_conversation_id=None,
+        json_schema=None,
+        disable_tools=False,
+        timeout_seconds=None,
+    )
+    assert cmd[cmd.index("--mode") + 1] == "plan"
+    assert "--dangerously-skip-permissions" not in cmd
+
+
+async def test_antigravity_deadline_only_when_configured(tmp_path: Path) -> None:
+    agent = AgentDef(name="a", prompt="hi", working_dir=str(tmp_path))
+    lines = _make_ndjson([{"event": "result", "result": {"status": "SUCCESS"}}])
+    with patch("conductor.providers.antigravity.resolve_cli_binary", return_value="/fake"):
+        provider = AntigravityProvider()
+    captured: list[dict[str, Any]] = []
+    with patch(
+        "conductor.providers.antigravity.run_streaming_subprocess",
+        new=_fake_stream(lines, captured=captured),
+    ):
+        await provider.execute(agent, {}, "hi")
+        await provider.execute(agent.model_copy(update={"max_session_seconds": 123}), {}, "hi")
+    assert [item["timeout_seconds"] for item in captured] == [None, 123]
+    assert captured[1]["cmd"][captured[1]["cmd"].index("--print-timeout") + 1] == "123s"
+    with (
+        patch(
+            "conductor.providers.antigravity.run_streaming_subprocess",
+            new=_fake_stream([], timed_out=True),
+        ),
+        pytest.raises(ProviderError, match="after 123 seconds under the configured") as caught,
+    ):
+        await provider.execute(agent.model_copy(update={"max_session_seconds": 123}), {}, "hi")
+    assert "approval" not in str(caught.value)

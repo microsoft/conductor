@@ -28,6 +28,7 @@ workflow:
   # Runtime configuration
   runtime:
     provider: string | object       # "copilot" (default), "claude", "claude-agent-sdk", "hermes", "openai", "apple" (system model only)
+                                    # "aca", "cursor", or "antigravity"
                                     # — or a ProviderSettings object (see below)
     default_model: string           # Default model for all agents
     temperature: float              # 0.0-1.0, controls randomness (optional, copilot/claude/hermes)
@@ -161,7 +162,7 @@ agents:
     type: string                    # "agent" (default), "human_gate", "script", "workflow", "wait", "terminate", or "mcp"
     description: string             # What this agent does
     model: string                   # Override default_model
-    provider: string                # Per-agent provider override ("copilot", "claude", "claude-agent-sdk", or "hermes")
+    provider: string                # Per-agent provider override (same names as runtime.provider)
 
     # Input specification (for explicit context mode)
     input:

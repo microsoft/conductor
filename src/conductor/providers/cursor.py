@@ -22,18 +22,23 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from conductor.exceptions import ProviderError, ValidationError, classify_failure
 from conductor.providers._cli_subprocess import (
     append_schema_instruction,
+    approval_refusal,
     as_optional_int,
     build_prompt_schema,
     decode_session_key_map,
+    decode_session_owner_map,
     encode_session_key_map,
     fire_event,
     format_dialog_prompt,
+    is_approval_event,
     parse_and_validate_output,
     prepend_system_prompt,
     resolve_cli_binary,
     resolve_parse_recovery_attempts,
     resolve_working_dir,
+    run_cli_command,
     run_streaming_subprocess,
+    sanitize_cli_stderr,
     sum_optional_int,
 )
 from conductor.providers._event_format import emit_parse_recovery_event
@@ -58,7 +63,7 @@ logger = logging.getLogger(__name__)
 CursorMode = Literal["agent", "plan", "ask"]
 CursorSandbox = Literal["enabled", "disabled"]
 
-_CLI_CANDIDATES: tuple[str, ...] = ("agent", "cursor-agent")
+_CLI_CANDIDATES: tuple[str, ...] = ("cursor-agent", "agent")
 _CLI_ENV_VAR = "CURSOR_CLI_PATH"
 
 
@@ -78,6 +83,8 @@ class _CursorTurnState:
     model: str | None = None
     result_text: str | None = None
     streamed_chunks: list[str] = field(default_factory=list)
+    pending_deltas: list[str] = field(default_factory=list)
+    terminal_seen: bool = False
     is_error: bool = False
     error_message: str | None = None
     input_tokens: int | None = None
@@ -152,6 +159,7 @@ class CursorProvider(AgentProvider):
         mcp_tools=False,
         # Cursor CLI has no per-agent tool allowlist flag (only --mode plan|ask).
         workflow_tools_passthrough=False,
+        empty_tools_supported=False,
         streaming_events=True,
         agent_reasoning_events=True,
         # Cursor CLI has no standalone --effort flag; effort is only accepted
@@ -215,10 +223,20 @@ class CursorProvider(AgentProvider):
         self._default_model = model
         self._api_key = api_key
         self._base_url = base_url
+        if base_url and not api_key:
+            raise ProviderError(
+                "Cursor custom base_url requires an explicit api_key; ambient "
+                "CURSOR_API_KEY and CURSOR_AUTH_TOKEN are never forwarded to it.",
+                suggestion=(
+                    "Set runtime.provider.api_key explicitly (for example, from an env var)."
+                ),
+                provider_name="cursor",
+                is_retryable=False,
+            )
         self._cursor_mode = cursor_mode
-        self._cursor_force = True if cursor_force is None else cursor_force
+        self._cursor_force = bool(cursor_force)
         self._cursor_sandbox = cursor_sandbox
-        self._cursor_trust = True if cursor_trust is None else cursor_trust
+        self._cursor_trust = bool(cursor_trust)
         self._cursor_approve_mcps = (
             bool(cursor_approve_mcps) if cursor_approve_mcps is not None else False
         )
@@ -228,6 +246,7 @@ class CursorProvider(AgentProvider):
         # Keyed session continuity: (session_key, cwd) -> session_id
         self._session_ids: dict[tuple[str, str], str] = {}
         self._resume_session_ids: dict[tuple[str, str], str] = {}
+        self._session_owners: dict[tuple[str, str], str] = {}
         self._active_session_keys: set[tuple[str, str]] = set()
         # Invocation-scoped checkpoint recovery ledger.
         self._recovery = RecoveryLedger("cursor")
@@ -235,10 +254,12 @@ class CursorProvider(AgentProvider):
     def _build_env(self) -> dict[str, str]:
         """Build child process environment, passing API key via env (never argv)."""
         env = dict(os.environ)
+        env["CURSOR_EMIT_MODEL_CALL_USAGE"] = "1"
         if self._api_key:
             env["CURSOR_API_KEY"] = self._api_key
         if self._base_url:
             env["CURSOR_API_ENDPOINT"] = self._base_url
+            env.pop("CURSOR_AUTH_TOKEN", None)
         return env
 
     def _build_command(
@@ -267,11 +288,12 @@ class CursorProvider(AgentProvider):
         elif self._cursor_mode in ("plan", "ask"):
             cmd.extend(["--mode", self._cursor_mode])
 
-        if not force_ask_mode and not disable_tools and self._cursor_force:
+        read_only = force_ask_mode or disable_tools or self._cursor_mode in ("plan", "ask")
+        if not read_only and self._cursor_force:
             cmd.append("--force")
-        if self._cursor_trust:
+        if self._cursor_trust and not read_only:
             cmd.append("--trust")
-        if self._cursor_approve_mcps and not disable_tools and not force_ask_mode:
+        if self._cursor_approve_mcps and not read_only:
             cmd.append("--approve-mcps")
         if self._cursor_sandbox is not None:
             cmd.extend(["--sandbox", self._cursor_sandbox])
@@ -295,6 +317,8 @@ class CursorProvider(AgentProvider):
             return
         if not isinstance(obj, dict):
             return
+        if is_approval_event(obj):
+            raise approval_refusal("cursor")
 
         state.raw_events.append(obj)
         event_type = obj.get("type")
@@ -328,9 +352,20 @@ class CursorProvider(AgentProvider):
                     ]
                     joined = "".join(text_parts)
                     if joined:
+                        if (
+                            subtype != "delta"
+                            and state.pending_deltas
+                            and joined == "".join(state.pending_deltas)
+                        ):
+                            state.pending_deltas.clear()
+                            return
                         state.streamed_chunks.append(joined)
+                        state.pending_deltas.append(joined)
+                        if subtype in ("completed", "final"):
+                            state.pending_deltas.clear()
                         fire_event(event_callback, "agent_message", {"content": joined})
         elif event_type == "tool_call":
+            state.pending_deltas.clear()
             raw_call = obj.get("tool_call")
             tool_name = (
                 _extract_cursor_tool_name(raw_call) if isinstance(raw_call, dict) else "tool"
@@ -349,6 +384,8 @@ class CursorProvider(AgentProvider):
                 if call_in is not None:
                     state.last_call_input_tokens = call_in
         elif event_type == "result":
+            state.terminal_seen = True
+            state.pending_deltas.clear()
             res_text = obj.get("result")
             if isinstance(res_text, str):
                 state.result_text = res_text
@@ -407,16 +444,16 @@ class CursorProvider(AgentProvider):
 
         if result.timed_out:
             raise ProviderError(
-                f"Agent '{agent_name}' exceeded maximum session duration of {timeout_seconds:.0f}s"
-                if timeout_seconds is not None
-                else f"Agent '{agent_name}' timed out",
+                f"Agent '{agent_name}' timed out after {timeout_seconds} seconds "
+                "under the configured max_session_seconds limit.",
                 provider_name="cursor",
                 is_retryable=True,
             )
 
         if state.is_error:
             raise ProviderError(
-                f"Cursor CLI execution failed for agent '{agent_name}': {state.error_message}",
+                f"Cursor CLI execution failed for agent '{agent_name}': "
+                f"{sanitize_cli_stderr(state.error_message or '', self._api_key)}",
                 suggestion=(
                     "Verify Cursor authentication (`agent status` / CURSOR_API_KEY) and model name."
                 ),
@@ -425,7 +462,10 @@ class CursorProvider(AgentProvider):
             )
 
         if result.returncode not in (0, None):
-            detail = result.stderr or state.error_message or f"exit code {result.returncode}"
+            detail = sanitize_cli_stderr(
+                result.stderr or state.error_message or f"exit code {result.returncode}",
+                self._api_key,
+            )
             raise ProviderError(
                 f"Cursor CLI exited with code {result.returncode} "
                 f"for agent '{agent_name}': {detail}",
@@ -434,6 +474,13 @@ class CursorProvider(AgentProvider):
                 failure_kind="provider_error",
             )
 
+        if not state.terminal_seen:
+            raise ProviderError(
+                f"Cursor CLI exited without a terminal result event for agent '{agent_name}'.",
+                suggestion="Check `agent status` and the configured model/permissions.",
+                provider_name="cursor",
+                is_retryable=False,
+            )
         return state, False
 
     async def execute(
@@ -458,7 +505,7 @@ class CursorProvider(AgentProvider):
             agent: Agent definition from workflow config.
             context: Accumulated workflow context (already rendered into ``rendered_prompt``).
             rendered_prompt: Jinja2-rendered user prompt.
-            tools: Non-empty allowlists are refused; ``[]`` runs in read-only ``ask`` mode.
+            tools: Non-empty allowlists are refused; internal callers may request read-only mode.
             interrupt_signal: Monitored during streaming; sends SIGINT and returns partial output.
             event_callback: Receives streaming ``agent_turn_start``, ``agent_message``,
                 ``agent_reasoning``, ``agent_tool_start``, and ``agent_tool_complete`` events.
@@ -476,15 +523,21 @@ class CursorProvider(AgentProvider):
                 provider_name="cursor",
                 is_retryable=False,
             )
-        del context, skill_directories, custom_agents, extra_mcp_servers, suppress_mcp_servers
+        del context, skill_directories, custom_agents, extra_mcp_servers
+
+        if agent.tools == [] and not suppress_mcp_servers:
+            raise ProviderError(
+                f"Agent '{agent.name}' declares 'tools: []', but Cursor's read-only mode "
+                "still retains built-in tools. Remove 'tools: []' or use another provider.",
+                provider_name="cursor",
+                is_retryable=False,
+            )
 
         if tools:
             raise ProviderError(
                 f"Agent '{agent.name}' declares tools={tools!r}, but the Cursor CLI provider "
                 "does not support per-agent workflow tool allowlists.",
-                suggestion=(
-                    "Remove the 'tools:' field to use Cursor's default tools, or set 'tools: []'."
-                ),
+                suggestion=("Remove the 'tools:' field to use Cursor's default tools."),
                 provider_name="cursor",
                 is_retryable=False,
             )
@@ -496,7 +549,7 @@ class CursorProvider(AgentProvider):
             if agent.max_session_seconds is not None
             else self._default_max_session_seconds
         )
-        disable_tools = tools is not None and len(tools) == 0
+        disable_tools = agent.tools == [] and suppress_mcp_servers
 
         # Concurrency guard for per-agent session_key
         session_key = agent.session_key
@@ -552,9 +605,10 @@ class CursorProvider(AgentProvider):
                 )
                 is_continuing = resume_session_id is not None
 
+            new_owner = slot is not None and self._session_owners.get(slot) != agent.name
             prompt = (
                 rendered_prompt
-                if is_continuing
+                if is_continuing and not new_owner
                 else prepend_system_prompt(agent.system_prompt, rendered_prompt)
             )
             schema_for_prompt: dict[str, Any] | None = None
@@ -567,6 +621,7 @@ class CursorProvider(AgentProvider):
             def _track_session(sid: str) -> None:
                 if slot is not None:
                     self._session_ids[slot] = sid
+                    self._session_owners[slot] = agent.name
                 if scope is not None:
                     self._recovery.track(
                         ResumeRecord(
@@ -593,13 +648,18 @@ class CursorProvider(AgentProvider):
             final_session_id = state.session_id or resume_session_id
             if final_session_id and slot is not None:
                 self._session_ids[slot] = final_session_id
+                self._session_owners[slot] = agent.name
 
             raw_text = (
                 state.result_text
                 if state.result_text is not None
                 else "".join(state.streamed_chunks)
             )
-            actual_model = state.model or resolved_model
+            actual_model = (
+                resolved_model
+                if resolved_model and resolved_model != "auto"
+                else state.model or resolved_model
+            )
 
             if interrupted:
                 return AgentOutput(
@@ -814,19 +874,16 @@ class CursorProvider(AgentProvider):
             return True
 
         try:
-            proc = await asyncio.create_subprocess_exec(
-                self._binary,
-                "status",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
+            proc, stdout, stderr = await run_cli_command(
+                [self._binary, "status"], env=env, timeout=15.0
             )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=15.0)
         except Exception as exc:
             self._connection_error_hint = f"Failed to run `{self._binary} status`: {exc}"
             return False
 
-        combined = (stdout + stderr).decode("utf-8", errors="replace").strip()
+        combined = sanitize_cli_stderr(
+            (stdout + stderr).decode("utf-8", errors="replace"), self._api_key
+        )
         lower = combined.lower()
         if (
             proc.returncode == 0
@@ -844,14 +901,9 @@ class CursorProvider(AgentProvider):
     async def list_models(self) -> list[str] | None:
         """Enumerate available models via ``agent models`` (best-effort, never raises)."""
         try:
-            proc = await asyncio.create_subprocess_exec(
-                self._binary,
-                "models",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=self._build_env(),
+            proc, stdout, _ = await run_cli_command(
+                [self._binary, "models"], env=self._build_env(), timeout=20.0
             )
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=20.0)
         except Exception:
             return None
         if proc.returncode != 0:
@@ -881,6 +933,7 @@ class CursorProvider(AgentProvider):
             )
         self._session_ids.clear()
         self._resume_session_ids.clear()
+        self._session_owners.clear()
         self._recovery.clear()
 
     def get_session_ids(self) -> dict[str, str]:
@@ -889,11 +942,13 @@ class CursorProvider(AgentProvider):
             CURSOR_SESSION_KEY_NAMESPACE,
             self._resume_session_ids,
             self._session_ids,
+            self._session_owners,
         )
 
     def set_resume_session_ids(self, ids: dict[str, str]) -> None:
         """Restore namespaced ``(session_key, cwd)`` session IDs from checkpoints."""
         self._resume_session_ids = decode_session_key_map(CURSOR_SESSION_KEY_NAMESPACE, ids)
+        self._session_owners = decode_session_owner_map(CURSOR_SESSION_KEY_NAMESPACE, ids)
 
     def restore_resume_records(self, records: Iterable[ResumeRecord]) -> None:
         """Restore invocation-scoped recovery records from a checkpoint."""

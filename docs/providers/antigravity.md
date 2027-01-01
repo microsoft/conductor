@@ -23,11 +23,21 @@ workflow:
       # cli_path: /path/to/agy
       # agy_mode: auto                    # auto | accept-edits | plan
       # agy_sandbox: false                # pass --sandbox
-      # agy_skip_permissions: true        # pass --dangerously-skip-permissions (default true)
+      # agy_skip_permissions: false       # opt in to --dangerously-skip-permissions
       # agy_disable_slash_commands: true  # pass --disable-slash-commands (default true)
     default_model: gemini-4-neon-high
-    default_reasoning_effort: medium
 ```
+
+`agy_skip_permissions: true` passes `--dangerously-skip-permissions`: it
+auto-approves all tool permission requests without prompting. It defaults to
+false; opt in only for trusted workflows. A headless approval prompt is
+refused. Without `max_session_seconds`, runs have no time limit; unattended
+runs should set it to bound their duration. Configured `agy_mode: plan`
+suppresses this permission flag; read-only tools remain available. `working_dir` is the process
+cwd, **not a sandbox**. `agy_sandbox: true` opts in to Antigravity's terminal
+restrictions; use a separate isolation boundary when stronger guarantees are
+required. `--no-server` selects an embedded server rather than starting or
+attaching to a shared server that outlives the client.
 
 ## Capabilities & Known Gaps
 
@@ -43,8 +53,9 @@ workflow:
   - `mcp_tools: false` — `agy mcp add` mutates global user configuration and
     `agy` has no per-invocation `--mcp-config` / `--strict-mcp-config` flag for
     workflow MCP isolation.
-  - `workflow_tools_passthrough: false` — no per-agent tool allowlist flag
-    (`tools: []` falls back to `--mode plan`, which still retains read-only tools).
+  - `workflow_tools_passthrough: false` — no per-agent tool allowlist flag. Authored
+    `tools: []` is refused because `--mode plan` still retains read-only tools;
+    omit `tools:` for default tools or select `agy_mode: plan` explicitly.
   - `agent_reasoning_events: false` — `agy` reports `thinking_tokens` in usage
     but does not emit thinking text deltas in print-mode `stream-json`.
   - Default model reporting — `agy` `stream-json` `init` and `result` events do

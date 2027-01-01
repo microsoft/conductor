@@ -1,6 +1,7 @@
-# Provider Comparison: Copilot vs OpenAI vs Claude vs Claude Agent SDK vs Hermes vs Apple
+# Provider Comparison: Copilot vs OpenAI vs Claude vs Claude Agent SDK vs Hermes vs Apple vs CLI providers
 
 This guide compares GitHub Copilot, OpenAI, Anthropic Claude, Claude Agent SDK, NousResearch Hermes and Apple Foundation Models.
+It also helps you choose between Cursor CLI and Antigravity CLI providers for your workflows.
 
 ## Quick Comparison
 
@@ -38,6 +39,13 @@ Choose [Apple](apple.md) for short, local classification or extraction when
 you can test the result on the target Mac. It queues concurrent Apple calls
 and does not fall back to a cloud model. MCP servers and other providers can
 still transmit data. Start with the [classifier](../../examples/apple-classifier.yaml).
+
+The experimental [Cursor CLI](cursor.md) and [Antigravity CLI](antigravity.md)
+also support streaming, working directories, session continuity and checkpoint
+resume. Both retain read-only tools, so authored `tools: []` is refused; neither
+supports workflow MCP injection or per-agent allowlists. Cursor enforces output
+through prompt injection; Antigravity supports native JSON Schema and reasoning
+effort. Their permission flags default to false; `working_dir` is not a sandbox.
 
 ## When to Use Copilot
 

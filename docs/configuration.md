@@ -12,6 +12,7 @@ The `runtime` section of your workflow defines provider settings and global defa
 workflow:
   runtime:
     provider: copilot  # or 'openai', 'claude', 'claude-agent-sdk', 'hermes', 'apple'
+                       # also aca, cursor, antigravity
     default_model: gpt-5.2
     temperature: 0.7
     max_tokens: 4096
@@ -269,22 +270,37 @@ neither env var. Only `base_url` falls back on its own.
 `provider: apple` or `provider: {name: apple}` only. MCP server headers and
 environment variables belong under `runtime.mcp_servers`, not `provider`.
 
-| Field | `copilot` | `claude` | `claude-agent-sdk` |
-|---|---|---|---|
-| `base_url` | Supported | Supported | Rejected |
-| `api_key` | Supported | Supported | Rejected |
-| `auth_token` | Rejected | Supported | Rejected |
-| `bearer_token` | Supported | Rejected | Rejected |
-| `type` | Supported | Rejected | Rejected |
-| `wire_api` | Supported | Rejected | Rejected |
-| `headers` | Supported | Rejected | Rejected |
-| `azure` | Supported | Rejected | Rejected |
-| `runtime_url` | Supported | Rejected | Rejected |
-| `runtime_token` | Supported | Rejected | Rejected |
-| `model_limits` | Supported | Rejected | Rejected |
-| `setting_sources` | Rejected | Rejected | Supported |
-| `auth_mode` | Rejected | Rejected | Supported |
-| `native_tools` | Rejected | Rejected | Supported |
+| Field | `copilot` | `claude` | `claude-agent-sdk` | `cursor` | `antigravity` |
+|---|---|---|---|---|---|
+| `base_url` | Supported | Supported | Rejected | Supported (requires explicit `api_key`) | Rejected |
+| `api_key` | Supported | Supported | Rejected | Supported | Rejected |
+| `auth_token` | Rejected | Supported | Rejected | Rejected | Rejected |
+| `bearer_token` | Supported | Rejected | Rejected | Rejected | Rejected |
+| `type` | Supported | Rejected | Rejected | Rejected | Rejected |
+| `wire_api` | Supported | Rejected | Rejected | Rejected | Rejected |
+| `headers` | Supported | Rejected | Rejected | Rejected | Rejected |
+| `azure` | Supported | Rejected | Rejected | Rejected | Rejected |
+| `runtime_url` | Supported | Rejected | Rejected | Rejected | Rejected |
+| `runtime_token` | Supported | Rejected | Rejected | Rejected | Rejected |
+| `model_limits` | Supported | Rejected | Rejected | Rejected | Rejected |
+| `setting_sources` | Rejected | Rejected | Supported | Rejected | Rejected |
+| `auth_mode` | Rejected | Rejected | Supported | Rejected | Rejected |
+| `native_tools` | Rejected | Rejected | Supported | Rejected | Rejected |
+| `cli_path` | Rejected | Rejected | Rejected | Supported | Supported |
+| `cursor_mode` | Rejected | Rejected | Rejected | `agent` / `plan` / `ask` | Rejected |
+| `cursor_force` | Rejected | Rejected | Rejected | Default `false`; auto-approves tool commands | Rejected |
+| `cursor_sandbox` | Rejected | Rejected | Rejected | `enabled` / `disabled` | Rejected |
+| `cursor_trust` | Rejected | Rejected | Rejected | Default `false`; skips workspace trust prompt | Rejected |
+| `cursor_approve_mcps` | Rejected | Rejected | Rejected | Default `false`; auto-approves ambient MCP servers | Rejected |
+| `agy_mode` | Rejected | Rejected | Rejected | Rejected | `auto` / `accept-edits` / `plan` |
+| `agy_sandbox` | Rejected | Rejected | Rejected | Rejected | Default `false`; terminal restrictions |
+| `agy_skip_permissions` | Rejected | Rejected | Rejected | Rejected | Default `false`; auto-approves all tool requests |
+| `agy_disable_slash_commands` | Rejected | Rejected | Rejected | Rejected | Default `true` |
+
+Cursor and Antigravity permission flags are opt-in; a headless approval request
+is refused. Without `max_session_seconds` there is no time limit; unattended
+runs should set it to bound their duration. `working_dir` is not a
+sandbox. See [Cursor](providers/cursor.md) and [Antigravity](providers/antigravity.md).
 
 `native_tools` (`"none"` default / `"claude_code"`) selects which built-in
 Claude Code tools a `claude-agent-sdk` agent receives when it omits `tools:`.

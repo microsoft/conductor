@@ -62,6 +62,7 @@ workflow:
 
   runtime:
     provider: copilot               # copilot | openai | claude | hermes | claude-agent-sdk | apple
+                                      # aca | cursor | antigravity
                                       # Structured object form (e.g. custom routing,
                                       # or the experimental `aca` sandbox provider)
                                       # is also accepted — see docs/configuration.md

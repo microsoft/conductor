@@ -2777,18 +2777,18 @@ class ProviderSettings(BaseModel):
     """Execution mode for Cursor CLI (``agent`` default, ``plan``, or ``ask``). Cursor-only."""
 
     cursor_force: bool | None = None
-    """Pass ``--force`` to Cursor CLI for non-interactive tool execution.
+    """Opt in to ``--force`` (auto-approve CLI tool commands unless explicitly denied).
 
-    Defaults to ``True``. Cursor-only.
+    Defaults to ``False``. Does not sandbox the filesystem. Cursor-only.
     """
 
     cursor_sandbox: Literal["enabled", "disabled"] | None = None
     """Pass ``--sandbox enabled|disabled`` to Cursor CLI. Cursor-only."""
 
     cursor_trust: bool | None = None
-    """Pass ``--trust`` to Cursor CLI to skip workspace trust prompts.
+    """Opt in to ``--trust`` (trust the workspace without prompting).
 
-    Defaults to ``True``. Cursor-only.
+    Defaults to ``False``. Does not sandbox the filesystem. Cursor-only.
     """
 
     cursor_approve_mcps: bool | None = None
@@ -2804,9 +2804,9 @@ class ProviderSettings(BaseModel):
     """Pass ``--sandbox`` to Antigravity CLI for terminal restrictions. Antigravity-only."""
 
     agy_skip_permissions: bool | None = None
-    """Pass ``--dangerously-skip-permissions`` to Antigravity CLI.
+    """Opt in to auto-approve all Antigravity tool permission requests without prompting.
 
-    Defaults to ``True``. Antigravity-only.
+    Defaults to ``False``; does not sandbox the filesystem. Antigravity-only.
     """
 
     agy_disable_slash_commands: bool | None = None

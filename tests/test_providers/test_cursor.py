@@ -9,10 +9,12 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+from pydantic import SecretStr
 
-from conductor.config.schema import AgentDef, OutputField, ProviderSettings
+from conductor.config.schema import AgentDef, OutputField, ProviderSettings, RetryPolicy
 from conductor.exceptions import ProviderError, ValidationError, failure_kind_of
 from conductor.execution.types import ManagedWorkspaceContext
+from conductor.executor.agent import AgentExecutor
 from conductor.providers._cli_subprocess import SubprocessStreamResult
 from conductor.providers.capabilities import get_capabilities
 from conductor.providers.cursor import CursorProvider
@@ -115,7 +117,7 @@ class TestCursorCapabilitiesAndInit:
     def test_provider_settings_field_compatibility(self) -> None:
         ps = ProviderSettings(
             name="cursor",
-            api_key="test-key",
+            api_key=SecretStr("test-key"),
             base_url="https://api2.cursor.sh",
             cli_path="/custom/agent",
             cursor_mode="plan",
@@ -289,7 +291,7 @@ class TestCursorExecution:
         assert exc_info2.value.is_retryable is False
 
     @pytest.mark.asyncio
-    async def test_tools_empty_uses_ask_mode_without_force(
+    async def test_omitted_tools_from_executor_are_not_read_only(
         self, cursor_provider: CursorProvider, tmp_path: Path
     ) -> None:
         captured: list[dict[str, Any]] = []
@@ -301,11 +303,27 @@ class TestCursorExecution:
             "conductor.providers.cursor.run_streaming_subprocess",
             new=_fake_stream(lines, captured=captured),
         ):
-            await cursor_provider.execute(agent, {}, "hi", tools=[])
+            output = await AgentExecutor(cursor_provider).execute(agent, {})
+        assert output.content == {"text": "ok"}
         cmd = captured[0]["cmd"]
-        assert "--mode" in cmd
-        assert cmd[cmd.index("--mode") + 1] == "ask"
+        assert "--mode" not in cmd
         assert "--force" not in cmd
+        assert "--trust" not in cmd
+        assert captured[0]["env"]["CURSOR_EMIT_MODEL_CALL_USAGE"] == "1"
+
+        agent = AgentDef(name="a", prompt="hi", working_dir=str(tmp_path), tools=[])
+        with (
+            patch("conductor.providers.cursor.run_streaming_subprocess", new=_fake_stream(lines)),
+            pytest.raises(ProviderError, match="still retains built-in tools"),
+        ):
+            await AgentExecutor(cursor_provider).execute(agent, {})
+        with patch(
+            "conductor.providers.cursor.run_streaming_subprocess",
+            new=_fake_stream(lines, captured=captured),
+        ):
+            await cursor_provider.execute(agent, {}, "hi", tools=[], suppress_mcp_servers=True)
+        cmd = captured[1]["cmd"]
+        assert cmd[cmd.index("--mode") + 1] == "ask"
 
     @pytest.mark.asyncio
     async def test_structured_output_parse_recovery_and_exhaustion(
@@ -381,7 +399,7 @@ class TestCursorExecution:
             prompt="Return answer",
             working_dir=str(tmp_path),
             output={"answer": OutputField(type="string")},
-            retry={"max_parse_recovery_attempts": 0},
+            retry=RetryPolicy(max_parse_recovery_attempts=0),
         )
         with (
             patch(
@@ -468,3 +486,157 @@ class TestCursorExecution:
         await cursor_provider.reset_for_generation()
         assert cursor_provider.get_session_ids() == {}
         assert cursor_provider.get_resume_records() == []
+
+
+async def test_cursor_display_model_deltas_and_shared_agent_prompt(
+    cursor_provider: CursorProvider, tmp_path: Path
+) -> None:
+    lines = _make_ndjson(
+        [
+            {"type": "system", "subtype": "init", "model": "Claude Sonnet 4 (Thinking)"},
+            *[
+                {
+                    "type": "assistant",
+                    "subtype": "delta",
+                    "timestamp_ms": 1,
+                    "message": {"content": [{"type": "text", "text": text}]},
+                }
+                for text in ("Hello", " ", "world")
+            ],
+            {
+                "type": "assistant",
+                "timestamp_ms": 2,
+                "message": {"content": [{"type": "text", "text": "Hello world"}]},
+            },
+            {"type": "result", "result": "Hello world", "session_id": "s"},
+        ]
+    )
+    captured: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
+    a = AgentDef(
+        name="a",
+        prompt="hi",
+        working_dir=str(tmp_path),
+        session_key="shared",
+        system_prompt="system a",
+        model="claude-sonnet-4",
+    )
+    b = a.model_copy(update={"name": "b", "system_prompt": "system b"})
+    with patch(
+        "conductor.providers.cursor.run_streaming_subprocess",
+        new=_fake_stream(lines, captured=captured),
+    ):
+        first = await cursor_provider.execute(
+            a,
+            {},
+            "hi",
+            event_callback=lambda event, data: events.append(data)
+            if event == "agent_message"
+            else None,
+        )
+        await cursor_provider.execute(b, {}, "hi")
+        await cursor_provider.execute(b, {}, "hi")
+    assert first.model == "claude-sonnet-4"
+    assert [item["content"] for item in events] == ["Hello", " ", "world"]
+    assert "system a" in captured[0]["stdin"]
+    assert "system b" in captured[1]["stdin"]
+    assert "system b" not in captured[2]["stdin"]
+
+    ids = cursor_provider.get_session_ids()
+    await cursor_provider.reset_for_generation()
+    cursor_provider.set_resume_session_ids(ids)
+    with patch(
+        "conductor.providers.cursor.run_streaming_subprocess",
+        new=_fake_stream(lines, captured=captured),
+    ):
+        await cursor_provider.execute(b, {}, "hi")
+        await cursor_provider.execute(a, {}, "hi")
+    assert "system b" not in captured[3]["stdin"]
+    assert "system a" in captured[4]["stdin"]
+    auto = a.model_copy(update={"model": "auto", "session_key": None})
+    with patch("conductor.providers.cursor.run_streaming_subprocess", new=_fake_stream(lines)):
+        assert (await cursor_provider.execute(auto, {}, "hi")).model == "Claude Sonnet 4 (Thinking)"
+
+
+async def test_cursor_terminal_empty_and_stderr_redaction(
+    cursor_provider: CursorProvider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = AgentDef(name="a", prompt="hi", working_dir=str(tmp_path))
+    with (
+        patch("conductor.providers.cursor.run_streaming_subprocess", new=_fake_stream([])),
+        pytest.raises(ProviderError, match="terminal result event"),
+    ):
+        await cursor_provider.execute(agent, {}, "hi")
+    monkeypatch.setenv("CURSOR_AUTH_TOKEN", "ambient-secret")
+    with patch("conductor.providers.cursor.resolve_cli_binary", return_value="/fake"):
+        provider = CursorProvider(api_key="explicit-secret")
+        with pytest.raises(ProviderError, match="explicit api_key"):
+            CursorProvider(base_url="https://example.test")
+    stderr = "prefix " * 1000 + "ambient-secret explicit-secret"
+    with (
+        patch(
+            "conductor.providers.cursor.run_streaming_subprocess",
+            new=_fake_stream([], returncode=2, stderr=stderr),
+        ),
+        pytest.raises(ProviderError) as caught,
+    ):
+        await provider.execute(agent, {}, "hi")
+    assert "ambient-secret" not in str(caught.value)
+    assert "explicit-secret" not in str(caught.value)
+    assert "prefix " * 900 not in str(caught.value)
+
+
+async def test_cursor_custom_endpoint_removes_ambient_auth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CURSOR_API_KEY", "ambient-api")
+    monkeypatch.setenv("CURSOR_AUTH_TOKEN", "ambient-token")
+    with patch("conductor.providers.cursor.resolve_cli_binary", return_value="/fake"):
+        provider = CursorProvider(api_key="explicit", base_url="https://example.test")
+    env = provider._build_env()
+    assert env["CURSOR_API_KEY"] == "explicit"
+    assert "CURSOR_AUTH_TOKEN" not in env
+    assert env["CURSOR_EMIT_MODEL_CALL_USAGE"] == "1"
+
+
+def test_cursor_permission_flags_are_explicit() -> None:
+    with patch("conductor.providers.cursor.resolve_cli_binary", return_value="/fake"):
+        provider = CursorProvider(cursor_force=True, cursor_trust=True, cursor_approve_mcps=True)
+    cmd = provider._build_command(
+        cwd="/tmp", model=None, resume_session_id=None, disable_tools=False
+    )
+    assert "--force" in cmd and "--trust" in cmd and "--approve-mcps" in cmd
+    for mode in ("ask", "plan"):
+        with patch("conductor.providers.cursor.resolve_cli_binary", return_value="/fake"):
+            provider = CursorProvider(
+                cursor_mode=mode, cursor_force=True, cursor_trust=True, cursor_approve_mcps=True
+            )
+        cmd = provider._build_command(
+            cwd="/tmp", model=None, resume_session_id=None, disable_tools=False
+        )
+        assert cmd[cmd.index("--mode") + 1] == mode
+        assert not {"--force", "--trust", "--approve-mcps"}.intersection(cmd)
+
+
+async def test_cursor_deadline_only_when_configured(tmp_path: Path) -> None:
+    agent = AgentDef(name="a", prompt="hi", working_dir=str(tmp_path))
+    lines = _make_ndjson([{"type": "result", "result": "ok"}])
+    with patch("conductor.providers.cursor.resolve_cli_binary", return_value="/fake"):
+        provider = CursorProvider()
+    captured: list[dict[str, Any]] = []
+    with patch(
+        "conductor.providers.cursor.run_streaming_subprocess",
+        new=_fake_stream(lines, captured=captured),
+    ):
+        await provider.execute(agent, {}, "hi")
+        await provider.execute(agent.model_copy(update={"max_session_seconds": 123}), {}, "hi")
+    assert [item["timeout_seconds"] for item in captured] == [None, 123]
+    with (
+        patch(
+            "conductor.providers.cursor.run_streaming_subprocess",
+            new=_fake_stream([], timed_out=True),
+        ),
+        pytest.raises(ProviderError, match="after 123 seconds under the configured") as caught,
+    ):
+        await provider.execute(agent.model_copy(update={"max_session_seconds": 123}), {}, "hi")
+    assert "approval" not in str(caught.value)
