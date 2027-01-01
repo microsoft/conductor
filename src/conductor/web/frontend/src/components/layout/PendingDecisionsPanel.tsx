@@ -1,23 +1,16 @@
 import { useEffect, useState } from 'react';
 import { Clock, ListChecks, X } from 'lucide-react';
-import { gateCountdown } from '@/lib/gate-timeout';
+import { formatDeadlineClock, gateCountdown } from '@/lib/gate-timeout';
 import { usePendingDecisions } from '@/hooks/use-pending-decisions';
 import { useWorkflowStore } from '@/stores/workflow-store';
 
-function PendingCountdown({
-  deadline,
-  live,
-}: {
-  deadline: number | null;
-  live: boolean;
-}) {
+function PendingCountdown({ deadline }: { deadline: number }) {
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
-    if (!live) return undefined;
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [live]);
+  }, []);
 
   const countdown = gateCountdown(deadline, now);
   if (!countdown) return null;
@@ -40,6 +33,7 @@ export function PendingDecisionsPanel() {
   const setPendingPanelCollapsed = useWorkflowStore(
     (state) => state.setPendingPanelCollapsed,
   );
+  const disengageDialog = useWorkflowStore((state) => state.disengageDialog);
 
   return (
     <aside
@@ -80,19 +74,24 @@ export function PendingDecisionsPanel() {
           <button
             key={decision.id}
             type="button"
-            onClick={() =>
+            onClick={() => {
+              disengageDialog();
               requestNodeReveal({
                 contextPath: decision.contextPath,
                 selectedNodeId: decision.id,
                 centerNodeId: decision.id,
-              })
-            }
+              });
+            }}
             className="w-full text-left px-2.5 py-2 rounded-md border
               border-[var(--border)] bg-[var(--surface-raised)]
               hover:border-[var(--waiting-muted)] hover:bg-[var(--surface-hover)]
               transition-colors focus-visible:outline-2 focus-visible:outline-offset-1
               focus-visible:outline-[var(--waiting)]"
-            aria-label={`Reveal pending decision ${decision.nodeName}`}
+            aria-label={[
+              `Reveal pending decision ${decision.nodeName}`,
+              decision.path,
+              decision.prompt,
+            ].filter(Boolean).join(', ')}
           >
             <div className="flex items-start justify-between gap-2">
               <span className="text-xs font-medium text-[var(--text)] truncate">
@@ -116,7 +115,14 @@ export function PendingDecisionsPanel() {
               >
                 {decision.prompt || 'Waiting for a decision'}
               </p>
-              <PendingCountdown deadline={decision.deadline} live={!replayMode} />
+              {decision.deadline != null &&
+                (replayMode ? (
+                  <span className="text-[10px] text-[var(--waiting)]">
+                    Times out at {formatDeadlineClock(decision.deadline)}
+                  </span>
+                ) : (
+                  <PendingCountdown deadline={decision.deadline} />
+                ))}
             </div>
           </button>
         ))}

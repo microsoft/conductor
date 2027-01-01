@@ -11,6 +11,7 @@ export function ResizableLayout() {
   const selectedNode = useWorkflowStore((s) => s.selectedNode);
   const activeDialog = useWorkflowStore((s) => s.activeDialog);
   const dialogEngaged = useWorkflowStore((s) => s.dialogEngaged);
+  const engageDialog = useWorkflowStore((s) => s.engageDialog);
   const pendingPanelCollapsed = useWorkflowStore((s) => s.pendingPanelCollapsed);
   const pendingDecisions = usePendingDecisions();
   const showPendingPanel = pendingDecisions.length > 0 && !pendingPanelCollapsed;
@@ -53,7 +54,26 @@ export function ResizableLayout() {
             }
             minSize={35}
           >
-            {activeDialog && dialogEngaged ? <DialogOverlay /> : <WorkflowGraph />}
+            <div className="h-full relative">
+              <div className="h-full" inert={Boolean(activeDialog && dialogEngaged)}>
+                <WorkflowGraph />
+              </div>
+              {activeDialog && (
+                <div className={dialogEngaged ? 'absolute inset-0 z-20' : 'hidden'}>
+                  <DialogOverlay key={activeDialog.dialogId} visible={dialogEngaged} />
+                </div>
+              )}
+              {activeDialog && !dialogEngaged && (
+                <button
+                  type="button"
+                  onClick={engageDialog}
+                  className="absolute top-3 right-3 z-10 rounded border border-[var(--border)]
+                    bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text)]"
+                >
+                  Open dialog with {activeDialog.agentName}
+                </button>
+              )}
+            </div>
           </Panel>
           {selectedNode && (
             <>

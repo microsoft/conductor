@@ -252,8 +252,10 @@ is not set), Conductor prints a notice with the dashboard URL and the
 The dashboard header shows the number of pending decisions while a decision is
 open. The panel opens automatically for the first decision on the page; after
 you close it, it stays closed until you reopen it with that header button. The
-same panel follows the scrubbed position in replay mode, but replay decisions
-remain read-only.
+same panel follows the scrubbed position in replay mode. Replay decisions
+are read-only and show recorded deadlines instead of live countdowns. Opening
+a decision from the panel returns to the graph without discarding any unsent
+dialog message.
 
 The same behavior applies to `conductor resume --web-bg`.
 

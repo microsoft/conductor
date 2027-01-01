@@ -268,9 +268,10 @@ exists.
   request cancels the older measurement poll.
 - `ResizableLayout` must keep stable `id` and `order` values on conditional
   pending/detail panels, and a stable key for the graph panel. Toggling the
-  pending panel must not remount `WorkflowGraph` or reset its camera. The panel
-  derives replay state from the store at the scrubbed position and remains
-  read-only there.
+  pending panel or dialog overlay must not remount `WorkflowGraph` or reset
+  its camera. A reveal takes precedence over the context-switch auto-fit and
+  hides any engaged dialog without unmounting its draft. Replay shows the
+  recorded deadline instead of a live countdown, and remains read-only.
 
 ### Frontend build, tests, and event types
 

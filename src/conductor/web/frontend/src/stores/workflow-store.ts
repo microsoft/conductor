@@ -570,6 +570,7 @@ interface WorkflowState {
   activeDialog: { agentName: string; dialogId: string } | null;
   dialogEngaged: boolean;
   engageDialog: () => void;
+  disengageDialog: () => void;
   sendDialogMessage: (agentName: string, dialogId: string, message: string) => void;
   sendDialogDecline: (agentName: string, dialogId: string) => void;
   /**
@@ -1014,6 +1015,9 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
 
   engageDialog: () => {
     set({ dialogEngaged: true });
+  },
+  disengageDialog: () => {
+    set({ dialogEngaged: false });
   },
 
   sendDialogMessage: (agentName, dialogId, message) => {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import {
   ReactFlow,
   ReactFlowProvider,
@@ -572,6 +572,7 @@ function ExpandCollapseAllButton() {
   // Keyboard shortcut: E toggles expand/collapse-all (mirrors F for fit-view).
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (useWorkflowStore.getState().dialogEngaged) return;
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.key === 'e' && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -604,6 +605,7 @@ function FitViewKeyboardShortcut() {
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (useWorkflowStore.getState().dialogEngaged) return;
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.key === 'f' && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -621,15 +623,19 @@ function FitViewKeyboardShortcut() {
 function FitViewOnContextSwitch({ viewPathKey }: { viewPathKey: string }) {
   const { fitView } = useReactFlow();
   const prevKey = useRef(viewPathKey);
+  const revealRequest = useWorkflowStore((state) => state.revealRequest);
 
-  useEffect(() => {
-    if (prevKey.current !== viewPathKey) {
-      prevKey.current = viewPathKey;
-      // Claim across the delay too, so a rebuild in the gap can't pan first.
-      claimCameraForAnimation(FIT_VIEW_DELAY_MS + FIT_VIEW_DURATION_MS);
-      setTimeout(() => claimedFitView(fitView), FIT_VIEW_DELAY_MS);
-    }
-  }, [viewPathKey, fitView]);
+  useLayoutEffect(() => {
+    const contextSwitched = prevKey.current !== viewPathKey;
+    prevKey.current = viewPathKey;
+    if (!contextSwitched || revealRequest) return;
+    // Claim across the delay too, so a rebuild in the gap can't pan first.
+    claimCameraForAnimation(FIT_VIEW_DELAY_MS + FIT_VIEW_DURATION_MS);
+    const timer = setTimeout(() => {
+      if (!useWorkflowStore.getState().revealRequest) claimedFitView(fitView);
+    }, FIT_VIEW_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [viewPathKey, fitView, revealRequest]);
 
   return null;
 }
