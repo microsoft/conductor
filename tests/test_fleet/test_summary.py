@@ -2026,6 +2026,213 @@ class TestStaleGateClosing:
         assert summary.status == "running"
 
 
+class TestConcurrentGateSummary:
+    """RunSummary retains every open presentation while exposing the newest."""
+
+    @pytest.mark.parametrize("context", [[], ["batch[0]"]], ids=["root", "nested"])
+    def test_new_presentation_replaces_the_old_gate_at_the_same_path_and_agent(
+        self, tmp_path: Path, context: list[str]
+    ) -> None:
+        path = tmp_path / "run.events.jsonl"
+        gate_data: dict[str, Any] = {"agent_name": "review"}
+        if context:
+            gate_data["subworkflow_path"] = context
+        events = [
+            _event("workflow_started", {"name": "root"}),
+            _event("gate_presented", {**gate_data, "prompt_id": "review:1"}),
+            _event("agent_started", gate_data),
+            _event("gate_presented", {**gate_data, "prompt_id": "review:2"}),
+        ]
+        _write_jsonl(path, events)
+        scan = _scan_events([json.loads(e) for e in events])
+        assert len(scan.open_gates) == 1
+        assert scan.gate is not None
+        assert scan.gate.prompt_id == "review:2"
+        events.append(_event("gate_resolved", {**gate_data, "prompt_id": "review:2"}))
+        _write_jsonl(path, events)
+        summary = derive_run_summary(_make_record(tmp_path))
+        assert summary.status == "running"
+        assert summary.gate is None
+        assert _scan_events([json.loads(e) for e in events]).open_gates == []
+
+    @pytest.mark.parametrize("raw_path", [[0], ["child", 0], "child", {"slot": "child"}])
+    @pytest.mark.parametrize(
+        "event_type", ["workflow_completed", "workflow_failed", "workflow_started", "run_continued"]
+    )
+    def test_malformed_nested_event_cannot_change_root_generation_or_gate(
+        self, tmp_path: Path, raw_path: object, event_type: str
+    ) -> None:
+        path = tmp_path / "run.events.jsonl"
+        _write_jsonl(
+            path,
+            [
+                _event("workflow_started", {"name": "root", "generation": 1}),
+                _event("gate_presented", {"agent_name": "review", "prompt_id": "review:1"}),
+                _event(
+                    event_type,
+                    {
+                        "name": "malformed",
+                        "generation": 2,
+                        "subworkflow_path": raw_path,
+                    },
+                ),
+            ],
+        )
+
+        summary = derive_run_summary(_make_record(tmp_path))
+
+        assert summary.status == "at-gate"
+        assert summary.gate is not None
+        assert summary.gate.agent_name == "review"
+        assert summary.gate.prompt_id == "review:1"
+        assert summary.generation == 1
+        assert summary.workflow_name == "root"
+
+    def test_malformed_gate_events_cannot_replace_or_close_a_root_gate(
+        self, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "run.events.jsonl"
+        _write_jsonl(
+            path,
+            [
+                _event("workflow_started", {"name": "root"}),
+                _event("gate_presented", {"agent_name": "review", "prompt_id": "review:1"}),
+                _event(
+                    "gate_presented",
+                    {
+                        "agent_name": "other",
+                        "prompt_id": "other:1",
+                        "subworkflow_path": [0],
+                    },
+                ),
+                _event(
+                    "gate_resolved",
+                    {
+                        "agent_name": "review",
+                        "prompt_id": "review:1",
+                        "subworkflow_path": ["child", 0],
+                    },
+                ),
+            ],
+        )
+
+        summary = derive_run_summary(_make_record(tmp_path))
+
+        assert summary.status == "at-gate"
+        assert summary.gate is not None
+        assert summary.gate.agent_name == "review"
+        assert summary.gate.prompt_id == "review:1"
+
+    @pytest.mark.parametrize("resolve_first", ["batch[0]", "batch[1]"])
+    def test_resolving_one_gate_keeps_the_other_open(
+        self, tmp_path: Path, resolve_first: str
+    ) -> None:
+        path = tmp_path / "run.events.jsonl"
+        presentations = [
+            _event("workflow_started", {"workflow_name": "wf"}),
+            _event(
+                "gate_presented",
+                {
+                    "agent_name": "review",
+                    "prompt_id": "shared-token",
+                    "prompt": "First?",
+                    "subworkflow_path": ["batch[0]"],
+                },
+            ),
+            _event(
+                "gate_presented",
+                {
+                    "agent_name": "review",
+                    "prompt_id": "shared-token",
+                    "prompt": "Second?",
+                    "subworkflow_path": ["batch[1]"],
+                },
+            ),
+        ]
+        other = "batch[1]" if resolve_first == "batch[0]" else "batch[0]"
+        first_resolution = _event(
+            "gate_resolved",
+            {
+                "agent_name": "review",
+                "prompt_id": "shared-token",
+                "subworkflow_path": [resolve_first],
+            },
+        )
+        _write_jsonl(path, [*presentations, first_resolution])
+
+        summary = derive_run_summary(_make_record(tmp_path))
+
+        assert summary.status == "at-gate"
+        assert summary.gate is not None
+        assert summary.gate.subworkflow_path == [other]
+        assert summary.gate.prompt == ("Second?" if other == "batch[1]" else "First?")
+
+        _write_jsonl(
+            path,
+            [
+                *presentations,
+                first_resolution,
+                _event(
+                    "gate_resolved",
+                    {
+                        "agent_name": "review",
+                        "prompt_id": "shared-token",
+                        "subworkflow_path": [other],
+                    },
+                ),
+            ],
+        )
+        completed = derive_run_summary(_make_record(tmp_path))
+        assert completed.gate is None
+        assert completed.status == "running"
+
+    @pytest.mark.parametrize("closing_type", ["subworkflow_completed", "subworkflow_failed"])
+    @pytest.mark.parametrize("closing_slot", ["batch[0]", "batch[1]"])
+    def test_parent_close_clears_only_its_child_slot(
+        self, tmp_path: Path, closing_type: str, closing_slot: str
+    ) -> None:
+        path = tmp_path / "run.events.jsonl"
+        _write_jsonl(
+            path,
+            [
+                _event("workflow_started", {"workflow_name": "wf"}),
+                _event(
+                    "gate_presented",
+                    {
+                        "agent_name": "review",
+                        "prompt_id": "review:0",
+                        "prompt": "First?",
+                        "subworkflow_path": ["batch[0]"],
+                    },
+                ),
+                _event(
+                    "gate_presented",
+                    {
+                        "agent_name": "review",
+                        "prompt_id": "review:1",
+                        "prompt": "Second?",
+                        "subworkflow_path": ["batch[1]"],
+                    },
+                ),
+                _event(
+                    closing_type,
+                    {
+                        "agent_name": "batch",
+                        "parent_path": [],
+                        "slot_key": closing_slot,
+                    },
+                ),
+            ],
+        )
+
+        summary = derive_run_summary(_make_record(tmp_path))
+
+        assert summary.status == "at-gate"
+        assert summary.gate is not None
+        sibling = "batch[1]" if closing_slot == "batch[0]" else "batch[0]"
+        assert summary.gate.subworkflow_path == [sibling]
+
+
 class TestQuestionsNodeCloses:
     """A `questions` node closes with `questions_completed`, not
     `agent_completed` -- so it showed as "running" for the rest of the run,

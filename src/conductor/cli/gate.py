@@ -53,6 +53,13 @@ def respond(
             help="Additional input text for the gate response.",
         ),
     ] = None,
+    prompt_id: Annotated[
+        str | None,
+        typer.Option(
+            "--prompt-id",
+            help="Exact presentation token when multiple gates are open.",
+        ),
+    ] = None,
     token: Annotated[
         str | None,
         typer.Option(
@@ -77,7 +84,7 @@ def respond(
         conductor gate respond -p 8080 -c approve --token secret123
         conductor gate respond -p 8080 -c approve --input "Looks good"
     """
-    _gate_respond_impl(port, choice, agent, input_text, token)
+    _gate_respond_impl(port, choice, agent, input_text, token, prompt_id=prompt_id)
 
 
 def _gate_respond_impl(
@@ -107,13 +114,10 @@ def _gate_respond_impl(
     instead of the real terminal, and translating a raised ``typer.Exit``
     into an in-UI result rather than letting it propagate.
 
-    The current prompt's ``prompt_id`` is discovered from ``/api/gate-status``
-    and echoed back even when ``agent`` is given, so the answer can only land
-    on the prompt that was open. A caller that showed the prompt earlier (the
-    TUI, after the operator composed text) passes the token it captured as
-    ``prompt_id`` instead: re-discovering would retarget the composed answer
-    to whatever prompt is open by then, and ``discover=False`` so a legacy
-    prompt without a token is not rediscovered either.
+    When the server reports multiple prompts, ``agent`` or ``prompt_id`` must
+    select exactly one. A caller that showed a prompt earlier (the TUI, after
+    the operator composed text) passes the captured ``prompt_id`` and
+    ``discover=False``; otherwise a newer prompt could receive that answer.
     """
     base_url = f"http://127.0.0.1:{port}"
 
@@ -124,7 +128,7 @@ def _gate_respond_impl(
     # Discover the waiting prompt (and its staleness token) unless the caller
     # already captured the token of the prompt it displayed.
     status: dict[str, Any] = {}
-    if prompt_id is None and (discover or agent is None):
+    if discover or agent is None:
         try:
             resp = httpx.get(f"{base_url}/api/gate-status", timeout=5)
             resp.raise_for_status()
@@ -149,18 +153,24 @@ def _gate_respond_impl(
         if status and not status.get("waiting"):
             console.print(styled("[yellow]No gate is currently waiting on port {}.[/yellow]", port))
             raise typer.Exit(code=1)
+        gates = _open_gates_from_status(status)
+        selected, match_count = _select_status_gate(
+            gates,
+            agent=agent,
+            prompt_id=prompt_id,
+            legacy=not isinstance(status.get("gates"), list),
+        )
+        if selected is None:
+            _print_gate_selection_error(gates, ambiguous=match_count > 1)
+            raise typer.Exit(code=1)
         if agent is None:
-            agent = status["agent_name"]
-        # Echo the staleness token back, also with --agent. A questions node
-        # presents every question under one name and a loop-back reopens a
-        # gate under its old name, so between this GET and the POST below the
-        # run can advance -- without the token the answer would land on
-        # whichever prompt is open by then. A different gate's token is not
-        # borrowed; the server then refuses the mismatched agent.
-        if status.get("agent_name") == agent:
-            prompt_id = status.get("prompt_id")
-        deadline = status.get("deadline")
-        remaining = status.get("remaining_seconds")
+            agent = selected.get("agent_name")
+        if prompt_id is None and selected.get("agent_name") == agent:
+            selected_prompt_id = selected.get("prompt_id")
+            if isinstance(selected_prompt_id, str):
+                prompt_id = selected_prompt_id
+        deadline = selected.get("deadline")
+        remaining = selected.get("remaining_seconds")
         if isinstance(deadline, (int, float)) and isinstance(remaining, (int, float)):
             console.print(
                 styled(
@@ -170,7 +180,6 @@ def _gate_respond_impl(
                     int(remaining),
                 )
             )
-
     # Build request body
     body: dict[str, Any] = {
         "agent_name": agent,
@@ -246,3 +255,87 @@ def _gate_respond_impl(
             choice,
         )
     )
+
+
+def _open_gates_from_status(status: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return open gates, accepting the pre-multi-gate status shape."""
+    gates = status.get("gates")
+    if isinstance(gates, list):
+        return [gate for gate in gates if isinstance(gate, dict)]
+    if status.get("waiting"):
+        return [
+            {
+                key: status.get(key)
+                for key in (
+                    "agent_name",
+                    "prompt_id",
+                    "step_type",
+                    "timed",
+                    "activation_id",
+                    "deadline",
+                    "remaining_seconds",
+                    "timeout",
+                )
+                if key in status
+            }
+        ]
+    return []
+
+
+def _select_status_gate(
+    gates: list[dict[str, Any]], *, agent: str | None, prompt_id: str | None, legacy: bool = False
+) -> tuple[dict[str, Any] | None, int]:
+    """Return an exact status entry and the number of matching open gates."""
+    if len(gates) == 1 and legacy:
+        # A lone gate can still be discovered without selectors. Preserve
+        # legacy wrong-agent reporting, but never retarget an explicit token.
+        if prompt_id is None:
+            return gates[0], 1
+        gate = gates[0]
+        if gate.get("prompt_id") == prompt_id and (
+            agent is None or gate.get("agent_name") == agent
+        ):
+            return gate, 1
+        return None, 0
+
+    matches = gates
+    if prompt_id is not None:
+        matches = [gate for gate in matches if gate.get("prompt_id") == prompt_id]
+    if agent is not None:
+        matches = [gate for gate in matches if gate.get("agent_name") == agent]
+    return (matches[0], len(matches)) if len(matches) == 1 else (None, len(matches))
+
+
+def _print_gate_selection_error(gates: list[dict[str, Any]], *, ambiguous: bool) -> None:
+    """List open gates without routing the user's answer to any of them."""
+    if ambiguous:
+        console.print(
+            Text.from_markup(
+                "[bold red]Error:[/bold red] Gate selection is ambiguous; "
+                "supply --agent or --prompt-id. No response was sent."
+            )
+        )
+    else:
+        console.print(
+            Text.from_markup(
+                "[bold red]Error:[/bold red] No open gate matches the supplied "
+                "--agent or --prompt-id. No response was sent."
+            )
+        )
+    for gate in gates:
+        raw_path = gate.get("subworkflow_path")
+        path = (
+            "/".join(str(part) for part in raw_path)
+            if isinstance(raw_path, list)
+            and all(isinstance(part, str) for part in raw_path)
+            and raw_path
+            else "<root>"
+        )
+        console.print(
+            styled(
+                "path={} agent={} prompt_id={}",
+                path,
+                gate.get("agent_name"),
+                gate.get("prompt_id"),
+            )
+        )

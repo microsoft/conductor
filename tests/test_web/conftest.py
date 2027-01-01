@@ -109,6 +109,7 @@ class ParkedGate:
         deadline: float | None = None,
         clock: Any = None,
         choices: tuple[str, ...] | None = None,
+        subworkflow_path: list[str] | None = None,
     ) -> None:
         import time
 
@@ -140,6 +141,7 @@ class ParkedGate:
             agent_name=agent_name,
             prompt_id=prompt_id,
             submit=_submit,
+            subworkflow_path=list(subworkflow_path or []),
             timed=deadline is not None,
             deadline=deadline,
             activation_id="act-1" if deadline is not None else None,

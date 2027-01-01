@@ -7842,6 +7842,10 @@ class WorkflowEngine:
                 agent_name=gate_prompt.name,
                 prompt_id=gate_prompt.prompt_id,
                 submit=_submit,
+                subworkflow_path=[
+                    self._execution_session.redactor.scrub(part)
+                    for part in self._dashboard_context_path
+                ],
                 timed=timeout is not None,
                 deadline=timeout.deadline if timeout is not None else None,
                 activation_id=timeout.activation_id if timeout is not None else None,
@@ -12300,6 +12304,23 @@ class WorkflowEngine:
         else:
             item_keys = [str(i) for i in range(len(items))]
 
+        # Slot keys are identities, not output keys. Reserve every visible real
+        # key first so a generated suffix never steals a later item's deep link.
+        redactor = self._execution_session.redactor
+        visible_slots = [redactor.scrub(f"{for_each_group.name}[{key}]") for key in item_keys]
+        reserved_slots = set(visible_slots)
+        used_slots: set[str] = set()
+        item_slots: list[str] = []
+        for index, (key, visible) in enumerate(zip(item_keys, visible_slots, strict=True)):
+            slot = visible
+            if slot in used_slots:
+                suffix = index
+                while slot in reserved_slots or slot in used_slots:
+                    slot = redactor.scrub(f"{for_each_group.name}[{key}#{suffix}]")
+                    suffix += 1
+            used_slots.add(slot)
+            item_slots.append(slot)
+
         self._emit(
             "for_each_started",
             {
@@ -12363,7 +12384,7 @@ class WorkflowEngine:
                     # Execute sub-workflow per-iteration. Build a unique slot
                     # key so concurrent iterations get distinct dashboard
                     # contexts (instead of stacking under one shared path).
-                    iteration_slot_key = f"{for_each_group.name}[{key}]"
+                    iteration_slot_key = item_slots[index]
                     self._emit(
                         "subworkflow_started",
                         {

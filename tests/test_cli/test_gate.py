@@ -374,6 +374,354 @@ class TestGateRespondAutoDiscovery:
         assert result.exit_code == 1
         assert "Failed to query gate status" in result.output
 
+    @patch("httpx.post")
+    @patch("httpx.get")
+    def test_unique_gate_from_new_status_shape(
+        self, mock_get: MagicMock, mock_post: MagicMock
+    ) -> None:
+        mock_get.return_value = _mock_response(
+            200,
+            {
+                "waiting": True,
+                "agent_name": "legacy",
+                "prompt_id": "legacy:1",
+                "gates": [
+                    {
+                        "agent_name": "review",
+                        "prompt_id": "review:1",
+                        "subworkflow_path": [],
+                    }
+                ],
+            },
+        )
+        mock_post.return_value = _mock_response(200, {"status": "accepted"})
+
+        result = runner.invoke(app, ["gate", "respond", "-p", "8080", "-c", "approve"])
+
+        assert result.exit_code == 0
+        assert mock_post.call_args.kwargs["json"]["agent_name"] == "review"
+        assert mock_post.call_args.kwargs["json"]["prompt_id"] == "review:1"
+
+    @pytest.mark.parametrize("gate_prompt_id", [None, "review:new"])
+    @pytest.mark.parametrize("status_shape", ["legacy", "array"])
+    @pytest.mark.parametrize("agent_args", [[], ["--agent", "review"]])
+    @patch("httpx.post")
+    @patch("httpx.get")
+    def test_explicit_prompt_id_must_match_the_lone_gate(
+        self,
+        mock_get: MagicMock,
+        mock_post: MagicMock,
+        gate_prompt_id: str | None,
+        status_shape: str,
+        agent_args: list[str],
+    ) -> None:
+        gate = {"agent_name": "review"}
+        if gate_prompt_id is not None:
+            gate["prompt_id"] = gate_prompt_id
+        status: dict[str, object] = {"waiting": True, **gate}
+        if status_shape == "array":
+            status = {
+                "waiting": True,
+                "agent_name": "legacy",
+                "prompt_id": "review:old",
+                "gates": [gate],
+            }
+        mock_get.return_value = _mock_response(200, status)
+
+        result = runner.invoke(
+            app,
+            ["gate", "respond", "-p", "8080", "-c", "approve", "--prompt-id", "review:old"]
+            + agent_args,
+        )
+
+        assert result.exit_code == 1
+        assert "No open gate matches" in " ".join(result.output.split())
+        assert "No response was sent" in " ".join(result.output.split())
+        mock_post.assert_not_called()
+
+    @patch("httpx.post")
+    @patch("httpx.get")
+    def test_explicit_prompt_id_matches_the_lone_gate(
+        self, mock_get: MagicMock, mock_post: MagicMock
+    ) -> None:
+        mock_get.return_value = _mock_response(
+            200,
+            {
+                "waiting": True,
+                "agent_name": "legacy",
+                "prompt_id": "legacy:1",
+                "gates": [{"agent_name": "review", "prompt_id": "review:old"}],
+            },
+        )
+        mock_post.return_value = _mock_response(200, {"status": "accepted"})
+
+        result = runner.invoke(
+            app,
+            ["gate", "respond", "-p", "8080", "-c", "approve", "--prompt-id", "review:old"],
+        )
+
+        assert result.exit_code == 0
+        assert mock_post.call_args.kwargs["json"] == {
+            "agent_name": "review",
+            "selected_value": "approve",
+            "prompt_id": "review:old",
+        }
+
+    @pytest.mark.parametrize("modern", [True, False])
+    @patch("httpx.post")
+    @patch("httpx.get")
+    def test_wrong_agent_with_one_open_gate_only_posts_for_legacy_status(
+        self, mock_get: MagicMock, mock_post: MagicMock, modern: bool
+    ) -> None:
+        gate = {"agent_name": "A", "prompt_id": "A:1"}
+        status: dict[str, object] = {"waiting": True, **gate}
+        if modern:
+            status["gates"] = [gate]
+        mock_get.return_value = _mock_response(200, status)
+        mock_post.return_value = _mock_response(409, {"error": "wrong agent"})
+
+        result = runner.invoke(
+            app, ["gate", "respond", "-p", "8080", "-c", "approve", "--agent", "B"]
+        )
+
+        if modern:
+            assert result.exit_code == 1
+            assert "No response was sent" in " ".join(result.output.split())
+            mock_post.assert_not_called()
+        else:
+            assert result.exit_code == 1
+            assert mock_post.call_args.kwargs["json"] == {
+                "agent_name": "B",
+                "selected_value": "approve",
+            }
+
+    @patch("httpx.post")
+    @patch("httpx.get")
+    def test_ambiguous_status_lists_gates_and_sends_nothing(
+        self, mock_get: MagicMock, mock_post: MagicMock
+    ) -> None:
+        mock_get.return_value = _mock_response(
+            200,
+            {
+                "waiting": True,
+                "agent_name": "[/cyan]new",
+                "prompt_id": "new:1",
+                "gates": [
+                    {
+                        "agent_name": "review[/cyan]",
+                        "prompt_id": "old:1",
+                        "subworkflow_path": ["batch[0]"],
+                    },
+                    {
+                        "agent_name": "[/cyan]new",
+                        "prompt_id": "new:1",
+                        "subworkflow_path": ["batch[1]"],
+                    },
+                ],
+            },
+        )
+
+        result = runner.invoke(app, ["gate", "respond", "-p", "8080", "-c", "approve"])
+
+        assert result.exit_code == 1
+        assert "No response was sent" in " ".join(result.output.split())
+        assert "batch[0]" in result.output
+        assert "review[/cyan]" in result.output
+        assert "old:1" in result.output
+        assert "batch[1]" in result.output
+        assert "new:1" in result.output
+        mock_post.assert_not_called()
+
+    @patch("httpx.post")
+    @patch("httpx.get")
+    def test_agent_selects_the_only_matching_gate(
+        self, mock_get: MagicMock, mock_post: MagicMock
+    ) -> None:
+        mock_get.return_value = _mock_response(
+            200,
+            {
+                "waiting": True,
+                "agent_name": "newer",
+                "prompt_id": "newer:1",
+                "gates": [
+                    {
+                        "agent_name": "review",
+                        "prompt_id": "review:1",
+                        "subworkflow_path": ["batch[0]"],
+                    },
+                    {
+                        "agent_name": "newer",
+                        "prompt_id": "newer:1",
+                        "subworkflow_path": ["batch[1]"],
+                    },
+                ],
+            },
+        )
+        mock_post.return_value = _mock_response(200, {"status": "accepted"})
+
+        result = runner.invoke(
+            app,
+            ["gate", "respond", "-p", "8080", "-c", "approve", "--agent", "review"],
+        )
+
+        assert result.exit_code == 0
+        body = mock_post.call_args.kwargs["json"]
+        assert body["agent_name"] == "review"
+        assert body["prompt_id"] == "review:1"
+
+    @patch("httpx.post")
+    @patch("httpx.get")
+    def test_prompt_id_selects_the_exact_gate(
+        self, mock_get: MagicMock, mock_post: MagicMock
+    ) -> None:
+        mock_get.return_value = _mock_response(
+            200,
+            {
+                "waiting": True,
+                "agent_name": "review",
+                "prompt_id": "review:new",
+                "gates": [
+                    {
+                        "agent_name": "review",
+                        "prompt_id": "review:old",
+                        "subworkflow_path": ["batch[0]"],
+                    },
+                    {
+                        "agent_name": "review",
+                        "prompt_id": "review:new",
+                        "subworkflow_path": ["batch[1]"],
+                    },
+                ],
+            },
+        )
+        mock_post.return_value = _mock_response(200, {"status": "accepted"})
+
+        result = runner.invoke(
+            app,
+            [
+                "gate",
+                "respond",
+                "-p",
+                "8080",
+                "-c",
+                "approve",
+                "--prompt-id",
+                "review:old",
+            ],
+        )
+
+        assert result.exit_code == 0
+        body = mock_post.call_args.kwargs["json"]
+        assert body["agent_name"] == "review"
+        assert body["prompt_id"] == "review:old"
+
+    @pytest.mark.parametrize(
+        ("args", "missing"),
+        [
+            (["--agent", "missing"], "agent"),
+            (["--prompt-id", "missing:1"], "prompt_id"),
+            (["--agent", "missing", "--prompt-id", "missing:1"], "agent or prompt_id"),
+        ],
+    )
+    @patch("httpx.post")
+    @patch("httpx.get")
+    def test_no_match_among_several_lists_gates_without_sending(
+        self,
+        mock_get: MagicMock,
+        mock_post: MagicMock,
+        args: list[str],
+        missing: str,
+    ) -> None:
+        mock_get.return_value = _mock_response(
+            200,
+            {
+                "waiting": True,
+                "agent_name": "new",
+                "prompt_id": "new:1",
+                "gates": [
+                    {
+                        "agent_name": "old",
+                        "prompt_id": "old:1",
+                        "subworkflow_path": ["batch[0]"],
+                    },
+                    {
+                        "agent_name": "new",
+                        "prompt_id": "new:1",
+                        "subworkflow_path": ["batch[1]"],
+                    },
+                ],
+            },
+        )
+
+        result = runner.invoke(
+            app,
+            ["gate", "respond", "-p", "8080", "-c", "approve", *args],
+        )
+
+        normalized = " ".join(result.output.split())
+        assert result.exit_code == 1
+        assert "No open gate matches" in normalized
+        assert "ambiguous" not in normalized.lower(), missing
+        assert "batch[0]" in result.output
+        assert "old:1" in result.output
+        assert "batch[1]" in result.output
+        assert "new:1" in result.output
+        mock_post.assert_not_called()
+
+    @patch("httpx.post")
+    @patch("httpx.get")
+    def test_duplicate_agent_match_is_still_ambiguous(
+        self, mock_get: MagicMock, mock_post: MagicMock
+    ) -> None:
+        mock_get.return_value = _mock_response(
+            200,
+            {
+                "waiting": True,
+                "agent_name": "review",
+                "prompt_id": "new:1",
+                "gates": [
+                    {
+                        "agent_name": "review",
+                        "prompt_id": "old:1",
+                        "subworkflow_path": ["batch[0]"],
+                    },
+                    {
+                        "agent_name": "review",
+                        "prompt_id": "new:1",
+                        "subworkflow_path": ["batch[1]"],
+                    },
+                ],
+            },
+        )
+
+        result = runner.invoke(
+            app,
+            ["gate", "respond", "-p", "8080", "-c", "approve", "--agent", "review"],
+        )
+
+        assert result.exit_code == 1
+        assert "ambiguous" in result.output.lower()
+        mock_post.assert_not_called()
+
+    @patch("httpx.post")
+    @patch("httpx.get")
+    def test_older_server_status_without_gates_still_works(
+        self, mock_get: MagicMock, mock_post: MagicMock
+    ) -> None:
+        mock_get.return_value = _mock_response(
+            200, {"waiting": True, "agent_name": "legacy", "prompt_id": "legacy:1"}
+        )
+        mock_post.return_value = _mock_response(200, {"status": "accepted"})
+
+        result = runner.invoke(app, ["gate", "respond", "-p", "8080", "-c", "approve"])
+
+        assert result.exit_code == 0
+        assert mock_post.call_args.kwargs["json"] == {
+            "agent_name": "legacy",
+            "selected_value": "approve",
+            "prompt_id": "legacy:1",
+        }
+
 
 class TestGateRespondErrorResponses:
     """Server error responses surface clear messages."""
@@ -450,6 +798,32 @@ class TestGateRespondDeprecatedAlias:
         assert "Gate resolved" in canonical.output
         # The canonical command does not print the deprecation notice.
         assert "deprecated" not in canonical.output
+
+    @patch("httpx.post")
+    @patch("httpx.get")
+    def test_alias_accepts_prompt_id(self, mock_get: MagicMock, mock_post: MagicMock) -> None:
+        mock_get.return_value = _mock_response(
+            200, {"waiting": True, "agent_name": "review", "prompt_id": "review:1"}
+        )
+        mock_post.return_value = _mock_response(200, {"status": "accepted"})
+
+        result = runner.invoke(
+            app,
+            [
+                "gate-respond",
+                "--port",
+                "8080",
+                "--choice",
+                "approve",
+                "--agent",
+                "review",
+                "--prompt-id",
+                "review:1",
+            ],
+        )
+
+        assert result.exit_code == 0
+        assert mock_post.call_args.kwargs["json"]["prompt_id"] == "review:1"
 
     @patch("httpx.post")
     def test_alias_forwards_failure_exit_code(self, mock_post: MagicMock) -> None:
@@ -550,7 +924,15 @@ class TestGateRespondPromptToken:
 
         mock_post.return_value = _mock_response(200, {"status": "accepted"})
 
-        _gate_respond_impl(8080, "approve", "review", "text", None, prompt_id="review:old")
+        _gate_respond_impl(
+            8080,
+            "approve",
+            "review",
+            "text",
+            None,
+            prompt_id="review:old",
+            discover=False,
+        )
 
         mock_get.assert_not_called()
         body = mock_post.call_args.kwargs["json"]

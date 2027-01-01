@@ -187,7 +187,10 @@ and never inferred from timing. `GateInfo` carries the gate's
 `gate_presented` event, which the engine emits with every option's `label`,
 `value`, `route`, `prompt_for`, and `multiline` (`engine/workflow.py:4592`).
 Note this is strictly richer than the live `GET /api/gate-status`, which
-returns only `{waiting, agent_name, prompt_id}`.
+returns identity and timing, not the prompt or options: `waiting`,
+`agent_name`, `prompt_id`, and an ordered `gates` array; timed registrations
+also report their deadline and remaining time. The prompt and options come
+from `gate_presented` events.
 
 `fleet/launch.py::launch_workflow(workflow_path, raw_values, input_defs, …)`
 already validates and type-coerces raw input values against `InputDef`s and
@@ -1148,8 +1151,10 @@ nobody is watching. Three things make that visible rather than silent:
 - Every status query reports `status: "at-gate"` with the gate's prompt, its
   options, and the dashboard approval URL — `GateInfo` already carries
   `agent_name` / `prompt` / `options` / `option_details` parsed from
-  `gate_presented`, which is strictly richer than the live `GET
-  /api/gate-status`'s `{waiting, agent_name, prompt_id}`.
+  `gate_presented`. Live `GET /api/gate-status` reports identity and timing
+  for the newest presentation and every open registration in its ordered
+  `gates` array; prompt and options are read from the events, not from that
+  endpoint.
 - `conductor_await_run` returns on reaching a gate rather than burning its
   budget waiting for one to resolve itself; its timeout text names the approval
   URL as the next action.

@@ -104,6 +104,9 @@ class GateRegistration:
     timeout: Mapping[str, object] | None = None
     """Fallback metadata exposed through ``/api/gate-status``."""
 
+    subworkflow_path: list[str] = field(default_factory=list)
+    """Slot-key path locating the presentation within the workflow tree."""
+
 
 def validate_deadline_seconds(seconds: float) -> float:
     """Reject durations that cannot produce a usable deadline.

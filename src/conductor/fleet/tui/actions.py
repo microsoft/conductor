@@ -591,6 +591,11 @@ class GateOptionsModal(ModalScreen[str | None]):
         height: 1fr;
         scrollbar-size-vertical: 1;
     }
+    #gate-path {
+        height: 1;
+        color: $text-muted;
+        text-overflow: ellipsis;
+    }
     #gate-option-list {
         height: auto;
         max-height: 40%;
@@ -625,6 +630,11 @@ class GateOptionsModal(ModalScreen[str | None]):
 
     def compose(self) -> ComposeResult:
         yield Vertical(
+            *(
+                [Static("/".join(self._gate.subworkflow_path), markup=False, id="gate-path")]
+                if self._gate.subworkflow_path
+                else []
+            ),
             VerticalScroll(
                 Static(self._gate.prompt, markup=False, id="gate-prompt"),
                 id="gate-prompt-scroll",

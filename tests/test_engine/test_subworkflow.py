@@ -2474,6 +2474,533 @@ class TestSubWorkflowDashboardPath:
             ("batch[2]",),
         }
 
+    @pytest.mark.parametrize("reverse", [False, True])
+    async def test_concurrent_for_each_subworkflow_gates_follow_presentation_order(
+        self, tmp_workflow_dir: Path, reverse: bool
+    ) -> None:
+        """A real dashboard routes answers to concurrent child resolvers."""
+        from conductor.engine.workflow import RunContext
+        from conductor.web.server import WebDashboard
+
+        _write_yaml(
+            tmp_workflow_dir / "child.yaml",
+            """\
+            workflow:
+              name: child
+              entry_point: review
+              runtime:
+                provider: copilot
+              input:
+                item: {type: string}
+              limits:
+                max_iterations: 5
+            agents:
+              - name: review
+                type: human_gate
+                prompt: "Review {{ workflow.input.item }}?"
+                options:
+                  - {label: Approve, value: approve, route: "$end"}
+                  - {label: Reject, value: reject, route: "$end"}
+            output:
+              item: "{{ workflow.input.item }}"
+              decision: "{{ review.output.selected }}"
+            """,
+        )
+        parent_path = tmp_workflow_dir / "parent.yaml"
+        parent_path.write_text("dummy", encoding="utf-8")
+        config = WorkflowConfig(
+            workflow=WorkflowDef(
+                name="parent-gates",
+                entry_point="batch",
+                runtime=RuntimeConfig(provider="copilot"),
+                input={"items": InputDef(type="array", default=["oldest", "newest"])},
+                limits=LimitsConfig(max_iterations=10),
+            ),
+            agents=[],
+            for_each=[
+                ForEachDef(
+                    name="batch",
+                    type="for_each",
+                    source="workflow.input.items",
+                    **{"as": "item"},
+                    max_concurrent=2,
+                    agent=WorkflowStepDef(
+                        name="runner",
+                        workflow="child.yaml",
+                        input_mapping={"item": "{{ item }}"},
+                    ),
+                    routes=[RouteDef(to="$end")],
+                )
+            ],
+            output={
+                "first_decision": "{{ batch.outputs[0].decision }}",
+                "second_decision": "{{ batch.outputs[1].decision }}",
+            },
+        )
+        emitter = WorkflowEventEmitter()
+        dashboard = WebDashboard(emitter, host="127.0.0.1", port=0)
+        presentations: list[list[str]] = []
+        first_presented = asyncio.Event()
+        all_presented = asyncio.Event()
+
+        def _record(event: WorkflowEvent) -> None:
+            if event.type == "gate_presented":
+                presentations.append(event.data["subworkflow_path"])
+                if event.data["prompt"] == "Review newest?":
+                    first_presented.set()
+                if len(presentations) == 2:
+                    all_presented.set()
+
+        emitter.subscribe(_record)
+        engine = WorkflowEngine(
+            config,
+            CopilotProvider(mock_handler=lambda *args: {}),
+            workflow_path=parent_path,
+            event_emitter=emitter,
+            web_dashboard=dashboard,
+            run_context=RunContext(bg_mode=True),
+        )
+
+        if reverse:
+            execute = engine._execute_subworkflow_with_inputs
+
+            async def _reverse(agent, inputs, slot_key=None):
+                if inputs["item"] == "oldest":
+                    await asyncio.wait_for(first_presented.wait(), timeout=5)
+                return await execute(agent, inputs, slot_key)
+
+            engine._execute_subworkflow_with_inputs = _reverse
+
+        run = asyncio.create_task(engine.run({}))
+        try:
+            await asyncio.wait_for(all_presented.wait(), timeout=5)
+        except BaseException:
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+            raise
+
+        status = dashboard.gate_status_payload()
+        gates = status["gates"]
+        assert [gate["subworkflow_path"] for gate in gates] == presentations
+        assert {tuple(gate["subworkflow_path"]) for gate in gates} == {("batch[0]",), ("batch[1]",)}
+        if reverse:
+            assert presentations == [["batch[1]"], ["batch[0]"]]
+        answers = {"batch[0]": "reject", "batch[1]": "approve"}
+        for gate in gates:
+            path = gate["subworkflow_path"][0]
+            outcome = dashboard.submit_gate_response(
+                {
+                    "agent_name": gate["agent_name"],
+                    "selected_value": answers[path],
+                    "prompt_id": gate["prompt_id"],
+                }
+            )
+            assert outcome.accepted
+
+        result = await asyncio.wait_for(run, timeout=5)
+        assert result == {
+            "first_decision": "reject",
+            "second_decision": "approve",
+        }
+        assert dashboard.gate_status_payload()["waiting"] is False
+
+
+async def _gate_presentations(dashboard, count: int) -> None:
+    """Assert the current number of real engine registrations without waiting."""
+    if len(dashboard.gate_status_payload()["gates"]) != count:
+        pytest.fail(f"{count} concurrent human gates were not presented")
+
+
+async def _wait_for_event(engine, events, event_type: str, predicate=lambda data: True) -> None:
+    """Wait for an event, including one already written before subscription."""
+    seen = asyncio.Event()
+
+    def _check(event):
+        if event.type == event_type and predicate(event.data):
+            seen.set()
+
+    for event in events:
+        _check(event)
+    engine._event_emitter.subscribe(_check)
+    try:
+        await asyncio.wait_for(seen.wait(), timeout=5)
+    finally:
+        engine._event_emitter.unsubscribe(_check)
+
+
+class TestDuplicateForEachGateSlots:
+    @pytest.mark.parametrize("key_by", [False, True])
+    async def test_unique_or_index_slots_and_output_keys_are_unchanged(
+        self, tmp_path: Path, key_by: bool
+    ) -> None:
+        events, dashboard, engine = self._setup(tmp_path, ("one", "two"), key_by=key_by)
+        run = asyncio.create_task(engine.run({}))
+        try:
+            await _wait_for_event(
+                engine,
+                events,
+                "gate_presented",
+                lambda data: sum(e.type == "gate_presented" for e in events) == 2,
+            )
+            expected = {"batch[one]", "batch[two]"} if key_by else {"batch[0]", "batch[1]"}
+            assert {
+                e.data["slot_key"] for e in events if e.type == "subworkflow_started"
+            } == expected
+            assert {e.data["item_key"] for e in events if e.type == "subworkflow_started"} == (
+                {"one", "two"} if key_by else {"0", "1"}
+            )
+            for gate in dashboard.gate_status_payload()["gates"]:
+                assert dashboard.submit_gate_response(
+                    {
+                        "agent_name": gate["agent_name"],
+                        "selected_value": "approve",
+                        "prompt_id": gate["prompt_id"],
+                    }
+                ).accepted
+            await asyncio.wait_for(run, timeout=5)
+            assert {
+                e.data["slot_key"] for e in events if e.type == "subworkflow_completed"
+            } == expected
+            output = engine.context.to_dict()["agent_outputs"]["batch"]["outputs"]
+            if key_by:
+                assert set(output) == {"one", "two"}
+            else:
+                assert len(output) == 2
+        finally:
+            if not run.done():
+                run.cancel()
+                await asyncio.gather(run, return_exceptions=True)
+
+    @pytest.mark.parametrize("answer_first", [0, 1])
+    @pytest.mark.parametrize(
+        ("keys", "expected"),
+        [
+            (("same", "same"), ["batch[same]", "batch[same#1]"]),
+            (("same", "same#1", "same"), ["batch[same]", "batch[same#1]", "batch[same#2]"]),
+            (("same#1", "same", "same"), ["batch[same#1]", "batch[same]", "batch[same#2]"]),
+        ],
+    )
+    async def test_duplicate_visible_keys_keep_both_gates_and_fleet_status(
+        self, tmp_path: Path, answer_first: int, keys: tuple[str, ...], expected: list[str]
+    ) -> None:
+        events, dashboard, engine = self._setup(tmp_path, keys)
+        run = asyncio.create_task(engine.run({}))
+        try:
+            await _wait_for_event(
+                engine,
+                events,
+                "gate_presented",
+                lambda data: sum(e.type == "gate_presented" for e in events) == len(keys),
+            )
+            await _gate_presentations(dashboard, len(keys))
+            status = dashboard.gate_status_payload()
+            slots = [gate["subworkflow_path"][0] for gate in status["gates"]]
+            assert len(set(slots)) == len(keys)
+            assert set(slots) == set(expected)
+            assert [
+                e.data["subworkflow_path"][0] for e in events if e.type == "gate_presented"
+            ] == slots
+            snapshot = _scan_events([e.to_dict() for e in events])
+            assert len(snapshot.open_gates) == len(keys)
+            remaining_slots = set(slots)
+            order = [answer_first, *[i for i in range(len(keys)) if i != answer_first]]
+            for index in order:
+                gate = next(g for g in status["gates"] if g["subworkflow_path"][0] == slots[index])
+                assert dashboard.submit_gate_response(
+                    {
+                        "agent_name": gate["agent_name"],
+                        "selected_value": "approve",
+                        "prompt_id": gate["prompt_id"],
+                    }
+                ).accepted
+                remaining_slots.remove(slots[index])
+                await _wait_for_event(
+                    engine,
+                    events,
+                    "subworkflow_completed",
+                    lambda data, slot=slots[index]: data.get("slot_key") == slot,
+                )
+                await _gate_presentations(dashboard, len(remaining_slots))
+                remaining = dashboard.gate_status_payload()
+                assert {g["subworkflow_path"][0] for g in remaining["gates"]} == remaining_slots
+                snapshot = _scan_events([e.to_dict() for e in events])
+                assert len(snapshot.open_gates) == len(remaining_slots)
+                assert snapshot.status == ("at-gate" if remaining_slots else "running")
+            await asyncio.wait_for(run, timeout=5)
+        finally:
+            if not run.done():
+                run.cancel()
+                await asyncio.gather(run, return_exceptions=True)
+
+    @pytest.mark.parametrize("resume", [False, True])
+    async def test_secret_slot_keys_are_redacted_in_engine_status_and_cli(
+        self, tmp_path: Path, resume: bool
+    ) -> None:
+        from unittest.mock import patch
+
+        from typer.testing import CliRunner
+
+        from conductor.cli.app import app
+        from conductor.engine.checkpoint import CheckpointManager
+        from conductor.engine.context import WorkflowContext
+        from conductor.engine.limits import LimitEnforcer
+        from conductor.redaction import RunRedactor
+
+        secrets = ("private-alpha-123", "private-beta-456")
+        redactor = RunRedactor()
+        events, dashboard, engine = self._setup(tmp_path, secrets, redactor=redactor)
+        engine._gate_poll_interval = 0.01
+        run = asyncio.create_task(engine.run({}))
+        try:
+            await _wait_for_event(
+                engine,
+                events,
+                "gate_presented",
+                lambda data: sum(e.type == "gate_presented" for e in events) == 2,
+            )
+            await _gate_presentations(dashboard, 2)
+            if resume:
+                run.cancel()
+                await asyncio.gather(run, return_exceptions=True)
+                with patch.object(CheckpointManager, "get_checkpoints_dir", return_value=tmp_path):
+                    path = engine._write_checkpoint(None, "failure")
+                assert path is not None
+                cp = CheckpointManager.load_checkpoint(path)
+                events, dashboard, engine = self._setup(tmp_path, secrets, redactor=redactor)
+                engine._gate_poll_interval = 0.01
+                engine.set_context(WorkflowContext.from_dict(cp.context))
+                engine.set_limits(
+                    LimitEnforcer.from_dict(
+                        cp.limits, timeout_seconds=None, budget_usd=None, budget_mode="audit"
+                    )
+                )
+                run = asyncio.create_task(engine.resume(cp.current_agent, checkpoint=cp))
+                await _wait_for_event(
+                    engine,
+                    events,
+                    "gate_presented",
+                    lambda data: sum(e.type == "gate_presented" for e in events) == 2,
+                )
+                await _gate_presentations(dashboard, 2)
+            status = dashboard.gate_status_payload()
+            paths = [gate["subworkflow_path"][0] for gate in status["gates"]]
+            assert set(paths) == {"batch[***redacted***]", "batch[***redacted***#1]"}
+            assert [
+                e.data["subworkflow_path"][0] for e in events if e.type == "gate_presented"
+            ] == paths
+            assert all(secret not in json.dumps(status) for secret in secrets)
+            response = MagicMock()
+            response.status_code = 200
+            response.json.return_value = status
+            with patch("httpx.get", return_value=response), patch("httpx.post") as post:
+                result = CliRunner().invoke(
+                    app, ["gate", "respond", "-p", "8080", "-c", "approve", "--agent", "wrong"]
+                )
+            assert result.exit_code == 1
+            assert "batch[***redacted***]" in result.output
+            assert all(secret not in result.output for secret in secrets)
+            post.assert_not_called()
+            for gate in status["gates"]:
+                assert dashboard.submit_gate_response(
+                    {
+                        "agent_name": gate["agent_name"],
+                        "selected_value": "approve",
+                        "prompt_id": gate["prompt_id"],
+                    }
+                ).accepted
+            await asyncio.wait_for(run, timeout=5)
+        finally:
+            if not run.done():
+                run.cancel()
+                await asyncio.gather(run, return_exceptions=True)
+
+    async def test_fail_fast_removes_the_parked_duplicate_sibling(self, tmp_path: Path) -> None:
+        events, dashboard, engine = self._setup(tmp_path, ("same", "same"))
+        run = asyncio.create_task(engine.run({}))
+        try:
+            await _wait_for_event(
+                engine,
+                events,
+                "gate_presented",
+                lambda data: sum(e.type == "gate_presented" for e in events) == 2,
+            )
+            await _gate_presentations(dashboard, 2)
+            gate = dashboard.gate_status_payload()["gates"][0]
+            assert dashboard.submit_gate_response(
+                {
+                    "agent_name": gate["agent_name"],
+                    "selected_value": "reject",
+                    "prompt_id": gate["prompt_id"],
+                }
+            ).accepted
+            with pytest.raises(ExecutionError):
+                await asyncio.wait_for(run, timeout=5)
+            assert dashboard.gate_status_payload()["waiting"] is False
+            snapshot = _scan_events([e.to_dict() for e in events])
+            assert snapshot.status == "failed"
+            assert snapshot.open_gates == []
+            assert len({e.data["slot_key"] for e in events if e.type == "subworkflow_started"}) == 2
+            assert [e.data["slot_key"] for e in events if e.type == "subworkflow_failed"] == gate[
+                "subworkflow_path"
+            ]
+        finally:
+            if not run.done():
+                run.cancel()
+                await asyncio.gather(run, return_exceptions=True)
+
+    async def test_nested_duplicate_groups_keep_their_own_slot_identities(
+        self, tmp_path: Path
+    ) -> None:
+        events, dashboard, engine = self._setup(tmp_path, ("same", "same"), nested=True)
+        run = asyncio.create_task(engine.run({}))
+        try:
+            await _wait_for_event(
+                engine,
+                events,
+                "gate_presented",
+                lambda data: sum(e.type == "gate_presented" for e in events) == 4,
+            )
+            await _gate_presentations(dashboard, 4)
+            paths = {tuple(g["subworkflow_path"]) for g in dashboard.gate_status_payload()["gates"]}
+            assert paths == {
+                (outer, inner)
+                for outer in ("batch[same]", "batch[same#1]")
+                for inner in ("inner[same]", "inner[same#1]")
+            }
+            for gate in dashboard.gate_status_payload()["gates"]:
+                assert dashboard.submit_gate_response(
+                    {
+                        "agent_name": gate["agent_name"],
+                        "selected_value": "approve",
+                        "prompt_id": gate["prompt_id"],
+                    }
+                ).accepted
+            await asyncio.wait_for(run, timeout=5)
+            assert _scan_events([e.to_dict() for e in events]).open_gates == []
+        finally:
+            if not run.done():
+                run.cancel()
+                await asyncio.gather(run, return_exceptions=True)
+
+    @staticmethod
+    def _setup(tmp_path: Path, keys: tuple[str, ...], *, redactor=None, nested=False, key_by=True):
+        from conductor.engine.workflow import RunContext
+        from conductor.web.server import WebDashboard
+
+        leaf = """
+            workflow:
+              name: child
+              entry_point: review
+              runtime: {provider: copilot}
+              input:
+                item: {type: object}
+            agents:
+              - name: review
+                type: human_gate
+                prompt: "Review {{ workflow.input.item.value }}?"
+                options:
+                  - {label: Approve, value: approve, route: "$end"}
+                  - {label: Reject, value: reject, route: fail}
+              - name: fail
+                type: terminate
+                status: failed
+                reason: intentional
+            output:
+              value: "{{ workflow.input.item.value }}"
+        """
+        if nested:
+            _write_yaml(tmp_path / "leaf.yaml", leaf)
+            _write_yaml(
+                tmp_path / "child.yaml",
+                """
+                workflow:
+                  name: nested
+                  entry_point: inner
+                  runtime: {provider: copilot}
+                  input:
+                    item: {type: object}
+                agents: []
+                for_each:
+                  - name: inner
+                    type: for_each
+                    source: workflow.input.item.items
+                    as: part
+                    key_by: key
+                    max_concurrent: 2
+                    agent:
+                      name: leaf
+                      type: workflow
+                      workflow: leaf.yaml
+                      input_mapping: {item: "{{ part | tojson }}"}
+                    routes: [{to: "$end"}]
+            """,
+            )
+        else:
+            _write_yaml(tmp_path / "child.yaml", leaf)
+        parent = tmp_path / "parent.yaml"
+        parent.write_text("dummy")
+        config = WorkflowConfig(
+            workflow=WorkflowDef(
+                name="parent",
+                entry_point="batch",
+                runtime=RuntimeConfig(provider="copilot"),
+                input={
+                    "items": InputDef(
+                        type="array",
+                        default=[
+                            {
+                                "key": key,
+                                "value": str(index),
+                                "items": [
+                                    {"key": "same", "value": f"{index}-0"},
+                                    {"key": "same", "value": f"{index}-1"},
+                                ],
+                            }
+                            for index, key in enumerate(keys)
+                        ],
+                    )
+                },
+            ),
+            agents=[],
+            for_each=[
+                ForEachDef(
+                    name="batch",
+                    type="for_each",
+                    source="workflow.input.items",
+                    **{"as": "item"},
+                    key_by="key" if key_by else None,
+                    max_concurrent=len(keys),
+                    agent=WorkflowStepDef(
+                        name="runner",
+                        workflow="child.yaml",
+                        input_mapping={"item": "{{ item | tojson }}"},
+                    ),
+                    routes=[RouteDef(to="$end")],
+                )
+            ],
+        )
+        events: list[WorkflowEvent] = []
+        emitter = WorkflowEventEmitter()
+        emitter.subscribe(events.append)
+        if redactor is not None:
+
+            def _register(event):
+                if event.type == "workflow_started":
+                    redactor.register(keys)
+
+            emitter.subscribe(_register)
+        dashboard = WebDashboard(emitter, host="127.0.0.1", port=0)
+        engine = WorkflowEngine(
+            config,
+            CopilotProvider(mock_handler=lambda *args: {}),
+            workflow_path=parent,
+            event_emitter=emitter,
+            web_dashboard=dashboard,
+            run_context=RunContext(bg_mode=True),
+            redactor=redactor,
+        )
+        return events, dashboard, engine
+
 
 class TestRegistrySubWorkflowResolution:
     """Tests for _resolve_subworkflow_path with registry references."""

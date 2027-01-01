@@ -129,6 +129,7 @@ _SCORE_MAX_LINES = 3
 
 #: Lines the gate section spends on things that are not prompt text: its
 #: heading, the truncation marker, the options line, and the "press g" hint.
+#: A non-root gate also spends one line on its path.
 #: Subtracted from the pane's height to leave the prompt everything else.
 _GATE_CHROME_LINES = 4
 
@@ -521,6 +522,12 @@ def _gate_section(gate: GateInfo, resolvable: bool, width: int, max_prompt_lines
         out.append(f"  {gate.agent_name}", style="dim")
     out.append("\n")
 
+    if gate.subworkflow_path:
+        path = Text("/".join(gate.subworkflow_path), style="dim")
+        path.truncate(max(1, width), overflow="ellipsis")
+        out.append_text(path)
+        out.append("\n")
+
     lines = [line for line in gate.prompt.splitlines() if line.strip()]
     shown = lines[: max(1, max_prompt_lines)]
     for index, line in enumerate(shown):
@@ -608,7 +615,7 @@ def _preview_text(
 
     gate = summary.gate
     if gate is not None:
-        budget = height - progress_lines - _GATE_CHROME_LINES
+        budget = height - progress_lines - _GATE_CHROME_LINES - bool(gate.subworkflow_path)
         if progress_lines:
             budget -= 1  # the blank line separating the two sections
         if cost_lines:
@@ -2399,9 +2406,8 @@ class RunsScreen(Screen):
         never presents another gate, and an unbounded wait would hold the
         resolve guard -- and the user -- indefinitely.
 
-        Compared on prompt rather than agent name: a questions node presents
-        every question under the same name, so the name alone cannot tell a
-        new question from the one just answered.
+        Presentation tokens and paths identify siblings even when their prompt
+        and options match. Legacy logs without tokens fall back to the prompt.
         """
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -2414,6 +2420,12 @@ class RunsScreen(Screen):
             gate = summary.gate
             if gate is None:
                 return None
-            if gate.prompt != after.prompt or gate.options != after.options:
+            if gate.prompt_id is not None and after.prompt_id is not None:
+                if (gate.prompt_id, gate.subworkflow_path) != (
+                    after.prompt_id,
+                    after.subworkflow_path,
+                ):
+                    return gate
+            elif gate.prompt != after.prompt or gate.options != after.options:
                 return gate
         return None

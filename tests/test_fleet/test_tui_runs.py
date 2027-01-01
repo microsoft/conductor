@@ -2448,6 +2448,67 @@ class TestAwaitNextGateThreading:
         assert seen_main_thread, "the gate re-read never ran"
         assert not any(seen_main_thread), "the gate re-read blocked the event loop"
 
+    @pytest.mark.parametrize("different", ["prompt_id", "path"])
+    async def test_identical_sibling_prompt_is_new_but_same_identity_is_not(
+        self, fleet_env: Path, tmp_path: Path, different: str
+    ) -> None:
+        record = _write_record(tmp_path, "aaaa0022", workflow_name="wf")
+        old = GateInfo("review", "Same?", ["yes"], [], "old", subworkflow_path=["batch[0]"])
+        same = GateInfo("review", "Same?", ["yes"], [], "old", subworkflow_path=["batch[0]"])
+        new = GateInfo(
+            "review",
+            "Same?",
+            ["yes"],
+            [],
+            "new" if different == "prompt_id" else "old",
+            subworkflow_path=["batch[1]"] if different == "path" else ["batch[0]"],
+        )
+        results = iter([same, new])
+
+        app = FleetApp()
+        async with app.run_test() as pilot:
+            await settle(pilot)
+            screen = app.screen
+            assert isinstance(screen, RunsScreen)
+            with (
+                patch("conductor.fleet.tui.screens.runs._NEXT_GATE_POLL_SECONDS", 0.01),
+                patch(
+                    "conductor.fleet.tui.screens.runs.derive_run_summary",
+                    side_effect=lambda _: _run_summary(
+                        total_cost_usd=None, gate=next(results, new), status="at-gate"
+                    ),
+                ),
+            ):
+                found = await screen._await_next_gate(record, after=old, timeout=0.5)
+        assert found == new
+
+
+def test_gate_preview_includes_literal_clipped_path_and_reserves_its_line() -> None:
+    from conductor.fleet.tui.screens.runs import _gate_section, _preview_text
+
+    gate = GateInfo(
+        "review",
+        "Q?",
+        ["yes"],
+        [],
+        subworkflow_path=["batch[***redacted***]", "inner[key]"],
+    )
+    text = _gate_section(gate, True, 22, 1)
+    assert "batch[***redacted***]" in text.plain
+    assert "inner[key]" not in text.plain
+    assert text.plain.splitlines()[1].endswith("…")
+    assert text.plain.splitlines()[2] == "Q?"
+    for path in ([], gate.subworkflow_path):
+        with_path = GateInfo(
+            "review", "\n".join(f"line {i}" for i in range(100)), [], [], subworkflow_path=path
+        )
+        parts = _preview_text(
+            _run_summary(total_cost_usd=None, gate=with_path, status="at-gate"),
+            height=10,
+            width=50,
+        )
+        assert len(parts.main.plain.splitlines()) <= 10
+
 
 # ---------------------------------------------------------------------------
 # Change launch directory (issue #477)
