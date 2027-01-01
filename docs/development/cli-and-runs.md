@@ -151,6 +151,47 @@ Implementation parity:
   tasks. The bounds assume a responsive loop; they don't guarantee interpreter exit.
   See [local retained workspace design](../design/local-retained-workspace.md#ownership-and-shutdown).
 
+### Kubernetes validation and recovery
+
+- With a Kubernetes environment, validate local workflows and their nested references without
+  network access after root acquisition. Missing nested registry references fail rather than
+  being fetched. An explicit GitHub registry root, including an ad hoc reference, may be
+  fetched before validation; a path into an incomplete registry cache may also trigger a snapshot
+  repair. OCI roots are opened locally. See
+  [validation source behavior](../cli-reference.md#conductor-validate). In
+  `src/conductor/cli/validate.py::_report_execution_resolution`, show the configured context,
+  namespace, runner image, storage settings and each Kubernetes profile's image and resources
+  even without Docker profiles. Render values literally and omit profile `env`. This report
+  does not verify connectivity, permissions or capacity.
+- `run` and `resume` enforce the [batch restrictions](execution-backends.md#kubernetes-batch-scripts)
+  independently of `validate`. `src/conductor/engine/kubernetes_api.py::connect` loads the
+  optional client only on connection. Use one trusted kubeconfig (`KUBECONFIG`, or
+  `~/.kube/config` only when unset), the named context and explicit namespace. No in-cluster
+  fallback, disabled TLS verification or exec credential plugins.
+- For `durable` and `on-failure` with a Kubernetes target, keep the same `CONDUCTOR_HOME`,
+  including workspace claims. Even before a late child gets a lease, the root checkpoint's
+  `workspace.kubernetes_reservation` binds the PVC name to the original `run_id`. Check both
+  before choosing a fallback event log. Preserve `workspace.kubernetes_target` across resumes:
+  a null fingerprint permits unrelated work, not Kubernetes access. Recheck it at admission.
+- Before the retained PVC POST, `src/conductor/engine/workspace_claim.py` records
+  `pending_kubernetes_create`. A lost reply can leave that local guard in force even after
+  the PID dies; a later 404 does not settle the request. A checkpoint with
+  `workspace.kubernetes_create_unconfirmed: true` also blocks resume. Never clear a claim,
+  edit a checkpoint or repeat the POST to bypass uncertainty.
+- For an issued workspace, verify the original bundle and PVC identity even if the child that
+  used it is no longer visible in preflight. Reconcile outstanding requests, owners and Pod
+  termination before recovery. Use a confirmed checkpoint with `conductor resume --from`
+  and the recorded environment, or preserve needed data and start a separate run.
+- Diagnose `command_not_found` against the **step image** and its PATH. For `outcome_unknown`,
+  inspect possible side effects before retrying. For an interrupted root step or group
+  member in a failure checkpoint, `restart.mode: fail` blocks resume; `rerun` can repeat the
+  effect even after confirmed Pod shutdown.
+
+Regression tests: `tests/test_cli/test_validate_environment.py`,
+`tests/test_cli/test_checkpoint.py::test_kubernetes_resume_refuses_before_log_fallback`,
+`tests/test_engine/test_workspace_claim.py`, `tests/test_engine/test_checkpoint_redaction.py`
+and `tests/test_engine/test_kubernetes_execution.py`.
+
 ### Registry cache and declared requirements
 
 - A GitHub-registry fetch (`src/conductor/registry/cache.py::fetch_workflow`) acquires the
@@ -595,12 +636,17 @@ Implementation parity:
   and warn-and-continue on a broken one; agreement is asserted by
   `tests/test_integration/test_install_script_extras.py`, which executes the real helpers.
   Python side: `tests/test_install_hint.py`.
+- Keep the optional `kubernetes` extra (`kr8s` and `httpx-ws`) in `ExtraName` and both
+  installers' allowlists (`--extras kubernetes` / `-Extras kubernetes`). Preserve recorded
+  extras by default, including when adding Kubernetes at the current version. Reject unknown
+  extras. A missing client must suggest `install_command("kubernetes")`, not a fixed pip command.
 - `src/conductor/cli/update.py` delegates upgrades to the install scripts; in-process self-upgrade
   is gone (on Windows the running interpreter sits in the venv being replaced). `--apply` spawns
   the installer detached and exits. `_print_extras_note` reports the installed extras, because
   `uv tool install --force` rewrites the whole requirement set (#441). The startup hint is
   suppressed by `CONDUCTOR_NO_UPDATE_CHECK=1`, `--silent`, `--help`/`--version`, and `update`
-  itself. Pinned by `tests/test_cli/test_update.py`.
+  itself. For `validate`, use only a fresh cached hint, never a network update check. Pinned by
+  `tests/test_cli/test_update.py`.
 - `install.ps1` diagnoses a Windows ARM64 dependency-build failure (#716) only from concrete
   evidence: a Windows ARM64 host (native evidence such as `PROCESSOR_ARCHITEW6432`, never this
   shell's bitness) AND uv output showing a failed source build of `tiktoken` or `cryptography`.

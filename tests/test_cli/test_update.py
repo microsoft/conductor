@@ -970,6 +970,29 @@ class TestUpdateCommand:
 class TestUpdateHintCLI:
     """CLI tests for update hint integration in ``main()`` callback."""
 
+    @pytest.mark.parametrize("cache", ["missing", "expired", "fresh"])
+    def test_validate_uses_only_cached_updates(
+        self, tmp_workflow_file: Path, cache_dir: Path, cache: str
+    ) -> None:
+        # Requirement: validate may show a fresh hint but must never request release metadata.
+        if cache != "missing":
+            checked_at = datetime.now(UTC) - timedelta(days=2 if cache == "expired" else 0)
+            (cache_dir / "update-check.json").write_text(
+                json.dumps({"version": "99.0.0", "checked_at": checked_at.isoformat()})
+            )
+        console, buf = _make_console()
+        args = ["--quiet", "validate", str(tmp_workflow_file)]
+        with (
+            patch("conductor.cli.app.console", console),
+            patch("sys.argv", ["conductor", *args]),
+            patch("urllib.request.urlopen", side_effect=OSError) as request,
+        ):
+            result = runner.invoke(app, args)
+
+        assert result.exit_code == 0, result.output
+        request.assert_not_called()
+        assert ("99.0.0" in buf.getvalue()) == (cache == "fresh")
+
     def test_hint_appears_in_tty_non_silent(self, cache_dir: Path) -> None:
         """Hint is called when console.is_terminal is True and not silent."""
         mock_console = MagicMock(spec=Console)

@@ -73,7 +73,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
 
     from conductor.bundle.oci_source import OciWorkflowFiles
-    from conductor.config.environment import ResolvedEnvironment
+    from conductor.config.environment import ProfileDefinition, ResolvedEnvironment
     from conductor.config.schema import ProviderName, RuntimeConfig, StepDef, WorkflowConfig
     from conductor.engine.run_manifest import RunPreflight
     from conductor.plugins.registry import ResolvedPlugin
@@ -92,6 +92,7 @@ class _EnvironmentValidationContext(TypedDict):
     packed_configs: NotRequired[dict[tuple[str, str], WorkflowConfig]]
     packed_warnings: NotRequired[dict[tuple[str, str, int, frozenset[str]], list[str]]]
     external_visits: NotRequired[int]
+    file_backends: NotRequired[dict[str, set[str]]]
 
 
 # Shared Jinja2 environment used purely for AST parsing of template strings.
@@ -430,13 +431,15 @@ def validate_workflow_config(
     errors.extend(profile_errors)
     warnings.extend(profile_warnings)
 
-    docker_errors, docker_warnings = _validate_docker_profiles(
+    if _subworkflow_depth == 0:
+        _environment_context["file_backends"] = {}
+    backend_errors, backend_warnings = _validate_backend_profiles(
         config,
         _environment_context,
         _root_runtime,
     )
-    errors.extend(docker_errors)
-    warnings.extend(docker_warnings)
+    errors.extend(backend_errors)
+    warnings.extend(backend_warnings)
 
     if _subworkflow_depth and config.workflow.workspace is not None:
         errors.append(
@@ -640,6 +643,15 @@ def validate_workflow_config(
         )
         errors.extend(sub_errors)
         warnings.extend(sub_warnings)
+
+    if _subworkflow_depth == 0:
+        for name, backends in sorted(_environment_context.get("file_backends", {}).items()):
+            if "kubernetes" in backends and len(backends) > 1:
+                warnings.append(
+                    f"environment '{name}' uses independent file backends "
+                    f"({', '.join(sorted(backends))}); there is no filesystem synchronization. "
+                    "Context JSON outputs are shared unchanged."
+                )
 
     # Validate workflow output references
     output_errors = _validate_output_references(
@@ -874,21 +886,12 @@ def _continuation_placement_errors(
             "with continue-as-new"
         )
     environments = (environment_context or {}).get("environments") or {}
-    workflow_profile = (
-        config.workflow.defaults.execution.profile
-        if config.workflow.defaults.execution is not None
-        else None
-    )
     for environment_name in sorted(environments):
         environment = environments[environment_name]
         if environment is None:
             continue
         for key, step in _executable_steps(config):
-            step_profile = step.execution.profile if step.execution is not None else None
-            profile_name = step_profile or workflow_profile or environment.document.default
-            if profile_name is None:
-                continue
-            definition = environment.document.profiles.get(profile_name)
+            definition = _selected_profile((key, step), config, environment)
             if definition is not None and definition.backend != "local":
                 errors.append(
                     f"{prefix} but step '{key}' resolves to the '{definition.backend}' "
@@ -2106,23 +2109,11 @@ def _secret_step_consumers(
     Labels match the manifest's executable-step identity keys, so a validator
     message and the compiled run manifest name the same step identically.
     """
-    consumers: list[tuple[str, ExecutableStepBase]] = []
-    for step in config.agents:
-        if (
-            isinstance(step, ExecutableStepBase)
-            and step.execution is not None
-            and step.execution.secrets
-        ):
-            consumers.append((step.name, step))
-    for group in config.for_each:
-        step = group.agent
-        if (
-            isinstance(step, ExecutableStepBase)
-            and step.execution is not None
-            and step.execution.secrets
-        ):
-            consumers.append((f"for_each.{group.name}.agent", step))
-    return consumers
+    return [
+        (key, step)
+        for key, step in _executable_steps(config)
+        if step.execution is not None and step.execution.secrets
+    ]
 
 
 def _delivery_collision_errors(
@@ -2207,21 +2198,11 @@ def _validate_secret_references(
         if context["explicit"]
         else None
     )
-    workflow_profile = (
-        config.workflow.defaults.execution.profile
-        if config.workflow.defaults.execution is not None
-        else None
-    )
 
     def backend_for(key: str, step: ExecutableStepBase) -> str | None:
         if environment is None:
             return None
-        name = (
-            (step.execution.profile if step.execution is not None else None)
-            or workflow_profile
-            or environment.document.default
-        )
-        definition = environment.document.profiles.get(name) if name is not None else None
+        definition = _selected_profile((key, step), config, environment)
         return definition.backend if definition is not None else None
 
     local_mcp_consumer = any(
@@ -2426,8 +2407,7 @@ def _validate_secret_references(
         # are reported here (not assumed to have failed compilation): only
         # the root manifest is compiled before this validator recursively
         # re-runs on child workflows, so a child reference has no compilation
-        # choke point above it. The allow list — which the compiler does not
-        # check — and unset sources are likewise reported here.
+        # choke point above it. Check allow lists and unset sources here too.
         environments = context["environments"] or {}
         environment = next((item for item in environments.values() if item is not None), None)
         if environment is None:
@@ -2445,12 +2425,8 @@ def _validate_secret_references(
                     f"in environment '{environment.name}'."
                 )
                 continue
-            if binding.allow is not None and scope not in binding.allow:
-                allowed = ", ".join(binding.allow) if binding.allow else "none"
-                errors.append(
-                    f"Secret '{reference}' cannot be used by {scope} consumer "
-                    f"'{consumer}': binding allow list is [{allowed}]."
-                )
+            if error := binding.allow_error(reference, scope, consumer):
+                errors.append(error)
         for name, binding in sorted(bindings.items()):
             env_var = binding.source.env
             if env_var is not None and os.environ.get(env_var) is None:
@@ -2595,14 +2571,24 @@ def _validate_profile_references(
 
 
 def _executable_steps(config: WorkflowConfig) -> list[tuple[str, ExecutableStepBase]]:
-    steps: list[tuple[str, ExecutableStepBase]] = []
-    for step in config.agents:
-        if isinstance(step, ExecutableStepBase):
-            steps.append((step.name, step))
-    for group in config.for_each:
-        if isinstance(group.agent, ExecutableStepBase):
-            steps.append((f"for_each.{group.name}.agent", group.agent))
-    return steps
+    # Delay the engine import until config initialization has finished.
+    from conductor.engine.run_manifest import _iter_executable_steps
+
+    return _iter_executable_steps(config)
+
+
+def _selected_profile(
+    placement: tuple[str, ExecutableStepBase],
+    config: WorkflowConfig,
+    environment: ResolvedEnvironment,
+) -> ProfileDefinition | None:
+    """Skip secondary checks for profiles already diagnosed by the placement check."""
+    from conductor.engine.run_manifest import resolve_step_profile
+
+    try:
+        return resolve_step_profile(placement, config.workflow.defaults, environment)[1]
+    except ConfigurationError:
+        return None
 
 
 def _validate_workspace_policy(
@@ -2652,14 +2638,10 @@ def _validate_workspace_policy(
     for environment_name, environment in sorted((context["environments"] or {}).items()):
         if environment is None:
             continue
-        default_execution = config.workflow.defaults.execution
-        default_profile = default_execution.profile if default_execution is not None else None
         has_local = False
         local_checks_passed = True
         for key, step in _executable_steps(config):
-            profile = step.execution.profile if step.execution is not None else None
-            profile_name = profile or default_profile or environment.document.default
-            definition = environment.document.profiles.get(profile_name) if profile_name else None
+            definition = _selected_profile((key, step), config, environment)
             if definition is None:
                 continue  # Profile resolution already reports the missing profile.
             if not isinstance(step, (AgentDef, ScriptStepDef, MCPStepDef, WorkflowStepDef)):
@@ -2714,7 +2696,7 @@ def _validate_workspace_policy(
     return errors, warnings
 
 
-def _validate_docker_profiles(
+def _validate_backend_profiles(
     config: WorkflowConfig,
     context: _EnvironmentValidationContext,
     root_runtime: RuntimeConfig | None = None,
@@ -2722,7 +2704,9 @@ def _validate_docker_profiles(
     from conductor.engine.run_manifest import (
         _require_agent_backend_capability,
         _require_mcp_backend_capability,
+        _require_script_backend_capability,
         _validate_docker_step_environment,
+        resolve_step_profile,
     )
 
     if not context["explicit"] and not _profile_references(config):
@@ -2735,27 +2719,30 @@ def _validate_docker_profiles(
     errors: list[str] = []
     warnings: list[str] = []
     steps = _executable_steps(config)
-    workflow_profile = (
-        config.workflow.defaults.execution.profile
-        if config.workflow.defaults.execution is not None
-        else None
-    )
 
     for environment_name in sorted(environments):
         environment = environments[environment_name]
         if environment is None:
             continue
 
+        file_backends = context.setdefault("file_backends", {}).setdefault(environment_name, set())
         resolved: list[tuple[str, ExecutableStepBase, str, str]] = []
         for key, step in steps:
-            step_profile = step.execution.profile if step.execution is not None else None
-            profile_name = step_profile or workflow_profile or environment.document.default
-            if profile_name is None:
-                continue
-            definition = environment.document.profiles.get(profile_name)
-            if definition is None:
+            try:
+                profile_name, definition = resolve_step_profile(
+                    (key, step), config.workflow.defaults, environment
+                )
+            except ConfigurationError as exc:
+                if context["explicit"]:
+                    errors.append(str(exc))
                 continue
             resolved.append((key, step, profile_name, definition.backend))
+            if isinstance(step, (AgentDef, MCPStepDef, ScriptStepDef)) and definition.backend in {
+                "local",
+                "docker",
+                "kubernetes",
+            }:
+                file_backends.add(definition.backend)
             if isinstance(step, AgentDef):
                 try:
                     _require_agent_backend_capability(
@@ -2775,7 +2762,12 @@ def _validate_docker_profiles(
                     _require_mcp_backend_capability(key, definition.backend)
                 except ConfigurationError as exc:
                     errors.append(f"environment '{environment_name}': {exc}")
-            elif definition.backend != "local" and not isinstance(step, ScriptStepDef):
+            elif isinstance(step, ScriptStepDef):
+                try:
+                    _require_script_backend_capability(key, step, definition)
+                except ConfigurationError as exc:
+                    errors.append(f"Step '{key}' in environment '{environment_name}': {exc}")
+            elif definition.backend != "local":
                 errors.append(
                     f"Step '{key}' resolves to backend '{definition.backend}' in environment "
                     f"'{environment_name}', but this step requires the local backend."
@@ -2878,8 +2870,9 @@ def _validate_subworkflow_refs(
     """Validate all ``type: workflow`` agent references in *config*.
 
     For local paths, checks that the file exists. For registry references,
-    fetches the workflow to the local cache and recursively validates the
-    full composition tree. Cycle detection uses inode identity so that the
+    resolves the workflow (cache-only for Kubernetes environments) and
+    recursively validates the full composition tree. Cycle detection uses
+    inode identity so that the
     same file referenced via different cases (on case-insensitive
     filesystems like macOS/Windows) or via symlinks resolves to the same
     canonical key.
@@ -2913,6 +2906,10 @@ def _validate_subworkflow_refs(
     warnings: list[str] = []
 
     composed = oci_files is not None and oci_files.source.composition is not None
+    offline = any(
+        env is not None and env.document.kubernetes is not None
+        for env in ((_environment_context or {}).get("environments") or {}).values()
+    )
     if not composed and _depth >= _MAX_SUBWORKFLOW_VALIDATION_DEPTH:
         warnings.append(
             f"Sub-workflow validation depth limit "
@@ -2952,13 +2949,13 @@ def _validate_subworkflow_refs(
                         _environment_context.get("external_visits", 0) + 1
                     )
                 sub_path, file_ref, ref_errors = _resolve_subworkflow_ref_for_validation(
-                    workflow_ref, label, base_dir, oci_external=True
+                    workflow_ref, label, base_dir, oci_external=True, offline=offline
                 )
             else:
                 sub_path, child_files = child.path, child.files
         else:
             sub_path, file_ref, ref_errors = _resolve_subworkflow_ref_for_validation(
-                workflow_ref, label, base_dir
+                workflow_ref, label, base_dir, offline=offline
             )
         errors.extend(ref_errors)
         if sub_path is None:
@@ -3135,6 +3132,7 @@ def _resolve_subworkflow_ref_for_validation(
     base_dir: Path,
     *,
     oci_external: bool = False,
+    offline: bool = False,
 ) -> tuple[Path | None, bool, list[str]]:
     """Resolve a ``workflow:`` field value to a local path for validation.
 
@@ -3147,6 +3145,7 @@ def _resolve_subworkflow_ref_for_validation(
         base_dir: Base directory for relative path resolution.
         oci_external: Skip file and sibling lookup for an explicit registry
             child of an OCI workflow; registry acquisition is unchanged.
+        offline: Require a cached registry child and skip sibling downloads.
 
     Returns:
         Resolved path (or None), whether a file reference selected it, and errors.
@@ -3175,7 +3174,7 @@ def _resolve_subworkflow_ref_for_validation(
     looks_like_file = "@" not in workflow_ref and (
         "/" in workflow_ref or "\\" in workflow_ref or candidate.suffix.lower() in {".yaml", ".yml"}
     )
-    if looks_like_file and not oci_external:
+    if looks_like_file and not oci_external and not offline:
         try:
             auto_fetched = auto_fetch_relative_workflow(candidate)
         except RegistryError as exc:
@@ -3195,10 +3194,13 @@ def _resolve_subworkflow_ref_for_validation(
         errors.append(f"{label}: sub-workflow file not found: '{candidate}'")
         return None, False, errors
 
-    # Named registry or ad-hoc reference: fetch (uses cache; makes network
-    # request on first access).
+    # Named registry or ad-hoc reference: keep Kubernetes validation cache-only.
     try:
-        sub_path = resolve_and_fetch(resolved)
+        sub_path = (
+            resolve_and_fetch(resolved, allow_network=False)
+            if offline
+            else resolve_and_fetch(resolved)
+        )
     except RegistryError as exc:
         errors.append(f"{label}: failed to fetch sub-workflow '{workflow_ref}': {exc}")
         return None, False, errors

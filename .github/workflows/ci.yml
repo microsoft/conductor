@@ -17,6 +17,8 @@
 #                    Windows + Ubuntu (opt-in pytest marker; ~90s)
 # - docker-integration: Real-daemon integration lane for the Docker runner
 #                    backend (opt-in pytest marker; serialized on Ubuntu)
+# - kubernetes-integration: Native kind integration lane on amd64 and arm64
+#                           with a mandatory JUnit completeness check
 # - web-bg-smoke: Real `uv tool install` + `conductor run --web-bg` launcher
 #                 smoke test on Windows + Ubuntu (issue #447)
 
@@ -81,9 +83,8 @@ jobs:
         run: uv python install ${{ env.PYTHON_VERSION }}
 
       - name: Install dependencies
-        # The telemetry extra installs opentelemetry-sdk so ty can resolve the
-        # TYPE_CHECKING imports under src/conductor/telemetry/.
-        run: uv sync --group dev --extra telemetry
+        # Install extras whose TYPE_CHECKING imports ty must resolve.
+        run: uv sync --group dev --extra telemetry --extra kubernetes
 
       - name: Run ty type checker
         run: uv run ty check src
@@ -181,7 +182,7 @@ jobs:
         # already deselected via PYTEST_DEFAULT_MARKERS in the Makefile: this
         # job invokes pytest directly, and the real-daemon lane must run only
         # in the dedicated serialized docker-integration job below.
-        run: uv run pytest -n ${{ matrix.workers || 2 }} --dist loadfile ${{ matrix.coverage && '--cov=src/conductor --cov-report=xml --cov-report=term-missing' || '' }} -m "not real_api and not install_scripts and not performance and not docker_integration"
+        run: uv run pytest -n ${{ matrix.workers || 2 }} --dist loadfile ${{ matrix.coverage && '--cov=src/conductor --cov-report=xml --cov-report=term-missing' || '' }} -m "not real_api and not install_scripts and not performance and not docker_integration and not kubernetes_integration"
         env:
           # Fake API key for mock tests to prevent accidental real API calls.
           # Real API tests (marked with @pytest.mark.real_api) are excluded from CI
@@ -429,6 +430,164 @@ jobs:
             echo "launch gate reported the child never wrote its run record"
             exit 1
           fi
+
+  kubernetes-integration:
+    name: Kubernetes Integration (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    needs: [lint, typecheck]
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: amd64
+            machine: x86_64
+            kind-sha256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+          - os: ubuntu-24.04-arm
+            arch: arm64
+            machine: aarch64
+            kind-sha256: 20022bee6cfcd5086cb7234d218e3454e6090022f2a8f55d1fa7fcf42c3867a2
+    env:
+      KIND_VERSION: "0.33.0"
+      KIND_ARCH: ${{ matrix.arch }}
+      EXPECTED_MACHINE: ${{ matrix.machine }}
+      KIND_SHA256: ${{ matrix.kind-sha256 }}
+      UV_PYTHON: "3.12"
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "latest"
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install "$UV_PYTHON"
+
+      - name: Install dependencies
+        run: uv sync --locked --group dev --extra telemetry --extra kubernetes
+
+      - name: Install pinned kind binary
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "${EXPECTED_MACHINE}"
+          KIND_BINARY="$RUNNER_TEMP/kind-bin/kind"
+          install -d -m 700 "$(dirname "${KIND_BINARY}")"
+          curl --fail --location --retry 3 --output "${KIND_BINARY}" \
+            "https://github.com/kubernetes-sigs/kind/releases/download/v${KIND_VERSION}/kind-linux-${KIND_ARCH}"
+          echo "${KIND_SHA256}  ${KIND_BINARY}" | sha256sum -c -
+          chmod 700 "${KIND_BINARY}"
+          "${KIND_BINARY}" version
+          echo "$(dirname "${KIND_BINARY}")" >> "$GITHUB_PATH"
+          echo "KIND_JUNIT=$RUNNER_TEMP/kind-$KIND_ARCH.xml" >> "$GITHUB_ENV"
+
+      - name: Run Kubernetes integration tests
+        # The fixture finalizers remove only their verified cluster and images on failure.
+        run: |
+          set -euo pipefail
+          rm -f "${KIND_JUNIT}"
+          TMPDIR=$(mktemp -d "$RUNNER_TEMP/kind-pytest.XXXXXXXX")
+          export TMPDIR
+          uv run --locked --extra kubernetes --extra telemetry pytest -p no:cacheprovider -n 0 -vv --log-level=INFO -m kubernetes_integration --junitxml="${KIND_JUNIT}" tests/test_execution/test_kubernetes_integration.py
+
+      - name: Verify Kubernetes integration JUnit report
+        run: |
+          set -euo pipefail
+          uv run --locked --no-sync python - <<'PY'
+          import os
+          import re
+          import xml.etree.ElementTree as ElementTree
+          from pathlib import Path
+
+          report = Path(os.environ["KIND_JUNIT"])
+
+          def abort(message: str) -> None:
+              print(f"::error::{message}")
+              raise SystemExit(1)
+
+          try:
+              payload = report.read_text(encoding="utf-8-sig") if report.is_file() else ""
+          except UnicodeDecodeError:
+              abort("Kubernetes JUnit report must be UTF-8")
+          if not payload.strip():
+              abort("Kubernetes JUnit report is missing or empty")
+          encoding = re.match(r"""<\?xml\s[^?]*encoding\s*=\s*['"]([^'"]+)""", payload)
+          if "\0" in payload or (encoding and encoding[1].lower() != "utf-8"):
+              abort("Kubernetes JUnit report must be UTF-8")
+          if "<!DOCTYPE" in payload.upper() or "<!ENTITY" in payload.upper():
+              abort("Kubernetes JUnit report must not contain a DTD or entity declaration")
+          try:
+              root = ElementTree.fromstring(payload)
+          except ElementTree.ParseError:
+              abort("Kubernetes JUnit report is malformed")
+          suites = list(root.iter("testsuite"))
+          if len(suites) != 1:
+              abort("Kubernetes JUnit report must contain exactly one test suite")
+          suite = suites[0]
+          cases = list(suite.iter("testcase"))
+          if not cases:
+              abort("Kubernetes JUnit report contains no test cases")
+
+          counts = {
+              "tests": len(cases),
+              "failures": sum(case.find("failure") is not None for case in cases),
+              "errors": sum(case.find("error") is not None for case in cases),
+              "skipped": sum(case.find("skipped") is not None for case in cases),
+          }
+          for key, expected in counts.items():
+              try:
+                  observed = int(suite.get(key, ""))
+              except ValueError:
+                  abort(f"Kubernetes JUnit suite has an invalid {key} count")
+              if observed != expected:
+                  abort(f"Kubernetes JUnit suite has a misleading {key} count")
+          if any(counts[key] for key in ("failures", "errors", "skipped")):
+              abort("Kubernetes integration requires every collected case to pass without skips")
+
+          node_ids = []
+          for case in cases:
+              classname = case.get("classname", "")
+              name = case.get("name", "")
+              if not classname or not name:
+                  abort("Kubernetes JUnit report contains a testcase without a node ID")
+              node_ids.append(f"{classname.replace('.', '/')}.py::{name}")
+          if len(node_ids) != len(set(node_ids)):
+              abort("Kubernetes JUnit report contains duplicate testcase node IDs")
+          observed_ids = set(node_ids)
+          module = "tests/test_execution/test_kubernetes_integration.py"
+          stream_ids = [
+              "test_stream_identity",
+              "test_stream_bulk_then_early",
+              *[f"test_stream_literal_status[{code}]" for code in (0, 42, 125, 126, 127, -15)],
+              *[f"test_stream_refusal[{case}]" for case in ("cwd", "env", "missing", "interpreter", "version")],
+              *[f"test_stream_unusable_install[{fault}]" for fault in ("mode", "uid")],
+              "test_stream_interruption",
+          ]
+          direct_ids = [
+              "test_backend_protocol_completed",
+              "test_backend_protocol_disconnect",
+              "test_backend_protocol_bad_init",
+              "test_cancel_uid_external",
+              "test_cancel_uid_timeout",
+              "test_placement_rwo",
+              "test_placement_rwx",
+              "test_rbac_denied[no_pvc_create]",
+              "test_rbac_denied[no_exec]",
+              *[f"test_retain_marker[{damage}]" for damage in ("lost", "replaced", "active", "consumer")],
+          ]
+          cli_ids = ["test_cli_shared", "test_cli_resume", "test_cli_refuse"]
+          required_ids = {f"{module}::{name}" for name in (*stream_ids, *direct_ids, *cli_ids)}
+          missing = sorted(required_ids - observed_ids)
+          if missing:
+              for node_id in missing:
+                  print(f"::error::Missing required Kubernetes JUnit case: {node_id}")
+              raise SystemExit(1)
+          print(f"Verified {len(cases)} passed Kubernetes cases, including {len(required_ids)} required IDs.")
+          PY
 
   docker-integration:
     name: Docker Integration

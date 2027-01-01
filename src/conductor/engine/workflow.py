@@ -45,11 +45,14 @@ from conductor.config.schema import (
     resolve_gate_timeout_seconds,
 )
 from conductor.duration import parse_duration
+from conductor.engine import kubernetes_api
 from conductor.engine.bundle_prep import (
     compose_oci_bundle,
+    materialize_run_bundle,
     oci_local_dependencies,
     packed_workflows,
     prepare_run_bundle,
+    requires_remote_bundle,
 )
 from conductor.engine.checkpoint import (
     ACCOUNTING_VERSION,
@@ -58,6 +61,7 @@ from conductor.engine.checkpoint import (
     CheckpointTrigger,
     parse_working_dir_base,
     require_checkpoint_version,
+    validate_kubernetes_reservation,
 )
 from conductor.engine.context import WorkflowContext
 from conductor.engine.execution_resolution import ExecutionResolver, ExecutionResolverSession
@@ -74,10 +78,12 @@ from conductor.engine.pricing import ModelPricing, provider_pricing_host
 from conductor.engine.realm_credentials import resolve_realm_credentials
 from conductor.engine.router import Router, RouteResult
 from conductor.engine.run_manifest import (
+    BACKEND_CAPABILITY_PROVIDERS,
     compile_run_manifest,
     executable_step_identity,
     manifest_semantic_digest,
     remote_dialog_error,
+    resolve_step_profile,
     script_step_backends,
 )
 from conductor.engine.secrets import SecretValueCache
@@ -117,9 +123,15 @@ from conductor.execution import (
     WorkspaceLease,
 )
 from conductor.execution.backend import AgentValidationCycle, SupportsAgentValidationCycle
-from conductor.execution.errors import ContinuationUnavailable
+from conductor.execution.errors import ContinuationUnavailable, ExecutionSpecError
 from conductor.execution.local import LocalRunnerBackend
 from conductor.execution.types import LocalWorkspaceBinding, ManagedWorkspaceContext, McpServerSpec
+from conductor.execution.workspace_paths import (
+    WORKSPACE,
+    VerifiedDirectory,
+    map_workspace_directory,
+    workspace_source_paths,
+)
 from conductor.executor import questions as questions_mod
 from conductor.executor.agent import AgentExecutor
 from conductor.executor.decision import DecisionExecutor
@@ -1219,6 +1231,7 @@ class WorkflowEngine:
         # (issue #244) also set _last_checkpoint_path, so it can no longer
         # double as "the dashboard-stop handler already ran".
         self._dashboard_stop_handled: bool = False
+        self._stop_redactor: RunRedactor | None = None
         self._dashboard_stop_workspace: (
             tuple[dict[str, WorkspaceIdentity], frozenset[str]] | None
         ) = None
@@ -1404,42 +1417,49 @@ class WorkflowEngine:
             # which never probes the host. Lexical containment above is the host-side
             # guarantee for the returned translation provenance.
             if prefix is not None:
-                return (PurePosixPath("/workspace") / address).as_posix()
+                return (PurePosixPath(WORKSPACE) / address).as_posix()
             return str(tree / logical)
         if live is None:
             raise ConfigurationError("OCI execution has no writable local projection.")
         return checked_live_directory(live, address, prefix=scope)
 
     def _oci_container_directory(self, rendered: str | None) -> str:
-        from conductor.execution.docker_paths import VerifiedDockerDirectory
-
         assert self._oci_files is not None
         translated = self._oci_directory(rendered, docker=True, working_directory=True)
         if self._oci_files.source.composition is not None:
-            return VerifiedDockerDirectory(translated)
+            return VerifiedDirectory(translated)
         path = Path(translated)
         logical = path.relative_to(self._oci_files.source.store_path / "tree")
-        container = PurePosixPath("/workspace") / logical.as_posix()
-        return VerifiedDockerDirectory(container.as_posix())
+        container = PurePosixPath(WORKSPACE) / logical.as_posix()
+        return VerifiedDirectory(container.as_posix())
 
-    def _docker_invocation_context(self, context: dict[str, Any]) -> dict[str, Any]:
-        from conductor.execution.docker_paths import docker_source_paths
+    def _mounted_script_directory(self, rendered: str | None, *, root: str) -> str:
+        try:
+            mapped = map_workspace_directory(rendered, root)
+        except ExecutionSpecError as exc:
+            raise ConfigurationError(str(exc)) from exc
+        if self._oci_files is not None:
+            return self._oci_container_directory(mapped)
+        return mapped
 
+    def _mounted_invocation_context(self, context: dict[str, Any]) -> dict[str, Any]:
         bundle = self._execution_session.run_bundle
         if bundle is None or self.workflow_path is None or "workflow" not in context:
             return context
         if self._oci_files is not None:
             logical = self._oci_files.owner(self.workflow_path).removeprefix("tree/")
-            path = PurePosixPath("/workspace") / self._oci_files.workspace_prefix / logical
+            path = PurePosixPath(WORKSPACE) / self._oci_files.workspace_prefix / logical
         else:
-            candidates = docker_source_paths(self.workflow_path, bundle)
+            candidates = workspace_source_paths(self.workflow_path, bundle)
             if not candidates:
-                raise ConfigurationError("Docker workflow is outside the staged run bundle.")
+                raise ConfigurationError("Workflow is outside the staged run bundle.")
             path = PurePosixPath(candidates[0])
         return {
             **context,
             "workflow": {**context["workflow"], "file": str(path), "dir": str(path.parent)},
         }
+
+    _docker_invocation_context = _mounted_invocation_context
 
     def _set_oci_workflow_context(self) -> None:
         if self._oci_files is None or self.workflow_path is None:
@@ -1450,7 +1470,7 @@ class WorkflowEngine:
         )
         live = self._oci_live_root()
         if live is None:
-            file = PurePosixPath("/workspace") / logical
+            file = PurePosixPath(WORKSPACE) / logical
         else:
             candidate = live / logical
             scope = prefix if self._oci_files.source.composition is not None else None
@@ -3092,10 +3112,11 @@ class WorkflowEngine:
             agent.name,
             for_each_group=for_each_group,
         )
-        lease = self._execution_session.lease_for_backend(
-            self._execution_resolver.manifest.profiles[
-                executable_step_identity(agent.name, for_each_group=for_each_group)
-            ].backend
+        key = executable_step_identity(agent.name, for_each_group=for_each_group)
+        backend_name = self._execution_resolver.manifest.profiles[key].backend
+        lease = self._execution_session.lease_for_backend(backend_name)
+        kubernetes = self._execution_resolver.kubernetes_spec_for_step(
+            agent.name, for_each_group=for_each_group
         )
         secret_env = self._execution_resolver.secret_env_for_step(
             agent.name,
@@ -3110,9 +3131,6 @@ class WorkflowEngine:
                 suggestion="Remove the duplicate from the step's 'env' mapping or choose a "
                 "different secret delivery name.",
             )
-        backend_name = self._execution_resolver.manifest.profiles[
-            executable_step_identity(agent.name, for_each_group=for_each_group)
-        ].backend
         binding = (
             backend.local_workspace_binding(lease)
             if isinstance(backend, LocalRunnerBackend) and lease is not None
@@ -3120,20 +3138,25 @@ class WorkflowEngine:
         )
         raw_cwd = self._selected_working_dir(agent.working_dir)
         mapper: Callable[[str | None], str] | None = None
-        if backend_name == "docker":
-            context = self._docker_invocation_context(context)
-        if self._oci_files is not None:
-            mapper = (
-                self._oci_container_directory
-                if backend_name == "docker"
-                else partial(self._oci_directory, working_directory=True)
-            )
-        elif backend_name == "docker" and self._execution_session.run_bundle is not None:
-            from conductor.execution.docker import _map_working_dir
+        if requires_remote_bundle(backend_name, backend):
+            bundle = self._execution_session.run_bundle
+            if bundle is None or self.workflow_path is None:
+                raise ConfigurationError("Mounted script requires a run bundle and workflow file.")
+            context = self._mounted_invocation_context(context)
+            if backend_name == "docker":
+                # Docker also permits image directories outside the mount for non-OCI runs.
+                if self._oci_files is not None:
+                    mapper = self._oci_container_directory
+                else:
+                    from conductor.execution.docker import _map_working_dir
 
-            root = self._execution_session.run_bundle.root
-            raw_cwd = "." if raw_cwd is None else raw_cwd
-            mapper = partial(_map_working_dir, root=root)
+                    raw_cwd = "." if raw_cwd is None else raw_cwd
+                    mapper = partial(_map_working_dir, root=bundle.root)
+            else:
+                root = self._oci_files.run_base.as_posix() if self._oci_files else bundle.root
+                mapper = partial(self._mounted_script_directory, root=root)
+        elif self._oci_files is not None:
+            mapper = partial(self._oci_directory, working_directory=True)
         elif binding is not None:
             local_mapper = self._local_workspace_mapper(binding)
             context = self._local_invocation_context(context, local_mapper)
@@ -3147,28 +3170,22 @@ class WorkflowEngine:
             if mapper is None:
                 mapper = self._script_local_directory
             agent = agent.model_copy(update={"working_dir": raw_cwd})
-        attempt_id = self._in_flight_attempts.get(agent.name)
-        if attempt_id is None and (
-            binding is not None or self._workspace_persistence() is not None
+        attempt_id = None
+        if (
+            binding is not None
+            or kubernetes is not None
+            or (self._workspace_persistence() is not None and backend_name != "local")
         ):
-            attempt_id = self._mint_attempt(agent.name)
+            attempt_id = self._in_flight_attempts.get(key) or self._mint_attempt(key)
         return await self.limits.wait_for_with_timeout(
             self._execution_session.invoke(
                 self.script_executor.execute(
                     agent,
                     context,
-                    attempt_id=(
-                        attempt_id
-                        if binding is not None
-                        or (self._workspace_persistence() is not None and backend_name != "local")
-                        else None
-                    ),
+                    attempt_id=attempt_id,
                     on_dispatch=(
                         lambda: self._execution_session.record_backend_execution(
-                            backend_name,
-                            step=executable_step_identity(
-                                agent.name, for_each_group=for_each_group
-                            ),
+                            backend_name, step=key
                         )
                     )
                     if binding is not None or backend.capabilities().retained_workspace
@@ -3177,6 +3194,7 @@ class WorkflowEngine:
                     backend=backend,
                     secret_env=secret_env,
                     working_directory_mapper=mapper,
+                    kubernetes=kubernetes,
                     execution=self._execution_resolver.execution_spec_for_step(
                         agent.name,
                         for_each_group=for_each_group,
@@ -5073,6 +5091,56 @@ class WorkflowEngine:
             return policy.persistence
         return None
 
+    def _restore_kubernetes_workspace(
+        self, checkpoint: CheckpointData, identity: WorkspaceIdentity | None
+    ) -> None:
+        """Restore the original reservation before taking a local claim, even without a lease."""
+        session = self._execution_session
+        options = session.environment.document.kubernetes
+        if options is None:
+            if identity is not None:
+                raise CheckpointError("Missing environment for retained Kubernetes workspace.")
+            return
+        validate_kubernetes_reservation(checkpoint)
+        if self._run_id != checkpoint.run_id:
+            raise CheckpointError("Kubernetes root run_id does not match the checkpoint run_id.")
+        assert checkpoint.workspace is not None
+        target = checkpoint.workspace.get("kubernetes_target")
+        session.restore_kubernetes_target(target)
+        if identity is None:
+            # An unrelated step may checkpoint again before the first Kubernetes consumer.
+            return
+        provider = BACKEND_CAPABILITY_PROVIDERS.get(identity.backend)
+        if (
+            provider is None
+            or not provider.capabilities().retained_workspace
+            or not requires_remote_bundle(identity.backend, provider)
+        ):
+            raise CheckpointError("Cannot restore the retained Kubernetes workspace.")
+        try:
+            current = kubernetes_api.local_target(options.context, options.namespace)
+        except ExecutionSpecError as exc:
+            raise CheckpointError("Cannot verify the retained Kubernetes target.") from exc
+        if target != current:
+            raise CheckpointError("Kubernetes target missing or mismatched; verify ownership.")
+        # A previously late child may not be visible in this generation's preflight.
+        session.retained_participants.add(identity.backend)
+
+    def _check_child_script_secrets(self, config: WorkflowConfig) -> None:
+        """Check known Kubernetes deliveries before allocating their shared root volume."""
+        session = self._execution_session
+        for step in config.agents:
+            if not isinstance(step, ScriptStepDef) or not step.execution:
+                continue
+            if not step.execution.secrets:
+                continue
+            _, profile = resolve_step_profile(
+                (step.name, step), config.workflow.defaults, session.environment
+            )
+            if profile.kubernetes is not None:
+                for ref in step.execution.secrets:
+                    session.secret_cache.resolve(ref.ref, ref.scope, f"step '{step.name}'")
+
     def _prepare_oci_participants(self, *, check_only: bool = False) -> set[str]:
         """Check the verified file closure before any workspace is prepared or attached."""
         from conductor.config.loader import ConfigLoader
@@ -5140,6 +5208,8 @@ class WorkflowEngine:
             )
             names.update(profile.backend for profile in manifest.profiles.values())
             if not check_only:
+                if path != self.workflow_path and session.environment.document.kubernetes:
+                    self._check_child_script_secrets(config)
                 participants.append((config, manifest))
             dependency_owner = node_files.workspace_prefix, node_files.owner(path)
             if retained and dependency_owner not in dependency_owners:
@@ -5160,25 +5230,52 @@ class WorkflowEngine:
 
     def _refresh_root_inventories(self) -> set[str]:
         """Rebuild the run's manifest and OCI inventory for the new generation."""
-        if self._oci_files is None:
-            self._execution_resolver.refresh_manifest()
-            return set()
+        session = self._execution_session
+        self._stop_redactor = None
         self._execution_resolver.refresh_manifest()
+        if session.owns_secrets:
+            session.reset_secrets()
+            self._execution_resolver.refresh_secret_uses()
+        if self._oci_files is None:
+            return set()
         return self._prepare_oci_participants()
 
     async def _prepare_root_bundle(self) -> BundleRef | None:
         files = self._oci_files
+        session = self._execution_session
+        manifest = self._execution_resolver.manifest
+        preflight = manifest._preflight
+        if preflight is not None and "kubernetes" in session.retained_participants:
+            for node in preflight.nodes[1:]:
+                self._check_child_script_secrets(node.config)
         if files is not None and files.source.composition is not None:
             self._oci_projection = tempfile.TemporaryDirectory(prefix="conductor-composition-")
             return compose_oci_bundle(files, Path(self._oci_projection.name))
-        with self._execution_session.bundle_topology() as topology:
-            return await prepare_run_bundle(
-                self._execution_resolver.manifest,
+        with session.bundle_topology() as topology:
+            bundle = await prepare_run_bundle(
+                manifest,
                 self.workflow_path,
-                self._execution_session.environment,
+                session.environment,
                 on_topology=topology,
                 oci_files=files,
             )
+        if (
+            preflight is not None
+            and preflight.collected is not None
+            and self._workspace_persistence() is None
+            and session.environment.document.kubernetes is not None
+        ):
+            # Ephemeral roots skip participant inventory. Validate the frozen children
+            # without walking their files again or leasing an unreached backend.
+            for node in preflight.nodes[1:]:
+                compile_run_manifest(
+                    node.config,
+                    workflow_path=None,
+                    environment=session.environment,
+                    root_provider_settings=preflight.root_provider_settings,
+                )
+                self._check_child_script_secrets(node.config)
+        return bundle
 
     def _prepare_oci_work_copy(self, bundle: BundleRef | None) -> None:
         """Give ordinary local consumers their own copy, without fabricating a lease."""
@@ -5187,7 +5284,9 @@ class WorkflowEngine:
         from conductor.execution.local_workspace import _copy_tree
 
         session = self._execution_session
-        if "docker" in session.backends and not session._local_consumer:
+        if not session._local_consumer and any(
+            requires_remote_bundle(name, backend) for name, backend in session.backends.items()
+        ):
             return
         copy = tempfile.TemporaryDirectory(prefix="conductor-oci-")
         session.oci_work_copy = copy
@@ -5212,7 +5311,9 @@ class WorkflowEngine:
             if not isinstance(step, (AgentDef, ScriptStepDef, MCPStepDef)):
                 continue
             backend = self._execution_resolver.manifest.profiles[key].backend
-            if backend == "docker" or (backend == "local" and retained):
+            if requires_remote_bundle(backend, BACKEND_CAPABILITY_PROVIDERS.get(backend)) or (
+                backend == "local" and retained
+            ):
                 raise ConfigurationError(
                     f"External workflow {self.config.workflow.name!r} ({self.workflow_path}) "
                     "has file consumers that cannot map into the OCI workspace."
@@ -5360,9 +5461,6 @@ class WorkflowEngine:
             await self._execution_session.ensure_backends(backend_names)
             if self._subworkflow_depth == 0:
                 self._execution_session._registry = self._registry
-                if self._execution_session.owns_secrets:
-                    self._execution_session.reset_secrets()
-                    self._execution_resolver.refresh_secret_uses()
                 bundle = await self._prepare_root_bundle()
                 self._run_bundle = bundle
                 self._prepare_oci_work_copy(bundle)
@@ -5540,6 +5638,7 @@ class WorkflowEngine:
                     "Retained workspace resume requires checkpoint data; start a fresh run."
                 )
             resume_identities: dict[str, WorkspaceIdentity] | None = None
+            restart_note: str | None = None
             expect_staged: dict[str, bool] | None = None
             if checkpoint is not None:
                 contract = checkpoint.resume_contract
@@ -5628,15 +5727,15 @@ class WorkflowEngine:
                                 f"Interrupted step {step_name!r} includes {member_name!r} "
                                 "with restart.mode: fail; start a fresh run."
                             )
-                    note = (
-                        f"Resuming interrupted step {step_name!r} at least once "
-                        "(legacy current_agent is a heuristic, not a proven in-flight identity)"
-                    )
-                    logger.info(note)
-                    from conductor.cli.run import verbose_log
-
-                    verbose_log(note, style="yellow")
+                    restart_note = f"Resuming interrupted step {step_name!r} at least once"
+                    if interrupted is None:
+                        restart_note += (
+                            " (legacy current_agent is a heuristic,"
+                            " not a proven in-flight identity)"
+                        )
             if self._subworkflow_depth == 0 and persistence is not None:
+                assert checkpoint is not None and resume_identities is not None
+                self._restore_kubernetes_workspace(checkpoint, resume_identities.get("kubernetes"))
                 generation.claim = acquire_workspace_claim(self._run_id)
             backend_names = {
                 profile.backend for profile in self._execution_resolver.manifest.profiles.values()
@@ -5645,15 +5744,30 @@ class WorkflowEngine:
             backend_names |= oci_backends
             if self._subworkflow_depth == 0:
                 self._execution_session._registry = self._registry
-                if self._execution_session.owns_secrets:
-                    self._execution_session.reset_secrets()
-                    self._execution_resolver.refresh_secret_uses()
                 bundle = await self._prepare_root_bundle()
+                recorded_bundle = (
+                    checkpoint.resume_contract.get("bundle_digest")
+                    if checkpoint is not None and checkpoint.resume_contract is not None
+                    else None
+                )
+                if bundle is None and self._oci_files is None and persistence is not None:
+                    session = self._execution_session
+                    # A late upload can leave a digest even if PVC creation was refused.
+                    # Restore the snapshot, not an implied participant or execution.
+                    if session.environment.document.kubernetes is not None and (
+                        recorded_bundle is not None or "kubernetes" in backend_names
+                    ):
+                        with session.bundle_topology() as topology:
+                            bundle = await materialize_run_bundle(
+                                self.workflow_path,
+                                session.environment,
+                                on_topology=topology,
+                                _preflight=self._execution_resolver.manifest._preflight,
+                            )
                 self._run_bundle = bundle
-                if checkpoint is not None and checkpoint.resume_contract is not None:
-                    recorded_bundle = checkpoint.resume_contract.get("bundle_digest")
+                if recorded_bundle is not None:
                     current_bundle = bundle.digest if bundle is not None else None
-                    if recorded_bundle is not None and recorded_bundle != current_bundle:
+                    if recorded_bundle != current_bundle:
                         raise CheckpointError(
                             f"Checkpoint bundle_digest mismatch: recorded {recorded_bundle!r}, "
                             f"current {current_bundle!r}; start a fresh run."
@@ -5690,6 +5804,11 @@ class WorkflowEngine:
             else:
                 await self._execution_session.ensure_backends(backend_names)
             self._set_oci_workflow_context()
+            if restart_note is not None:
+                from conductor.cli.run import verbose_log
+
+                logger.info(restart_note)
+                verbose_log(restart_note, style="yellow")
             result = await self._execute_loop(current_agent_name)
         except asyncio.CancelledError:
             outcome = "cancelled"
@@ -5729,6 +5848,10 @@ class WorkflowEngine:
     async def _finish_root(self, outcome: RunOutcome, primary: BaseException | None) -> None:
         """Finish the sole root episode, then publish terminal state synchronously."""
         session = self._execution_session
+        if outcome == "cancelled" and session.owns_secrets and session.redactor.active:
+            # Direct callers drain the engine before dashboard stop. Finalization clears
+            # the session's redactor, but the checkpoint must still scrub prior outputs.
+            self._stop_redactor = copy.deepcopy(session.redactor)
         try:
             await session.finalize_leases(outcome, retain=self._compute_workspace_retain(outcome))
         except asyncio.CancelledError:
@@ -5745,10 +5868,10 @@ class WorkflowEngine:
                         "Failed to remove the OCI composition projection.", exc_info=True
                     )
             if session.oci_work_copy is not None:
-                copy = session.oci_work_copy
+                work_copy = session.oci_work_copy
                 session.oci_work_copy = None
                 try:
-                    copy.cleanup()
+                    work_copy.cleanup()
                 except OSError:
                     logger.warning("Failed to remove the OCI working copy.", exc_info=True)
         if not session.coordinated:
@@ -5947,12 +6070,18 @@ class WorkflowEngine:
             event_log_path=self._run_context.log_file,
             trigger=trigger,
             working_dir_base=self._execution_session.working_dir_base,
-            redactor=self._execution_session.redactor,
+            redactor=self._stop_redactor or self._execution_session.redactor,
             workspace=(
                 {
                     "policy": persistence,
                     "identities": {name: asdict(identity) for name, identity in identities.items()},
                     "executed_backends": sorted(executed_backends),
+                    **(
+                        self._execution_session.kubernetes_checkpoint_fields(self._run_id)
+                        if self._subworkflow_depth == 0
+                        and self._execution_session.environment.document.kubernetes is not None
+                        else {}
+                    ),
                 }
                 if persistence is not None
                 else None
@@ -6780,6 +6909,9 @@ class WorkflowEngine:
             return self._last_checkpoint_path
         self._dashboard_stop_handled = True
 
+        snapshot = self._dashboard_stop_workspace
+        if self._stop_redactor is not None:
+            message = self._stop_redactor.scrub(message)
         error = ExecutionError(message)
         # Save first so the single ``workflow_failed`` event below reports the
         # outcome (path, or the reason none was written) atomically. This emits
@@ -6791,13 +6923,26 @@ class WorkflowEngine:
         finally:
             self._terminal_write = False
             self._dashboard_stop_workspace = None
+            self._stop_redactor = None
         if checkpoint_path is None and self._compute_workspace_retain("cancelled"):
-            logger.warning(
-                "Retained workspace for run %s has no current checkpoint; "
-                "manual cleanup: docker volume rm conductor-ws-%s",
-                self._run_id,
-                self._run_id,
-            )
+            participants = set(self._execution_session.retained_participants)
+            if snapshot is not None:
+                participants.update(snapshot[0])
+            if "kubernetes" in participants:
+                logger.warning(
+                    "Retained workspace for run %s has no current checkpoint; "
+                    "verify Kubernetes PVC ownership, pending requests and Pod termination "
+                    "manually before reuse. Workspace backends: %s.",
+                    self._run_id,
+                    ", ".join(sorted(participants)),
+                )
+            if "docker" in participants or "kubernetes" not in participants:
+                logger.warning(
+                    "Retained workspace for run %s has no current checkpoint; "
+                    "manual cleanup: docker volume rm conductor-ws-%s",
+                    self._run_id,
+                    self._run_id,
+                )
 
         fail_data: dict[str, Any] = {
             "error_type": type(error).__name__,

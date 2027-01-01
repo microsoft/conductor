@@ -14,7 +14,7 @@ import shutil  # noqa: F401
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, assert_never
 
 from conductor.exceptions import ConfigurationError, ExecutionError
 from conductor.execution import (
@@ -26,6 +26,7 @@ from conductor.execution import (
     WorkspaceLease,
 )
 from conductor.execution.errors import ExecutionSpecError
+from conductor.execution.types import KubernetesStepSpec
 from conductor.executor.template import TemplateRenderer
 
 
@@ -96,6 +97,7 @@ class ScriptExecutor:
         backend: RunnerBackend | None = None,
         secret_env: dict[str, str] | None = None,
         execution: ResolvedExecutionSpec | None = None,
+        kubernetes: KubernetesStepSpec | None = None,
         inherit_control_environment: bool = True,
         attempt_id: str | None = None,
         on_dispatch: Callable[[], None] | None = None,
@@ -121,17 +123,8 @@ class ScriptExecutor:
                 variable name → plaintext value) merged verbatim into the
                 command's environment. ``None`` (the default) keeps the
                 pre-secrets behavior exactly.
-            execution: Optional resolved container execution payload for the
-                command, or ``None`` for default (local) execution. The
-                executor only carries the payload into :class:`CommandSpec`;
-                the compiled run manifest guarantees backend/payload
-                consistency. The local backend ignores the payload. When a
-                container backend receives ``None`` (a manifest/engine wiring
-                mismatch), it raises
-                :class:`~conductor.execution.errors.ExecutionSpecError`, which
-                this method translates into
-                :class:`~conductor.exceptions.ConfigurationError` so engine
-                and CLI layers keep their familiar error vocabulary.
+            execution: Optional resolved Docker settings from the run manifest.
+            kubernetes: Optional Kubernetes step settings, separate from Docker.
             inherit_control_environment: Effective inheritance policy from the
                 compiled run manifest. When False, the backend runs the command
                 on a minimal environment plus ``env`` instead of merging over
@@ -147,8 +140,9 @@ class ScriptExecutor:
             :class:`ScriptOutput` with stdout, stderr, exit_code, and stdin_bytes.
 
         Raises:
-            ExecutionError: If the script times out, cannot be started, or the
-                stdin payload is not valid UTF-8.
+            ConfigurationError: If the backend rejects the execution specification.
+            ExecutionError: If the script times out, cannot be started, has an
+                unknown outcome, or the stdin payload is not valid UTF-8.
         """
         # Render command and args with Jinja2
         # command is guaranteed non-None by the model validator when type="script"
@@ -214,10 +208,11 @@ class ScriptExecutor:
             stdin=stdin_payload,
             timeout=agent.timeout,
             execution=execution,
+            kubernetes=kubernetes,
             # Step identity travels with the payload as one unit: a local run
             # must produce the byte-identical legacy spec (name=None), while a
             # container run gets the step name for realm-side labels/names.
-            name=agent.name if execution is not None else None,
+            name=agent.name if execution is not None or kubernetes is not None else None,
             attempt_id=attempt_id,
         )
         try:
@@ -233,39 +228,58 @@ class ScriptExecutor:
             # ConfigurationError while preserving the original as __cause__.
             raise ConfigurationError(str(exc)) from exc
 
-        if result.outcome == "command_not_found":
-            cause = self._reconstruct_start_error(result)
-            hint = ""
-            if sys.platform == "win32":
-                hint = (
-                    " Hint: on Windows, include the file extension (e.g. .exe) "
-                    "or use an absolute path."
-                )
-            raise ExecutionError(
-                f"Script '{agent.name}': command not found: '{result.resolved_command}'"
-                f" (working_dir={rendered_working_dir or 'cwd'}){hint}",
-                agent_name=agent.name,
-                suggestion=f"Ensure '{result.resolved_command}' is installed and on PATH",
-            ) from cause
-        if result.outcome == "start_failed":
-            cause = self._reconstruct_start_error(result)
-            raise ExecutionError(
-                f"Script '{agent.name}' failed to start: {cause}",
-                agent_name=agent.name,
-            ) from cause
-        if result.outcome == "timed_out":
-            raise ExecutionError(
-                f"Script '{agent.name}' timed out after {spec.timeout}s",
-                agent_name=agent.name,
-            ) from None
+        return self._script_output(agent.name, spec, result)
 
-        assert result.exit_code is not None
-        return ScriptOutput(
-            stdout=result.stdout,
-            stderr=result.stderr,
-            exit_code=result.exit_code,
-            stdin_bytes=len(stdin_payload) if stdin_payload is not None else None,
-        )
+    def _script_output(self, name: str, spec: CommandSpec, result: CommandResult) -> ScriptOutput:
+        """Only a confirmed completion can produce routable script output."""
+        match result.outcome:
+            case "outcome_unknown":
+                raise ExecutionError(
+                    f"Script '{name}': outcome unknown. The command may have run.",
+                    agent_name=name,
+                    suggestion="Check the result before retrying.",
+                ) from None
+            case "command_not_found":
+                if spec.kubernetes is not None:
+                    raise ExecutionError(
+                        f"Script '{name}': command not found in the step image.",
+                        agent_name=name,
+                        suggestion="Check the command and PATH in the step image.",
+                    ) from None
+                cause = self._reconstruct_start_error(result)
+                hint = ""
+                if sys.platform == "win32":
+                    hint = (
+                        " Hint: on Windows, include the file extension (e.g. .exe) "
+                        "or use an absolute path."
+                    )
+                raise ExecutionError(
+                    f"Script '{name}': command not found: '{result.resolved_command}'"
+                    f" (working_dir={spec.working_dir or 'cwd'}){hint}",
+                    agent_name=name,
+                    suggestion=f"Ensure '{result.resolved_command}' is installed and on PATH",
+                ) from cause
+            case "start_failed":
+                cause = self._reconstruct_start_error(result)
+                raise ExecutionError(
+                    f"Script '{name}' failed to start: {cause}",
+                    agent_name=name,
+                ) from cause
+            case "timed_out":
+                raise ExecutionError(
+                    f"Script '{name}' timed out after {spec.timeout}s",
+                    agent_name=name,
+                ) from None
+            case "completed":
+                assert result.exit_code is not None
+                return ScriptOutput(
+                    stdout=result.stdout,
+                    stderr=result.stderr,
+                    exit_code=result.exit_code,
+                    stdin_bytes=len(spec.stdin) if spec.stdin is not None else None,
+                )
+            case other:
+                assert_never(other)
 
     @staticmethod
     def _make_diagnostics() -> Callable[[str], None]:

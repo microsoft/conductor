@@ -38,13 +38,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from ipaddress import ip_address
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Final, Literal
 from urllib.parse import urlparse
 
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    JsonValue,
     SerializerFunctionWrapHandler,
     field_validator,
     model_serializer,
@@ -63,7 +64,7 @@ WarningSink = Callable[[str], None]
 """Sink for non-fatal diagnostics, mirroring ``skills.registry.WarningSink``."""
 
 # Execution backends compiled into this build of Conductor.
-AVAILABLE_BACKEND_NAMES = frozenset({"local", "docker", "aca"})
+AVAILABLE_BACKEND_NAMES = frozenset({"local", "docker", "aca", "kubernetes"})
 
 # Environment names map directly to ``<name>.yaml``, so the charset excludes
 # path separators and dots; anything outside it must be written as a path.
@@ -146,6 +147,16 @@ class SecretBinding(BaseModel):
     When set to an empty list (``[]``), the binding is explicitly fail-closed
     and accessible to no consumer classes.
     """
+
+    def allow_error(self, reference: str, scope: str, consumer: str) -> str | None:
+        """Check static delivery permission without consulting the source."""
+        if self.allow is None or scope in self.allow:
+            return None
+        allowed = ", ".join(self.allow) or "none"
+        return (
+            f"Secret '{reference}' cannot be used by {scope} consumer "
+            f"'{consumer}': binding allow list is [{allowed}]."
+        )
 
 
 class DockerResources(BaseModel):
@@ -350,6 +361,121 @@ class DockerProfileOptions(BaseModel):
         raise ValueError("tmpfs must be a boolean or size string (e.g. '1g', '512m')")
 
 
+_DNS_LABEL: Final = r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?"
+_KubernetesName = Annotated[str, Field(pattern=r"^[^\s\x00]+$")]
+_KubernetesSize = Annotated[str, Field(pattern=r"^0*[1-9][0-9]*(Mi|Gi|Ti)$")]
+_KubernetesId = Annotated[int, Field(ge=1, le=2_147_483_647)]
+
+
+class _KubernetesOptions(BaseModel):
+    """Keep omitted settings absent even in nested JSON and digest inputs."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True, hide_input_in_errors=True)
+
+    @model_serializer(mode="wrap")
+    def _omit_unset(self, handler: SerializerFunctionWrapHandler) -> dict[str, JsonValue]:
+        return {key: value for key, value in handler(self).items() if value is not None}
+
+
+class KubernetesWorkspace(_KubernetesOptions):
+    """Storage requested for the shared workspace."""
+
+    size: _KubernetesSize
+    storage_class: (
+        Annotated[str, Field(max_length=253, pattern=rf"^{_DNS_LABEL}(\.{_DNS_LABEL})*$")] | None
+    ) = None
+    access_mode: Literal["ReadWriteOnce", "ReadWriteMany"] = "ReadWriteOnce"
+
+
+class KubernetesTarget(_KubernetesOptions):
+    """One cluster context, namespace and workspace for the entire run."""
+
+    context: _KubernetesName
+    namespace: str = Field(pattern=rf"^{_DNS_LABEL}$")
+    runner_image: _KubernetesName
+    workspace: KubernetesWorkspace
+    run_as_user: _KubernetesId | None = None
+    run_as_group: _KubernetesId | None = None
+
+    @model_validator(mode="after")
+    def _require_identity_pair(self) -> KubernetesTarget:
+        if (self.run_as_user is None) != (self.run_as_group is None):
+            msg = "run_as_user and run_as_group must be supplied together"
+            raise ValueError(msg)
+        return self
+
+
+def _millicores(cpu: str) -> int:
+    """Convert validated cores to exact integer millicores without rounding."""
+    if cpu.endswith("m"):
+        return int(cpu[:-1])
+    whole, _, fraction = cpu.partition(".")
+    return int(whole + fraction.ljust(3, "0"))
+
+
+def _mebibytes(size: str) -> int:
+    """Compare memory in the smallest supported binary unit."""
+    return int(size[:-2]) * {"Mi": 1, "Gi": 1024, "Ti": 1024**2}[size[-2:]]
+
+
+class KubernetesResourceSet(_KubernetesOptions):
+    """Explicit requests or limits, preserving the authored quantities."""
+
+    cpu: str | None = None
+    memory: _KubernetesSize | None = None
+
+    @field_validator("cpu")
+    @classmethod
+    def _positive_cpu(cls, value: str | None) -> str | None:
+        if value is not None and (
+            not re.fullmatch(r"[0-9]+(?:m|\.[0-9]{1,3})?", value) or not _millicores(value)
+        ):
+            msg = "CPU must be positive cores with up to three decimals or integer millicores"
+            raise ValueError(msg)
+        return value
+
+
+class KubernetesResources(_KubernetesOptions):
+    """Compare only resources for which both bounds were declared."""
+
+    requests: KubernetesResourceSet | None = None
+    limits: KubernetesResourceSet | None = None
+
+    @model_validator(mode="after")
+    def _check_limits(self) -> KubernetesResources:
+        if self.requests is None or self.limits is None:
+            return self
+        for resource, requested, limit, units in (
+            ("cpu", self.requests.cpu, self.limits.cpu, _millicores),
+            ("memory", self.requests.memory, self.limits.memory, _mebibytes),
+        ):
+            if requested is not None and limit is not None and units(requested) > units(limit):
+                msg = f"{resource} request exceeds its limit"
+                raise ValueError(msg)
+        return self
+
+
+class KubernetesProfileOptions(_KubernetesOptions):
+    """Step image, non-secret literal environment and resource requirements."""
+
+    image: _KubernetesName
+    env: dict[str, str] | None = Field(default=None, repr=False)
+    resources: KubernetesResources | None = None
+
+    @field_validator("env")
+    @classmethod
+    def _literal_env(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        if value is not None:
+            for name, literal in value.items():
+                if _ENV_VAR_NAME_PATTERN.fullmatch(name) is None:
+                    msg = "kubernetes.env keys must be valid shell identifiers"
+                    raise ValueError(msg)
+                if any(char in literal for char in "\r\n\0"):
+                    msg = "kubernetes.env values must be single-line strings without NUL"
+                    raise ValueError(msg)
+        return value
+
+
 class AcaProfileOptions(BaseModel):
     """Connection and session policy for an ACA execution profile."""
 
@@ -374,10 +500,21 @@ class AcaProfileOptions(BaseModel):
         return endpoint
 
 
-class ProfileDefinition(BaseModel):
-    """One named execution profile inside an environment document."""
+class _EnvironmentSection(BaseModel):
+    """Omit only the additive field in JSON; legacy nulls belong to the wire format."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    @model_serializer(mode="wrap")
+    def _serialize_section(self, handler: SerializerFunctionWrapHandler) -> dict[str, JsonValue]:
+        dump = handler(self)
+        if dump.get("kubernetes") is None:
+            dump.pop("kubernetes", None)
+        return dump
+
+
+class ProfileDefinition(_EnvironmentSection):
+    """One named execution profile inside an environment document."""
 
     backend: str
     """Runner backend implementing this profile, from ``AVAILABLE_BACKEND_NAMES``."""
@@ -396,6 +533,9 @@ class ProfileDefinition(BaseModel):
     aca: AcaProfileOptions | None = None
     """ACA execution options, required if and only if backend is 'aca'."""
 
+    kubernetes: KubernetesProfileOptions | None = None
+    """Kubernetes execution options, required if and only if backend is 'kubernetes'."""
+
     @field_validator("backend")
     @classmethod
     def _backend_must_be_available(cls, value: str) -> str:
@@ -408,7 +548,13 @@ class ProfileDefinition(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def _validate_docker_options(self) -> ProfileDefinition:
+    def _validate_backend_options(self) -> ProfileDefinition:
+        if (self.backend == "kubernetes") != (self.kubernetes is not None):
+            msg = "A kubernetes block is required exactly for profiles with backend 'kubernetes'"
+            raise ValueError(msg)
+        if self.kubernetes is not None and self.inherit_control_environment:
+            msg = "Kubernetes profiles cannot enable inherit_control_environment"
+            raise ValueError(msg)
         if self.backend == "docker" and self.docker is None:
             raise ValueError(
                 "profile with backend 'docker' requires a 'docker' configuration block"
@@ -441,14 +587,12 @@ class ProfileDefinition(BaseModel):
         return dump
 
 
-class EnvironmentDocument(BaseModel):
+class EnvironmentDocument(_EnvironmentSection):
     """Parsed execution environment document.
 
     Whole documents shadow same-named lower-priority ones; nothing is ever
     merged or inherited between documents — see the module docstring.
     """
-
-    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     default: str | None = None
     """Profile applied to executable steps that name no profile.
@@ -464,6 +608,9 @@ class EnvironmentDocument(BaseModel):
 
     secrets: dict[str, SecretBinding] | None = None
     """Named secret bindings declaring source and access policies."""
+
+    kubernetes: KubernetesTarget | None = None
+    """Cluster and shared-workspace settings for Kubernetes profiles."""
 
     @field_validator("secrets")
     @classmethod
@@ -481,7 +628,11 @@ class EnvironmentDocument(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def _default_names_an_existing_profile(self) -> EnvironmentDocument:
+    def _validate_profiles(self) -> EnvironmentDocument:
+        uses_kubernetes = any(p.backend == "kubernetes" for p in self.profiles.values())
+        if uses_kubernetes != (self.kubernetes is not None):
+            msg = "The root kubernetes block is required exactly when Kubernetes profiles exist"
+            raise ValueError(msg)
         if self.default is not None and self.default not in self.profiles:
             raise ValueError(
                 f"default profile '{self.default}' is not defined in profiles "

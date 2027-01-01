@@ -64,6 +64,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    JsonValue,
     PrivateAttr,
     SerializerFunctionWrapHandler,
     field_serializer,
@@ -90,8 +91,9 @@ from conductor.exceptions import ConfigurationError
 from conductor.execution import LocalRunnerBackend
 from conductor.execution.docker import DockerRunnerBackend, validate_runner_environment
 from conductor.execution.errors import ExecutionSpecError
+from conductor.execution.kubernetes import KubernetesRunnerBackend
 from conductor.execution.local_workspace import expected_root
-from conductor.execution.types import RunnerCapabilities, RunSpec
+from conductor.execution.types import KubernetesStepSpec, RunnerCapabilities, RunSpec
 from conductor.providers.resolution import (
     effective_mcp_consumer_providers,
     format_claude_agent_sdk_remote_env_error,
@@ -158,11 +160,14 @@ def agent_scope_stdio_error(key: str) -> str:
 
 
 class BackendCapabilityProvider(Protocol):
-    def capabilities(self) -> RunnerCapabilities: ...
+    @property
+    def capabilities(self) -> Callable[[], RunnerCapabilities]:
+        """A bound or static capability query, independent of the client lifecycle."""
+        ...
 
 
-# Capability-introspection registry: backend name -> a backend instance asked
-# only for its static ``capabilities()`` declaration. The instances are
+# Capability-introspection registry: backend name -> a provider asked
+# only for its static ``capabilities()`` declaration. The providers are
 # assumed STATELESS with respect to capabilities — the answer must not depend
 # on when it is asked, because the manifest compiler asks at compile time and
 # the run may ask again later. ``LocalRunnerBackend`` satisfies this today (it
@@ -173,6 +178,8 @@ BACKEND_CAPABILITY_PROVIDERS: dict[str, BackendCapabilityProvider] = {
     # name and an environment snapshot), so a module-level instance is safe to
     # keep here for static capability introspection at compile time.
     "docker": DockerRunnerBackend(),
+    # Static method: no client factory or session is needed to validate a profile.
+    "kubernetes": KubernetesRunnerBackend,
 }
 
 
@@ -246,6 +253,36 @@ class ResolvedStepProfile(BaseModel):
     execution: ManifestExecutionSpec | None = None
     realm_image: str | None = None
     inner_provider: str | None = None
+    kubernetes: KubernetesStepSpec | None = None
+
+    @field_serializer("kubernetes")
+    def _serialize_kubernetes(
+        self, value: KubernetesStepSpec | None
+    ) -> dict[str, str | dict[str, str]] | None:
+        """Convert immutable mappings to JSON objects without inventing options."""
+        if value is None:
+            return None
+        payload: dict[str, str | dict[str, str]] = {"image": value.image}
+        for key, entries in (
+            ("env", value.env),
+            ("requests", value.requests),
+            ("limits", value.limits),
+        ):
+            if entries:
+                payload[key] = dict(entries)
+        return payload
+
+    @model_serializer(mode="wrap")
+    def _serialize_profile(self, handler: SerializerFunctionWrapHandler) -> dict[str, JsonValue]:
+        dump = handler(self)
+        # Preserve the old JSON nulls unless this is a new Kubernetes placement.
+        if self.kubernetes is None:
+            dump.pop("kubernetes", None)
+        else:
+            for name in ("execution", "realm_image", "inner_provider"):
+                if dump.get(name) is None:
+                    dump.pop(name, None)
+        return dump
 
     def model_dump(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         dump = super().model_dump(*args, **kwargs)
@@ -502,6 +539,27 @@ def effective_profile_name(
     )
 
 
+def resolve_step_profile(
+    placement: tuple[str, ExecutableStepBase],
+    defaults: WorkflowDefaults,
+    environment: ResolvedEnvironment,
+) -> tuple[str, ProfileDefinition]:
+    """Resolve the same named profile for static validation and live execution."""
+    key, step = placement
+    name = effective_profile_name(step, key, defaults, environment)
+    definition = environment.document.profiles.get(name)
+    if definition is None:
+        available = ", ".join(sorted(environment.document.profiles))
+        raise ConfigurationError(
+            f"Step '{key}' names execution profile '{name}', which "
+            f"is not defined in environment '{environment.name}' "
+            f"(defined profiles: {available}).",
+            suggestion="Define the profile in the environment document, or "
+            "point the step at one of the defined profiles.",
+        )
+    return name, definition
+
+
 def resolve_execution_spec(definition: ProfileDefinition) -> ManifestExecutionSpec | None:
     """Copy a profile's normalized requested container configuration.
 
@@ -545,7 +603,9 @@ def script_step_backends(manifest: ResolvedRunManifest) -> frozenset[str]:
     return frozenset(profile.backend for profile in manifest.profiles.values())
 
 
-def _require_script_backend_capability(key: str, backend_name: str) -> None:
+def _require_script_backend_capability(
+    key: str, step: ScriptStepDef, definition: ProfileDefinition
+) -> None:
     """Enforce that a script step's backend can run plain commands.
 
     ``ScriptStepDef`` delegates to the backend's batch execution, so a backend
@@ -553,6 +613,7 @@ def _require_script_backend_capability(key: str, backend_name: str) -> None:
     fails fast with a ``ConfigurationError`` naming the step, the backend, and
     the missing capability.
     """
+    backend_name = definition.backend
     provider = BACKEND_CAPABILITY_PROVIDERS.get(backend_name)
     if provider is None or not provider.capabilities().batch:
         raise ConfigurationError(
@@ -561,6 +622,9 @@ def _require_script_backend_capability(key: str, backend_name: str) -> None:
             suggestion="Map the step's execution profile to a backend that "
             "supports batch execution in this build of Conductor.",
         )
+    options = definition.kubernetes
+    if options is not None and options.env and step.execution is not None:
+        _check_profile_env_delivery(options.env, step.execution.secrets, "kubernetes")
 
 
 def _require_mcp_backend_capability(key: str, backend_name: str) -> None:
@@ -1065,6 +1129,12 @@ def _compile_step_secret_uses(
                 suggestion="Set the secret scope to 'script' or move it to an MCP server.",
             )
         _require_known_secret_ref(secret, consumer=key, environment=environment)
+        if backend_name == "kubernetes":
+            # Known children are compiled before their secret caches are populated.
+            assert environment.document.secrets is not None
+            binding = environment.document.secrets[secret.ref]
+            if error := binding.allow_error(secret.ref, secret.scope, key):
+                raise ConfigurationError(error)
         uses.append(_resolved_secret_use(key, secret, "script"))
     _check_delivery_collisions(
         key,
@@ -1075,15 +1145,19 @@ def _compile_step_secret_uses(
     return uses
 
 
-def _check_docker_env_delivery(env: Mapping[str, str], secrets: Iterable[StepSecretRef]) -> None:
+def _check_profile_env_delivery(
+    env: Mapping[str, str],
+    secrets: Iterable[StepSecretRef],
+    backend: Literal["docker", "kubernetes"],
+) -> None:
     """Keep persisted literal configuration disjoint from scoped credential delivery."""
     names = {name.casefold() if sys.platform == "win32" else name for name in env}
     for secret in secrets:
         name = secret.delivery.env
         if name is not None and (name.casefold() if sys.platform == "win32" else name) in names:
             raise ConfigurationError(
-                "docker.env collides with secrets[].delivery.env; "
-                "use scoped secret delivery instead of a Docker literal"
+                f"{backend}.env collides with secrets[].delivery.env; "
+                f"use scoped secret delivery instead of a {backend.capitalize()} literal"
             )
 
 
@@ -1094,7 +1168,7 @@ def _validate_docker_step_environment(
     if not env:
         return
     if step.execution is not None:
-        _check_docker_env_delivery(env, step.execution.secrets)
+        _check_profile_env_delivery(env, step.execution.secrets, "docker")
     if isinstance(step, AgentDef):
         validate_runner_environment(env)
         reserved_names = {name.casefold() for name in RESERVED_AGENT_ENV_NAMES}
@@ -1106,11 +1180,11 @@ def _validate_docker_step_environment(
         if step.tools != []:
             for server in config.workflow.runtime.mcp_servers.values():
                 if server.type == "stdio":
-                    _check_docker_env_delivery(env, server.secrets)
+                    _check_profile_env_delivery(env, server.secrets, "docker")
     if isinstance(step, MCPStepDef):
         server = config.workflow.runtime.mcp_servers.get(step.server)
         if server is not None:
-            _check_docker_env_delivery(env, server.secrets)
+            _check_profile_env_delivery(env, server.secrets, "docker")
 
 
 def _compile_mcp_secret_uses(
@@ -1346,22 +1420,9 @@ def compile_run_manifest(
             raise ConfigurationError(
                 f"Step '{key}' restart.mode: reuse is reserved until the restart follow-up."
             )
-        profile_name = effective_profile_name(
-            step,
-            key,
-            config.workflow.defaults,
-            environment,
+        profile_name, definition = resolve_step_profile(
+            (key, step), config.workflow.defaults, environment
         )
-        definition = environment.document.profiles.get(profile_name)
-        if definition is None:
-            available = ", ".join(sorted(environment.document.profiles))
-            raise ConfigurationError(
-                f"Step '{key}' names execution profile '{profile_name}', which "
-                f"is not defined in environment '{environment.name}' "
-                f"(defined profiles: {available}).",
-                suggestion="Define the profile in the environment document, or "
-                "point the step at one of the defined profiles.",
-            )
         backend_name = definition.backend
         if backend_name == "local":
             _require_local_agent_runtime_ownership(key, step, config)
@@ -1385,9 +1446,20 @@ def compile_run_manifest(
             _require_managed_local_consumer(
                 key, step, config, oci_files=oci_files, workflow_path=workflow_path
             )
+        kubernetes = None
         if isinstance(step, ScriptStepDef):
-            _require_script_backend_capability(key, backend_name)
+            _require_script_backend_capability(key, step, definition)
             execution = resolve_execution_spec(definition)
+            if options := definition.kubernetes:
+                resources = options.resources
+                kubernetes = KubernetesStepSpec(
+                    image=options.image,
+                    env=options.env or {},
+                    requests=(
+                        resources.requests.model_dump() if resources and resources.requests else {}
+                    ),
+                    limits=resources.limits.model_dump() if resources and resources.limits else {},
+                )
         elif isinstance(step, AgentDef):
             if (
                 step.settings_dir is not None
@@ -1433,6 +1505,7 @@ def compile_run_manifest(
             backend=backend_name,
             inherit_control_environment=inherit_control_environment,
             execution=execution,
+            kubernetes=kubernetes,
             realm_image=(
                 definition.docker.runner_image
                 if isinstance(step, AgentDef) and backend_name == "docker" and definition.docker

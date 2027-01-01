@@ -26,6 +26,8 @@ import pytest
 
 from conductor.config.schema import ScriptStepDef
 from conductor.exceptions import ExecutionError, TemplateError
+from conductor.execution import CommandResult, CommandSpec, LocalRunnerBackend, StartError
+from conductor.execution.types import KubernetesStepSpec
 from conductor.executor.script import ScriptExecutor, ScriptOutput
 
 
@@ -312,6 +314,87 @@ class TestScriptExecutorErrors:
         )
         output = await executor.execute(agent, {})
         assert output.exit_code == 42
+
+
+async def test_kubernetes_preserves_step_and_attempt_without_docker() -> None:
+    # Requirement: a Kubernetes dispatch carries its own profile, literal env and exact identity.
+    profile = KubernetesStepSpec(image="tools", env={"PROFILE": "value"})
+    step = ScriptStepDef(name="build", command="tool", env={"RAW": "{{ x }}"}, stdin="{{ x }}")
+    result = CommandResult("completed", stdout="{}", stderr="warning", exit_code=3)
+    with patch.object(LocalRunnerBackend, "run_command", return_value=result) as run:
+        output = await ScriptExecutor().execute(
+            step,
+            {"x": "é"},
+            kubernetes=profile,
+            inherit_control_environment=False,
+            attempt_id="second",
+            secret_env={"PRIVATE": "{{ x }}"},
+        )
+
+    (call,) = run.await_args_list
+    assert call.args[0] == CommandSpec(
+        command="tool",
+        name="build",
+        attempt_id="second",
+        env={"RAW": "{{ x }}", "PRIVATE": "{{ x }}"},
+        inherit_control_environment=False,
+        kubernetes=profile,
+        stdin=b"\xc3\xa9",
+        timeout=step.timeout,
+    )
+    assert output == ScriptOutput("{}", "warning", 3, stdin_bytes=2)
+
+
+async def test_outcome_unknown_warns_before_retry_without_returning_output() -> None:
+    # Requirement: even a partial result cannot authorize routing or an automatic retry.
+    result = CommandResult("outcome_unknown", stdout="partial", stderr="detail")
+    with (
+        patch.object(LocalRunnerBackend, "run_command", return_value=result) as run,
+        pytest.raises(ExecutionError) as caught,
+    ):
+        await ScriptExecutor().execute(ScriptStepDef(name="publish", command="private-tool"), {})
+
+    run.assert_awaited_once()
+    error = caught.value
+    assert error.agent_name == "publish"
+    assert error.__cause__ is None
+    assert "publish" in str(error) and "may have run" in str(error)
+    assert "before retrying" in str(error)
+    for text in ("failed to start", "partial", "detail", "private-tool"):
+        assert text not in str(error)
+
+
+async def test_kubernetes_command_not_found_only_suggests_image_path() -> None:
+    # Requirement: image lookup errors expose no host advice, launch data or OS cause.
+    step = ScriptStepDef(
+        name="build", command="private-tool", args=["private-arg"], working_dir="private-dir"
+    )
+    result = CommandResult(
+        "command_not_found",
+        resolved_command="resolved-tool",
+        start_error=StartError("file_not_found", "private-error", 2, "private-file"),
+    )
+    with (
+        patch("conductor.executor.script.sys") as host,
+        patch.object(LocalRunnerBackend, "run_command", return_value=result) as run,
+        pytest.raises(ExecutionError) as caught,
+    ):
+        host.platform = "win32"
+        await ScriptExecutor().execute(
+            step,
+            {},
+            kubernetes=KubernetesStepSpec(image="tools"),
+            inherit_control_environment=False,
+        )
+
+    run.assert_awaited_once()
+    error = caught.value
+    assert error.agent_name == "build"
+    assert error.__cause__ is None
+    assert "build" in str(error) and "command not found" in str(error)
+    assert error.suggestion and "PATH" in error.suggestion and "image" in error.suggestion
+    for text in ("private-", "resolved-tool", "Windows", ".exe"):
+        assert text not in str(error)
 
 
 class TestScriptExecutorCommandResolution:
@@ -653,6 +736,7 @@ class TestScriptExecutorStdin:
         )
         output = await executor.execute(agent, {"msg": payload})
         assert output.stdout == payload
+        assert output.stdin_bytes is not None
         assert output.stdin_bytes == len(payload.encode("utf-8"))
         # Byte length exceeds character length for multi-byte code points.
         assert output.stdin_bytes > len(payload)

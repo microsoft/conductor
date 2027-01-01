@@ -19,6 +19,86 @@ from conductor.engine.workspace_claim import (
     WorkspaceClaimError,
     acquire_workspace_claim,
 )
+from conductor.execution.kubernetes_workspace import reservation_name
+
+
+@pytest.mark.parametrize("release", [True, False], ids=["release", "reacquire"])
+def test_kubernetes_pending_survives_dead_owner(
+    release: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: even a dead owner cannot prove that a pending POST failed.
+    claim = acquire_workspace_claim("pending")
+    data = json.loads(claim.path.read_bytes())
+    data["pending_kubernetes_create"] = {
+        "target": "sha256:" + "a" * 64,
+        "name": reservation_name(claim.run_id),
+    }
+    claim.path.write_text(json.dumps(data), encoding="utf-8")
+    before = claim.path.read_bytes()
+    monkeypatch.setattr("conductor.engine.workspace_claim._pid_alive", lambda pid: False)
+
+    with pytest.raises(WorkspaceClaimError, match="manual"):
+        if release:
+            claim.release()
+        else:
+            acquire_workspace_claim(claim.run_id)
+    assert claim.path.read_bytes() == before
+
+
+def test_kubernetes_create_requires_current_owner_and_exact_intent() -> None:
+    # Requirement: only one pending POST, cleared only by its owner for this target and PVC.
+    claim = acquire_workspace_claim("Run-A")
+    target = "sha256:" + "b" * 64
+    name = reservation_name(claim.run_id)
+    stale = replace(claim, token="wrong")
+    before = claim.path.read_bytes()
+    with pytest.raises(WorkspaceClaimError, match="token"):
+        stale.begin_kubernetes_create(target, name)
+    assert claim.path.read_bytes() == before
+    claim.begin_kubernetes_create(target, name)
+    pending = claim.path.read_bytes()
+    assert json.loads(pending) == {
+        **json.loads(before),
+        "pending_kubernetes_create": {"target": target, "name": name},
+    }
+    for action, fingerprint, pvc in (
+        (claim.begin_kubernetes_create, target, name),
+        (stale.confirm_kubernetes_create, target, name),
+        (claim.confirm_kubernetes_create, "sha256:" + "c" * 64, name),
+        (claim.confirm_kubernetes_create, target, reservation_name("run-a")),
+    ):
+        with pytest.raises(WorkspaceClaimError):
+            action(fingerprint, pvc)
+        assert claim.path.read_bytes() == pending
+    claim.confirm_kubernetes_create(target, name)
+    assert json.loads(claim.path.read_bytes()) == json.loads(before)
+    with pytest.raises(WorkspaceClaimError):
+        claim.confirm_kubernetes_create(target, name)
+    claim.release()
+    assert not claim.path.exists()
+    with pytest.raises(WorkspaceClaimError):
+        claim.begin_kubernetes_create(target, name)
+    assert not claim.path.exists()
+
+
+@pytest.mark.parametrize("confirm", [False, True], ids=["begin", "confirm"])
+def test_kubernetes_failed_replace_preserves_claim(confirm: bool) -> None:
+    # Requirement: a failed atomic publication neither opens a gap nor leaves temporary files.
+    claim = acquire_workspace_claim("atomic")
+    target = "sha256:" + "d" * 64
+    name = reservation_name(claim.run_id)
+    if confirm:
+        claim.begin_kubernetes_create(target, name)
+    before = claim.path.read_bytes()
+    files = set(claim.path.parent.iterdir())
+    action = claim.confirm_kubernetes_create if confirm else claim.begin_kubernetes_create
+    with (
+        patch("conductor.engine.workspace_claim.os.replace", side_effect=PermissionError),
+        pytest.raises(WorkspaceClaimError),
+    ):
+        action(target, name)
+    assert claim.path.read_bytes() == before
+    assert set(claim.path.parent.iterdir()) == files
 
 
 def test_claim_acquire_release_preserves_lock_file(tmp_path, monkeypatch) -> None:

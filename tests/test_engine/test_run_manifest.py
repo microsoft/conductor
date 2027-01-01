@@ -585,3 +585,64 @@ def test_absent_workspace_is_omitted_from_every_manifest_dump() -> None:
     assert "workspace" not in manifest.model_dump_json()
     assert "workspace" not in manifest.model_dump(exclude={"audit"})
     assert "workspace" not in manifest.model_dump_json(exclude={"audit"})
+
+
+def test_kubernetes_step_profile_serializes_and_changes_semantic_digest() -> None:
+    # Requirement: serializable step parameters survive every dump and affect semantic identity.
+    payload: dict[str, Any] = {
+        "profile": "build",
+        "backend": "kubernetes",
+        "inherit_control_environment": False,
+        "kubernetes": {
+            "image": "python:3.13-alpine",
+            "env": {"FORMAT": "json"},
+            "requests": {"cpu": "1", "memory": "2Gi"},
+            "limits": {"cpu": "4", "memory": "8Gi"},
+        },
+    }
+    profile = ResolvedStepProfile.model_validate(payload)
+
+    assert profile.model_dump(mode="json") == payload
+    assert json.loads(profile.model_dump_json()) == payload
+
+    legacy = ResolvedStepProfile(profile="default", backend="local")
+    assert "kubernetes" not in legacy.model_dump(mode="json")
+    assert "kubernetes" not in json.loads(legacy.model_dump_json())
+    assert json.loads(legacy.model_dump_json()) == {
+        **legacy.model_dump(),
+        "execution": None,
+        "realm_image": None,
+        "inner_provider": None,
+    }
+    changed = ResolvedStepProfile.model_validate(
+        payload | {"kubernetes": payload["kubernetes"] | {"image": "python:3.12-alpine"}}
+    )
+    base_manifest = run_manifest.ResolvedRunManifest(
+        version=1,
+        workflow=WorkflowIdentity(name="x", digest=None),
+        environment=EnvironmentIdentity(name="e", source="path", digest="sha256:x"),
+        profiles={"run": profile},
+        conductor_version="test",
+        audit=AuditInfo(hermetic=False, classification="non-hermetic-compatibility"),
+    )
+    changed_manifest = base_manifest.model_copy(update={"profiles": {"run": changed}})
+    assert json.loads(base_manifest.model_dump_json())["profiles"]["run"] == payload
+    assert manifest_semantic_digest(base_manifest) != manifest_semantic_digest(changed_manifest)
+
+
+def test_kubernetes_profile_keeps_a_snapshot_of_declared_resources() -> None:
+    # Requirement: caller mutations cannot change the audit record or invent omitted options.
+    from conductor.execution.types import KubernetesStepSpec
+
+    requests = {"cpu": "1"}
+    profile = ResolvedStepProfile(
+        profile="build",
+        backend="kubernetes",
+        inherit_control_environment=False,
+        kubernetes=KubernetesStepSpec("builder", requests=requests),
+    )
+    requests.clear()
+    assert json.loads(profile.model_dump_json())["kubernetes"] == {
+        "image": "builder",
+        "requests": {"cpu": "1"},
+    }

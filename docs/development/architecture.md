@@ -28,8 +28,8 @@ exceptions, lazy imports) that keep imports acyclic and CLI startup cheap.
 5. For-each groups resolve `source` at run time and inject the loop variable named by `as:`,
    plus `_index` and, with `key_by`, `_key`. Those names and `workflow`/`context`/`output` are
    reserved (`ForEachDef.validate_loop_variable`).
-6. Script steps render their command fields and run through a runner backend (local subprocess
-   or Docker), exposing `stdout`, `stderr` and `exit_code` to the context. See
+6. Script steps render their command fields and run through a batch backend (local subprocess,
+   Docker or Kubernetes). Completed commands expose `stdout`, `stderr` and `exit_code`. See
    [execution-backends.md](execution-backends.md).
 7. Set steps go through `src/conductor/engine/workflow.py::WorkflowEngine._run_set_step` in all
    three positions (main loop, parallel member, for-each item): no LLM, no subprocess, `output:`
@@ -61,7 +61,7 @@ Step semantics and their invariants live in [workflow-engine.md](workflow-engine
 | `engine/` | Engine loop, context, router, limits, checkpoints, guidance, usage and pricing | [workflow-engine.md](workflow-engine.md) |
 | `executor/` | Per-step executors (agent, script, set, wait, mcp, questions), templates, output validation | [workflow-engine.md](workflow-engine.md) |
 | `gates/`, `interrupt/` | Human and dialog gates, Esc/Ctrl+G keyboard interrupt | [workflow-engine.md](workflow-engine.md) |
-| `execution/`, `bundle/` | Runner-backend seam (local, Docker), content-addressed run bundles | [execution-backends.md](execution-backends.md) |
+| `execution/`, `bundle/` | Runner-backend seam (scripts: local, Docker, Kubernetes; agents: local, Docker, ACA), content-addressed run bundles | [execution-backends.md](execution-backends.md) |
 | `providers/` | `AgentProvider` implementations, capability descriptors, factory | [providers.md](providers.md) |
 | `runner/`, `aca_runner/` | Remote agent-runtime wire protocol and its reference runner | [providers.md](providers.md) |
 | `plugins/`, `skills/` | Plugin and skill resolution, plugin sources and fetching | [plugins-and-skills.md](plugins-and-skills.md) |

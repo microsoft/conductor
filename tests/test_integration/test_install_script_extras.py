@@ -41,9 +41,7 @@ requires_sh = pytest.mark.skipif(SH is None, reason="POSIX shell required")
 # Only a *native* PowerShell is usable. Under WSL, `powershell.exe` resolves
 # through Windows PATH interop but cannot read Linux paths, so it would run
 # the harness against a file it can't see and silently report no extras.
-PWSH = shutil.which("pwsh")
-if sys.platform == "win32":
-    PWSH = PWSH or shutil.which("powershell.exe")
+PWSH = shutil.which("pwsh") or (shutil.which("powershell.exe") if sys.platform == "win32" else None)
 requires_pwsh = pytest.mark.skipif(PWSH is None, reason="native PowerShell required")
 
 RECEIPT_BARE = '[tool]\nrequirements = [{ name = "conductor-cli" }]\n'
@@ -77,6 +75,7 @@ entrypoints = [
 """
 
 RECEIPT_SERVICE_TUI = RECEIPT_TUI.replace('extras = ["tui"]', 'extras = ["service", "tui"]')
+RECEIPT_KUBERNETES = RECEIPT_SERVICE_TUI.replace('["service"', '["kubernetes", "service"')
 
 
 @pytest.fixture()
@@ -301,11 +300,12 @@ class TestInstallShExtras:
         assert run_sh(sh_helpers, "validate_extras pricing", sh_helpers.parent) == ""
         assert run_sh(sh_helpers, "validate_extras tui,pricing", sh_helpers.parent) == ""
 
-    def test_the_service_extra_is_accepted(self, sh_helpers: Path) -> None:
-        """`service` (cron schedules for `conductor service`) is declared in
-        pyproject.toml, so `--extras service` must not be refused as unknown."""
-        assert run_sh(sh_helpers, "validate_extras service", sh_helpers.parent) == ""
-        assert run_sh(sh_helpers, "validate_extras tui,service", sh_helpers.parent) == ""
+    # Requirement: Both service and Kubernetes may be requested with other extras.
+    @pytest.mark.parametrize("extra", ["service", "kubernetes"])
+    def test_accepts_single_and_combined_extras(self, sh_helpers: Path, extra: str) -> None:
+        assert run_sh(sh_helpers, f"validate_extras {extra}", sh_helpers.parent) == ""
+        assert run_sh(sh_helpers, f"validate_extras tui,{extra}", sh_helpers.parent) == ""
+        assert run_sh(sh_helpers, f"validate_extras telemetry,{extra}", sh_helpers.parent) == ""
 
     def test_an_extra_is_accepted_regardless_of_case(self, sh_helpers: Path) -> None:
         """PowerShell's `-notcontains` is case-insensitive; rejecting `TUI`
@@ -557,18 +557,31 @@ class TestInstallPs1Extras:
 
         assert out == "accepted"
 
-    def test_the_service_extra_is_accepted(self, tool_dir: Path) -> None:
-        out = run_pwsh("Test-ExtrasKnown 'tui,service'; Write-Output 'accepted'", tool_dir)
+    # Requirement: Accept service and Kubernetes in comma-separated lists.
+    @pytest.mark.parametrize("extras", ["tui,service", "telemetry,kubernetes"])
+    def test_combined_extras_are_accepted(self, tool_dir: Path, extras: str) -> None:
+        out = run_pwsh(f"Test-ExtrasKnown '{extras}'; Write-Output 'accepted'", tool_dir)
 
         assert out == "accepted"
 
+    # Requirement: Upgrades and same-version additions must keep all recorded extras.
     @pytest.mark.parametrize(
-        ("receipt", "requested", "latest"),
-        [(RECEIPT_SERVICE_TUI, "", "1.2.4"), (RECEIPT_TUI, "service", "1.2.3")],
-        ids=["preserve-service-on-upgrade", "add-service-at-same-version"],
+        ("receipt", "requested", "latest", "expected"),
+        [
+            (RECEIPT_SERVICE_TUI, "", "1.2.4", "service,tui"),
+            (RECEIPT_TUI, "service", "1.2.3", "service,tui"),
+            (RECEIPT_KUBERNETES, "", "1.2.4", "kubernetes,service,tui"),
+            (RECEIPT_SERVICE_TUI, "kubernetes", "1.2.3", "kubernetes,service,tui"),
+        ],
+        ids=[
+            "preserve-service-on-upgrade",
+            "add-service-at-same-version",
+            "preserve-kubernetes-on-upgrade",
+            "add-kubernetes-at-same-version",
+        ],
     )
     def test_service_reaches_the_final_install_requirement(
-        self, tool_dir: Path, receipt: str, requested: str, latest: str
+        self, tool_dir: Path, receipt: str, requested: str, latest: str, expected: str
     ) -> None:
         (tool_dir / "uv-receipt.toml").write_text(receipt, encoding="utf-8")
         helpers = PS_HELPERS + (
@@ -609,20 +622,24 @@ Write-Output "REQUIREMENT=$script:Requirement"
         )
 
         assert "already installed and up to date" not in out
-        assert "Including extras: service,tui" in out
+        assert f"Including extras: {expected}" in out
         assert (
-            f"REQUIREMENT=conductor-cli[service,tui] @ "
+            f"REQUIREMENT=conductor-cli[{expected}] @ "
             f"git+https://github.com/microsoft/conductor.git@v{latest}"
         ) in out
 
-    def test_an_unknown_extra_is_refused(self, tool_dir: Path) -> None:
+    # Requirement: A typo must fail even after a valid extra.
+    @pytest.mark.parametrize(
+        ("extras", "typo"), [("pricingg", "pricingg"), ("service,kubernets", "kubernets")]
+    )
+    def test_an_unknown_extra_is_refused(self, tool_dir: Path, extras: str, typo: str) -> None:
         out = run_pwsh(
             'function Write-Err { param([string]$Msg) Write-Output "refused: $Msg" }; '
-            "Test-ExtrasKnown 'pricingg'",
+            f"Test-ExtrasKnown '{extras}'",
             tool_dir,
         )
 
-        assert out.startswith("refused: unknown extra 'pricingg'")
+        assert out.startswith(f"refused: unknown extra '{typo}'")
         assert "pricing, service)" in out
 
     def test_merge_sorts_and_deduplicates(self, tool_dir: Path) -> None:
@@ -805,11 +822,31 @@ class TestExtrasDecisionEndToEnd:
         assert "Including extras: tui" in out
         assert spec.startswith("conductor-cli[tui] @ ")
 
-    def test_an_upgrade_preserves_service_and_tui(self, tmp_path: Path) -> None:
-        out, spec = self.run_installer(tmp_path, RECEIPT_SERVICE_TUI)
+    # Requirement: An upgrade without explicit extras must preserve Kubernetes alongside service.
+    @pytest.mark.parametrize(
+        ("receipt", "expected"),
+        [(RECEIPT_SERVICE_TUI, "service,tui"), (RECEIPT_KUBERNETES, "kubernetes,service,tui")],
+        ids=["service", "kubernetes"],
+    )
+    def test_an_upgrade_preserves_service_and_tui(
+        self, tmp_path: Path, receipt: str, expected: str
+    ) -> None:
+        out, spec = self.run_installer(tmp_path, receipt)
 
-        assert "Including extras: service,tui" in out
-        assert spec == f"conductor-cli[service,tui] @ {tmp_path / 'src'}"
+        assert f"Including extras: {expected}" in out
+        assert spec == f"conductor-cli[{expected}] @ {tmp_path / 'src'}"
+
+    # Requirement: Adding Kubernetes to a current release must not skip the reinstall.
+    def test_add_kubernetes_at_same_version(self, tmp_path: Path) -> None:
+        out, spec = self.run_installer(
+            tmp_path, RECEIPT_SERVICE_TUI, "--extras", "kubernetes", installed_version="1.2.3"
+        )
+
+        assert "already installed and up to date" not in out
+        assert spec == (
+            "conductor-cli[kubernetes,service,tui] @ "
+            "git+https://github.com/microsoft/conductor.git@v1.2.3"
+        )
 
     def test_requesting_service_at_the_same_version_preserves_tui(self, tmp_path: Path) -> None:
         out, spec = self.run_installer(
@@ -851,10 +888,16 @@ class TestExtrasDecisionEndToEnd:
         assert "Including extras: pricing,tui" in out
         assert spec.startswith("conductor-cli[pricing,tui] @ ")
 
-    def test_an_unknown_extra_aborts_before_installing(self, tmp_path: Path) -> None:
-        out, spec = self.run_installer(tmp_path, RECEIPT_TUI, "--extras", "tuii")
+    # Requirement: Reject a misspelled extra before invoking uv.
+    @pytest.mark.parametrize(
+        ("extras", "typo"), [("tuii", "tuii"), ("service,kubernets", "kubernets")]
+    )
+    def test_an_unknown_extra_aborts_before_installing(
+        self, tmp_path: Path, extras: str, typo: str
+    ) -> None:
+        out, spec = self.run_installer(tmp_path, RECEIPT_TUI, "--extras", extras)
 
-        assert "unknown extra 'tuii'" in out
+        assert f"unknown extra '{typo}'" in out
         assert spec == ""
 
     def test_a_first_time_install_needs_no_receipt(self, tmp_path: Path) -> None:

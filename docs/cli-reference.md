@@ -1469,6 +1469,13 @@ For OCI sources, `validate` only verifies locally recorded content; it never
 fetches the OCI source. See [OCI selector behavior](#running-workflows-from-oci-bundles)
 for how to prime the cache for a tag or pin.
 
+An explicit GitHub registry root, including an ad hoc reference, may be
+resolved and fetched online before validation. A path into an incomplete
+registry cache may also trigger a snapshot repair. With a Kubernetes
+environment, nested workflow references use local files and cached registry
+content only; missing references fail rather than being fetched. `validate`
+doesn't fetch updates over the network, but may show a fresh cached update hint.
+
 ### Options
 
 | Option | Description |
@@ -1556,14 +1563,14 @@ When validating against an environment document that defines profiles using `bac
 * **Resource bounds**: Displays the configured limits for `CPU`, `Memory`, and `PIDs`, or `—` when unset.
 * **Informational digest recommendation**: When the image is specified by tag without a `@sha256:` digest, prints an informational note recommending digest pinning for reproducible CI runs.
 
-Validation runs completely offline and never contacts the Docker daemon, network, or image registries.
+The Docker profile report doesn't contact the Docker daemon or image registries.
 
 ### Bundle Closure Report
 
 When `--environment` is passed, `conductor validate` computes the workflow's complete offline file closure and prints the **Bundle Closure** report.
 
 * **Complete Closure:** If all dependencies are available locally, validation prints the `bundle_digest`, total uncompressed file size, an entry count breakdown by origin kind (`workflow`, `include`, `jinja_include`, `subworkflow`, `subworkflow_registry`, `skill`, `plugin`, `asset`), authorized roots, and git repository dirty status.
-* **Incomplete Closure (Offline Plugin Misses):** `conductor validate` never uses the network. If a remote plugin source declared in `runtime.plugin_sources` is not cached locally under `$CONDUCTOR_HOME/cache/plugins/`, validation succeeds with an `incomplete` status note, reports missing cache identities, and omits the digest.
+* **Incomplete Closure (Offline Plugin Misses):** If a remote plugin source declared in `runtime.plugin_sources` is not cached locally under `$CONDUCTOR_HOME/cache/plugins/`, validation succeeds with an `incomplete` status note, reports missing cache identities, and omits the digest.
 * **Bundle Validation Errors:** Local file defects fail validation with exit code 1. These include dynamic Jinja includes (`BundleDynamicTemplateError`), root escapes (`BundleRootEscapeError`, `BundleSymlinkEscapeError`), resource limit violations (`BundleCapsError`), missing declared roots, or circular dependencies.
 
 ## `conductor bundle build`
@@ -1616,7 +1623,7 @@ Bundles are stored under `$CONDUCTOR_HOME/cache/bundles/sha256-<hex>/`:
 
 ### CI Priming
 
-`conductor bundle build` serves as the CI priming step for workflow dependencies. Unlike `conductor validate` (which runs offline), `conductor bundle build` fetches and caches any remote plugin sources declared in `runtime.plugin_sources`. After running `conductor bundle build` during a CI preparation stage, subsequent workflow runs and validations can execute in isolated, offline environments.
+`conductor bundle build` serves as the CI priming step for workflow dependencies. It fetches and caches any remote plugin sources declared in `runtime.plugin_sources`; `conductor validate` only uses cached plugin sources. After running `conductor bundle build` during a CI preparation stage, those plugin sources are available locally for subsequent workflow runs and validations.
 
 ## `conductor bundle push`
 

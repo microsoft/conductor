@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -22,10 +23,13 @@ from conductor.engine.context import WorkflowContext, load_agent_errors
 from conductor.engine.limits import LimitEnforcer
 from conductor.exceptions import CheckpointError
 from conductor.redaction import REDACTED_MARKER, RunRedactor
+from conductor.run_id import is_valid_run_id
 from conductor.service.metadata import service_metadata_snapshot
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Iterable, Iterator, Mapping
+
+    from pydantic import JsonValue
 
     from conductor.bundle.oci_source import OciWorkflowIdentity
 
@@ -366,7 +370,8 @@ class CheckpointData:
     this field was introduced, and for any unrecognized on-disk value."""
     workspace: dict[str, Any] | None = None
     """Workspace state: {policy, identities: {backend: WorkspaceIdentity-dict},
-    executed_backends: list[str]}; absent in legacy checkpoints."""
+    executed_backends: list[str]} plus optional Kubernetes target, reservation
+    and unconfirmed create flag; absent in legacy checkpoints."""
     resume_contract: dict[str, Any] | None = None
     """Resume contract: {workflow_digest, environment_name, environment_digest,
     manifest_digest, bundle_digest (nullable)}; absent in legacy checkpoints."""
@@ -514,6 +519,39 @@ def _load_oci_identity(data: dict[str, Any]) -> OciWorkflowIdentity | None:
     return identity
 
 
+def _validate_kubernetes_fields(workspace: Mapping[str, JsonValue]) -> None:
+    target = workspace.get("kubernetes_target")
+    if target is not None and (
+        not isinstance(target, str) or not re.fullmatch("sha256:[0-9a-f]{64}", target)
+    ):
+        raise CheckpointError("corrupt: invalid workspace.kubernetes_target")
+    if "kubernetes_reservation" in workspace and not isinstance(
+        workspace["kubernetes_reservation"], str
+    ):
+        raise CheckpointError("corrupt: invalid workspace.kubernetes_reservation")
+    if not isinstance(workspace.get("kubernetes_create_unconfirmed", False), bool):
+        raise CheckpointError("corrupt: invalid workspace.kubernetes_create_unconfirmed")
+
+
+def validate_kubernetes_reservation(checkpoint: CheckpointData) -> None:
+    """Require the original retained root before choosing a log or claiming a workspace."""
+    from conductor.execution.kubernetes_workspace import reservation_name
+
+    run_id = checkpoint.run_id
+    if not isinstance(run_id, str) or not is_valid_run_id(run_id):
+        raise CheckpointError("Retained Kubernetes resume requires a valid original run_id.")
+    workspace = checkpoint.workspace
+    if not isinstance(workspace, dict):
+        raise CheckpointError("Missing Kubernetes workspace reservation.")
+    _validate_kubernetes_fields(workspace)
+    if workspace.get("kubernetes_create_unconfirmed"):
+        raise CheckpointError(
+            "Kubernetes PVC creation is unconfirmed; verify requests and ownership manually."
+        )
+    if workspace.get("kubernetes_reservation") != reservation_name(run_id):
+        raise CheckpointError("Kubernetes reservation missing or mismatched for this run_id.")
+
+
 def _validate_lifecycle_blocks(checkpoint: dict[str, Any]) -> None:
     """Reject incomplete lifecycle metadata before constructing a checkpoint."""
     contract = checkpoint.get("resume_contract")
@@ -537,6 +575,7 @@ def _validate_lifecycle_blocks(checkpoint: dict[str, Any]) -> None:
     if "workspace" in checkpoint:
         if not isinstance(workspace, dict):
             raise CheckpointError("corrupt: partial lifecycle block workspace")
+        _validate_kubernetes_fields(workspace)
         identities = workspace.get("identities", {})
         if not isinstance(identities, dict):
             raise CheckpointError("corrupt: partial lifecycle block workspace.identities")
@@ -779,6 +818,18 @@ class CheckpointManager:
                 )
                 if scrubbed["working_dir_base"] != base:
                     logger.warning("Checkpoint save refused: redaction changes working_dir_base")
+                    return None
+                if (
+                    workspace is not None
+                    and "kubernetes_reservation" in workspace
+                    and (
+                        scrubbed["run_id"] != run_id
+                        or scrubbed["workspace"] != checkpoint["workspace"]
+                    )
+                ):
+                    logger.warning(
+                        "Checkpoint save refused: redaction changes Kubernetes workspace controls"
+                    )
                     return None
                 if workflow_source is not None and any(
                     scrubbed.get(key) != checkpoint.get(key) for key in _OCI_CONTROL_FIELDS

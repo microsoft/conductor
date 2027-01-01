@@ -2,9 +2,8 @@
 
 This module contains fixtures used across multiple test modules. It also
 defines a collection hook (``pytest_collection_modifyitems``) that auto-skips
-``@pytest.mark.real_api`` and ``@pytest.mark.install_scripts`` tests unless
-explicitly selected via ``-m`` — see its docstring and issues #326 / #331 for
-the full rationale.
+tests carrying an opt-in marker unless explicitly selected via ``-m`` — see its
+docstring and issues #326 / #331 for the full rationale.
 """
 
 import re
@@ -25,24 +24,25 @@ pytest_plugins = ["pytester"]
 # expression explicitly references one of these (by name, as a whole word),
 # tests carrying it are skipped rather than executed. See the function
 # docstring below for the full rationale and per-invocation behavior.
-_OPT_IN_MARKER_NAMES = ("real_api", "install_scripts")
+_OPT_IN_MARKER_NAMES = ("real_api", "install_scripts", "kubernetes_integration")
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Make opt-in markers (``real_api``, ``install_scripts``) skip by default.
+    """Make opt-in markers skip by default unless named in ``-m``.
 
     Without this hook, nothing deselects tests carrying one of
     ``_OPT_IN_MARKER_NAMES`` unless the caller's ``-m`` expression already
-    references that marker name (as CI/release workflows do). Both markers
+    references that marker name (as CI/release workflows do). These markers
     gate tests that can reach out and disrupt the *host* environment:
     ``real_api`` spawns real Copilot/Claude subprocesses (issue #326);
     ``install_scripts`` drives the install scripts' host-wide
-    process-killing ``--auto-stop`` path (issue #331). Either can collide
-    with and kill a live ``conductor run --web-bg`` session.
+    process-killing ``--auto-stop`` path (issue #331); and
+    ``kubernetes_integration`` creates a real kind cluster. The first two can
+    collide with and kill a live ``conductor run --web-bg`` session.
 
-    A plain ``pytest`` or ``pytest -m "not performance"`` never mentions either
-    marker, so both are only caught by this hook. The official ``make test``
-    and CI commands explicitly deselect both markers as defense in depth.
+    A plain ``pytest`` or ``pytest -m "not performance"`` never mentions any
+    opt-in marker, so all are only caught by this hook. The official
+    ``make test`` and CI commands explicitly deselect them as defense in depth.
 
     For each marker name, if the caller's ``-m`` expression already
     references it (e.g. ``-m real_api`` / ``-m install_scripts`` to opt in,

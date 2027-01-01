@@ -13,8 +13,13 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from conductor.bundle.collector import CollectedAgentDependencies
-from conductor.config.environment import builtin_local_environment
+from conductor.config.environment import (
+    EnvironmentDocument,
+    ResolvedEnvironment,
+    builtin_local_environment,
+)
 from conductor.config.loader import load_config
+from conductor.engine import kubernetes_api
 from conductor.engine.execution_resolution import BACKEND_FACTORIES, ExecutionResolverSession
 from conductor.engine.run_manifest import compile_run_manifest
 from conductor.engine.workspace_claim import (
@@ -31,8 +36,11 @@ from conductor.execution import (
     WorkspaceLease,
 )
 from conductor.execution.docker import DockerRunnerBackend, _DockerAdmission
-from conductor.execution.errors import ExecutionSpecError
+from conductor.execution.errors import ExecutionSpecError, WorkspaceAttachError
+from conductor.execution.kubernetes_client import UncertainWrite
+from conductor.execution.kubernetes_workspace import STATE, reservation_name
 from conductor.execution.types import BundleRef, CommandSpec, ResolvedExecutionSpec
+from tests.test_execution.kubernetes_fake import PVC, Cluster, run_spec
 from tests.test_execution.test_docker_agent_realm import _bundle, _rows, _spec
 
 
@@ -312,6 +320,147 @@ def test_executed_backend_history_is_union() -> None:
     session.record_backend_execution("local")
     session.restore_executed_backends([])
     assert session.executed_backends() == frozenset({"docker", "local"})
+
+    session.begin_generation()
+    assert session.executed_backends() == frozenset()
+
+
+def _kubernetes_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[ExecutionResolverSession, Cluster, RunSpec]:
+    cluster = Cluster(tmp_path)
+    monkeypatch.setattr(kubernetes_api, "connect", cluster.connect)
+    config = tmp_path / "config"
+    config.write_text(
+        "contexts: [{name: dev, context: {cluster: test}}]\n"
+        "clusters: [{name: test, cluster: {server: https://one.invalid}}]\n"
+    )
+    monkeypatch.setenv("KUBECONFIG", str(config))
+    cluster.target = kubernetes_api.local_target("dev", "jobs")
+    document = EnvironmentDocument.model_validate(
+        {
+            "default": "job",
+            "profiles": {"job": {"backend": "kubernetes", "kubernetes": {"image": "step"}}},
+            "kubernetes": {
+                "context": "dev",
+                "namespace": "jobs",
+                "runner_image": "runner",
+                "workspace": {"size": "2Gi", "access_mode": "ReadWriteMany"},
+            },
+        }
+    )
+    session = ExecutionResolverSession(
+        ResolvedEnvironment(document=document, name="test", source="path", path=None, digest="test")
+    )
+    run = replace(run_spec(tmp_path / "bundle"), kubernetes=None)
+    session._lease_generation.claim = acquire_workspace_claim(run.run_id)
+    return session, cluster, run
+
+
+@pytest.mark.parametrize("late", [False, True])
+async def test_kubernetes_generation_owns_one_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, late: bool
+) -> None:
+    # Requirement: both paths use the environment, serialize issuance and forget unused consumers.
+    session, cluster, run = _kubernetes_session(tmp_path, monkeypatch)
+    generation = session._lease_generation
+    names = ["kubernetes"]
+    if not late:
+        await session.ensure_backends(names)
+    assert not cluster.log
+    await session.prepare_leases(run, claim_active=True)
+    await asyncio.gather(session.ensure_backends(names), session.ensure_backends(names))
+    name = reservation_name(run.run_id)
+    assert len(cluster.creates) == 1
+    spec = cluster.objects[name]["spec"]
+    assert spec["resources"] == {"requests": {"storage": "2Gi"}}
+    assert spec["accessModes"] == ["ReadWriteMany"]
+    old = session.leases["kubernetes"]
+    identities = session.workspace_identities()
+    assert identities["kubernetes"].location == old.location
+    await session.finalize_leases("failed", retain=True)
+    generation.handoff(WorkspaceClaim.release)
+    annotations = cluster.objects[name]["metadata"]["annotations"]
+    assert isinstance(annotations, dict) and annotations[STATE] == "idle"
+    session.begin_generation()
+    before = cluster.log.copy()
+    await session.prepare_leases(replace(run, run_id="unused"))
+    assert set(session.leases) == {"local"} and cluster.log == before
+    await session.finalize_leases("succeeded")
+
+    session.begin_generation()
+    session.restore_kubernetes_target(cluster.target)
+    session._lease_generation.claim = acquire_workspace_claim(run.run_id)
+    await session.prepare_leases(run, claim_active=True, resume_identities=identities)
+    await session.ensure_backends(names)
+    current = session.leases["kubernetes"]
+    assert current == old and current is not old
+    with pytest.raises(ExecutionError):
+        session.register_resource(old, AsyncMock(), lease=old)
+    await session.finalize_leases("succeeded")
+    session._lease_generation.handoff(WorkspaceClaim.release)
+    assert not cluster.objects and len(cluster.creates) == 1
+
+
+@pytest.mark.parametrize("phase", ["fresh", "resume", "null", "adapter", "cleanup"])
+async def test_kubernetes_target_stays_pinned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    # Requirement: neither a checkpoint nor a changed context permits lookup or cleanup elsewhere.
+    session, cluster, run = _kubernetes_session(tmp_path, monkeypatch)
+    await session.prepare_leases(run, claim_active=True)
+    if phase in {"resume", "null"}:
+        session.restore_kubernetes_target(None if phase == "null" else cluster.target)
+    initial = session.kubernetes_checkpoint_fields(run.run_id)
+    assert initial == {
+        "kubernetes_reservation": reservation_name(run.run_id),
+        "kubernetes_target": None if phase == "null" else cluster.target,
+    }
+    if phase == "cleanup":
+        await session.ensure_backends(["kubernetes"])
+    before = cluster.log.copy()
+    if phase == "adapter":
+        cluster.target = "sha256:" + "2" * 64
+    elif phase != "null":
+        config = tmp_path / "config"
+        config.write_text(config.read_text().replace("one.invalid", "two.invalid"))
+    assert session.kubernetes_checkpoint_fields(run.run_id) == initial
+    if phase != "cleanup":
+        with pytest.raises((ConfigurationError, WorkspaceAttachError)):
+            await session.ensure_backends(["kubernetes"])
+    await session.finalize_leases("succeeded")
+    session._lease_generation.handoff(WorkspaceClaim.release)
+    assert [row for row in cluster.log if row[0] != "close"] == before
+    assert bool(cluster.objects) == (phase == "cleanup")
+
+
+async def test_kubernetes_unpublished_post_fences_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: an unresolved POST keeps the durable claim even after the root has returned.
+    session, cluster, run = _kubernetes_session(tmp_path, monkeypatch)
+    await session.prepare_leases(run, claim_active=True)
+    generation = session._lease_generation
+    barrier = cluster.block("receipt:" + PVC)
+    cluster.errors["receipt:" + PVC] = UncertainWrite()
+    pending = asyncio.create_task(session.ensure_backends(["kubernetes"]))
+    try:
+        async with asyncio.timeout(5):
+            await barrier.entered.wait()
+            await session.finalize_leases("cancelled", retain=True)
+            generation.handoff(WorkspaceClaim.release)
+            with pytest.raises(WorkspaceClaimError):
+                acquire_workspace_claim(run.run_id)
+    finally:
+        barrier.resume.set()
+        with pytest.raises(WorkspaceAttachError):
+            await pending
+    fields = session.kubernetes_checkpoint_fields(run.run_id)
+    assert fields.get("kubernetes_create_unconfirmed") is True
+    with pytest.raises(WorkspaceClaimError):
+        acquire_workspace_claim(run.run_id)
+    assert not session.leases and "kubernetes" not in session.backends
+    assert len(cluster.creates) == len(cluster.objects) == 1 and not cluster.deletes
 
 
 async def test_technical_local_is_not_retained_even_when_capable(monkeypatch) -> None:

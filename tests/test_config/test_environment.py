@@ -59,19 +59,19 @@ class TestProfileDefinition:
     """Requirements for the per-profile schema."""
 
     def test_local_backend_accepted(self) -> None:
-        # Requirement: the only backend compiled into this build validates.
+        # Requirement: the built-in local backend validates.
         profile = ProfileDefinition(backend="local")
         assert profile.backend == "local"
         assert "local" in AVAILABLE_BACKEND_NAMES
 
     def test_unknown_backend_names_available(self) -> None:
         # Requirement: an unavailable backend is rejected with a message naming
-        # the backend and the available set — 'podman' must name 'aca, docker, local'.
+        # the backend and the complete sorted set of available backends.
         with pytest.raises(ValidationError) as exc_info:
             ProfileDefinition(backend="podman")
         message = str(exc_info.value)
         assert "execution backend 'podman' is not available in this build of Conductor" in message
-        assert "available: aca, docker, local" in message
+        assert "available: aca, docker, kubernetes, local)" in message
 
     def test_extra_field_forbidden(self) -> None:
         # Requirement: profiles carry exactly the specified fields — no

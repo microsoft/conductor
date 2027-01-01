@@ -39,11 +39,13 @@ non-obvious rule and must not be weakened.
 | `real_api` | Real Copilot/Claude/OpenAI processes or network calls | Auto-skipped unless `-m` names it |
 | `install_scripts` | Runs `install.sh`/`install.ps1` end to end | Auto-skipped unless `-m` names it; `make test-install-scripts` |
 | `docker_integration` | Needs a real Docker daemon | Deselected by `make test`; skips only when no daemon answers |
+| `kubernetes_integration` | Creates a disposable Linux kind cluster | Auto-skipped unless named in `-m`; deselected by `make test` and `make test-cov` |
 | `claude_auth_readiness_mocked` | Runs the real claude-agent-sdk auth preflight | Opt-in per test; see hermetic rules |
 
 - `tests/conftest.py::pytest_collection_modifyitems` skips every test carrying a name in
-  `_OPT_IN_MARKER_NAMES` (`real_api`, `install_scripts`) unless that name appears as a whole
-  word in the `-m` expression. `make test` and CI deselect them explicitly as well.
+  `_OPT_IN_MARKER_NAMES` (`real_api`, `install_scripts`, `kubernetes_integration`) unless
+  that name appears as a whole word in the `-m` expression. `make test` and the default CI
+  job deselect them explicitly.
 - Register every marker in `[tool.pytest.ini_options].markers` in `pyproject.toml`. A new
   marker for expensive or host-mutating tests MUST be added to `_OPT_IN_MARKER_NAMES` and to
   `PYTEST_DEFAULT_MARKERS` in `Makefile`, and kept out of the default CI lane in
@@ -52,6 +54,43 @@ non-obvious rule and must not be weakened.
 - A `docker_integration` test may skip only because the daemon is absent (the `docker_daemon`
   fixture in `tests/test_execution/test_docker_integration.py`); any failure against a live
   daemon MUST fail.
+
+### Kubernetes tests
+
+From the repository root, test the fixture without Docker or a cluster. Use a separate
+environment without the Kubernetes extra for the second command to exercise the missing
+client path:
+
+```bash
+uv run --locked --extra kubernetes --extra telemetry pytest -p no:cacheprovider -n 0 -vv tests/test_execution/test_kubernetes_kind.py
+uv run --locked --extra telemetry pytest -p no:cacheprovider -n 0 -vv -k offline \
+  tests/test_cli/test_validate_environment.py tests/test_engine/test_kubernetes_execution.py
+```
+
+Keep SDK imports lazy during collection. Test schema and placement in
+`tests/test_config/test_environment_kubernetes.py` and
+`tests/test_engine/test_run_manifest_kubernetes.py`, client behavior in
+`tests/test_engine/test_kubernetes_api.py` and the
+[batch protocol and lifecycle](execution-backends.md#kubernetes-batch-scripts) with doubles
+before using real resources.
+
+**Live tests only:** use a disposable native Linux amd64 or arm64 runner with an exclusive
+local Docker daemon, no user credentials and the pinned kind binary on PATH. Overriding
+`DOCKER_HOST` is not isolation: the fixture builds its own subprocess environment.
+`tests/test_execution/kubernetes_kind.py` checks the binary hash, version and architecture.
+Run serially with an isolated temporary directory:
+
+```bash
+uv run --locked --extra kubernetes --extra telemetry pytest -p no:cacheprovider -n 0 -vv \
+  -m kubernetes_integration tests/test_execution/test_kubernetes_integration.py --log-level=INFO
+```
+
+Use the fixture's fresh two-worker cluster and restricted application identity, never an
+ambient context. `tests/test_execution/kubernetes_images.py` builds from the candidate wheel.
+The RWX case shares a directory on one Docker host; it does not certify a CSI driver.
+Check Pod, PVC and PV inventory before teardown. A changed cluster UID must block cleanup
+before removal; never substitute name-based deletion. In `.github/workflows/ci.yml`, both
+native jobs require the stream, backend and CLI node IDs in JUnit, without skips.
 
 ### Hermetic environment
 

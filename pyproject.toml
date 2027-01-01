@@ -96,6 +96,10 @@ aca = [
     # async credential raises ImportError at runtime (see aca.py).
     "azure-core[aio]>=1.29.0",
 ]
+kubernetes = [
+    "kr8s>=0.20.15,<0.21",
+    "httpx-ws>=0.10.0,<0.11",
+]
 tui = [
     # Floor is 8.x, not a looser bound: `BlockFooter` (fleet/tui/widgets.py)
     # is written against 8.x `Footer` group rendering, and the
@@ -189,6 +193,7 @@ markers = [
     "install_scripts: marks tests that exercise install.ps1/install.sh end-to-end (slow; opt-in via '-m install_scripts')",
     "claude_auth_readiness_mocked: runs the real claude-agent-sdk auth preflight; real process creation is refused, so the test must mock it",
     "docker_integration: marks tests requiring a real Docker daemon (deselect with '-m \"not docker_integration\"')",
+    "kubernetes_integration: marks tests requiring an isolated kind cluster (opt-in via '-m kubernetes_integration')",
 ]
 
 [tool.towncrier]

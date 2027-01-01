@@ -17,15 +17,20 @@ from asyncio import Future
 from asyncio.subprocess import Process
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Literal, Protocol
 
-CommandOutcome = Literal["completed", "command_not_found", "start_failed", "timed_out"]
+CommandOutcome = Literal[
+    "completed", "command_not_found", "start_failed", "timed_out", "outcome_unknown"
+]
 """Outcome of a single command execution.
 
 ``completed`` includes command failure: a non-zero exit code is a normal
 result that routes branch on, not an error. Task cancellation is NOT an
 outcome — it propagates as ``asyncio.CancelledError`` after the backend kills
 and reaps the child process, and never masquerades as a ``CommandResult``.
+``outcome_unknown`` means the command may have run but its result was lost.
+It is neither a start failure nor a statement about workspace cleanup.
 """
 
 RunOutcome = Literal["succeeded", "failed", "cancelled"]
@@ -286,6 +291,22 @@ class ResolvedExecutionSpec:
     extra_hosts: tuple[tuple[str, str], ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class KubernetesStepSpec:
+    """Step-only settings copied into the run's immutable audit snapshot."""
+
+    image: str
+    env: Mapping[str, str] = field(default_factory=dict, repr=False)
+    requests: Mapping[str, str] = field(default_factory=dict)
+    limits: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """Detach from caller-owned dictionaries before exposing read-only views."""
+        object.__setattr__(self, "env", MappingProxyType(dict(self.env)))
+        object.__setattr__(self, "requests", MappingProxyType(dict(self.requests)))
+        object.__setattr__(self, "limits", MappingProxyType(dict(self.limits)))
+
+
 @dataclass(frozen=True)
 class CommandSpec:
     """A single command to execute, fully rendered by the caller.
@@ -313,18 +334,20 @@ class CommandSpec:
             backend ignores this field.
         attempt_id: Fresh UUID for each dispatch; it does not imply exactly-once
             execution. The local backend ignores this field.
+        kubernetes: Kubernetes step settings, separate from Docker execution.
     """
 
     command: str
     args: tuple[str, ...] = ()
     working_dir: str | None = None
-    env: dict[str, str] = field(default_factory=dict)
+    env: dict[str, str] = field(default_factory=dict, repr=False)
     inherit_control_environment: bool = True
     stdin: bytes | None = None
     timeout: float | None = None
     execution: ResolvedExecutionSpec | None = None
     name: str | None = None
     attempt_id: str | None = None
+    kubernetes: KubernetesStepSpec | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -405,7 +428,8 @@ class CommandResult:
     ``asyncio.CancelledError``.
 
     Attributes:
-        outcome: Which of the four command outcomes occurred.
+        outcome: Which of the five command outcomes occurred. An unknown
+            result carries no output, exit code or start error.
         stdout: Decoded standard output (``utf-8``, ``errors="replace"``).
         stderr: Decoded standard error (``utf-8``, ``errors="replace"``).
         exit_code: The process exit code; only set when ``outcome`` is
@@ -469,6 +493,20 @@ class WorkspaceIdentity:
     location: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class KubernetesRunSpec:
+    """Run-wide Kubernetes target, workspace and optional process identity."""
+
+    context: str
+    namespace: str
+    runner_image: str
+    workspace_size: str
+    storage_class: str | None = None
+    access_mode: Literal["ReadWriteOnce", "ReadWriteMany"] = "ReadWriteOnce"
+    run_as_user: int | None = None
+    run_as_group: int | None = None
+
+
 @dataclass(frozen=True)
 class RunSpec:
     """What a backend needs to know to prepare a run's workspace.
@@ -482,6 +520,7 @@ class RunSpec:
             for legacy ephemeral behavior.
         local_workspace_root: Absolute managed local root supplied by the engine
             for actual local consumers only; ``None`` preserves legacy behavior.
+        kubernetes: Shared target for all Kubernetes steps, if any.
     """
 
     run_id: str
@@ -489,6 +528,7 @@ class RunSpec:
     bundle: BundleRef | None = None
     workspace_persistence: Literal["durable", "on-failure"] | None = None
     local_workspace_root: str | None = None
+    kubernetes: KubernetesRunSpec | None = None
 
 
 @dataclass(frozen=True)

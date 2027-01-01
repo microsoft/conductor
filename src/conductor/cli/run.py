@@ -3643,7 +3643,7 @@ async def resume_workflow_async(
         CheckpointError: If the checkpoint cannot be loaded or is invalid.
         ConductorError: If workflow execution fails.
     """
-    from conductor.engine.checkpoint import CheckpointManager
+    from conductor.engine.checkpoint import CheckpointManager, validate_kubernetes_reservation
     from conductor.engine.context import WorkflowContext
     from conductor.engine.limits import LimitEnforcer
     from conductor.events import WorkflowEventEmitter
@@ -3809,7 +3809,6 @@ async def resume_workflow_async(
         # Merge CLI metadata on top of YAML-declared metadata (parity with run)
         if metadata:
             config.workflow.metadata.update(metadata)
-        config.workflow.metadata.update(_resume_service_metadata(cp))
 
         # Apply provider override if specified (parity with run).
         # See ``run_workflow_async`` for why we re-validate via assignment.
@@ -3837,6 +3836,18 @@ async def resume_workflow_async(
             resolved_environment = resolve_environment(
                 environment, workflow_dir=resolved_workflow_path.parent
             )
+
+        # A log fallback may mint a different run id. Check the original reservation
+        # before even looking up terminal records or opening a log for this id.
+        policy = config.workflow.workspace
+        if (
+            policy is not None
+            and policy.persistence in ("durable", "on-failure")
+            and resolved_environment is not None
+            and resolved_environment.document.kubernetes is not None
+        ):
+            validate_kubernetes_reservation(cp)
+        config.workflow.metadata.update(_resume_service_metadata(cp))
 
         # Secret prepare (parity with run) — STRICTLY BEFORE ``--guidance``
         # application, the dashboard seeding (replay or synthetic), and the

@@ -14,10 +14,31 @@ import pytest
 from conductor.config.environment import builtin_local_environment
 from conductor.engine.execution_resolution import ExecutionResolverSession
 from conductor.engine.mcp_entry import McpStepEntry
+from conductor.engine.workspace_claim import WorkspaceClaim
 from conductor.execution.docker import DockerRunnerBackend
+from conductor.execution.kubernetes_client import Forbidden
 from conductor.execution.types import McpServerSpec, RunSpec
 from conductor.mcp.manager import MCPManager
 from tests.test_execution.test_docker_agent_realm import _bundle, _rows, _spec
+from tests.test_execution.test_workspace_session import _kubernetes_session
+
+
+async def test_kubernetes_completed_sweep_failure_is_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Requirement: a completed failing sweep must not be mistaken for successful cleanup.
+    session, cluster, run = _kubernetes_session(tmp_path, monkeypatch)
+    await session.ensure_backends(["kubernetes"])
+    await session.prepare_leases(run, claim_active=True)
+    lease = session.leases["kubernetes"]
+    session.register_resource(lease, AsyncMock(return_value=None), lease=lease)
+    cluster.errors["list"] = Forbidden()
+    await session.finalize_leases("succeeded")
+    await session.finalize_leases("failed")
+    session._lease_generation.handoff(WorkspaceClaim.release)
+    assert session.cleanup_uncertain
+    assert cluster.log.count(("list", "")) == 1 and not cluster.deletes
+    assert cluster.closed.is_set() and len(cluster.objects) == 1
 
 
 @pytest.mark.parametrize("mode", ["error", "late", "deadline", "success", "retain"])

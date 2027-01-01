@@ -1,7 +1,7 @@
 """Local-machine fencing for a retained workspace run.
 
-The claim is a process-lifetime reservation, not a distributed lock. A stable
-advisory lock serializes claim changes; the claim's token fences old owners.
+An unconfirmed Kubernetes create outlives the process. A stable advisory
+lock serializes local claim changes; the claim's token fences old owners.
 """
 
 from __future__ import annotations
@@ -11,18 +11,24 @@ import errno
 import json
 import os
 import sys
+import tempfile
 import time
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING, Final
 
 from conductor.filesystem import exists_strict
 from conductor.run_id import is_valid_run_id
 
+if TYPE_CHECKING:
+    from pydantic import JsonValue
+
 _LOCK_DEADLINE_SECONDS = 5.0
+_PENDING: Final = "pending_kubernetes_create"
 
 
 class WorkspaceClaimError(RuntimeError):
@@ -103,6 +109,23 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+def _read_claim(path: Path) -> dict[str, JsonValue]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
+        raise WorkspaceClaimError(f"Cannot read claim {path}") from exc
+    if not isinstance(data, dict):
+        raise WorkspaceClaimError(f"Cannot read claim {path}")
+    return data
+
+
+def _require_settled(data: dict[str, JsonValue]) -> None:
+    if _PENDING in data:
+        raise WorkspaceClaimError(
+            "Kubernetes PVC creation is unconfirmed; verify requests and ownership manually."
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class WorkspaceClaim:
     """Claim owned by this process; release removes only its own token."""
@@ -111,17 +134,58 @@ class WorkspaceClaim:
     path: Path
     token: str
 
+    def _owned(self) -> dict[str, JsonValue]:
+        data = _read_claim(self.path)
+        if data.get("token") != self.token or data.get("run_id") != self.run_id:
+            raise WorkspaceClaimError(f"Workspace claim token mismatch for {self.run_id}")
+        return data
+
+    def begin_kubernetes_create(self, target: str, name: str) -> None:
+        """Fence the reservation before sending the first retained PVC POST."""
+        self._update_create({"target": target, "name": name}, confirm=False)
+
+    def confirm_kubernetes_create(self, target: str, name: str) -> None:
+        """Clear only the exact intent after a definitive receipt."""
+        self._update_create({"target": target, "name": name}, confirm=True)
+
+    def _update_create(self, intent: dict[str, JsonValue], *, confirm: bool) -> None:
+        try:
+            with _locked(self.path.with_suffix(".lock")), ExitStack() as cleanup:
+                data = self._owned()
+                if data.get("pid") != os.getpid():
+                    raise WorkspaceClaimError("Workspace claim owner mismatch")
+                if confirm:
+                    if data.get(_PENDING) != intent:
+                        raise WorkspaceClaimError(
+                            "Kubernetes create intent mismatch; verify ownership manually."
+                        )
+                    del data[_PENDING]
+                else:
+                    _require_settled(data)
+                    data[_PENDING] = intent
+
+                # Close before replacement on Windows; never unlink the live claim.
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=self.path.parent, delete=False
+                ) as file:
+                    temporary = Path(file.name)
+                    cleanup.callback(temporary.unlink, missing_ok=True)
+                    json.dump(data, file)
+                    file.flush()
+                    os.fsync(file.fileno())
+                os.replace(temporary, self.path)
+                cleanup.pop_all()
+        except OSError as exc:
+            raise WorkspaceClaimError(
+                "Cannot update Kubernetes create intent; verify ownership manually."
+            ) from exc
+
     def release(self) -> None:
         """Remove this claim if its token still matches, preserving replacements."""
         with _locked(self.path.with_suffix(".lock")):
             if not exists_strict(self.path):
                 return
-            try:
-                data = json.loads(self.path.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                raise WorkspaceClaimError(f"Cannot read claim {self.path}") from exc
-            if data.get("token") != self.token:
-                raise WorkspaceClaimError(f"Workspace claim token mismatch for {self.run_id}")
+            _require_settled(self._owned())
             self.path.unlink()
 
 
@@ -131,11 +195,9 @@ def acquire_workspace_claim(run_id: str) -> WorkspaceClaim:
     path.parent.mkdir(parents=True, exist_ok=True)
     with _locked(path.with_suffix(".lock")):
         if exists_strict(path):
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                pid = data["pid"]
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                raise WorkspaceClaimError(f"Cannot read claim {path}") from exc
+            data = _read_claim(path)
+            _require_settled(data)
+            pid = data.get("pid")
             if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
                 raise WorkspaceClaimError(
                     f"Invalid owner PID in workspace claim {path}; inspect the owner before "

@@ -54,7 +54,7 @@ To **author or run** a workflow, use the bundled Conductor skill
 make dev                                   # install with dev dependencies (uv)
 uv run pytest tests/test_engine/test_workflow.py -k parallel   # targeted tests
 make test           # parallel suite (4 workers); excludes real_api, install_scripts,
-                    # performance and docker_integration tests
+                    # performance, docker_integration and kubernetes_integration tests
 PYTEST_WORKERS=0 make test                 # serial, for debugging
 make check          # ruff lint + format check, ty type check
 make format         # auto-fix and format

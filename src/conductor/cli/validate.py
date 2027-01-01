@@ -192,7 +192,10 @@ def _report_execution_resolution(
     if manifest.workspace is not None:
         details.add_row("Workspace mode", manifest.workspace.mode)
         details.add_row("Workspace persistence", manifest.workspace.persistence)
-        if manifest.workspace.persistence != "ephemeral":
+        if (
+            manifest.workspace.persistence != "ephemeral"
+            and environment.document.kubernetes is None
+        ):
             details.add_row(
                 "File realms",
                 "Retained local/Docker workspaces are independent; no filesystem "
@@ -212,6 +215,43 @@ def _report_execution_resolution(
         profiles.add_row(step, resolution.profile, resolution.backend)
     console.print(profiles)
     console.print(styled("  [dim]Audit: {}[/dim]", manifest.audit.classification))
+
+    target = environment.document.kubernetes
+    if target is not None:
+        console.print(Text("\nKubernetes Target", style="bold"))
+        cluster = Table(show_header=False, box=None, padding=(0, 2))
+        cluster.add_column("Key", style="dim")
+        cluster.add_column("Value")
+        cluster.add_row("Context", Text(target.context))
+        cluster.add_row("Namespace", Text(target.namespace))
+        cluster.add_row("Runner image", Text(target.runner_image))
+        cluster.add_row("Workspace size", Text(target.workspace.size))
+        cluster.add_row("Access mode", Text(target.workspace.access_mode))
+        cluster.add_row("Storage class", Text(target.workspace.storage_class or "Cluster default"))
+        console.print(cluster)
+        for name, profile in sorted(environment.document.profiles.items()):
+            options = profile.kubernetes
+            if options is None:
+                continue
+            console.print(styled("\n[bold]Kubernetes Profile: {}[/bold]", name))
+            settings = Table(show_header=False, box=None, padding=(0, 2))
+            settings.add_column("Key", style="dim")
+            settings.add_column("Value")
+            settings.add_row("Image", Text(options.image))
+            resources = options.resources
+            for label, quantities in (
+                ("Requests", resources.requests if resources else None),
+                ("Limits", resources.limits if resources else None),
+            ):
+                settings.add_row(
+                    label,
+                    styled(
+                        "CPU: {}, memory: {}",
+                        quantities.cpu if quantities and quantities.cpu else "—",
+                        quantities.memory if quantities and quantities.memory else "—",
+                    ),
+                )
+            console.print(settings)
 
     docker_profiles = {
         name: profile

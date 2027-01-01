@@ -38,6 +38,7 @@ from uuid import uuid4
 from weakref import WeakKeyDictionary
 
 from conductor.exceptions import ConfigurationError, suppress_failure_routing
+from conductor.execution.admission import WorkspaceAdmission as _DockerAdmission
 from conductor.execution.agent_wire import (
     RUNNER_CONTINUATION_FEATURE,
     RUNNER_ROUTING_FEATURE,
@@ -46,11 +47,7 @@ from conductor.execution.agent_wire import (
 from conductor.execution.backend import AgentValidationCycle
 from conductor.execution.docker_agent import InterruptOutcome, stream_agent
 from conductor.execution.docker_mcp import verify_container
-from conductor.execution.docker_paths import (
-    DockerAgentPathMapping,
-    MappedDockerWorkingDir,
-    map_agent_paths,
-)
+from conductor.execution.docker_paths import DockerAgentPathMapping, map_agent_paths
 from conductor.execution.errors import (
     ContinuationUnavailable,
     ExecutionSpecError,
@@ -73,6 +70,8 @@ from conductor.execution.types import (
     WorkspaceIdentity,
     WorkspaceLease,
 )
+from conductor.execution.workspace_paths import WORKSPACE
+from conductor.execution.workspace_paths import MappedWorkingDir as MappedDockerWorkingDir
 
 logger = logging.getLogger(__name__)
 
@@ -154,47 +153,6 @@ An ordered real-daemon spike proved this is the first candidate that lets
 uid 65532 write the staged volume (the findings are summarized in
 docs/design/docker-backend.md).
 """
-
-
-@dataclass(slots=True)
-class _DockerAdmission:
-    """Single-loop handoff barrier shared with the root before lease acquisition."""
-
-    revoked: bool = False
-    deadline: float | None = None
-    writes: int = 0
-    lost: bool = False
-    _callbacks: list[Callable[[], None]] = field(default_factory=list)
-
-    @property
-    def open(self) -> bool:
-        return not self.revoked and (
-            self.deadline is None or asyncio.get_running_loop().time() < self.deadline
-        )
-
-    @property
-    def safe(self) -> bool:
-        return not self.writes and not self.lost
-
-    def revoke(self) -> None:
-        self.revoked = True
-
-    def when_safe(self, callback: Callable[[], None]) -> None:
-        """Call synchronously when no sent write can outlive the handoff."""
-        if self.safe:
-            callback()
-        elif not self.lost:
-            self._callbacks.append(callback)
-
-    def finish(self, confirmed: bool) -> None:
-        self.writes -= 1
-        if not confirmed:
-            self.lost = True
-            self._callbacks.clear()
-        if self.safe:
-            callbacks, self._callbacks = self._callbacks, []
-            for callback in callbacks:
-                callback()
 
 
 @dataclass(eq=False)
@@ -464,7 +422,7 @@ def _copy_tree_preserving_symlinks(
 
 def _map_working_dir(value: str | None, root: str = "main") -> MappedDockerWorkingDir:
     if value is None:
-        return MappedDockerWorkingDir("/workspace")
+        return MappedDockerWorkingDir(WORKSPACE)
     # A mapped POSIX path may end in significant whitespace after normalization.
     path = value if isinstance(value, MappedDockerWorkingDir) else value.strip()
     if not path:
@@ -477,7 +435,7 @@ def _map_working_dir(value: str | None, root: str = "main") -> MappedDockerWorki
         raise ExecutionSpecError(f"working_dir must not be a Windows drive or UNC path: {value!r}")
     if posixpath.isabs(path):
         return path if isinstance(path, MappedDockerWorkingDir) else MappedDockerWorkingDir(path)
-    base = posixpath.normpath(posixpath.join("/workspace", root))
+    base = posixpath.normpath(posixpath.join(WORKSPACE, root))
     mapped = posixpath.normpath(posixpath.join(base, path))
     if not mapped.startswith(f"{base}/") and mapped != base:
         raise ExecutionSpecError(f"working_dir must not escape {base} with '..': {value!r}")
