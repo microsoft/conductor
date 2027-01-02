@@ -72,8 +72,13 @@ class _Unsupported(AgentProvider, abstract=True):
 
 
 def _config(provider: str | ProviderSettings = "copilot") -> WorkflowConfig:
+    settings = (
+        ProviderSettings.model_validate({"name": provider})
+        if isinstance(provider, str)
+        else provider
+    )
     return WorkflowConfig(
-        workflow=WorkflowDef(name="wf", entry_point="a", runtime=RuntimeConfig(provider=provider)),
+        workflow=WorkflowDef(name="wf", entry_point="a", runtime=RuntimeConfig(provider=settings)),
         agents=[AgentDef(name="a", prompt="p")],
         output={"result": "x"},
     )
@@ -150,7 +155,16 @@ def test_registered_provider_refusal_uses_yaml_name() -> None:
 
 
 def test_capability_declarations() -> None:
-    for name in ("copilot", "claude", "openai", "claude-agent-sdk", "hermes", "apple"):
+    for name in (
+        "copilot",
+        "claude",
+        "openai",
+        "claude-agent-sdk",
+        "hermes",
+        "apple",
+        "cursor",
+        "antigravity",
+    ):
         assert get_capabilities(name).generation_reset is True
     assert get_capabilities("aca").generation_reset is False
 
@@ -227,7 +241,9 @@ class TestRegistry:
             _Provider(ProviderError("second")),
             _Provider(),
         )
-        registry._providers.update({"copilot": first, "claude": second, "openai": ok})
+        registry._providers["copilot"] = first
+        registry._providers["claude"] = second
+        registry._providers["openai"] = ok
         with pytest.raises(RuntimeError, match="first") as caught:
             await registry.reset_for_generation()
         assert (first.resets, second.resets, ok.resets) == (1, 1, 1)
@@ -241,7 +257,8 @@ class TestRegistry:
         assert registry.generation_reset_refusals() == {}
         injected = CopilotProvider()
         injected._client = MagicMock()
-        registry._providers.update({"claude": _Provider(), "copilot": injected})
+        registry._providers["claude"] = _Provider()
+        registry._providers["copilot"] = injected
         refusals = registry.generation_reset_refusals()
         assert set(refusals) == {"copilot"} and "injected" in refusals["copilot"]
         assert not registry.supports_generation_reset("copilot")
@@ -250,7 +267,8 @@ class TestRegistry:
     async def test_shared_instance_reset_once_and_unsupported_refused(self) -> None:
         registry = ProviderRegistry(_config())
         shared = _Provider()
-        registry._providers.update({"copilot": shared, "claude": shared})
+        registry._providers["copilot"] = shared
+        registry._providers["claude"] = shared
         await registry.reset_for_generation()
         assert shared.resets == 1
 

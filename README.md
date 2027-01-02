@@ -16,7 +16,7 @@ Conductor makes multi-agent workflows — code review pipelines, research-then-s
 ## Features
 
 - **YAML-based workflows** - Define multi-agent workflows in readable YAML
-- **Multiple providers** - GitHub Copilot, OpenAI and Anthropic Claude, plus experimental Apple Foundation Models, Claude Agent SDK, NousResearch Hermes and Azure Container Apps sandboxed execution
+- **Multiple providers** - GitHub Copilot, OpenAI and Anthropic Claude, plus experimental Apple Foundation Models, Claude Agent SDK, NousResearch Hermes and Azure Container Apps sandboxed execution; Cursor CLI and Antigravity CLI are also experimental, with seamless switching
 - **Parallel execution** - Run agents concurrently (static groups or dynamic for-each)
 - **Sub-workflow composition** - Reusable sub-workflows with templated `input_mapping`, usable inside `for_each` groups for dynamic fan-out
 - **Script steps** - Run shell commands and route on exit code or parsed JSON stdout
@@ -475,6 +475,12 @@ See [setup and repair](docs/providers/apple.md) and the
 conductor doctor --provider apple --check
 conductor run examples/apple-classifier.yaml --input message="Export crashes."
 ```
+
+The experimental [Cursor CLI](docs/providers/cursor.md) and
+[Antigravity CLI](docs/providers/antigravity.md) providers also stream agent and
+tool events. They have no per-agent allowlists or workflow MCP injection, and
+authored `tools: []` is refused because their read-only modes retain tools.
+Permission escalation is opt-in; `working_dir` is not a sandbox.
 
 ### Using Copilot
 

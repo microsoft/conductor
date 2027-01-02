@@ -1,7 +1,7 @@
 # Providers
 
 The shared contract every agent provider (`copilot`, `claude`, `openai`, `claude-agent-sdk`,
-`hermes`, `aca`, `apple`) must honor: lifecycle, capability declarations, events, output and usage
+`hermes`, `aca`, `apple`, `cursor`, `antigravity`) must honor: lifecycle, capability declarations, events, output and usage
 accounting, recovery, and how a new provider is registered. Provider-specific deep notes live in
 [providers/copilot.md](providers/copilot.md) and
 [providers/claude-agent-sdk.md](providers/claude-agent-sdk.md).
@@ -45,6 +45,10 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
   halves.
 - `reasoning_effort=()` is invalid (use `None` for "no concept"); `plugins=True` requires a
   non-`None` `plugin_flavor` (model validator).
+- `empty_tools_supported=False` means authored `tools: []` is refused statically and at
+  runtime; `cursor` and `antigravity` retain read-only tools even in ask/plan mode.
+  Internal MCP-free grader calls may still use that mode. Antigravity omitted tools use its
+  Default mode (saved grants still apply); `agy_mode: plan` is the read-only choice.
 - Capability lookups that must not instantiate a provider go through `get_capabilities`,
   `uses_native_skills`, `uses_native_plugins`, `plugin_flavor_for`, which return `None` when the
   answer cannot be determined so callers skip rather than guess.
@@ -105,6 +109,8 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
 - `copilot`, `claude`, `openai` and `apple` run a Conductor transient-retry loop. `hermes` and
   `claude-agent-sdk` make one attempt per execution and do not apply `retry.max_attempts`; this is
   documented, not an oversight to "fix" in one provider alone.
+  `cursor` and `antigravity` also make a single execution attempt; their separate in-session
+  structured-output recovery still applies.
 
 ### Failure provenance for `on_failure` (#698)
 
@@ -209,6 +215,9 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
   implements the hook (see [copilot](providers/copilot.md)). Partial totals MUST surface
   `unpriced_agents` / `has_unpriced` from `src/conductor/engine/usage.py` (`~$X (N agents
   unpriced)`), never as complete.
+- Cursor and Antigravity pass the serving provider name to pricing so unpublished `-fast`
+  variants stay unpriced; other providers retain shared suffix matching. Cursor model spelling
+  aliases are pricing-only; Gemini 4 rows are API list-price estimates, not plan usage.
 
 ### Billing provenance (#573)
 
@@ -316,7 +325,7 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
   and reusable HTTP clients, never delete user or shared transcripts, and never release retained
   workspaces. The base implementation refuses with a non-retryable `ProviderError`.
 - `ProviderCapabilities.generation_reset` (default `False`) declares support: `copilot`, `claude`,
-  `openai`, `claude-agent-sdk`, `hermes`. `aca` keeps the refusing default.
+  `openai`, `claude-agent-sdk`, `hermes`, `apple`, `cursor`, `antigravity`. `aca` keeps the refusing default.
 - Preflight, so a continue-as-new run is refused before its first step: the synchronous
   `AgentProvider.generation_reset_refusal()` returns `None` or a reason (default: derived from the
   capability; Copilot adds external-runtime and injected-client reasons), and
@@ -416,6 +425,24 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
   unfinished scoped invocation that captured messages, as a uniquely named snapshot published by an
   atomic rename (never `<agent>.json`); a call interrupted before any history was captured restarts
   fresh. See [Hermes](../providers/hermes.md).
+
+### Cursor and Antigravity
+
+- Both are experimental CLI-backed providers. The headless subprocess owns its process group,
+  applies deadlines/interrupt while writing stdin, and drains only briefly when an inherited pipe
+  remains open after CLI exit. Any non-cancellation exception stops the group; a missing terminal
+  result is an error, not empty success.
+- `cursor_force`, `cursor_trust`, and `agy_skip_permissions` default to false; explicit approval
+  requests cannot be answered in headless mode. Antigravity unset mode passes per-session
+  `agentMode: ""` (Default) unless skip-permissions is true, which selects Auto plus the skip flag;
+  explicit mode wins, and Plan suppresses skip. Default is not read-only; saved grants still
+  apply. A terminal headless denial with no output is a non-retryable failure, even at exit 0.
+  No implicit duration or silence limit is applied; unattended runs should set `max_session_seconds`.
+  Configured read-only modes suppress permission flags but retain read-only tools.
+  `working_dir` is not a sandbox. Cursor's custom endpoint requires an explicit key and excludes
+  ambient authentication variables; stderr is bounded and redacted.
+- `cursor` prefers `cursor-agent` to generic `agent` and reports configured model IDs over CLI
+  display names (except `auto`/unset). `antigravity` uses `--no-server` to avoid a shared daemon.
 
 ### ACA provider
 

@@ -17,7 +17,7 @@ conductor run <workflow.yaml> [OPTIONS]
 | `--input`, `-i NAME=VALUE` | Workflow input (repeatable) |
 | `--input.NAME=VALUE` | Alternative input syntax |
 | `--metadata`, `-m KEY=VALUE` | Workflow metadata, merged on top of YAML `metadata:` (repeatable; values stay strings) |
-| `--provider`, `-p PROVIDER` | Override provider (`copilot`, `openai`, `claude`, `claude-agent-sdk`, `hermes`, `apple`) |
+| `--provider`, `-p PROVIDER` | Override provider (`copilot`, `openai`, `claude`, `claude-agent-sdk`, `hermes`, `apple`, `aca`, `cursor`, `antigravity`) |
 | `--dry-run` | Show execution plan only |
 | `--skip-gates` | Auto-select first option at human gates |
 | `--gates wait\|skip\|fail` | Human decision points: wait (default), take defaults, or fail the run with the prompt |
@@ -39,6 +39,13 @@ conductor run <workflow.yaml> [OPTIONS]
 | `--version`, `-v` | Show version and exit |
 
 > **Note:** Full output is shown by default (prompts, tool calls, reasoning). Use `-q` for minimal output or `-s` for JSON-only. `--quiet` and `--silent` are mutually exclusive.
+
+Antigravity's unset `agy_mode` selects CLI Default for that session only and
+honors saved grants; it is not read-only. Use explicit `agy_mode: plan` for
+read-only tools, or `auto`/`accept-edits` to opt in to edits and commands.
+`--sandbox` did not stop either in Auto (1.6.7). Headless tool denials with no
+output fail rather than reporting empty success. Cursor trust alone allowed
+file edits but blocked shell commands; `cursor_mode: ask` with trust blocked both.
 
 **Examples:**
 

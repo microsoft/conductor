@@ -62,6 +62,7 @@ workflow:
 
   runtime:
     provider: copilot               # copilot | openai | claude | hermes | claude-agent-sdk | apple
+                                      # aca | cursor | antigravity
                                       # Structured object form (e.g. custom routing,
                                       # or the experimental `aca` sandbox provider)
                                       # is also accepted — see docs/configuration.md
@@ -269,6 +270,9 @@ for requirements, BYOK restrictions and runtime support.
 Per-agent retry controls how an agent retries on transient failures. The `retry:` block is optional; when omitted the provider's own default applies (`copilot`, `claude` and `openai` make up to 3 attempts). When a `retry:` block is present, its `max_attempts` defaults to `1` (no retry).
 
 `max_attempts` and `retry_on` apply to `copilot`, `claude` and `openai`. [Apple](providers/apple.md) defaults to one attempt and only retries transient inference failures **before** dispatching a tool. `hermes` and `claude-agent-sdk` make a single attempt per agent execution and do not apply `max_attempts` (their in-session structured-output recovery, `max_parse_recovery_attempts`, still applies to Hermes). Use [`on_failure`](#failure-routing-on_failure) to handle their terminal failures.
+
+`cursor` and `antigravity` also make a single execution attempt; their separate
+in-session structured-output recovery still applies.
 
 The `timeout` category means a provider **request** timed out. It is not the agent's `timeout_seconds` deadline: when `timeout_seconds` expires the whole agent execution is cancelled and fails with an agent timeout, which is never retried.
 

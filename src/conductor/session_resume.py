@@ -36,7 +36,17 @@ scoped, so they cannot claim or overwrite the primary call's session.
 CLAUDE_SESSION_KEY_NAMESPACE: Final[str] = "claude-agent-sdk:"
 """Prefix of explicit ``session_key`` continuity entries in the legacy session map."""
 
-_EXPLICIT_SESSION_PREFIXES: Final[tuple[str, ...]] = (CLAUDE_SESSION_KEY_NAMESPACE,)
+CURSOR_SESSION_KEY_NAMESPACE: Final[str] = "cursor:"
+"""Prefix of explicit ``session_key`` continuity entries for the Cursor CLI provider."""
+
+ANTIGRAVITY_SESSION_KEY_NAMESPACE: Final[str] = "antigravity:"
+"""Prefix of explicit ``session_key`` continuity entries for the Antigravity CLI provider."""
+
+_EXPLICIT_SESSION_PREFIXES: Final[tuple[str, ...]] = (
+    CLAUDE_SESSION_KEY_NAMESPACE,
+    CURSOR_SESSION_KEY_NAMESPACE,
+    ANTIGRAVITY_SESSION_KEY_NAMESPACE,
+)
 
 _IDENTITY_FIELDS: Final[frozenset[str]] = frozenset(
     {"workflow", "generation", "step", "iteration", "member", "item_key", "item_index", "phase"}

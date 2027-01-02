@@ -12,6 +12,7 @@ from conductor.config.schema import ProviderName, ToolOutputConfig
 from conductor.exceptions import ProviderError, ValidationError, suppress_failure_routing
 from conductor.install_hint import install_command
 from conductor.providers.aca import AZURE_IDENTITY_AVAILABLE, AcaRuntimeProvider
+from conductor.providers.antigravity import AntigravityProvider
 from conductor.providers.base import AgentProvider
 from conductor.providers.capabilities import get_capabilities
 from conductor.providers.claude import ANTHROPIC_SDK_AVAILABLE, ClaudeProvider
@@ -23,6 +24,7 @@ from conductor.providers.claude_agent_sdk import (
 )
 from conductor.providers.context_tier import ContextTier
 from conductor.providers.copilot import CopilotProvider, IdleRecoveryConfig
+from conductor.providers.cursor import CursorProvider
 from conductor.providers.hermes import HERMES_SDK_AVAILABLE, HermesProvider
 from conductor.providers.openai import OPENAI_SDK_AVAILABLE, OpenAIProvider
 from conductor.providers.reasoning import ReasoningEffort
@@ -357,12 +359,93 @@ async def create_provider(
                 default_fusion_tier=default_fusion_tier,
                 default_auto_tier=default_auto_tier,
             )
+        case "cursor":
+            if temperature is not None:
+                raise ProviderError(
+                    f"cursor does not support `temperature` (received {temperature!r}).",
+                    suggestion="Remove `runtime.temperature` for workflows that use cursor.",
+                    provider_name="cursor",
+                    is_retryable=False,
+                )
+            if max_tokens is not None:
+                raise ProviderError(
+                    f"cursor does not support `max_tokens` (received {max_tokens!r}).",
+                    suggestion="Remove `runtime.max_tokens` for workflows that use cursor.",
+                    provider_name="cursor",
+                    is_retryable=False,
+                )
+            cursor_api_key: str | None = None
+            cursor_base_url: str | None = None
+            cursor_cli_path: str | None = None
+            cursor_mode = None
+            cursor_force = None
+            cursor_sandbox = None
+            cursor_trust = None
+            cursor_approve_mcps = None
+            if provider_settings is not None and provider_settings.name == "cursor":
+                if provider_settings.api_key is not None:
+                    cursor_api_key = provider_settings.api_key.get_secret_value()
+                cursor_base_url = provider_settings.base_url
+                cursor_cli_path = provider_settings.cli_path
+                cursor_mode = provider_settings.cursor_mode
+                cursor_force = provider_settings.cursor_force
+                cursor_sandbox = provider_settings.cursor_sandbox
+                cursor_trust = provider_settings.cursor_trust
+                cursor_approve_mcps = provider_settings.cursor_approve_mcps
+            provider = CursorProvider(
+                model=default_model,
+                api_key=cursor_api_key,
+                base_url=cursor_base_url,
+                cli_path=cursor_cli_path,
+                cursor_mode=cursor_mode,
+                cursor_force=cursor_force,
+                cursor_sandbox=cursor_sandbox,
+                cursor_trust=cursor_trust,
+                cursor_approve_mcps=cursor_approve_mcps,
+                max_session_seconds=max_session_seconds,
+            )
+        case "antigravity":
+            if temperature is not None:
+                raise ProviderError(
+                    f"antigravity does not support `temperature` (received {temperature!r}).",
+                    suggestion="Remove `runtime.temperature` for workflows that use antigravity.",
+                    provider_name="antigravity",
+                    is_retryable=False,
+                )
+            if max_tokens is not None:
+                raise ProviderError(
+                    f"antigravity does not support `max_tokens` (received {max_tokens!r}).",
+                    suggestion="Remove `runtime.max_tokens` for workflows that use antigravity.",
+                    provider_name="antigravity",
+                    is_retryable=False,
+                )
+            agy_cli_path: str | None = None
+            agy_mode = None
+            agy_sandbox = None
+            agy_skip_permissions = None
+            agy_disable_slash_commands = None
+            if provider_settings is not None and provider_settings.name == "antigravity":
+                agy_cli_path = provider_settings.cli_path
+                agy_mode = provider_settings.agy_mode
+                agy_sandbox = provider_settings.agy_sandbox
+                agy_skip_permissions = provider_settings.agy_skip_permissions
+                agy_disable_slash_commands = provider_settings.agy_disable_slash_commands
+            provider = AntigravityProvider(
+                model=default_model,
+                cli_path=agy_cli_path,
+                agy_mode=agy_mode,
+                agy_sandbox=agy_sandbox,
+                agy_skip_permissions=agy_skip_permissions,
+                agy_disable_slash_commands=agy_disable_slash_commands,
+                max_session_seconds=max_session_seconds,
+                default_reasoning_effort=default_reasoning_effort,
+            )
         case _:
             raise ProviderError(
                 f"Unknown provider: {provider_type}",
                 suggestion=(
-                    "Valid providers are: copilot, openai, claude, claude-agent-sdk, hermes, "
-                    "aca, apple"
+                    "Valid providers are: copilot, openai, claude, claude-agent-sdk, "
+                    "hermes, aca, apple, cursor, antigravity"
                 ),
             )
 

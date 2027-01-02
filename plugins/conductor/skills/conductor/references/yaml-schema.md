@@ -28,6 +28,7 @@ workflow:
   # Runtime configuration
   runtime:
     provider: string | object       # "copilot" (default), "claude", "claude-agent-sdk", "hermes", "openai", "apple" (system model only)
+                                    # "aca", "cursor", or "antigravity"
                                     # — or a ProviderSettings object (see below)
     default_model: string           # Default model for all agents
     temperature: float              # 0.0-1.0, controls randomness (optional, copilot/claude/hermes)
@@ -161,7 +162,7 @@ agents:
     type: string                    # "agent" (default), "human_gate", "script", "workflow", "wait", "terminate", or "mcp"
     description: string             # What this agent does
     model: string                   # Override default_model
-    provider: string                # Per-agent provider override ("copilot", "claude", "claude-agent-sdk", or "hermes")
+    provider: string                # Per-agent provider override (same names as runtime.provider)
 
     # Input specification (for explicit context mode)
     input:
@@ -247,6 +248,7 @@ agents:
       retry_on:                     # Error categories to retry (default: ["provider_error", "timeout"])
         - string                    # "provider_error" (API 500s, rate limits) or "timeout" (provider request timeout)
                                     # Applied by copilot/claude/openai and apple (before tool dispatch); hermes and claude-agent-sdk make one attempt.
+                                    # cursor and antigravity also make a single execution attempt.
 
     # Route a classified terminal failure to a handler (optional, sequential `agent` steps only;
     # not on parallel members or for-each inline agents). Routed kinds: provider_error, timeout,
@@ -911,7 +913,7 @@ endpoints (Ollama, vLLM, LM Studio, Azure OpenAI, etc.).
 ```yaml
 runtime:
   provider:
-    name: string                  # "copilot" (default), "openai", "claude", "claude-agent-sdk", "hermes", "apple" (name only)
+    name: string                  # "copilot" (default), "openai", "claude", "claude-agent-sdk", "hermes", "apple" (name only), "cursor", "antigravity"
     type: string                  # "openai" | "azure" | "anthropic" (Copilot-only)
     wire_api: string              # "completions" | "responses" (Copilot-only)
     base_url: string              # Endpoint base URL (copilot + hermes)
@@ -924,7 +926,17 @@ runtime:
     runtime_token: string         # SecretStr; requires runtime_url (Copilot-only)
     hermes_home: string           # Path to Hermes home directory/profile (Hermes-only)
     hermes_toolsets: [string]     # Hermes toolset names to enable (Hermes-only; null=all, []=none)
+    agy_mode: string              # Antigravity: auto | accept-edits | plan; unset = CLI Default (not read-only)
+    agy_skip_permissions: boolean # Antigravity: true selects Auto when mode unset; explicit plan wins
+    agy_sandbox: boolean          # Antigravity: terminal restrictions only; did not stop edits/commands in Auto (1.6.7)
+    cursor_trust: boolean         # Cursor: trusted workspace; allows file edits without force, not shell commands
+    cursor_force: boolean         # Cursor: auto-approves shell commands unless explicitly denied
+    cursor_mode: string           # Cursor: agent | plan | ask; ask/plan are read-only
 ```
+
+Antigravity's Default Agent Mode is applied for the session only (`agentMode:
+""`), overriding a saved Agent Mode but honoring saved permission grants. For
+read-only use omit `tools: []` and set `agy_mode: plan`; read-only tools remain.
 
 ### Local OpenAI-compatible endpoint (Ollama)
 

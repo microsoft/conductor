@@ -94,6 +94,10 @@ class ProviderCapabilities(BaseModel):
     ``workflow_tools_passthrough=False`` fail validation — silently
     dropping the allowlist is a security regression."""
 
+    empty_tools_supported: bool = True
+    """Whether authored ``tools: []`` genuinely disables tools. Independent of
+    allowlist passthrough: read-only CLI modes may retain built-in tools."""
+
     streaming_events: bool
     """``True`` when the provider emits ``agent_message`` / ``agent_tool_*``
     events incrementally during execution (vs. only at completion)."""
@@ -351,6 +355,8 @@ class ProviderCapabilities(BaseModel):
             items.append("no MCP servers")
         if not self.workflow_tools_passthrough:
             items.append("no per-agent tools allowlist")
+        if not self.empty_tools_supported:
+            items.append("tools: [] retains built-in tools")
         if not self.streaming_events:
             items.append("no streaming events")
         if not self.agent_reasoning_events:
@@ -398,6 +404,8 @@ _PROVIDER_CLASS_PATHS: Final[dict[str, str]] = {
     "hermes": "conductor.providers.hermes:HermesProvider",
     "aca": "conductor.providers.aca:AcaRuntimeProvider",
     "apple": "conductor.providers.apple:AppleProvider",
+    "cursor": "conductor.providers.cursor:CursorProvider",
+    "antigravity": "conductor.providers.antigravity:AntigravityProvider",
 }
 
 # Provider names that appear in the schema / factory but are not yet

@@ -13,6 +13,7 @@ workflow:
 
   runtime:
     provider: copilot            # copilot (default), openai, claude, claude-agent-sdk, hermes, apple
+                                 # aca, cursor, antigravity (experimental)
     default_model: gpt-5.2       # Default model for agents
     temperature: 0.7             # 0.0-1.0 (optional)
     max_tokens: 4096             # Max output tokens per response (optional)
@@ -62,6 +63,14 @@ workflow:
     # / scoped .github/instructions/**/*.instructions.md) so target-repo
     # context is loaded at run time instead of being baked into the YAML.
 ```
+
+For Antigravity, unset `agy_mode` uses CLI Default per session, not read-only;
+saved permission grants still apply. Set `agy_mode: plan` for read-only use
+(read-only tools remain); explicit `auto`/`accept-edits` opt in to edits and
+commands. `agy_skip_permissions: true` selects Auto when mode is unset; explicit
+Plan wins. `--sandbox` did not stop edits or shell commands in Auto (1.6.7).
+Cursor `cursor_trust` allowed file edits without `cursor_force` but blocked shell
+commands; `cursor_mode: ask` with trust blocked both.
 
 ### Periodic Checkpoints (`runtime.checkpoint`)
 
@@ -139,6 +148,7 @@ agents:
                                  # Validation errors are never retried.
                                  # Applied by copilot/claude/openai and apple (before tool dispatch); hermes and
                                  # claude-agent-sdk make a single attempt.
+                                 # cursor and antigravity also make a single execution attempt.
 
     on_failure:                  # Optional: route a classified terminal failure
       to: fallback_agent         # (provider_error, timeout, parse_error, schema_error)

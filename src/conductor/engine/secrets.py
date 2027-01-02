@@ -470,7 +470,8 @@ def index_config(config: WorkflowConfig, cache: SecretValueCache) -> SecretUseIn
             if (
                 isinstance(step, AgentDef)
                 and step.tools != []
-                and provider_type_for_agent(step, config.workflow.runtime.provider.name) != "hermes"
+                and provider_type_for_agent(step, config.workflow.runtime.provider.name)
+                not in {"hermes", "cursor", "antigravity"}
             ):
                 step_uses.setdefault(key, []).extend(agent_server_uses)
 

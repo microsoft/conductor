@@ -2234,7 +2234,8 @@ def _validate_secret_references(
     local_mcp_consumer = any(
         isinstance(step, AgentDef)
         and step.tools != []
-        and provider_type_for_agent(step, config.workflow.runtime.provider.name) != "hermes"
+        and provider_type_for_agent(step, config.workflow.runtime.provider.name)
+        not in {"hermes", "cursor", "antigravity"}
         and backend_for(key, step) == "local"
         for key, step in _executable_steps(config)
     )
@@ -2396,7 +2397,8 @@ def _validate_secret_references(
         if (
             isinstance(step, AgentDef)
             and step.tools != []
-            and provider_type_for_agent(step, config.workflow.runtime.provider.name) != "hermes"
+            and provider_type_for_agent(step, config.workflow.runtime.provider.name)
+            not in {"hermes", "cursor", "antigravity"}
         ):
             step_secrets = (
                 [secret for secret in step.execution.secrets if secret.scope == "agent"]
@@ -3795,7 +3797,19 @@ def _validate_provider_capabilities(
           and hits the same refusal mid-run (now a ``resolves to tools=[...]``
           ``ProviderError``) rather than failing fast at validate.
         """
-        if agent.tools is not None and not caps.workflow_tools_passthrough:
+        if agent.tools == [] and not caps.empty_tools_supported:
+            remedy = (
+                "Remove 'tools: []' and set 'agy_mode: plan' for read-only use, "
+                "or choose a provider that can disable all tools."
+                if provider_name == "antigravity"
+                else "Remove 'tools: []' or choose a provider that can disable all tools."
+            )
+            errors.append(
+                f"Agent '{agent.name}' declares 'tools: []' to disable all tools, but "
+                f"provider '{provider_name}' retains built-in tools even in its read-only mode "
+                f"(capabilities.empty_tools_supported=False). {remedy}"
+            )
+        elif agent.tools is not None and not caps.workflow_tools_passthrough:
             if agent.tools:
                 errors.append(
                     f"Agent '{agent.name}' declares tools={agent.tools!r} but provider "
@@ -3819,8 +3833,12 @@ def _validate_provider_capabilities(
                 f"'{provider_name}' does not honor tool allowlists "
                 f"(capabilities.workflow_tools_passthrough=False). Remove the "
                 f"workflow-level 'tools:' so omitting 'tools:' falls back to the "
-                f"provider's own built-in tool policy, or set this agent's "
-                f"'tools: []' to disable the built-in tools."
+                f"provider's own built-in tool policy"
+                + (
+                    ", or set this agent's 'tools: []' to disable the built-in tools."
+                    if caps.empty_tools_supported
+                    else "."
+                )
             )
 
         if provider_name == "claude-agent-sdk" and workflow_mcp_servers:
