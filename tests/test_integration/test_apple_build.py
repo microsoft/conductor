@@ -50,12 +50,11 @@ sys.exit(1 if mode == "bad-exit" else 0)
 """
 
 
-@pytest.mark.parametrize("args", [[], ["claude"], ["unknown"]])
-def test_setup_requires_a_supported_provider(args: list[str]) -> None:
+@pytest.mark.parametrize("args", [["setup", "apple"], ["claude", "setup"], ["apple", "unknown"]])
+def test_invalid_provider_commands_do_not_build(args: list[str]) -> None:
     with patch.object(build, "install") as install:
-        result = CliRunner().invoke(app, ["provider", "setup", *args])
+        result = CliRunner().invoke(app, ["provider", *args])
     assert result.exit_code == 2
-    assert "apple" in result.output
     install.assert_not_called()
 
 

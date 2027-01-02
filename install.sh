@@ -455,7 +455,7 @@ apple_eligible() {
 }
 
 apple_build_hint() {
-    info "For Apple Foundation Models, run 'conductor provider setup apple' after installing or updating Conductor."
+    info "For Apple Foundation Models, run 'conductor provider apple setup' after installing or updating Conductor."
 }
 
 # Path to the existing install's uv tool receipt, or empty if there isn't one.

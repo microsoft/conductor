@@ -600,7 +600,7 @@ Implementation parity:
   the installer detached and exits. `_print_extras_note` reports the installed extras, because
   `uv tool install --force` rewrites the whole requirement set (#441). The startup hint is
   suppressed by `CONDUCTOR_NO_UPDATE_CHECK=1`, `--silent`, `--help`/`--version`, `update`
-  itself and the offline `provider setup apple` command. Pinned by `tests/test_cli/test_update.py`.
+  itself and the offline `provider apple setup` command. Pinned by `tests/test_cli/test_update.py`.
 - `install.ps1` diagnoses a Windows ARM64 dependency-build failure (#716) only from concrete
   evidence: a Windows ARM64 host (native evidence such as `PROCESSOR_ARCHITEW6432`, never this
   shell's bitness) AND uv output showing a failed source build of `tiktoken` or `cryptography`.

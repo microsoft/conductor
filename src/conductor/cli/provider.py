@@ -1,25 +1,27 @@
 """Explicit local provider setup."""
 
-from typing import Annotated, Literal
-
 import typer
 
 from conductor.console import make_console, styled
 
 provider_app = typer.Typer(
     name="provider",
-    help="Set up providers in this Conductor installation.",
+    help="Manage providers in this Conductor installation.",
     no_args_is_help=True,
 )
+apple_app = typer.Typer(
+    name="apple",
+    help="Manage Apple Foundation Models on this Mac.",
+    no_args_is_help=True,
+)
+provider_app.add_typer(apple_app)
 
 
-@provider_app.command("setup")
-def setup(
-    provider: Annotated[Literal["apple"], typer.Argument(help="Provider to set up.")],
-) -> None:
-    """Set up Apple Foundation Models by compiling the bundled Swift helper.
+@apple_app.command("setup")
+def setup_apple() -> None:
+    """Compile and install the bundled Swift helper for Apple Foundation Models.
 
-    Run `conductor provider setup apple` on Apple Silicon with macOS 27+ and SDK 27+.
+    Requires Apple Silicon with macOS 27+ and SDK 27+.
     """
     import subprocess
 

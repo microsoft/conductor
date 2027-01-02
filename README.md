@@ -473,7 +473,7 @@ after installing or updating Conductor. See [setup and repair](docs/providers/ap
 [tool-free classifier](examples/apple-classifier.yaml).
 
 ```bash
-conductor provider setup apple
+conductor provider apple setup
 conductor doctor --provider apple --check
 conductor run examples/apple-classifier.yaml --input message="Export crashes."
 ```

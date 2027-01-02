@@ -1017,10 +1017,10 @@ class TestUpdateHintCLI:
         with (
             patch("conductor.cli.app.console", is_terminal=True),
             patch("conductor.cli.update.check_for_update_hint") as hint,
-            patch("sys.argv", ["conductor", "provider", "setup", "apple"]),
+            patch("sys.argv", ["conductor", "provider", "apple", "setup"]),
             patch("conductor.providers._apple.build.install", return_value=tmp_path) as install,
         ):
-            result = runner.invoke(app, ["provider", "setup", "apple"])
+            result = runner.invoke(app, ["provider", "apple", "setup"])
         assert result.exit_code == 0, result.output
         install.assert_called_once_with()
         hint.assert_not_called()

@@ -18,13 +18,13 @@ Apple Developer account or a source checkout.
 
 ```bash
 xcrun --sdk macosx --show-sdk-version
-conductor provider setup apple
+conductor provider apple setup
 conductor doctor --provider apple --check
 ```
 
-`conductor provider setup apple` compiles the Swift sources shipped with your
+`conductor provider apple setup` compiles the Swift sources shipped with your
 installed CLI. Run it once per environment and again after upgrading. For a
-development checkout use `uv run conductor provider setup apple` and
+development checkout use `uv run conductor provider apple setup` and
 `uv run conductor ...`.
 Neither the installer nor a workflow compiles or downloads an executable.
 
@@ -44,7 +44,7 @@ that a rendered prompt fits.
 
 ### Repair, upgrade or roll back
 
-If the helper is missing, stale or damaged, rerun `conductor provider setup apple`.
+If the helper is missing, stale or damaged, rerun `conductor provider apple setup`.
 The command installs the helper for the copy of `conductor` you invoke.
 If the SDK is too old, update Command Line Tools through Software Update.
 A failed build leaves an existing working helper in place. Other providers
@@ -54,7 +54,7 @@ To roll back, replace `vX.Y.Z` with the desired release tag:
 
 ```bash
 curl -sSfL https://aka.ms/conductor/install.sh | sh -s -- --release vX.Y.Z
-conductor provider setup apple
+conductor provider apple setup
 conductor doctor --provider apple --check
 ```
 

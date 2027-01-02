@@ -70,7 +70,7 @@ jobs:
           uv venv --python "$PYTHON_VERSION" "$RUNNER_TEMP/apple"
           uv export --frozen --no-dev --no-hashes --no-emit-project > "$RUNNER_TEMP/constraints.txt"
           uv pip install --python "$RUNNER_TEMP/apple/bin/python" -c "$RUNNER_TEMP/constraints.txt" dist/*.whl
-          "$RUNNER_TEMP/apple/bin/conductor" provider setup apple
+          "$RUNNER_TEMP/apple/bin/conductor" provider apple setup
         if: steps.sdk.outputs.available == 'true'
 
   lint:
