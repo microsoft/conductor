@@ -16,7 +16,7 @@ MAX_FRAME_BYTES = 4 * 1024 * 1024
 
 _HOST_ERRORS = {
     "protocol": "Invalid or unexpected Apple helper frame.",
-    "version_mismatch": "Apple helper version mismatch. Run conductor-apple-build again.",
+    "version_mismatch": "Apple helper version mismatch. Run conductor apple build again.",
     "transport": "Apple helper disconnected before completing the request.",
     "startup": "Apple helper could not start. Check the installation and working directory.",
     "closed": "Apple helper client is closed.",

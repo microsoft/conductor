@@ -134,7 +134,6 @@ Changelog = "https://github.com/microsoft/conductor/releases"
 
 [project.scripts]
 conductor = "conductor.cli.app:app"
-conductor-apple-build = "conductor.providers._apple.build:main"
 conductor-local-scope = "conductor.execution.local_scope_launcher:main"
 
 [build-system]

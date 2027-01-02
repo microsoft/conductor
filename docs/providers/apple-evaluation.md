@@ -32,7 +32,7 @@ run does not test MCP, and a developer build does not verify distribution.
    Apple Intelligence assets on a clean native Apple Silicon Mac running
    macOS 27+ with Command Line Tools and SDK 27+.
 2. **Disconnect external networking before building the helper.** Stay
-   offline. Run `conductor-apple-build` in the matching CLI environment,
+   offline. Run `conductor apple build` in the matching CLI environment,
    then `conductor doctor --provider apple --check`. Record build and
    first-launch results.
 3. Run the no-MCP classifier with

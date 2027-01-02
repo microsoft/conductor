@@ -28,7 +28,7 @@ use them. Also covers the small leaf modules the run path depends on
 - Hot-path verbs stay flat (`run`, `resume`, `validate`, `show`, `stop`, `status`, `replay`,
   `update`, `doctor`, `guide`); the long tail lives in noun sub-apps registered with
   `app.add_typer(...)` (`registry`, `plugin`, `mcp`, `checkpoint`, `gate`, `bundle`, `fleet`,
-  `service`).
+  `service`, `apple`).
   Group placement in root `--help` uses `rich_help_panel=`; panel order is the first-occurrence
   order of commands. Pinned by `tests/test_cli/test_help_panels.py`.
 - Sub-apps without a bare-invocation default use `no_args_is_help=True`. The ONE deliberate
@@ -599,8 +599,8 @@ Implementation parity:
   is gone (on Windows the running interpreter sits in the venv being replaced). `--apply` spawns
   the installer detached and exits. `_print_extras_note` reports the installed extras, because
   `uv tool install --force` rewrites the whole requirement set (#441). The startup hint is
-  suppressed by `CONDUCTOR_NO_UPDATE_CHECK=1`, `--silent`, `--help`/`--version`, and `update`
-  itself. Pinned by `tests/test_cli/test_update.py`.
+  suppressed by `CONDUCTOR_NO_UPDATE_CHECK=1`, `--silent`, `--help`/`--version`, `update`
+  itself and the offline `apple build` command. Pinned by `tests/test_cli/test_update.py`.
 - `install.ps1` diagnoses a Windows ARM64 dependency-build failure (#716) only from concrete
   evidence: a Windows ARM64 host (native evidence such as `PROCESSOR_ARCHITEW6432`, never this
   shell's bitness) AND uv output showing a failed source build of `tiktoken` or `cryptography`.

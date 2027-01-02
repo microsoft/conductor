@@ -20,6 +20,7 @@ Complete command-line reference for Conductor.
 - [`conductor bundle build`](#conductor-bundle-build)
 - [`conductor bundle push`](#conductor-bundle-push)
 - [`conductor bundle pull`](#conductor-bundle-pull)
+- [`conductor apple build`](#conductor-apple-build)
 - [`conductor doctor`](#conductor-doctor)
 - [`conductor registry`](#conductor-registry)
 - [`conductor mcp serve`](#conductor-mcp-serve)
@@ -1883,6 +1884,21 @@ limits and the layer is streamed to disk. On push, ORAS 0.2.44 reads each blob
 into memory for upload, including the compressed layer. These are not
 process-wide memory limits and do not bound token, error or redirect
 responses handled internally by ORAS.
+
+## `conductor apple build`
+
+Compile and install the Swift helper for the experimental [Apple provider](providers/apple.md)
+in the current Conductor environment. Requires Apple Silicon, macOS 27+ and
+Command Line Tools with the macOS 27+ SDK. Full Xcode is not required.
+
+```bash
+conductor apple build
+conductor doctor --provider apple --check
+```
+
+Run the build again after upgrading Conductor or to repair a damaged helper.
+The build checks the helper's version and protocol before replacing an existing
+installation. The separate `doctor` check verifies Apple Intelligence readiness.
 
 ## `conductor doctor`
 

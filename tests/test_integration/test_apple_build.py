@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from conductor.exceptions import ProviderError
 from conductor.providers._apple import build
 
 _PEER = """
@@ -84,7 +85,7 @@ async def test_check_build(
     failure: str | None,
 ) -> None:
     if failure:
-        with pytest.raises(SystemExit, match=failure) as exc:
+        with pytest.raises(ProviderError, match=failure) as exc:
             await build.check_build(Path(mode), "1.2.3")
         assert "private" not in str(exc.value)
     else:

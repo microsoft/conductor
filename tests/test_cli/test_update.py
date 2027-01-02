@@ -1013,6 +1013,18 @@ class TestUpdateHintCLI:
             runner.invoke(app, ["update"])
         mock_hint.assert_not_called()
 
+    def test_apple_build_never_checks_for_updates(self, tmp_path: Path) -> None:
+        with (
+            patch("conductor.cli.app.console", is_terminal=True),
+            patch("conductor.cli.update.check_for_update_hint") as hint,
+            patch("sys.argv", ["conductor", "apple", "build"]),
+            patch("conductor.providers._apple.build.install", return_value=tmp_path) as install,
+        ):
+            result = runner.invoke(app, ["apple", "build"])
+        assert result.exit_code == 0, result.output
+        install.assert_called_once_with()
+        hint.assert_not_called()
+
     def test_hint_not_shown_when_not_tty(self, cache_dir: Path) -> None:
         """Hint should NOT appear when console is not a TTY."""
         mock_console = MagicMock(spec=Console)

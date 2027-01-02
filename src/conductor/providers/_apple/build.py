@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import os
 import subprocess
@@ -15,6 +14,10 @@ from packaging.version import Version
 from conductor.exceptions import ProviderError
 from conductor.filesystem import exists_strict
 from conductor.providers._apple import installation, protocol
+
+
+def _build_error(message: str) -> ProviderError:
+    return ProviderError(message, provider_name="apple", is_retryable=False)
 
 
 async def check_build(helper: Path, version: str) -> None:
@@ -34,17 +37,17 @@ async def check_build(helper: Path, version: str) -> None:
             await process.stdin.drain()
             response = protocol.decode(await process.stdout.readline(), "release", "describe")
         if response["kind"] != "result" or response["version"] != version:
-            raise SystemExit("Helper did not report the expected build and protocol")
+            raise _build_error("Helper did not report the expected build and protocol")
         process.stdin.close()
         async with asyncio.timeout(5):
             if await process.stdout.read(1):
-                raise SystemExit("Unexpected output after helper protocol response")
+                raise _build_error("Unexpected output after helper protocol response")
             if await process.wait():
-                raise SystemExit("Helper failed to exit cleanly")
+                raise _build_error("Helper failed to exit cleanly")
     except TimeoutError:
-        raise SystemExit("Timed out waiting for helper response or exit") from None
+        raise _build_error("Timed out waiting for helper response or exit") from None
     except (protocol.AppleError, ValueError, OSError):
-        raise SystemExit("Invalid helper protocol response") from None
+        raise _build_error("Invalid helper protocol response") from None
     finally:
         if process.returncode is None:
             process.stdin.close()
@@ -73,7 +76,7 @@ def _compile(work: Path, version: str, executable: Path) -> None:
         if Version(sdk) < Version("27"):
             raise ValueError
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        raise SystemExit(
+        raise _build_error(
             "Install or update Xcode Command Line Tools with the macOS 27+ SDK "
             "(xcode-select --install)."
         ) from exc
@@ -135,16 +138,3 @@ def install() -> Path:
         asyncio.run(check_build(executable, version))
         _activate(staged, directory)
     return directory / installation.EXECUTABLE
-
-
-def main() -> None:
-    argparse.ArgumentParser(description=__doc__).parse_args()
-    try:
-        path = install()
-    except (ProviderError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
-        raise SystemExit(f"Apple helper build failed: {exc}") from exc
-    print(f"Installed {path}\nRun conductor doctor --provider apple --check to verify readiness.")
-
-
-if __name__ == "__main__":
-    main()

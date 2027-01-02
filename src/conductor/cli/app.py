@@ -55,6 +55,7 @@ app = typer.Typer(
 )
 
 # Register subcommand groups
+from conductor.cli.apple import apple_app  # noqa: E402
 from conductor.cli.bundle import bundle_app  # noqa: E402
 from conductor.cli.checkpoint import CheckpointRunId, checkpoint_app  # noqa: E402
 from conductor.cli.fleet import fleet_app  # noqa: E402
@@ -67,6 +68,7 @@ from conductor.cli.service import service_app  # noqa: E402
 app.add_typer(registry_app, rich_help_panel="Environment")
 app.add_typer(plugin_app, rich_help_panel="Environment")
 app.add_typer(mcp_app, rich_help_panel="Environment")
+app.add_typer(apple_app, rich_help_panel="Environment")
 app.add_typer(gate_app, rich_help_panel="Interact")
 app.add_typer(checkpoint_app, rich_help_panel="State")
 app.add_typer(fleet_app, rich_help_panel="Run & Recover")
@@ -574,7 +576,8 @@ def main(
             pull_args = pull_args[: pull_args.index("--")]
         # The root callback runs before Typer invokes the pull command.
         offline_pull = commands[:2] == ["bundle", "pull"] and "--offline" in pull_args
-        if args[first : first + 1] not in (["update"], ["doctor"], ["mcp"]) and not offline_pull:
+        # Building the bundled Apple helper must work entirely offline.
+        if commands[:1] not in (["update"], ["doctor"], ["mcp"], ["apple"]) and not offline_pull:
             from conductor.cli.update import check_for_update_hint
 
             check_for_update_hint(console)

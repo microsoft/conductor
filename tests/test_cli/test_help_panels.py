@@ -55,7 +55,7 @@ class TestHelpPanels:
     def test_noun_groups_listed(self) -> None:
         result = runner.invoke(app, ["--help"], env=_WIDE)
         assert result.exit_code == 0
-        for group in ("gate", "checkpoint", "registry", "fleet", "mcp", "service"):
+        for group in ("gate", "checkpoint", "registry", "fleet", "mcp", "service", "apple"):
             assert group in result.output
 
     def test_commands_mapped_to_correct_panels(self) -> None:
@@ -83,6 +83,7 @@ class TestHelpPanels:
             "registry": "Environment",
             "plugin": "Environment",
             "mcp": "Environment",
+            "apple": "Environment",
             "update": "Environment",
             "doctor": "Environment",
         }
@@ -94,6 +95,11 @@ class TestHelpPanels:
 
 class TestNounGroupBareInvocation:
     """Invoking a noun group with no subcommand shows usage, not a crash."""
+
+    def test_apple_bare_invocation_shows_usage(self) -> None:
+        result = runner.invoke(app, ["apple"], env=_WIDE)
+        assert result.exit_code == 2
+        assert "Usage" in result.output and "build" in result.output
 
     def test_gate_bare_invocation_shows_usage(self) -> None:
         result = runner.invoke(app, ["gate"], env=_WIDE)

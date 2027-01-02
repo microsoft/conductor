@@ -29,7 +29,7 @@ def _error(reason: str) -> ProviderError:
     return ProviderError(
         f"Apple helper {reason}.",
         suggestion="On Apple Silicon with macOS 27+ and the macOS 27+ SDK, "
-        "run conductor-apple-build in the same environment as conductor.",
+        "run conductor apple build.",
         provider_name="apple",
         is_retryable=False,
     )

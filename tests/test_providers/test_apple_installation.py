@@ -69,7 +69,7 @@ def test_only_packaged_sources_in_private_workdir(
 @pytest.mark.parametrize("sdk", [FileNotFoundError(), SimpleNamespace(stdout="26.5")])
 def test_missing_or_old_toolchain_never_activates(mac: Mock, sdk: object) -> None:
     mac.side_effect = [sdk]
-    with pytest.raises(SystemExit, match="Command Line Tools"):
+    with pytest.raises(ProviderError, match="Command Line Tools"):
         build.install()
     assert not installation.helper_installed()
 
@@ -114,7 +114,7 @@ def test_only_matching_prefix_is_used(
     assert not installation.helper_installed()
     with pytest.raises(ProviderError, match="1.2.4 is missing") as exc:
         installation.resolve_helper()
-    assert "conductor-apple-build" in str(exc.value)
+    assert "conductor apple build" in str(exc.value)
     mac.assert_not_called()
 
 
@@ -153,10 +153,12 @@ def test_failed_rebuild_preserves_previous_build(
             build, "_compile", Mock(side_effect=subprocess.CalledProcessError(1, "swiftc"))
         )
     elif failure == "probe":
-        monkeypatch.setattr(build, "check_build", AsyncMock(side_effect=SystemExit("wrong build")))
+        monkeypatch.setattr(
+            build, "check_build", AsyncMock(side_effect=ProviderError("wrong build"))
+        )
     else:
         monkeypatch.setattr(build, "_activate", Mock(side_effect=OSError("interrupted")))
-    with pytest.raises((SystemExit, subprocess.CalledProcessError, OSError)):
+    with pytest.raises((ProviderError, subprocess.CalledProcessError, OSError)):
         build.install()
     assert installation.resolve_helper() == installed
     assert list(installed.parent.parent.iterdir()) == [installed.parent]
