@@ -25,6 +25,8 @@ from conductor.config.schema import (
     WorkflowDef,
 )
 from conductor.engine.workflow import WorkflowEngine
+from conductor.gates.dialog import DialogMessage, DialogResult
+from conductor.providers.base import AgentOutput
 from conductor.providers.copilot import CopilotProvider
 
 
@@ -114,3 +116,81 @@ async def test_dialog_triggers_then_re_executes_with_transcript() -> None:
     assert "--- DIALOG WITH USER ---" in re_execution_prompt
     assert "--- END DIALOG ---" in re_execution_prompt
     assert "please clarify the constraints" in re_execution_prompt
+
+
+@pytest.mark.parametrize(
+    ("dialog", "rerun_fails", "expected"),
+    [
+        pytest.param(
+            DialogResult(
+                dialog_id="d", messages=[DialogMessage(role="user", content="Use the EU region")]
+            ),
+            False,
+            [("advisor", 1000, 100), ("advisor", 2000, 200)],
+            id="re-executed",
+        ),
+        pytest.param(
+            DialogResult(
+                dialog_id="d", messages=[DialogMessage(role="user", content="Use the EU region")]
+            ),
+            True,
+            [("advisor", 1000, 100)],
+            id="re-execution-fails",
+        ),
+        pytest.param(
+            DialogResult(dialog_id="d", user_declined=True),
+            False,
+            [("advisor", 1000, 100)],
+            id="declined",
+        ),
+    ],
+)
+async def test_dialog_counts_usage_of_every_attempt_once(
+    dialog: DialogResult, rerun_fails: bool, expected: list[tuple[str, int, int]]
+) -> None:
+    """The answer a dialog replaces was still billed, so its usage stays in the summary."""
+    attempts = 0
+
+    async def execute(**kwargs: Any) -> AgentOutput:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2 and rerun_fails:
+            raise RuntimeError("provider unavailable")
+        return AgentOutput(
+            content={"answer": f"v{attempts}"},
+            raw_response="",
+            model="gpt-4",
+            input_tokens=1000 * attempts,
+            output_tokens=100 * attempts,
+        )
+
+    provider = CopilotProvider(mock_handler=lambda a, p, c: {})
+    provider.execute = execute  # type: ignore[method-assign]
+    provider.execute_dialog_turn = AsyncMock(  # type: ignore[method-assign]
+        return_value='{"trigger": true, "reason": "unsure", "question": "Which region?"}'
+    )
+    config = WorkflowConfig(
+        workflow=WorkflowDef(
+            name="dialog-usage",
+            entry_point="advisor",
+            runtime=RuntimeConfig(provider="copilot"),
+        ),
+        agents=[
+            AgentDef(
+                name="advisor",
+                model="gpt-4",
+                prompt="Advise",
+                output={"answer": OutputField(type="string")},
+                dialog=DialogConfig(trigger_prompt="Trigger if the agent is uncertain"),
+                routes=[RouteDef(to="$end")],
+            ),
+        ],
+        output={"answer": "{{ advisor.output.answer }}"},
+    )
+    engine = WorkflowEngine(config, provider)
+
+    with patch.object(engine._dialog_handler, "handle_dialog", AsyncMock(return_value=dialog)):
+        await engine.run({})
+
+    rows = engine.usage_tracker.get_summary().agents
+    assert [(r.agent_name, r.input_tokens, r.output_tokens) for r in rows] == expected

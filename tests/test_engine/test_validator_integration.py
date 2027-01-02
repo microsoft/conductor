@@ -31,6 +31,7 @@ from conductor.config.schema import (
     WorkflowConfig,
     WorkflowDef,
 )
+from conductor.engine.validator import ValidatorInterrupted
 from conductor.engine.workflow import WorkflowEngine
 from conductor.events import WorkflowEvent, WorkflowEventEmitter
 from conductor.exceptions import InterruptError
@@ -895,6 +896,32 @@ class TestValidatorCostAndFailurePaths:
             if r.agent_name == "reviewer (validator)"
         ]
         assert len(vrows) == 1  # discarded run not recorded on the partial path
+
+    @pytest.mark.parametrize("interrupted", ["grader", "re-run"])
+    async def test_interrupt_records_dropped_first_attempt(self, interrupted: str) -> None:
+        async def exec_fn(*, agent: AgentDef, rendered_prompt: str, **kw: Any) -> AgentOutput:
+            if interrupted == "re-run" and agent.output and "passed" in agent.output:
+                return AgentOutput(
+                    content={"passed": False, "issues": ["fix"]}, raw_response="", model="judge"
+                )
+            return AgentOutput(content={}, raw_response="", model="gpt-4", partial=True)
+
+        engine, executor, agent = self._engine_and_executor(exec_fn)
+        original = AgentOutput(
+            content={"summary": "orig"},
+            raw_response="",
+            model="gpt-4",
+            input_tokens=900,
+            output_tokens=400,
+        )
+
+        with pytest.raises(ValidatorInterrupted):
+            await engine._apply_validator(agent, original, 0.5, {}, executor, None, None)
+
+        rows = engine.usage_tracker.get_summary().agents
+        assert [
+            (r.agent_name, r.input_tokens, r.output_tokens) for r in rows if r.input_tokens
+        ] == [("reviewer (validator)", 900, 400)]
 
     @pytest.mark.asyncio
     async def test_validator_timeout_fails_open(self) -> None:

@@ -8626,6 +8626,25 @@ class WorkflowEngine:
                 )
         return None
 
+    async def _record_dropped_attempt(
+        self,
+        usage_label: str,
+        agent: AgentDef,
+        output: AgentOutput,
+        elapsed: float,
+        realm: AgentRealm | None,
+    ) -> None:
+        """Count an attempt whose output another attempt replaces or a stop drops.
+
+        The provider already billed it, so leaving it out would understate the
+        run's cost and let a budget slip past. An attempt that reported no
+        tokens adds no row.
+        """
+        if not (output.input_tokens or output.output_tokens):
+            return
+        pricing_source = await self._ensure_pricing_resolved(agent, output.model, realm)
+        self.usage_tracker.record(usage_label, output, elapsed, pricing_source)
+
     async def _handle_partial_output(
         self,
         agent: AgentDef,
@@ -8655,6 +8674,7 @@ class WorkflowEngine:
         Returns:
             The final output and whether its semantic validator already ran.
         """
+        partial_elapsed = _time.time() - agent_start_time
         # Build preview from partial output
         try:
             # ``ensure_ascii=False`` so the preview shows real non-ASCII
@@ -8676,12 +8696,19 @@ class WorkflowEngine:
 
         # Apply the interrupt result
         if interrupt_result.action == InterruptAction.STOP:
+            await self._record_dropped_attempt(
+                agent.name, agent, partial_output, partial_elapsed, realm
+            )
             raise InterruptError(agent_name=agent.name)
 
         if interrupt_result.action == InterruptAction.CANCEL or not interrupt_result.guidance:
             # No guidance provided — use partial output as final
             partial_output.partial = False
             return partial_output, False
+
+        await self._record_dropped_attempt(
+            agent.name, agent, partial_output, partial_elapsed, realm
+        )
 
         # Add guidance to context
         self.add_user_guidance(interrupt_result.guidance, source="interrupt")
@@ -9147,7 +9174,11 @@ class WorkflowEngine:
                     )
             else:
                 outcome = await self._execution_session.invoke(validate_coro)
-        except (asyncio.CancelledError, ValidatorInterrupted):
+        except asyncio.CancelledError:
+            raise
+        except ValidatorInterrupted:
+            # The caller repeats the whole step, so this attempt is dropped.
+            await self._record_dropped_attempt(validator_row, agent, output, primary_elapsed, realm)
             raise
         except Exception as exc:
             if self._execution_session.sealed:
@@ -9286,6 +9317,7 @@ class WorkflowEngine:
         # original so the caller's partial / pause-resume handling (which ran
         # against the non-partial original) isn't bypassed.
         if new_output is not None and new_output.partial and not new_output.content:
+            await self._record_dropped_attempt(validator_row, agent, output, primary_elapsed, realm)
             raise ValidatorInterrupted
         if new_output is None or new_output.partial:
             return output
@@ -10722,6 +10754,16 @@ class WorkflowEngine:
                             continue
                         _agent_elapsed = _time.time() - _agent_start
 
+                        # Without content to keep, or with a dashboard, no decision
+                        # below accepts this output. The CLI menu can, so
+                        # _handle_partial_output records what that path drops.
+                        if output.partial and (
+                            not output.content or self._web_dashboard is not None
+                        ):
+                            await self._record_dropped_attempt(
+                                agent.name, resolved_agent, output, _agent_elapsed, agent_realm
+                            )
+
                         if output.partial and not output.content:
                             current_agent_name = await self._resume_interrupted_step(agent.name)
                             continue
@@ -10827,7 +10869,7 @@ class WorkflowEngine:
 
                         # Dialog mode: evaluate whether agent should enter dialog
                         if agent.dialog and not output.partial:
-                            output = await self._handle_dialog(
+                            dialog_output = await self._handle_dialog(
                                 resolved_agent,
                                 output,
                                 agent_context,
@@ -10835,6 +10877,11 @@ class WorkflowEngine:
                                 agent_realm,
                                 primary_prompts=primary_prompts,
                             )
+                            if dialog_output is not output:
+                                await self._record_dropped_attempt(
+                                    agent.name, resolved_agent, output, _agent_elapsed, agent_realm
+                                )
+                            output = dialog_output
                             _agent_elapsed = _time.time() - _agent_start
 
                         # Validator: grade output and re-run once on failure
