@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -29,6 +30,55 @@ class TestClaudeAgentSdkModelHandshake:
             "conductor.providers.claude_agent_sdk.ClaudeSDKClient", Mock(return_value=client)
         )
         return client
+
+    @pytest.mark.parametrize("failures", [1, 2])
+    async def test_fleet_model_listing_shutdown_logs_type_without_exception_text(
+        self, failures: int, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from conductor.providers import diagnostics
+        from tests.test_providers.claude_sdk_harness import (
+            FakeTransport,
+            gated_scope,
+            patch_sdk_entry,
+        )
+
+        sentinel = "private-close-response-never-print"
+        transport = FakeTransport(
+            models=[{"value": "claude-sonnet-5-6"}],
+            close_failures=[RuntimeError(sentinel) for _ in range(failures)],
+        )
+        with patch_sdk_entry(transport), caplog.at_level(logging.WARNING):
+            async with gated_scope() as scope:
+                scope.watch(transport)
+                diag = await diagnostics.gather_provider(
+                    "claude-agent-sdk", check=True, list_models=True
+                )
+        assert diag.connection_ok is True
+        assert sentinel not in str(diag)
+        assert sentinel not in caplog.text
+        records = [
+            record
+            for record in caplog.records
+            if "could not confirm SDK shutdown" in record.message
+        ]
+        assert len(records) == failures
+        assert records[0].levelno == logging.WARNING
+        assert "RuntimeError" in records[0].message
+        assert all(record.exc_info is None for record in records)
+        if failures == 1:
+            assert diag.models is not None and [model.id for model in diag.models] == [
+                "claude-sonnet-5-6"
+            ]
+            assert diag.models_error is None
+            assert transport.close_completed == 1
+        else:
+            assert diag.models is None
+            assert diag.models_error == "Claude CLI model listing cleanup failed"
+            assert records[1].levelno == logging.ERROR
+            assert "RuntimeError" in records[1].message
+            assert transport.close_completed == 0
+            await transport.close()
+        assert transport.alive is False
 
     async def test_resolved_ids_capabilities_and_no_tools_or_project_settings(
         self, monkeypatch: pytest.MonkeyPatch

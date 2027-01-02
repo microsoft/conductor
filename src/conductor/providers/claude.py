@@ -89,6 +89,15 @@ logger = logging.getLogger(__name__)
 MAX_MODEL_LISTING_ITEMS = 2_000
 
 
+def _model_listing_failure(cause: Exception) -> str:
+    """Describe a partial paginator failure without exposing endpoint response text."""
+    detail = type(cause).__name__
+    status = getattr(cause, "status_code", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        detail += f" (HTTP {status})"
+    return detail
+
+
 class _PartialModelListingError(Exception):
     """Carry models retrieved before an Anthropic paginator failed.
 
@@ -503,7 +512,7 @@ class ClaudeProvider(AgentProvider):
                 "Could not retrieve every page from models.list(); using %d model(s) "
                 "from completed pages: %s",
                 len(e.models),
-                e.cause,
+                _model_listing_failure(e.cause),
             )
             self._report_available_models(e.models)
             self._connection_probe_note = None
@@ -741,7 +750,7 @@ class ClaudeProvider(AgentProvider):
                 logger.warning(
                     "Anthropic model listing incomplete (%s); using %d model(s) "
                     "from completed pages",
-                    e.cause,
+                    _model_listing_failure(e.cause),
                     len(e.models),
                 )
                 self._install_model_cache(e.models)
@@ -860,7 +869,7 @@ class ClaudeProvider(AgentProvider):
         except _PartialModelListingError as e:
             logger.warning(
                 "Anthropic model listing incomplete (%s); using %d model(s) from completed pages",
-                e.cause,
+                _model_listing_failure(e.cause),
                 len(e.models),
             )
             models = e.models

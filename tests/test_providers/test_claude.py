@@ -22,6 +22,7 @@ in the Pydantic AI migration; equivalent behavior is covered by the
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from collections.abc import AsyncIterator
 from typing import Any
@@ -86,10 +87,14 @@ class _ModelsPaginator(AsyncPage[Any]):
 class _LaterPageFailurePaginator(_ModelsPaginator):
     """AsyncPage test double that fails after the first page."""
 
+    _failure: Exception = PrivateAttr(
+        default_factory=lambda: RuntimeError("next model page failed")
+    )
+
     async def __aiter__(self) -> AsyncIterator[Any]:
         for model in self.data:
             yield model
-        raise RuntimeError("next model page failed")
+        raise self._failure
 
 
 class _EndlessModelsPaginator(_ModelsPaginator):
@@ -1168,6 +1173,64 @@ class TestClaudeExecuteDialogTurn:
 @patch("conductor.providers.claude.AsyncAnthropic")
 class TestClaudeModelsPagination:
     """Model-listing consumers read all pages emitted by the Anthropic SDK."""
+
+    @pytest.mark.parametrize("status_code", [None, 503, "503", True])
+    async def test_fleet_partial_model_logs_only_type_and_integer_status(
+        self, mock_anthropic_class: Mock, caplog: pytest.LogCaptureFixture, status_code: Any
+    ) -> None:
+        from conductor.providers import diagnostics
+
+        sentinel = "private-model-response-never-print"
+        failure = RuntimeError(sentinel)
+        if status_code is not None:
+            failure.status_code = status_code  # type: ignore[attr-defined]
+        model = Mock(id="claude-haiku-4-5", max_input_tokens=200_000, max_tokens=8_192)
+        page = _LaterPageFailurePaginator(data=[model], has_more=True)
+        page._failure = failure
+        client = Mock()
+        client.models.list = AsyncMock(return_value=page)
+        mock_anthropic_class.return_value = client
+
+        with caplog.at_level(logging.WARNING):
+            diag = await diagnostics.gather_provider("claude", check=True, list_models=True)
+        assert diag.connection_ok is True
+        assert diag.models is not None and [item.id for item in diag.models] == [model.id]
+        assert sentinel not in str(diag)
+        assert sentinel not in caplog.text
+        records = [record for record in caplog.records if "from completed pages" in record.message]
+        assert len(records) == 2
+        assert all(
+            "RuntimeError" in record.message and "1 model(s)" in record.message
+            for record in records
+        )
+        assert all(("503" in record.message) is (type(status_code) is int) for record in records)
+        assert all(record.exc_info is None for record in records)
+
+    @pytest.mark.parametrize("status_code", [None, 503])
+    async def test_lazy_model_cache_partial_failure_logs_only_type_and_integer_status(
+        self, mock_anthropic_class: Mock, caplog: pytest.LogCaptureFixture, status_code: int | None
+    ) -> None:
+        sentinel = "private-cache-response-never-print"
+        failure = RuntimeError(sentinel)
+        if status_code is not None:
+            failure.status_code = status_code  # type: ignore[attr-defined]
+        model = Mock(id="claude-haiku-4-5", max_input_tokens=200_000, max_tokens=8_192)
+        page = _LaterPageFailurePaginator(data=[model], has_more=True)
+        page._failure = failure
+        client = Mock()
+        client.models.list = AsyncMock(return_value=page)
+        mock_anthropic_class.return_value = client
+
+        with caplog.at_level(logging.WARNING):
+            assert await ClaudeProvider().get_max_prompt_tokens(model.id) == 200_000
+        assert sentinel not in caplog.text
+        records = [
+            record for record in caplog.records if "model listing incomplete" in record.message
+        ]
+        assert len(records) == 1
+        assert "RuntimeError" in records[0].message and "1 model(s)" in records[0].message
+        assert ("503" in records[0].message) is (status_code is not None)
+        assert records[0].exc_info is None
 
     @pytest.mark.asyncio
     async def test_validate_connection_caches_model_metadata_from_later_page(

@@ -1227,6 +1227,7 @@ async def _shutdown_sdk_client(
     client: Any,
     *,
     agent_name: str,
+    log_exception_type_only: bool = False,
 ) -> tuple[BaseException | None, asyncio.CancelledError | None]:
     """Shut the SDK session down as an owned, shielded task.
 
@@ -1242,6 +1243,12 @@ async def _shutdown_sdk_client(
 
     No duration is bounded here, and none is claimed: the SDK's own waits,
     including its final process wait, are not globally timeout-bounded.
+
+    Args:
+        client: SDK client whose transport is being shut down.
+        agent_name: Agent name for execution logs, or a fixed listing label.
+        log_exception_type_only: Suppress exception text and traceback for model
+            diagnostics that may reach stderr without a configured handler.
 
     Returns:
         The failure from the last attempt (``None`` when shutdown was
@@ -1267,14 +1274,15 @@ async def _shutdown_sdk_client(
                 )
             return None, caller_cancelled
 
-        logger.log(
-            logging.WARNING if attempt == 1 else logging.ERROR,
+        level = logging.WARNING if attempt == 1 else logging.ERROR
+        message = (
             "claude-agent-sdk: agent %r could not confirm SDK shutdown "
-            "(phase=disconnect, attempt=%d of 2)",
-            agent_name,
-            attempt,
-            exc_info=failure,
+            "(phase=disconnect, attempt=%d of 2)"
         )
+        if log_exception_type_only:
+            logger.log(level, message + " (%s)", agent_name, attempt, type(failure).__name__)
+        else:
+            logger.log(level, message, agent_name, attempt, exc_info=failure)
 
     return failure, caller_cancelled
 
@@ -2134,7 +2142,7 @@ class ClaudeAgentSdkProvider(AgentProvider):
             if transport is None and query is not None:
                 transport = getattr(query, "transport", None)
             cleanup, cleanup_cancelled = await _shutdown_sdk_client(
-                client, agent_name="model listing"
+                client, agent_name="model listing", log_exception_type_only=True
             )
             if caller_cancelled is None:
                 caller_cancelled = cleanup_cancelled
