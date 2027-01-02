@@ -465,6 +465,9 @@ A root route to `$continue` starts a new generation of the same run
      must not treat the broadcast as permission to repeat a tool.
 - `_handle_web_pause` returns `WebPauseOutcome(handled, guidance)` so the caller can try
   `_send_guidance_followup` before re-executing.
+- Usage: an interrupted attempt whose output is not kept, and the answer a dialog replaces, are
+  recorded under the agent's own name through `_record_dropped_attempt`, so their cost counts
+  toward the budget.
 - Parallel and for-each members render with the current `guidance_section`.
 - Applied guidance lives in `WorkflowContext.user_guidance` and is dropped at a continue-as-new
   boundary; text still queued in the channel is not drained there and is applied at the new

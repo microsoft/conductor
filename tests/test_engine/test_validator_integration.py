@@ -31,9 +31,10 @@ from conductor.config.schema import (
     WorkflowConfig,
     WorkflowDef,
 )
+from conductor.engine.validator import ValidatorInterrupted
 from conductor.engine.workflow import WorkflowEngine
 from conductor.events import WorkflowEvent, WorkflowEventEmitter
-from conductor.exceptions import InterruptError
+from conductor.exceptions import BudgetExceededError, InterruptError
 from conductor.executor.agent import AgentExecutor
 from conductor.gates.interrupt import InterruptAction, InterruptResult
 from conductor.providers.base import AgentOutput
@@ -895,6 +896,107 @@ class TestValidatorCostAndFailurePaths:
             if r.agent_name == "reviewer (validator)"
         ]
         assert len(vrows) == 1  # discarded run not recorded on the partial path
+
+    @pytest.mark.parametrize("interrupted", ["grader", "re-run"])
+    async def test_interrupt_records_dropped_first_attempt(self, interrupted: str) -> None:
+        async def exec_fn(*, agent: AgentDef, rendered_prompt: str, **kw: Any) -> AgentOutput:
+            if interrupted == "re-run" and agent.output and "passed" in agent.output:
+                return AgentOutput(
+                    content={"passed": False, "issues": ["fix"]}, raw_response="", model="judge"
+                )
+            return AgentOutput(content={}, raw_response="", model="gpt-4", partial=True)
+
+        engine, executor, agent = self._engine_and_executor(exec_fn)
+        original = AgentOutput(
+            content={"summary": "orig"},
+            raw_response="",
+            model="gpt-4",
+            input_tokens=900,
+            output_tokens=400,
+        )
+
+        with pytest.raises(ValidatorInterrupted):
+            await engine._apply_validator(agent, original, 0.5, {}, executor, None, None)
+
+        rows = engine.usage_tracker.get_summary().agents
+        assert [
+            (r.agent_name, r.input_tokens, r.output_tokens) for r in rows if r.input_tokens
+        ] == [("reviewer (validator)", 900, 400)]
+
+    @pytest.mark.parametrize("step", ["agent", "parallel", "for_each"])
+    async def test_budget_stops_the_repeat_of_an_interrupted_validator(self, step: str) -> None:
+        """The dropped attempt costs $0.70 of a $0.50 budget, so the step does not run again."""
+        worker = {
+            "name": "worker",
+            "model": "gpt-4",
+            "prompt": "Work",
+            "output": {"summary": {"type": "string"}},
+            "validator": {"criteria": "check"},
+        }
+        group = {"name": "team", "failure_mode": "continue_on_error", "routes": [{"to": "$end"}]}
+        flow: dict[str, Any] = {
+            "agent": {"agents": [{**worker, "routes": [{"to": "$end"}]}]},
+            "parallel": {
+                "agents": [worker, {"name": "peer", "type": "set", "value": "1"}],
+                "parallel": [{**group, "agents": ["worker", "peer"]}],
+            },
+            "for_each": {
+                "agents": [],
+                "for_each": [
+                    {
+                        **group,
+                        "type": "for_each",
+                        "source": "workflow.input.items",
+                        "as": "item",
+                        "agent": worker,
+                    }
+                ],
+            },
+        }[step]
+        config = WorkflowConfig.model_validate(
+            {
+                "workflow": {
+                    "name": "validator-budget",
+                    "entry_point": "worker" if step == "agent" else "team",
+                    "runtime": {"provider": "copilot"},
+                    "limits": {"budget_usd": 0.50, "budget_mode": "enforce"},
+                    "cost": {
+                        "pricing": {"gpt-4": {"input_per_mtok": 200, "output_per_mtok": 5000}}
+                    },
+                },
+                **flow,
+            }
+        )
+        attempts = 0
+
+        async def execute(*, agent: AgentDef, **kwargs: Any) -> AgentOutput:
+            nonlocal attempts
+            if agent.output and "passed" in agent.output:
+                content = {"passed": True, "issues": []} if attempts > 1 else {}
+                return AgentOutput(
+                    content=content, raw_response="", model="judge", partial=attempts == 1
+                )
+            attempts += 1
+            return AgentOutput(
+                content={"summary": "ok"},
+                raw_response="",
+                model="gpt-4",
+                input_tokens=1000,
+                output_tokens=100,
+            )
+
+        provider = CopilotProvider(mock_handler=lambda a, p, c: {})
+        provider.execute = execute  # type: ignore[method-assign]
+        engine = WorkflowEngine(config, provider, interrupt_event=asyncio.Event())
+        decision = InterruptResult(action=InterruptAction.CONTINUE, guidance="Go on")
+        with (
+            patch.object(engine._interrupt_handler, "handle_interrupt", return_value=decision),
+            pytest.raises(BudgetExceededError) as stop,
+        ):
+            await engine.run({"items": ["x"]})
+
+        assert attempts == 1
+        assert stop.value.spent_usd == pytest.approx(0.70)
 
     @pytest.mark.asyncio
     async def test_validator_timeout_fails_open(self) -> None:

@@ -15,24 +15,26 @@ Tests cover:
 import asyncio
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from conductor.config.schema import (
     AgentDef,
     ContextConfig,
+    CostConfig,
     LimitsConfig,
     OutputField,
     ParallelGroup,
+    PricingOverride,
     RouteDef,
     RuntimeConfig,
     WorkflowConfig,
     WorkflowDef,
 )
-from conductor.engine.workflow import WorkflowEngine
+from conductor.engine.workflow import WebPauseOutcome, WorkflowEngine
 from conductor.events import WorkflowEvent, WorkflowEventEmitter
-from conductor.exceptions import InterruptError
+from conductor.exceptions import BudgetExceededError, InterruptError
 from conductor.gates.interrupt import InterruptAction, InterruptResult
 from conductor.providers.copilot import CopilotProvider
 
@@ -1394,3 +1396,287 @@ class TestHandleWebPauseReasons:
 
         assert outcome.handled is False
         assert outcome.reason == "unavailable"
+
+
+class TestInterruptedAttemptUsage:
+    """An interrupted attempt was billed, so it counts even if its output is dropped."""
+
+    def _engine(
+        self,
+        config: WorkflowConfig,
+        first: dict[str, Any],
+        *,
+        input_tokens: int | None = 1000,
+        dashboard: object | None = None,
+    ) -> WorkflowEngine:
+        """Build an engine whose first planner attempt is interrupted after ``input_tokens``."""
+        from conductor.providers.base import AgentOutput
+
+        attempts = 0
+
+        async def execute(*, agent: AgentDef, **kwargs: Any) -> AgentOutput:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                return AgentOutput(
+                    content=first,
+                    raw_response="",
+                    model="gpt-4",
+                    input_tokens=input_tokens,
+                    output_tokens=input_tokens and 100,
+                    partial=True,
+                )
+            return AgentOutput(
+                content={next(iter(agent.output or {})): "done"},
+                raw_response="",
+                model="gpt-4",
+                input_tokens=7,
+                output_tokens=1,
+            )
+
+        provider = CopilotProvider(mock_handler=lambda a, p, c: {})
+        provider.execute = execute  # type: ignore[method-assign]
+        return WorkflowEngine(
+            config,
+            provider,
+            interrupt_event=asyncio.Event(),
+            web_dashboard=dashboard,  # type: ignore[arg-type]
+        )
+
+    def _rows(self, engine: WorkflowEngine) -> list[tuple[str, int, int]]:
+        rows = engine.usage_tracker.get_summary().agents
+        return [(r.agent_name, r.input_tokens, r.output_tokens) for r in rows]
+
+    @pytest.mark.parametrize(
+        ("first", "decision", "expected"),
+        [
+            pytest.param(
+                {"plan": "partial"},
+                InterruptResult(action=InterruptAction.CONTINUE, guidance="Be specific"),
+                [("planner", 1000, 100), ("planner", 7, 1), ("executor", 7, 1)],
+                id="guidance",
+            ),
+            pytest.param(
+                {"plan": "partial"},
+                InterruptResult(action=InterruptAction.CANCEL),
+                [("planner", 1000, 100), ("executor", 7, 1)],
+                id="partial-kept",
+            ),
+            pytest.param(
+                {},
+                InterruptResult(action=InterruptAction.CONTINUE, guidance="Be specific"),
+                [("planner", 1000, 100), ("planner", 7, 1), ("executor", 7, 1)],
+                id="no-partial-text",
+            ),
+        ],
+    )
+    async def test_terminal_decision(
+        self,
+        two_agent_config: WorkflowConfig,
+        first: dict[str, Any],
+        decision: InterruptResult,
+        expected: list[tuple[str, int, int]],
+    ) -> None:
+        engine = self._engine(two_agent_config, first)
+        with patch.object(engine._interrupt_handler, "handle_interrupt", return_value=decision):
+            await engine.run({"goal": "test"})
+        assert self._rows(engine) == expected
+
+    async def test_terminal_stop(self, two_agent_config: WorkflowConfig) -> None:
+        engine = self._engine(two_agent_config, {"plan": "partial"})
+        stop = InterruptResult(action=InterruptAction.STOP)
+        with (
+            patch.object(engine._interrupt_handler, "handle_interrupt", return_value=stop),
+            pytest.raises(InterruptError),
+        ):
+            await engine.run({"goal": "test"})
+        assert self._rows(engine) == [("planner", 1000, 100)]
+
+    def _dashboard_engine(
+        self, config: WorkflowConfig, first: dict[str, Any], *, connected: bool
+    ) -> WorkflowEngine:
+        """Build an engine whose dashboard, when connected, answers a pause with Resume."""
+        from types import SimpleNamespace
+
+        dashboard = SimpleNamespace(
+            has_connections=lambda: connected,
+            resume_event=asyncio.Event(),
+            kill_event=asyncio.Event(),
+            disconnect_event=asyncio.Event(),
+        )
+        engine = self._engine(config, first, dashboard=dashboard)
+        emitter = WorkflowEventEmitter()
+        emitter.subscribe(
+            lambda event: (
+                asyncio.get_running_loop().call_soon(dashboard.resume_event.set)
+                if event.type == "agent_paused"
+                else None
+            )
+        )
+        engine._event_emitter = emitter
+        return engine
+
+    @pytest.mark.parametrize("connected", [True, False])
+    async def test_dashboard_resume(
+        self, two_agent_config: WorkflowConfig, connected: bool
+    ) -> None:
+        engine = self._dashboard_engine(two_agent_config, {"plan": "partial"}, connected=connected)
+        await engine.run({"goal": "test"})
+        assert self._rows(engine) == [
+            ("planner", 1000, 100),
+            ("planner", 7, 1),
+            ("executor", 7, 1),
+        ]
+
+    @pytest.mark.parametrize("mode", ["enforce", "audit"])
+    @pytest.mark.parametrize("path", ["guidance", "no-partial-text", "resume", "disconnected"])
+    async def test_budget_is_checked_before_the_replacement_starts(
+        self, two_agent_config: WorkflowConfig, path: str, mode: str
+    ) -> None:
+        """The interrupted attempt costs $0.70 of a $0.50 budget."""
+        two_agent_config.workflow.limits.budget_usd = 0.50
+        two_agent_config.workflow.limits.budget_mode = mode  # type: ignore[assignment]
+        two_agent_config.workflow.cost = CostConfig(
+            pricing={"gpt-4": PricingOverride(input_per_mtok=200.0, output_per_mtok=5000.0)}
+        )
+        first = {} if path == "no-partial-text" else {"plan": "partial"}
+        if path in ("resume", "disconnected"):
+            engine = self._dashboard_engine(two_agent_config, first, connected=path == "resume")
+        else:
+            engine = self._engine(two_agent_config, first)
+            engine._event_emitter = WorkflowEventEmitter()
+        events: list[WorkflowEvent] = []
+        assert engine._event_emitter is not None
+        engine._event_emitter.subscribe(events.append)
+        decision = InterruptResult(action=InterruptAction.CONTINUE, guidance="Be specific")
+
+        with patch.object(engine._interrupt_handler, "handle_interrupt", return_value=decision):
+            if mode == "enforce":
+                with pytest.raises(BudgetExceededError) as stop:
+                    await engine.run({"goal": "test"})
+                assert stop.value.spent_usd == pytest.approx(0.70)
+                assert stop.value.current_agent == "planner"
+                assert self._rows(engine) == [("planner", 1000, 100)]
+            else:
+                await engine.run({"goal": "test"})
+                assert self._rows(engine) == [
+                    ("planner", 1000, 100),
+                    ("planner", 7, 1),
+                    ("executor", 7, 1),
+                ]
+
+        exceeded = [e.data["spent_usd"] for e in events if e.type == "budget_exceeded"]
+        assert exceeded == [pytest.approx(0.70)]
+        if path == "guidance":
+            # A resumed run still has the guidance the user typed before the stop.
+            assert engine.context.user_guidance == ["Be specific"]
+
+    @pytest.mark.parametrize(
+        ("input_tokens", "planner_seconds"),
+        # Without usage the first attempt has no row, so the next row keeps its second.
+        [(1000, [1.0, 2.0]), (None, [3.0])],
+    )
+    @pytest.mark.parametrize("path", ["guidance", "dashboard-follow-up"])
+    async def test_no_second_is_lost_or_counted_twice(
+        self,
+        two_agent_config: WorkflowConfig,
+        monkeypatch: pytest.MonkeyPatch,
+        path: str,
+        input_tokens: int | None,
+        planner_seconds: list[float],
+    ) -> None:
+        dashboard = path == "dashboard-follow-up"
+        engine = self._engine(
+            two_agent_config,
+            {"plan": "partial"},
+            input_tokens=input_tokens,
+            dashboard=object() if dashboard else None,
+        )
+        now = 100.0
+        seconds = iter([1.0, 2.0, 4.0])
+        provider = engine.provider
+        assert provider is not None
+        execute = provider.execute
+
+        async def timed(**kwargs: Any) -> Any:
+            nonlocal now
+            now += next(seconds)
+            return await execute(**kwargs)
+
+        monkeypatch.setattr(provider, "execute", timed)
+        monkeypatch.setattr("conductor.engine.workflow._time.time", lambda: now)
+        if dashboard:
+
+            async def pause(*args: Any, **kwargs: Any) -> WebPauseOutcome:
+                return WebPauseOutcome(handled=True, guidance=["Be specific"])
+
+            async def follow_up(agent: AgentDef, *args: Any) -> Any:
+                return await timed(agent=agent)
+
+            monkeypatch.setattr(engine, "_handle_web_pause", pause)
+            monkeypatch.setattr(engine, "_send_guidance_followup", follow_up)
+        emitter, completed = WorkflowEventEmitter(), []
+        emitter.subscribe(
+            lambda e: completed.append(e.data["elapsed"]) if e.type == "agent_completed" else None
+        )
+        engine._event_emitter = emitter
+        decision = InterruptResult(action=InterruptAction.CONTINUE, guidance="Be specific")
+        with patch.object(engine._interrupt_handler, "handle_interrupt", return_value=decision):
+            await engine.run({"goal": "test"})
+
+        usage = engine.usage_tracker.get_summary()
+        assert [(r.agent_name, r.elapsed_seconds) for r in usage.agents] == [
+            *(("planner", seconds) for seconds in planner_seconds),
+            ("executor", 4.0),
+        ]
+        assert usage.total_elapsed_seconds == 7.0
+        assert completed == [3.0, 4.0]  # the event still covers the whole step
+
+    async def test_kept_partial_answer_keeps_its_time(
+        self, two_agent_config: WorkflowConfig, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        engine = self._engine(two_agent_config, {"plan": "partial"})
+        assert engine.provider is not None
+        execute = engine.provider.execute
+        calls: list[str] = []
+
+        async def timed(*, agent: AgentDef, **kwargs: Any) -> Any:
+            calls.append(agent.name)
+            return await execute(agent=agent, **kwargs)
+
+        monkeypatch.setattr(engine.provider, "execute", timed)
+        monkeypatch.setattr("conductor.engine.workflow._time.time", lambda: 100.0 + len(calls))
+        keep = InterruptResult(action=InterruptAction.CANCEL)
+        with patch.object(engine._interrupt_handler, "handle_interrupt", return_value=keep):
+            await engine.run({"goal": "test"})
+        rows = engine.usage_tracker.get_summary().agents
+        assert [(r.agent_name, r.elapsed_seconds) for r in rows] == [
+            ("planner", 1.0),
+            ("executor", 1.0),
+        ]
+
+    async def test_guidance_times_a_remote_validation_cycle_from_its_own_start(
+        self, two_agent_config: WorkflowConfig, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        engine = self._engine(two_agent_config, {"plan": "partial"})
+        assert engine.executor is not None
+        planner = two_agent_config.agents[0]
+        partial = await engine.executor.execute(planner, {"workflow": {"input": {"goal": "g"}}})
+        rerun = AsyncMock(return_value=(partial, True))
+        monkeypatch.setattr(engine, "_validation_cycle_backend", lambda *args: object())
+        monkeypatch.setattr(engine, "_execute_primary_agent", rerun)
+        monkeypatch.setattr("conductor.engine.workflow._time.time", lambda: 103.0)
+        decision = InterruptResult(action=InterruptAction.CONTINUE, guidance="Be specific")
+        with patch.object(engine._interrupt_handler, "handle_interrupt", return_value=decision):
+            await engine._handle_partial_output(planner, partial, {}, None, engine.executor, 100.0)
+        assert rerun.await_args is not None
+        assert rerun.await_args.kwargs["started_at"] == 103.0
+
+    async def test_attempt_without_usage_adds_no_row(
+        self, two_agent_config: WorkflowConfig
+    ) -> None:
+        engine = self._engine(two_agent_config, {}, input_tokens=None)
+        decision = InterruptResult(action=InterruptAction.CONTINUE, guidance="Be specific")
+        with patch.object(engine._interrupt_handler, "handle_interrupt", return_value=decision):
+            await engine.run({"goal": "test"})
+        assert self._rows(engine) == [("planner", 7, 1), ("executor", 7, 1)]

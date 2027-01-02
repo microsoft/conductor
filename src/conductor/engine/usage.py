@@ -537,6 +537,10 @@ class UsageTracker:
         self._agents.append(usage)
         return usage
 
+    def discard(self, usage: AgentUsage) -> None:
+        """Take back a recorded row whose execution will be recorded again."""
+        self._agents.remove(usage)
+
     def record_sandbox(self, agent_name: str, session_seconds: float) -> AgentUsage:
         """Record sandbox wall-clock time as a distinct, non-billing usage row.
 
