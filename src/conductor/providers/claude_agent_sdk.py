@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import inspect
 import json
 import logging
 import os
@@ -34,6 +35,7 @@ from conductor.providers.base import (
     AgentOutput,
     AgentProvider,
     EventCallback,
+    ModelCapabilityInfo,
     refuse_mcp_server_clashes,
 )
 from conductor.providers.capabilities import ProviderCapabilities
@@ -280,12 +282,13 @@ def _derive_billing(
 
 
 _CLAUDE_AUTH_TIMEOUT: Final[float] = 5.0
+_MODEL_LISTING_TIMEOUT: Final[float] = 10.0
 _AUTH_STATUS_WHITELIST: Final[frozenset[str]] = frozenset(
     {"loggedIn", "authMethod", "apiProvider", "subscriptionType", "apiKeySource"}
 )
 
 
-def _read_usage(usage: dict[str, Any]) -> tuple[int, int, int, int]:
+def _read_usage(usage: dict[str, Any]) -> tuple[int, int, int, int, int | None]:
     """Split an Anthropic-shaped usage dict into cache-inclusive prompt buckets.
 
     Unlike Copilot and pydantic-ai, this SDK reports cached prompt tokens
@@ -303,12 +306,54 @@ def _read_usage(usage: dict[str, Any]) -> tuple[int, int, int, int]:
         usage: Anthropic-shaped usage mapping from an SDK message.
 
     Returns:
-        ``(prompt_tokens_inclusive, cache_read, cache_write, output_tokens)``.
+        ``(prompt_tokens_inclusive, cache_read, cache_write, output_tokens, 1h_writes)``.
     """
     cache_read = usage.get("cache_read_input_tokens", 0)
     cache_write = usage.get("cache_creation_input_tokens", 0)
     prompt_inclusive = usage.get("input_tokens", 0) + cache_read + cache_write
-    return prompt_inclusive, cache_read, cache_write, usage.get("output_tokens", 0)
+    creation = usage.get("cache_creation")
+    one_hour = creation.get("ephemeral_1h_input_tokens") if isinstance(creation, Mapping) else None
+    if isinstance(one_hour, int) and not isinstance(one_hour, bool) and one_hour >= 0:
+        one_hour = min(one_hour, cache_write)
+    elif isinstance(creation, Mapping):
+        five_minutes = creation.get("ephemeral_5m_input_tokens")
+        if (
+            isinstance(five_minutes, int)
+            and not isinstance(five_minutes, bool)
+            and 0 <= five_minutes <= cache_write
+        ):
+            one_hour = cache_write - five_minutes
+        else:
+            one_hour = None
+    else:
+        one_hour = None
+    return prompt_inclusive, cache_read, cache_write, usage.get("output_tokens", 0), one_hour
+
+
+def _model_listing_id(row: Mapping[str, Any]) -> str | None:
+    """Prefer a canonical wire ID, never a display name or an unresolved alias."""
+    for key in ("resolvedModel", "id", "value"):
+        value = row.get(key)
+        if (
+            isinstance(value, str)
+            and re.fullmatch(
+                r"claude-(?:(?:opus|sonnet|haiku|fable|instant)(?:[.-][a-z0-9]+)+|"
+                r"[0-9]+(?:[.-][a-z0-9]+)*)",
+                value.strip(),
+            )
+            and re.search(r"\d", value)
+        ):
+            return value.strip()
+    return None
+
+
+def _model_token_limit(row: Mapping[str, Any], *keys: str) -> int | None:
+    """Return an explicitly reported positive token limit."""
+    for key in keys:
+        value = row.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+    return None
 
 
 def _build_sdk_agents(custom_agents: list[dict[str, Any]] | None) -> dict[str, Any] | None:
@@ -1182,6 +1227,7 @@ async def _shutdown_sdk_client(
     client: Any,
     *,
     agent_name: str,
+    log_exception_type_only: bool = False,
 ) -> tuple[BaseException | None, asyncio.CancelledError | None]:
     """Shut the SDK session down as an owned, shielded task.
 
@@ -1197,6 +1243,12 @@ async def _shutdown_sdk_client(
 
     No duration is bounded here, and none is claimed: the SDK's own waits,
     including its final process wait, are not globally timeout-bounded.
+
+    Args:
+        client: SDK client whose transport is being shut down.
+        agent_name: Agent name for execution logs, or a fixed listing label.
+        log_exception_type_only: Suppress exception text and traceback for model
+            diagnostics that may reach stderr without a configured handler.
 
     Returns:
         The failure from the last attempt (``None`` when shutdown was
@@ -1222,16 +1274,75 @@ async def _shutdown_sdk_client(
                 )
             return None, caller_cancelled
 
-        logger.log(
-            logging.WARNING if attempt == 1 else logging.ERROR,
+        level = logging.WARNING if attempt == 1 else logging.ERROR
+        message = (
             "claude-agent-sdk: agent %r could not confirm SDK shutdown "
-            "(phase=disconnect, attempt=%d of 2)",
-            agent_name,
-            attempt,
-            exc_info=failure,
+            "(phase=disconnect, attempt=%d of 2)"
         )
+        if log_exception_type_only:
+            logger.log(level, message + " (%s)", agent_name, attempt, type(failure).__name__)
+        else:
+            logger.log(level, message, agent_name, attempt, exc_info=failure)
 
     return failure, caller_cancelled
+
+
+async def _listing_connect(
+    client: Any, connect: asyncio.Task[Any], deadline: float
+) -> tuple[bool, Any, asyncio.CancelledError | None]:
+    """Bound the handshake once its Query exists; never interrupt the SDK spawn.
+
+    The SDK publishes no cleanup handle until transport.connect() returns. Its
+    version probe and process spawn are not fully bounded, so that window may
+    exceed the handshake budget; after publication, disconnect can close it.
+    """
+    transport = None
+    cancellation = None
+    loop = asyncio.get_running_loop()
+    while not connect.done():
+        state = vars(client)
+        transport = state.get("_transport") or transport
+        if state.get("_query") is not None and (
+            cancellation is not None or loop.time() >= deadline
+        ):
+            return False, transport, cancellation
+        remaining = max(0.0, deadline - loop.time())
+        try:
+            await asyncio.wait({connect}, timeout=min(0.01, remaining) if remaining else 0.01)
+        except asyncio.CancelledError as exc:
+            if cancellation is None:
+                cancellation = exc
+            if state.get("_query") is not None:
+                return False, transport, cancellation
+    transport = vars(client).get("_transport") or transport
+    return loop.time() < deadline, transport, cancellation
+
+
+async def _close_listing_transport(
+    transport: Any,
+) -> tuple[bool, asyncio.CancelledError | None]:
+    """Close a spawned transport if SDK disconnect had no Query to own it."""
+    if transport is None:
+        return True, None
+    process = getattr(transport, "_process", None)
+    if (
+        not isinstance(getattr(process, "pid", None), int)
+        or getattr(process, "returncode", None) is not None
+    ):
+        return True, None
+    close = asyncio.create_task(transport.close())
+    cancellation = await _await_uncancellable(close)
+    if _task_failure(close) is not None:
+        return False, cancellation
+    return getattr(process, "returncode", None) is not None, cancellation
+
+
+def _listing_transport_closed(transport: Any) -> bool:
+    """Confirm SDK disconnect reached its transport, not just returned normally."""
+    if transport is None:
+        return False
+    ready = getattr(transport, "is_ready", None)
+    return callable(ready) and ready() is False
 
 
 async def _race_signals(
@@ -1830,6 +1941,10 @@ class ClaudeAgentSdkProvider(AgentProvider):
         self._auth_mode = auth_mode
         self._last_validation_error: str | None = None
         self._last_auth_status: ClaudeAuthStatus | None = None
+        self._model_info: dict[str, dict[str, Any]] | None = None
+        self._model_listing_attempted = False
+        self._model_listing_error: str | None = None
+        self._model_listing_lock = asyncio.Lock()
         # Translate once, here, rather than per execute() call. Providers are
         # constructed lazily, so an untranslatable server config surfaces when
         # the first agent on this provider runs — not at `conductor validate`.
@@ -1916,6 +2031,183 @@ class ClaudeAgentSdkProvider(AgentProvider):
     @property
     def connection_error_hint(self) -> str | None:
         return self._last_validation_error
+
+    @property
+    def model_listing_error_hint(self) -> str | None:
+        """Reason a model handshake could not supply usable metadata."""
+        return self._model_listing_error
+
+    async def list_models(self) -> list[str] | None:
+        """Read resolved model IDs from the CLI's handshake without sending a prompt."""
+        if self._model_info is not None:
+            return list(self._model_info)
+        async with self._model_listing_lock:
+            try:
+                return await self._list_models_locked()
+            except asyncio.CancelledError:
+                self._model_listing_attempted = False
+                self._model_listing_error = None
+                raise
+
+    async def _list_models_locked(self) -> list[str] | None:
+        """Perform one model-listing attempt while holding its per-provider lock."""
+        if self._model_info is not None:
+            return list(self._model_info)
+        if self._model_listing_attempted:
+            return None
+        self._model_listing_attempted = True
+        self._model_listing_error = None
+        if not CLAUDE_AGENT_SDK_AVAILABLE or ClaudeSDKClient is None or ClaudeAgentOptions is None:
+            self._model_listing_error = "Claude Agent SDK is not installed"
+            return None
+        try:
+            context = self._capture_auth_context(os.getcwd())
+            context = dataclasses.replace(
+                context,
+                setting_sources=tuple(t for t in context.setting_sources if t == "user"),
+            )
+            async with asyncio.timeout(_MODEL_LISTING_TIMEOUT):
+                status = await self._check_auth_readiness(context=context)
+            if not status.ready:
+                self._model_listing_error = status.error or "Claude authentication is not ready"
+                return None
+            client = ClaudeSDKClient(
+                ClaudeAgentOptions(
+                    cwd=context.resolved_cwd,
+                    cli_path=context.cli_path,
+                    env=dict(context.finalized_child_env),
+                    setting_sources=list(context.setting_sources),
+                    tools=[],
+                    permission_mode="dontAsk",
+                    strict_mcp_config=True,
+                    skills=[],
+                )
+            )
+        except TimeoutError:
+            self._model_listing_error = "Claude CLI model listing timed out during authentication"
+            return None
+        except Exception as exc:  # noqa: BLE001 - diagnostics must never raise
+            logger.warning("Claude CLI model listing setup failed (%s)", type(exc).__name__)
+            self._model_listing_error = "Could not prepare the Claude CLI model listing"
+            return None
+
+        connect = asyncio.create_task(client.connect())
+        transport = None
+        caller_cancelled = None
+        models: dict[str, dict[str, Any]] | None = None
+        try:
+            deadline = asyncio.get_running_loop().time() + _MODEL_LISTING_TIMEOUT
+            ready, transport, caller_cancelled = await _listing_connect(client, connect, deadline)
+            if caller_cancelled is not None:
+                raise caller_cancelled
+            if not ready:
+                raise TimeoutError
+            await connect
+            async with asyncio.timeout_at(deadline):
+                info = client.get_server_info()
+                if inspect.isawaitable(info):
+                    info = await info
+            if not isinstance(info, Mapping) or not isinstance(info.get("models"), list):
+                self._model_listing_error = "Claude CLI handshake returned no model information"
+                return None
+            models = {}
+            for row in info["models"]:
+                if not isinstance(row, Mapping):
+                    continue
+                model = _model_listing_id(row)
+                if model is None:
+                    continue
+                if model in models:
+                    models[model].update({k: v for k, v in row.items() if v is not None})
+                else:
+                    models[model] = dict(row)
+            if not models:
+                self._model_listing_error = "Claude CLI handshake returned no usable model IDs"
+                return None
+        except TimeoutError:
+            self._model_listing_error = "Claude CLI model listing timed out during the handshake"
+            return None
+        except Exception as exc:  # noqa: BLE001 - diagnostics must never raise
+            logger.warning("Claude CLI model listing failed (%s)", type(exc).__name__)
+            self._model_listing_error = (
+                "Claude CLI model handshake failed; check CLI authentication and connectivity"
+            )
+            return None
+        finally:
+            query = vars(client).get("_query")
+            if transport is None:
+                transport = vars(client).get("_transport")
+            if transport is None:
+                transport = vars(client).get("_custom_transport")
+            if transport is None and query is not None:
+                transport = getattr(query, "transport", None)
+            cleanup, cleanup_cancelled = await _shutdown_sdk_client(
+                client, agent_name="model listing", log_exception_type_only=True
+            )
+            if caller_cancelled is None:
+                caller_cancelled = cleanup_cancelled
+            if not connect.done():
+                if (
+                    query is not None
+                    and vars(client).get("_query") is None
+                    and cleanup is None
+                    and _listing_transport_closed(transport)
+                ):
+                    # The SDK has released its handle; cancellation can now end
+                    # an unanswered initialize without touching the closed CLI.
+                    try:
+                        await _cancel_and_reap((connect,))
+                    except asyncio.CancelledError as exc:
+                        if caller_cancelled is None:
+                            caller_cancelled = exc
+                else:
+                    connect_cancelled = await _await_uncancellable(connect)
+                    if caller_cancelled is None:
+                        caller_cancelled = connect_cancelled
+            if not connect.cancelled():
+                connect.exception()
+            reaped, close_cancelled = await _close_listing_transport(transport)
+            if caller_cancelled is None:
+                caller_cancelled = close_cancelled
+            if not reaped:
+                cleanup = RuntimeError("Claude CLI model listing could not reap its transport")
+                logger.warning("Claude CLI model listing cleanup could not reap its transport")
+            if cleanup is not None:
+                self._model_listing_error = "Claude CLI model listing cleanup failed"
+            if caller_cancelled is not None:
+                raise caller_cancelled
+        if cleanup is not None or models is None:
+            return None
+        self._model_info = models
+        return list(models)
+
+    async def get_model_capabilities(self, model: str) -> ModelCapabilityInfo | None:
+        """Read the effort levels and any explicit token limits from the handshake."""
+        if self._model_info is None:
+            await self.list_models()
+        if self._model_info is None or model not in self._model_info:
+            return None
+        row = self._model_info[model]
+        efforts = row.get("supportedEffortLevels")
+        if row.get("supportsEffort") is False:
+            efforts = []
+        elif isinstance(efforts, list):
+            efforts = [
+                value for value in efforts if isinstance(value, str) and value in _ALL_EFFORT_LEVELS
+            ]
+        else:
+            efforts = None
+        max_prompt = _model_token_limit(row, "maxInputTokens", "maxPromptTokens")
+        max_output = _model_token_limit(row, "maxOutputTokens")
+        max_context = _model_token_limit(row, "contextWindow", "contextWindowSize")
+        if efforts is None and max_prompt is None and max_output is None and max_context is None:
+            return None
+        return ModelCapabilityInfo(
+            supported_reasoning_efforts=efforts,
+            max_prompt_tokens=max_prompt,
+            max_output_tokens=max_output,
+            max_context_window_tokens=max_context,
+        )
 
     @property
     def auth_status_diagnostic(self) -> dict[str, Any] | None:
@@ -2576,6 +2868,7 @@ class ClaudeAgentSdkProvider(AgentProvider):
         total_output_tokens = 0
         total_cache_read_tokens = 0
         total_cache_write_tokens = 0
+        total_cache_write_1h_tokens: int | None = None
         last_call_input_tokens: int | None = None
         result_model: str | None = model
 
@@ -2892,6 +3185,7 @@ class ClaudeAgentSdkProvider(AgentProvider):
                     total_output_tokens,
                     cache_read_tokens=total_cache_read_tokens,
                     cache_write_tokens=total_cache_write_tokens,
+                    cache_write_1h_tokens=total_cache_write_1h_tokens,
                     last_call_input_tokens=last_call_input_tokens,
                     partial=True,
                     billing_mode=billing_mode,
@@ -3054,11 +3348,15 @@ class ClaudeAgentSdkProvider(AgentProvider):
                         # billing total and the context figure need them folded
                         # in — the bare ``input_tokens`` understates the prompt
                         # badly on a cached conversation.
-                        prompt, cache_read, cache_write, output = _read_usage(msg.usage)
+                        prompt, cache_read, cache_write, output, one_hour = _read_usage(msg.usage)
                         total_input_tokens += prompt
                         total_output_tokens += output
                         total_cache_read_tokens += cache_read
                         total_cache_write_tokens += cache_write
+                        if one_hour is not None:
+                            total_cache_write_1h_tokens = (
+                                total_cache_write_1h_tokens or 0
+                            ) + one_hour
                         last_call_input_tokens = prompt
 
                     # If this turn requested tool calls, the SDK will run
@@ -3108,10 +3406,16 @@ class ClaudeAgentSdkProvider(AgentProvider):
                         # only the presence of ``input_tokens`` marks it as
                         # carrying a prompt figure worth trusting.
                         if "input_tokens" in msg.usage:
-                            prompt, cache_read, cache_write, _ = _read_usage(msg.usage)
+                            prompt, cache_read, cache_write, _, one_hour = _read_usage(msg.usage)
                             total_input_tokens = prompt
                             total_cache_read_tokens = cache_read
                             total_cache_write_tokens = cache_write
+                            if one_hour is not None:
+                                total_cache_write_1h_tokens = one_hour
+                            elif total_cache_write_1h_tokens is not None:
+                                total_cache_write_1h_tokens = min(
+                                    total_cache_write_1h_tokens, cache_write
+                                )
                         total_output_tokens = msg.usage.get("output_tokens", total_output_tokens)
                     if getattr(msg, "is_error", False):
                         raise ProviderError(
@@ -3230,6 +3534,7 @@ class ClaudeAgentSdkProvider(AgentProvider):
             total_output_tokens,
             cache_read_tokens=total_cache_read_tokens,
             cache_write_tokens=total_cache_write_tokens,
+            cache_write_1h_tokens=total_cache_write_1h_tokens,
             last_call_input_tokens=last_call_input_tokens,
             billing_mode=billing_mode,
         )
@@ -3969,6 +4274,7 @@ class ClaudeAgentSdkProvider(AgentProvider):
         partial: bool = False,
         *,
         billing_mode: BillingMode,
+        cache_write_1h_tokens: int | None = None,
     ) -> AgentOutput:
         """Assemble the final ``AgentOutput`` from accumulated execution state.
 
@@ -3992,6 +4298,7 @@ class ClaudeAgentSdkProvider(AgentProvider):
             output_tokens: Cumulative output tokens.
             cache_read_tokens: Cumulative tokens read from the prompt cache.
             cache_write_tokens: Cumulative tokens written to the prompt cache.
+            cache_write_1h_tokens: Known one-hour writes within that total.
             last_call_input_tokens: Prompt tokens of the most recent single
                 API call (issue #412), or ``None`` when unavailable.
             partial: True when the output is from a mid-stream interrupt.
@@ -4083,6 +4390,7 @@ class ClaudeAgentSdkProvider(AgentProvider):
             output_tokens=output_tokens or None,
             cache_read_tokens=cache_read_tokens or None,
             cache_write_tokens=cache_write_tokens or None,
+            cache_write_1h_tokens=cache_write_1h_tokens,
             last_call_input_tokens=last_call_input_tokens,
             model=model,
             partial=partial,

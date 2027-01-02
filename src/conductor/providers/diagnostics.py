@@ -865,7 +865,11 @@ async def gather_provider(
         provider = await create_provider(cast("ProviderType", name), validate=False)
     except Exception as e:  # noqa: BLE001 - diagnostics must never raise
         diag.connection_ok = False
-        diag.connection_error = _format_error(e)
+        diag.connection_error = (
+            "Claude provider could not be initialized; check SDK installation and credentials"
+            if name in {"claude", "claude-agent-sdk"}
+            else _format_error(e)
+        )
         return diag
 
     try:
@@ -882,7 +886,11 @@ async def gather_provider(
             diag.connection_note = note if isinstance(note, str) else None
         except Exception as e:  # noqa: BLE001 - diagnostics must never raise
             diag.connection_ok = False
-            diag.connection_error = _format_error(e)
+            diag.connection_error = (
+                "Claude connection failed; check the endpoint and credentials"
+                if name in {"claude", "claude-agent-sdk"}
+                else _format_error(e)
+            )
         if not diag.connection_ok:
             hint = getattr(provider, "connection_error_hint", None)
             if isinstance(hint, str) and hint:
@@ -917,8 +925,16 @@ async def gather_provider(
                     if model_ids is not None
                     else None
                 )
+                if model_ids is None:
+                    hint = getattr(provider, "model_listing_error_hint", None)
+                    if isinstance(hint, str) and hint:
+                        diag.models_error = hint
             except Exception as e:  # noqa: BLE001 - diagnostics must never raise
-                diag.models_error = _format_error(e)
+                diag.models_error = (
+                    "Claude model listing failed; check authentication and connectivity"
+                    if name in {"claude", "claude-agent-sdk"}
+                    else _format_error(e)
+                )
     finally:
         try:
             await provider.close()

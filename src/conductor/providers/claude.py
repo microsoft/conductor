@@ -89,6 +89,15 @@ logger = logging.getLogger(__name__)
 MAX_MODEL_LISTING_ITEMS = 2_000
 
 
+def _model_listing_failure(cause: Exception) -> str:
+    """Describe a partial paginator failure without exposing endpoint response text."""
+    detail = type(cause).__name__
+    status = getattr(cause, "status_code", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        detail += f" (HTTP {status})"
+    return detail
+
+
 class _PartialModelListingError(Exception):
     """Carry models retrieved before an Anthropic paginator failed.
 
@@ -271,6 +280,8 @@ class ClaudeProvider(AgentProvider):
         self._api_key = api_key
         self._auth_token = auth_token
         self._resolve_environment = resolve_environment
+        self._credential_present = False
+        self._credential_from_environment = False
         # Fold the env fallback into the attribute (mirroring openai.py) so
         # downstream consumers (e.g. resolve_compaction_window's
         # has_custom_base_url) see a proxy endpoint even when it came from
@@ -336,9 +347,27 @@ class ClaudeProvider(AgentProvider):
         self._connection_probe_note: str | None = None
         self._model_listing_unavailable = False
         self._model_listing_unavailable_warned = False
+        self._last_connection_error: str | None = None
 
         # Initialize the client (sync initialization)
         self._initialize_client()
+
+    @property
+    def connection_error_hint(self) -> str | None:
+        """Sanitized, actionable result of the most recent connection probe."""
+        return self._last_connection_error
+
+    def _has_credentials(self) -> bool:
+        """Check presence without reading, logging or returning credential values."""
+        if self._credential_present:
+            return True
+        client = self._client
+        if client is None:
+            return False
+        sdk_credentials = getattr(client, "credentials", None)
+        return sdk_credentials is not None and type(sdk_credentials).__module__.startswith(
+            "anthropic."
+        )
 
     def _initialize_client(self) -> None:
         """Initialize the Anthropic client and log SDK version.
@@ -360,6 +389,8 @@ class ClaudeProvider(AgentProvider):
         else:
             effective_api_key = os.environ.get("ANTHROPIC_API_KEY")
             effective_auth_token = os.environ.get("ANTHROPIC_AUTH_TOKEN")
+            self._credential_from_environment = bool(effective_api_key or effective_auth_token)
+        self._credential_present = bool(effective_api_key or effective_auth_token)
         if not self._resolve_environment:
             effective_api_key = effective_api_key or ""
             effective_auth_token = effective_auth_token or ""
@@ -463,6 +494,7 @@ class ClaudeProvider(AgentProvider):
             True if connection successful (or the probe was inconclusive), False otherwise.
         """
         if self._client is None:
+            self._last_connection_error = "Anthropic client unavailable; check SDK installation"
             return False
 
         try:
@@ -471,6 +503,7 @@ class ClaudeProvider(AgentProvider):
             # Log available models for debugging
             self._report_available_models(models)
             self._connection_probe_note = None
+            self._last_connection_error = None
             self._model_listing_unavailable = False
             self._model_listing_unavailable_warned = False
             return True
@@ -479,10 +512,11 @@ class ClaudeProvider(AgentProvider):
                 "Could not retrieve every page from models.list(); using %d model(s) "
                 "from completed pages: %s",
                 len(e.models),
-                e.cause,
+                _model_listing_failure(e.cause),
             )
             self._report_available_models(e.models)
             self._connection_probe_note = None
+            self._last_connection_error = None
             self._model_listing_unavailable = False
             self._model_listing_unavailable_warned = False
             return True
@@ -502,7 +536,7 @@ class ClaudeProvider(AgentProvider):
             credentials are verified at the first agent execution instead.
         """
         if isinstance(exc, APIConnectionError):
-            logger.error(f"Connection validation failed: {exc}")
+            self._set_connection_failure(exc)
             return False
 
         if isinstance(exc, APIStatusError):
@@ -522,22 +556,78 @@ class ClaudeProvider(AgentProvider):
                 status_code = None
 
         if status_code is None:
-            logger.error(f"Connection validation failed: {exc}")
+            self._set_connection_failure(exc)
             return False
 
         if status_code in (401, 403):
-            logger.error(f"Connection validation failed: {exc}")
+            self._set_connection_failure(exc, status_code=status_code)
             return False
 
         logger.warning(
-            f"Could not verify connection via models.list() (HTTP {status_code}): {exc}. "
+            f"Could not verify connection via models.list() (HTTP {status_code}). "
             "This endpoint may not implement /v1/models. Continuing startup; credentials "
             "will be verified on the first agent call."
         )
+        self._last_connection_error = None
         self._connection_probe_note = f"unverified (HTTP {status_code})"
         self._model_listing_unavailable = True
         self._model_listing_unavailable_warned = False
         return True
+
+    def _set_connection_failure(self, exc: Exception, *, status_code: int | None = None) -> None:
+        """Record only fixed, actionable text; exceptions may contain secrets or bodies."""
+        cause: BaseException | None = exc
+        timeout = False
+        while cause is not None:
+            if isinstance(cause, TimeoutError) or "timeout" in type(cause).__name__.lower():
+                timeout = True
+                break
+            cause = cause.__cause__
+        if status_code in (401, 403):
+            if status_code == 403:
+                self._last_connection_error = (
+                    "Anthropic denied access (HTTP 403); check the configured endpoint, "
+                    "credential and permissions"
+                )
+            elif not self._has_credentials():
+                self._last_connection_error = (
+                    "No Anthropic credential configured; configure an API key or auth token"
+                )
+            else:
+                self._last_connection_error = "Anthropic rejected the credential (HTTP 401); "
+                if self._credential_from_environment:
+                    self._last_connection_error += (
+                        "check or replace ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN"
+                    )
+                else:
+                    self._last_connection_error += "check the configured credential"
+            if self._credential_from_environment and status_code == 403:
+                self._last_connection_error += "; check ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN"
+            if self.pricing_host() == "anthropic":
+                self._last_connection_error += (
+                    ". For a Claude plan, use claude-agent-sdk with auth_mode: subscription."
+                )
+        elif timeout:
+            self._last_connection_error = (
+                "Anthropic connection timed out; check network access and retry"
+            )
+        elif isinstance(exc, APIConnectionError):
+            self._last_connection_error = (
+                "Cannot reach the Anthropic endpoint; check network access, DNS and the base URL"
+            )
+        elif not self._has_credentials():
+            self._last_connection_error = (
+                "No Anthropic credential configured; configure an API key or auth token"
+            )
+            if self.pricing_host() == "anthropic":
+                self._last_connection_error += (
+                    ". For a Claude plan, use claude-agent-sdk with auth_mode: subscription."
+                )
+        else:
+            self._last_connection_error = (
+                "Claude connection failed; check the endpoint and credentials"
+            )
+        logger.error("Connection validation failed: %s", self._last_connection_error)
 
     def _report_available_models(self, models: list[Any]) -> None:
         """Log available models and seed the metadata caches.
@@ -660,7 +750,7 @@ class ClaudeProvider(AgentProvider):
                 logger.warning(
                     "Anthropic model listing incomplete (%s); using %d model(s) "
                     "from completed pages",
-                    e.cause,
+                    _model_listing_failure(e.cause),
                     len(e.models),
                 )
                 self._install_model_cache(e.models)
@@ -779,7 +869,7 @@ class ClaudeProvider(AgentProvider):
         except _PartialModelListingError as e:
             logger.warning(
                 "Anthropic model listing incomplete (%s); using %d model(s) from completed pages",
-                e.cause,
+                _model_listing_failure(e.cause),
                 len(e.models),
             )
             models = e.models

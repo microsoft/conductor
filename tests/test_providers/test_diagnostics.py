@@ -324,7 +324,9 @@ class TestGatherProviderCheck:
         )
         diag = await d.gather_provider("claude", check=True)
         assert diag.connection_ok is False
-        assert "no api key" in (diag.connection_error or "")
+        assert diag.connection_error == (
+            "Claude provider could not be initialized; check SDK installation and credentials"
+        )
 
     async def test_validate_returns_false(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("conductor.providers.claude.ANTHROPIC_SDK_AVAILABLE", True)
@@ -380,6 +382,22 @@ class TestGatherProviderCheck:
         diag = await d.gather_provider("copilot", list_models=True)
         assert diag.models is None
         assert "list boom" in (diag.models_error or "")
+
+    async def test_model_listing_failure_hint_is_surfaced(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("conductor.providers.claude_agent_sdk.CLAUDE_AGENT_SDK_AVAILABLE", True)
+        provider = _fake_provider(ok=True, models=None)
+        provider.model_listing_error_hint = (
+            "Claude CLI model listing timed out during the handshake"
+        )
+        monkeypatch.setattr(
+            "conductor.providers.factory.create_provider", AsyncMock(return_value=provider)
+        )
+        diag = await d.gather_provider("claude-agent-sdk", list_models=True)
+        assert diag.models is None
+        assert diag.models_error == "Claude CLI model listing timed out during the handshake"
+        assert diag.to_dict()["models_error"] == diag.models_error
 
     async def test_model_capabilities_populated_per_model(
         self, monkeypatch: pytest.MonkeyPatch

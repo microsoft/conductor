@@ -473,6 +473,11 @@ def _usage_from_result(
         "total_tokens": getattr(usage, "total_tokens", None),
         "cache_read_tokens": fields["cache_read_tokens"],
         "cache_write_tokens": fields["cache_write_tokens"],
+        **(
+            {"cache_write_1h_tokens": fields["cache_write_1h_tokens"]}
+            if fields.get("cache_write_1h_tokens") is not None
+            else {}
+        ),
     }
 
 

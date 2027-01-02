@@ -1,8 +1,4 @@
-"""Tests for the public ``list_models()`` provider method (issue #274).
-
-Covers the base default (``None``) plus the Copilot and Claude overrides,
-including their never-raise behavior at the SDK boundary.
-"""
+"""Tests for the public ``list_models()`` provider method (issue #274)."""
 
 from __future__ import annotations
 
@@ -50,7 +46,6 @@ class TestCopilotListModels:
             )
         )
         provider._client = fake_client  # type: ignore[assignment]
-
         assert await provider.list_models() == ["gpt-5", "claude-x"]
 
     async def test_mock_handler_mode_returns_none(self) -> None:
@@ -67,7 +62,6 @@ class TestCopilotListModels:
         provider._ensure_client_started = AsyncMock()  # type: ignore[method-assign]
         fake_client = SimpleNamespace(list_models=AsyncMock(side_effect=RuntimeError("boom")))
         provider._client = fake_client  # type: ignore[assignment]
-
         assert await provider.list_models() is None
 
 
@@ -82,7 +76,6 @@ class TestClaudeListModels:
         provider._client = SimpleNamespace(  # type: ignore[assignment]
             models=SimpleNamespace(list=AsyncMock(return_value=page))
         )
-
         assert await provider.list_models() == ["claude-a", "claude-b"]
 
     async def test_client_none_returns_none(self) -> None:
@@ -91,7 +84,6 @@ class TestClaudeListModels:
         assert await provider.list_models() is None
 
     async def test_sdk_error_returns_none(self) -> None:
-        # A transport failure (connection/timeout) still resolves to None.
         from anthropic import APIConnectionError
 
         provider = ClaudeProvider(api_key="test-key")
@@ -103,8 +95,6 @@ class TestClaudeListModels:
         assert await provider.list_models() is None
 
     async def test_unexpected_sdk_error_raises(self) -> None:
-        # A non-transport SDK error (e.g. a parser bug) must surface, not be
-        # swallowed as an indistinguishable diagnostic debug line.
         provider = ClaudeProvider(api_key="test-key")
         provider._client = SimpleNamespace(  # type: ignore[assignment]
             models=SimpleNamespace(list=AsyncMock(side_effect=RuntimeError("boom")))

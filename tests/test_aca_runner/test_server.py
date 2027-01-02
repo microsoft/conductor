@@ -407,6 +407,41 @@ def test_native_concurrent_requests_use_independent_parents(
 class TestExecuteStreaming:
     """`POST /execute` (E4-T2) — NDJSON event frames + terminal `result`."""
 
+    def test_terminal_cache_ttl_reaches_host_cost(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from conductor.engine.pricing import calculate_cost
+
+        async def execute(provider: _FakeCopilotProvider, *args: Any, **kwargs: Any) -> AgentOutput:
+            return AgentOutput(
+                content={},
+                raw_response=None,
+                model="claude-sonnet-4-20250514",
+                input_tokens=100,
+                cache_write_tokens=80,
+                cache_write_1h_tokens=50,
+            )
+
+        monkeypatch.setattr(_FakeCopilotProvider, "execute", execute)
+        response = client.post("/execute", json=_execute_body())
+        assert response.status_code == 200
+        result = _parse_ndjson(response.text)[-1]["data"]
+        assert result["cache_write_1h_tokens"] == 50
+        cost = calculate_cost(
+            result["model"],
+            result["input_tokens"],
+            0,
+            cache_write_tokens=result["cache_write_tokens"],
+            cache_write_1h_tokens=result["cache_write_1h_tokens"],
+        )
+        default = calculate_cost(
+            result["model"],
+            result["input_tokens"],
+            0,
+            cache_write_tokens=result["cache_write_tokens"],
+        )
+        assert cost is not None and default is not None and cost > default
+
     def test_trace_context_rejects_non_string_fields(self, client: TestClient) -> None:
         # Requirement: malformed carriers are rejected before provider construction.
         response = client.post(

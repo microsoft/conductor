@@ -2190,6 +2190,7 @@ class WorkflowEngine:
                 output_per_mtok=pricing_override.output_per_mtok,
                 cache_read_per_mtok=pricing_override.cache_read_per_mtok,
                 cache_write_per_mtok=pricing_override.cache_write_per_mtok,
+                cache_write_1h_per_mtok=pricing_override.cache_write_1h_per_mtok,
             )
         return overrides
 

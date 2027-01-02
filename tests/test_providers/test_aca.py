@@ -781,15 +781,20 @@ class TestAcaExecuteStreaming:
     async def test_execute_parses_cache_tokens_from_result(self) -> None:
         """Review fix: `RunnerAgentResult.cache_read_tokens`/`cache_write_tokens`
         must reach `AgentOutput`, not be silently dropped."""
+        from conductor.engine.pricing import calculate_cost
+        from conductor.engine.usage import UsageTracker
+
         frames = [
             {
                 "type": "result",
                 "data": {
                     "content": {},
-                    "input_tokens": 10,
+                    "model": "claude-sonnet-4-20250514",
+                    "input_tokens": 100,
                     "output_tokens": 5,
-                    "cache_read_tokens": 7,
-                    "cache_write_tokens": 3,
+                    "cache_read_tokens": 10,
+                    "cache_write_tokens": 80,
+                    "cache_write_1h_tokens": 50,
                 },
             },
         ]
@@ -802,8 +807,12 @@ class TestAcaExecuteStreaming:
         with patch("conductor.providers.aca._AsyncDefaultAzureCredential", _FakeAsyncCredential):
             output = await provider.execute(agent=_agent(), context={}, rendered_prompt="x")
 
-        assert output.cache_read_tokens == 7
-        assert output.cache_write_tokens == 3
+        assert output.cache_read_tokens == 10
+        assert output.cache_write_tokens == 80
+        assert output.cache_write_1h_tokens == 50
+        cost = UsageTracker().record("agent", output, 0).cost_usd
+        default = calculate_cost(output.model, 100, 5, cache_read_tokens=10, cache_write_tokens=80)
+        assert cost is not None and default is not None and cost > default
 
     @pytest.mark.asyncio
     async def test_execute_parses_last_call_input_tokens_from_result(self) -> None:

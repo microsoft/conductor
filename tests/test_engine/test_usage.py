@@ -7,6 +7,80 @@ from conductor.engine.usage import AgentUsage, UsageTracker, WorkflowUsage
 from conductor.providers.base import AgentOutput
 
 
+def test_split_cache_usage_and_checkpoint_roundtrip() -> None:
+    """Only known 1-hour writes are recorded, without changing old rows or totals."""
+    tracker = UsageTracker(
+        pricing_overrides={
+            "custom": ModelPricing(
+                input_per_mtok=2.0,
+                output_per_mtok=10.0,
+                cache_write_per_mtok=2.5,
+                cache_write_1h_per_mtok=4.0,
+            ),
+        }
+    )
+    row = tracker.record(
+        "a",
+        AgentOutput(
+            content={},
+            raw_response=None,
+            model="custom",
+            input_tokens=100,
+            cache_write_tokens=80,
+            cache_write_1h_tokens=50,
+        ),
+        0.0,
+    )
+    assert row.cache_write_tokens == 80
+    assert row.cache_write_1h_tokens == 50
+    assert row.cost_usd == pytest.approx(0.000315)
+    state = tracker.to_dict()
+    assert state["agents"][0]["cache_write_1h_tokens"] == 50
+    restored = UsageTracker()
+    restored.restore(state)
+    assert restored.get_summary().agents[0] == row
+    restored.compact_generation()
+    assert restored.get_summary().total_cache_write_1h_tokens == 50
+    assert restored.to_dict()["lifetime"]["cache_write_1h_tokens"] == 50
+
+
+@pytest.mark.parametrize(("one_hour", "expected"), [(-1, None), (0, 0), (25, 25), (60, 40)])
+def test_invalid_one_hour_counts_are_sanitized_before_checkpoint(
+    one_hour: int, expected: int | None
+) -> None:
+    tracker = UsageTracker(
+        pricing_overrides={
+            "custom": ModelPricing(
+                input_per_mtok=2.0,
+                output_per_mtok=10.0,
+                cache_write_per_mtok=2.5,
+                cache_write_1h_per_mtok=4.0,
+            )
+        }
+    )
+    row = tracker.record(
+        "a",
+        AgentOutput(
+            content={},
+            raw_response=None,
+            model="custom",
+            input_tokens=100,
+            cache_write_tokens=40,
+            cache_write_1h_tokens=one_hour,
+        ),
+        0.0,
+    )
+    assert row.cache_write_1h_tokens == expected
+    assert row.cost_usd == pytest.approx(
+        (60 * 2.0 + (40 - (expected or 0)) * 2.5 + (expected or 0) * 4.0) / 1_000_000
+    )
+    restored = UsageTracker()
+    restored.restore(tracker.to_dict())
+    assert restored.get_summary().agents[0].cache_write_1h_tokens == expected
+    restored.compact_generation()
+    assert restored.get_summary().total_cache_write_1h_tokens == (expected or 0)
+
+
 def _mk_usage(
     agent_name: str,
     model: str | None,

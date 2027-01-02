@@ -91,13 +91,15 @@ class ModelPricing:
         input_per_mtok: Cost per million input tokens (USD).
         output_per_mtok: Cost per million output tokens (USD).
         cache_read_per_mtok: Cost per million cache read tokens (USD).
-        cache_write_per_mtok: Cost per million cache write tokens (USD).
+        cache_write_per_mtok: Cost per million default cache write tokens (USD).
+        cache_write_1h_per_mtok: Optional cost per million 1-hour writes (USD).
     """
 
     input_per_mtok: float
     output_per_mtok: float
     cache_read_per_mtok: float = 0.0
     cache_write_per_mtok: float = 0.0
+    cache_write_1h_per_mtok: float | None = None
 
 
 # Hosts whose published rates llm-prices carries, by API hostname. The value is
@@ -202,6 +204,7 @@ def _llm_prices_pricing(host: str, model: str) -> ModelPricing | None:
         output_per_mtok=price.output,
         cache_read_per_mtok=price.cache_read or 0.0,
         cache_write_per_mtok=price.cache_write.get("5m") or price.cache_write.get("30m") or 0.0,
+        cache_write_1h_per_mtok=price.cache_write.get("1h"),
     )
 
 
@@ -291,12 +294,14 @@ DEFAULT_PRICING: dict[str, ModelPricing] = {
         output_per_mtok=25.00,
         cache_read_per_mtok=0.50,
         cache_write_per_mtok=6.25,
+        cache_write_1h_per_mtok=10.00,
     ),
     "claude-fable-5": ModelPricing(
         input_per_mtok=10.00,
         output_per_mtok=50.00,
         cache_read_per_mtok=1.00,
         cache_write_per_mtok=12.50,
+        cache_write_1h_per_mtok=20.00,
     ),
     # Later Claude 5 models have their own rates; without exact keys the
     # versioned-suffix fallback prices them at the older Claude 5 rate.
@@ -305,36 +310,42 @@ DEFAULT_PRICING: dict[str, ModelPricing] = {
         output_per_mtok=20.00,
         cache_read_per_mtok=0.20,
         cache_write_per_mtok=5.00,
+        cache_write_1h_per_mtok=8.00,
     ),
     "claude-sonnet-5-6": ModelPricing(
         input_per_mtok=2.00,
         output_per_mtok=10.00,
         cache_read_per_mtok=0.10,
         cache_write_per_mtok=2.50,
+        cache_write_1h_per_mtok=4.00,
     ),
     "claude-fable-5-2": ModelPricing(
         input_per_mtok=8.00,
         output_per_mtok=40.00,
         cache_read_per_mtok=0.20,
         cache_write_per_mtok=10.00,
+        cache_write_1h_per_mtok=16.00,
     ),
     "claude-opus-5-5": ModelPricing(
         input_per_mtok=4.00,
         output_per_mtok=20.00,
         cache_read_per_mtok=0.20,
         cache_write_per_mtok=5.00,
+        cache_write_1h_per_mtok=8.00,
     ),
     "claude-sonnet-5-5": ModelPricing(
         input_per_mtok=2.00,
         output_per_mtok=10.00,
         cache_read_per_mtok=0.10,
         cache_write_per_mtok=2.50,
+        cache_write_1h_per_mtok=4.00,
     ),
     "claude-fable-5-1": ModelPricing(
         input_per_mtok=10.00,
         output_per_mtok=50.00,
         cache_read_per_mtok=0.25,
         cache_write_per_mtok=12.50,
+        cache_write_1h_per_mtok=20.00,
     ),
     # The SDK also reports dotted names (claude-*-X.Y) and the ``-`` fallback
     # does not cover them, so each of these models needs both spellings.
@@ -343,36 +354,42 @@ DEFAULT_PRICING: dict[str, ModelPricing] = {
         output_per_mtok=20.00,
         cache_read_per_mtok=0.20,
         cache_write_per_mtok=5.00,
+        cache_write_1h_per_mtok=8.00,
     ),
     "claude-sonnet-5.6": ModelPricing(
         input_per_mtok=2.00,
         output_per_mtok=10.00,
         cache_read_per_mtok=0.10,
         cache_write_per_mtok=2.50,
+        cache_write_1h_per_mtok=4.00,
     ),
     "claude-fable-5.2": ModelPricing(
         input_per_mtok=8.00,
         output_per_mtok=40.00,
         cache_read_per_mtok=0.20,
         cache_write_per_mtok=10.00,
+        cache_write_1h_per_mtok=16.00,
     ),
     "claude-opus-5.5": ModelPricing(
         input_per_mtok=4.00,
         output_per_mtok=20.00,
         cache_read_per_mtok=0.20,
         cache_write_per_mtok=5.00,
+        cache_write_1h_per_mtok=8.00,
     ),
     "claude-sonnet-5.5": ModelPricing(
         input_per_mtok=2.00,
         output_per_mtok=10.00,
         cache_read_per_mtok=0.10,
         cache_write_per_mtok=2.50,
+        cache_write_1h_per_mtok=4.00,
     ),
     "claude-fable-5.1": ModelPricing(
         input_per_mtok=10.00,
         output_per_mtok=50.00,
         cache_read_per_mtok=0.25,
         cache_write_per_mtok=12.50,
+        cache_write_1h_per_mtok=20.00,
     ),
     # Sonnet 5's $2/$10 introductory price became the standard price.
     "claude-sonnet-5": ModelPricing(
@@ -380,6 +397,7 @@ DEFAULT_PRICING: dict[str, ModelPricing] = {
         output_per_mtok=10.00,
         cache_read_per_mtok=0.20,
         cache_write_per_mtok=2.50,
+        cache_write_1h_per_mtok=4.00,
     ),
     # Claude 4.5 Series
     "claude-opus-4-5": ModelPricing(
@@ -387,18 +405,21 @@ DEFAULT_PRICING: dict[str, ModelPricing] = {
         output_per_mtok=25.00,
         cache_read_per_mtok=0.50,
         cache_write_per_mtok=6.25,
+        cache_write_1h_per_mtok=10.00,
     ),
     "claude-sonnet-4-5": ModelPricing(
         input_per_mtok=3.00,
         output_per_mtok=15.00,
         cache_read_per_mtok=0.30,
         cache_write_per_mtok=3.75,
+        cache_write_1h_per_mtok=6.00,
     ),
     "claude-haiku-4-5": ModelPricing(
         input_per_mtok=1.00,
         output_per_mtok=5.00,
         cache_read_per_mtok=0.10,
         cache_write_per_mtok=1.25,
+        cache_write_1h_per_mtok=2.00,
     ),
     # Dotted full names for the Claude 4.5 Series. The SDKs advertise
     # `claude-haiku-4.5`, not the dashed `claude-haiku-4-5` above, and the
@@ -410,18 +431,21 @@ DEFAULT_PRICING: dict[str, ModelPricing] = {
         output_per_mtok=25.00,
         cache_read_per_mtok=0.50,
         cache_write_per_mtok=6.25,
+        cache_write_1h_per_mtok=10.00,
     ),
     "claude-sonnet-4.5": ModelPricing(
         input_per_mtok=3.00,
         output_per_mtok=15.00,
         cache_read_per_mtok=0.30,
         cache_write_per_mtok=3.75,
+        cache_write_1h_per_mtok=6.00,
     ),
     "claude-haiku-4.5": ModelPricing(
         input_per_mtok=1.00,
         output_per_mtok=5.00,
         cache_read_per_mtok=0.10,
         cache_write_per_mtok=1.25,
+        cache_write_1h_per_mtok=2.00,
     ),
     # Short aliases for Claude 4.5 Series (used in workflow files)
     "opus-4.5": ModelPricing(
@@ -429,18 +453,21 @@ DEFAULT_PRICING: dict[str, ModelPricing] = {
         output_per_mtok=25.00,
         cache_read_per_mtok=0.50,
         cache_write_per_mtok=6.25,
+        cache_write_1h_per_mtok=10.00,
     ),
     "sonnet-4.5": ModelPricing(
         input_per_mtok=3.00,
         output_per_mtok=15.00,
         cache_read_per_mtok=0.30,
         cache_write_per_mtok=3.75,
+        cache_write_1h_per_mtok=6.00,
     ),
     "haiku-4.5": ModelPricing(
         input_per_mtok=1.00,
         output_per_mtok=5.00,
         cache_read_per_mtok=0.10,
         cache_write_per_mtok=1.25,
+        cache_write_1h_per_mtok=2.00,
     ),
     # Claude 4.6 Series
     "claude-opus-4.6": ModelPricing(
@@ -448,18 +475,21 @@ DEFAULT_PRICING: dict[str, ModelPricing] = {
         output_per_mtok=25.00,
         cache_read_per_mtok=0.50,
         cache_write_per_mtok=6.25,
+        cache_write_1h_per_mtok=10.00,
     ),
     "claude-opus-4.6-1m": ModelPricing(
         input_per_mtok=5.00,
         output_per_mtok=25.00,
         cache_read_per_mtok=0.50,
         cache_write_per_mtok=6.25,
+        cache_write_1h_per_mtok=10.00,
     ),
     "claude-sonnet-4.6": ModelPricing(
         input_per_mtok=3.00,
         output_per_mtok=15.00,
         cache_read_per_mtok=0.30,
         cache_write_per_mtok=3.75,
+        cache_write_1h_per_mtok=6.00,
     ),
     # Claude 4.7 / 4.8 Series
     "claude-opus-4.8": ModelPricing(
@@ -467,12 +497,14 @@ DEFAULT_PRICING: dict[str, ModelPricing] = {
         output_per_mtok=25.00,
         cache_read_per_mtok=0.50,
         cache_write_per_mtok=6.25,
+        cache_write_1h_per_mtok=10.00,
     ),
     "claude-opus-4.7": ModelPricing(
         input_per_mtok=5.00,
         output_per_mtok=25.00,
         cache_read_per_mtok=0.50,
         cache_write_per_mtok=6.25,
+        cache_write_1h_per_mtok=10.00,
     ),
     # The Anthropic API ids are dashed; without exact keys they match
     # ``claude-opus-4`` through the versioned-suffix fallback (3x the rate).
@@ -481,18 +513,21 @@ DEFAULT_PRICING: dict[str, ModelPricing] = {
         output_per_mtok=25.00,
         cache_read_per_mtok=0.50,
         cache_write_per_mtok=6.25,
+        cache_write_1h_per_mtok=10.00,
     ),
     "claude-opus-4-7": ModelPricing(
         input_per_mtok=5.00,
         output_per_mtok=25.00,
         cache_read_per_mtok=0.50,
         cache_write_per_mtok=6.25,
+        cache_write_1h_per_mtok=10.00,
     ),
     "claude-opus-4-6": ModelPricing(
         input_per_mtok=5.00,
         output_per_mtok=25.00,
         cache_read_per_mtok=0.50,
         cache_write_per_mtok=6.25,
+        cache_write_1h_per_mtok=10.00,
     ),
     # Claude 4 Series
     "claude-opus-4": ModelPricing(
@@ -500,12 +535,14 @@ DEFAULT_PRICING: dict[str, ModelPricing] = {
         output_per_mtok=75.00,
         cache_read_per_mtok=1.50,
         cache_write_per_mtok=18.75,
+        cache_write_1h_per_mtok=30.00,
     ),
     "claude-sonnet-4": ModelPricing(
         input_per_mtok=3.00,
         output_per_mtok=15.00,
         cache_read_per_mtok=0.30,
         cache_write_per_mtok=3.75,
+        cache_write_1h_per_mtok=6.00,
     ),
     "claude-haiku-4": ModelPricing(
         input_per_mtok=0.25,
@@ -666,6 +703,8 @@ def calculate_cost(
     cache_read_tokens: int = 0,
     cache_write_tokens: int = 0,
     pricing: ModelPricing | None = None,
+    *,
+    cache_write_1h_tokens: int | None = None,
 ) -> float | None:
     """Calculate cost in USD for a model execution.
 
@@ -701,6 +740,8 @@ def calculate_cost(
             ``input_tokens``.
         pricing: Optional pre-fetched pricing. If not provided,
                  pricing is looked up from the default table.
+        cache_write_1h_tokens: One-hour writes, a subset of ``cache_write_tokens``.
+            Without a split or a 1-hour rate, all writes keep the default rate.
 
     Returns:
         Cost in USD if pricing is available, None otherwise.
@@ -715,7 +756,10 @@ def calculate_cost(
     # at. Leaving a rate-less bucket in place bills it at the input rate, which
     # is what the table's 0.0 default is silently standing in for.
     priced_cache_read = cache_read_tokens if pricing.cache_read_per_mtok else 0
-    priced_cache_write = cache_write_tokens if pricing.cache_write_per_mtok else 0
+    one_hour = 0
+    if pricing.cache_write_1h_per_mtok and cache_write_1h_tokens is not None:
+        one_hour = min(max(cache_write_1h_tokens, 0), max(cache_write_tokens, 0))
+    priced_cache_write = cache_write_tokens if pricing.cache_write_per_mtok else one_hour
 
     if priced_cache_read + priced_cache_write > input_tokens:
         _warn_inconsistent_cache_counts(model, input_tokens, cache_read_tokens, cache_write_tokens)
@@ -730,7 +774,8 @@ def calculate_cost(
         (uncached_input_tokens / 1_000_000) * pricing.input_per_mtok
         + (output_tokens / 1_000_000) * pricing.output_per_mtok
         + (cache_read_tokens / 1_000_000) * pricing.cache_read_per_mtok
-        + (cache_write_tokens / 1_000_000) * pricing.cache_write_per_mtok
+        + ((cache_write_tokens - one_hour) / 1_000_000) * pricing.cache_write_per_mtok
+        + (one_hour / 1_000_000) * (pricing.cache_write_1h_per_mtok or 0.0)
     )
 
     return cost

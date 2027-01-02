@@ -22,6 +22,7 @@ in the Pydantic AI migration; equivalent behavior is covered by the
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from collections.abc import AsyncIterator
 from typing import Any
@@ -86,10 +87,14 @@ class _ModelsPaginator(AsyncPage[Any]):
 class _LaterPageFailurePaginator(_ModelsPaginator):
     """AsyncPage test double that fails after the first page."""
 
+    _failure: Exception = PrivateAttr(
+        default_factory=lambda: RuntimeError("next model page failed")
+    )
+
     async def __aiter__(self) -> AsyncIterator[Any]:
         for model in self.data:
             yield model
-        raise RuntimeError("next model page failed")
+        raise self._failure
 
 
 class _EndlessModelsPaginator(_ModelsPaginator):
@@ -399,6 +404,74 @@ class TestModelVerification:
 
 class TestConnectionValidation:
     """Tests for connection validation."""
+
+    async def test_sanitized_hints_for_rejected_key_no_key_network_and_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake = "sk-ant-fake-secret-never-print"
+        monkeypatch.setenv("ANTHROPIC_API_KEY", fake)
+        provider = ClaudeProvider()
+        request = httpx2.Request(
+            "GET", "https://example.com/v1/models", headers={"x-api-key": fake}
+        )
+        response = httpx2.Response(401, request=request, json={"error": fake})
+        failure = anthropic.AuthenticationError(fake, response=response, body={"error": fake})
+        monkeypatch.setattr(provider, "_fetch_all_model_infos", AsyncMock(side_effect=failure))
+        assert await provider.validate_connection() is False
+        hint = provider.connection_error_hint
+        assert hint is not None
+        assert "rejected" in hint
+        assert "auth_mode: subscription" in hint
+        assert fake not in hint
+        monkeypatch.delenv("ANTHROPIC_API_KEY")
+        monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+        assert await provider.validate_connection() is False
+        hint = provider.connection_error_hint
+        assert hint is not None and "rejected" in hint
+        assert "ANTHROPIC_API_KEY" in hint
+        missing = ClaudeProvider(resolve_environment=False)
+        monkeypatch.setattr(missing, "_fetch_all_model_infos", AsyncMock(side_effect=failure))
+        assert await missing.validate_connection() is False
+        assert "No Anthropic credential" in (missing.connection_error_hint or "")
+        assert "ANTHROPIC_API_KEY" not in (missing.connection_error_hint or "")
+        monkeypatch.setattr(
+            provider, "_fetch_all_model_infos", AsyncMock(side_effect=TimeoutError(fake))
+        )
+        assert await provider.validate_connection() is False
+        hint = provider.connection_error_hint
+        assert hint is not None and "timed out" in hint
+        assert fake not in hint
+        monkeypatch.setattr(
+            provider,
+            "_fetch_all_model_infos",
+            AsyncMock(side_effect=anthropic.APIConnectionError(request=request)),
+        )
+        assert await provider.validate_connection() is False
+        hint = provider.connection_error_hint
+        assert hint is not None and "network" in hint
+        assert fake not in hint
+        monkeypatch.setattr(provider, "_fetch_all_model_infos", AsyncMock(return_value=[]))
+        assert await provider.validate_connection() is True
+        assert provider.connection_error_hint is None
+
+    async def test_explicit_and_gateway_403_advice_is_scoped(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake = "private-credential"
+        monkeypatch.setenv("ANTHROPIC_API_KEY", fake)
+        request = httpx2.Request("GET", "https://gateway.invalid/v1/models")
+        response = httpx2.Response(403, request=request, json={"error": fake})
+        failure = anthropic.PermissionDeniedError(fake, response=response, body={"error": fake})
+        for kwargs in ({"api_key": fake}, {"base_url": "https://gateway.invalid"}):
+            provider = ClaudeProvider(**kwargs)
+            monkeypatch.setattr(provider, "_fetch_all_model_infos", AsyncMock(side_effect=failure))
+            assert await provider.validate_connection() is False
+            hint = provider.connection_error_hint
+            assert hint is not None and "permissions" in hint
+            assert "rejected" not in hint
+            assert fake not in hint and "gateway.invalid" not in hint
+            assert ("ANTHROPIC_API_KEY" in hint) is ("base_url" in kwargs)
+            assert ("auth_mode: subscription" in hint) is ("base_url" not in kwargs)
 
     @patch("conductor.providers.claude.ANTHROPIC_SDK_AVAILABLE", True)
     @patch("conductor.providers.claude.AsyncAnthropic")
@@ -1100,6 +1173,64 @@ class TestClaudeExecuteDialogTurn:
 @patch("conductor.providers.claude.AsyncAnthropic")
 class TestClaudeModelsPagination:
     """Model-listing consumers read all pages emitted by the Anthropic SDK."""
+
+    @pytest.mark.parametrize("status_code", [None, 503, "503", True])
+    async def test_fleet_partial_model_logs_only_type_and_integer_status(
+        self, mock_anthropic_class: Mock, caplog: pytest.LogCaptureFixture, status_code: Any
+    ) -> None:
+        from conductor.providers import diagnostics
+
+        sentinel = "private-model-response-never-print"
+        failure = RuntimeError(sentinel)
+        if status_code is not None:
+            failure.status_code = status_code  # type: ignore[attr-defined]
+        model = Mock(id="claude-haiku-4-5", max_input_tokens=200_000, max_tokens=8_192)
+        page = _LaterPageFailurePaginator(data=[model], has_more=True)
+        page._failure = failure
+        client = Mock()
+        client.models.list = AsyncMock(return_value=page)
+        mock_anthropic_class.return_value = client
+
+        with caplog.at_level(logging.WARNING):
+            diag = await diagnostics.gather_provider("claude", check=True, list_models=True)
+        assert diag.connection_ok is True
+        assert diag.models is not None and [item.id for item in diag.models] == [model.id]
+        assert sentinel not in str(diag)
+        assert sentinel not in caplog.text
+        records = [record for record in caplog.records if "from completed pages" in record.message]
+        assert len(records) == 2
+        assert all(
+            "RuntimeError" in record.message and "1 model(s)" in record.message
+            for record in records
+        )
+        assert all(("503" in record.message) is (type(status_code) is int) for record in records)
+        assert all(record.exc_info is None for record in records)
+
+    @pytest.mark.parametrize("status_code", [None, 503])
+    async def test_lazy_model_cache_partial_failure_logs_only_type_and_integer_status(
+        self, mock_anthropic_class: Mock, caplog: pytest.LogCaptureFixture, status_code: int | None
+    ) -> None:
+        sentinel = "private-cache-response-never-print"
+        failure = RuntimeError(sentinel)
+        if status_code is not None:
+            failure.status_code = status_code  # type: ignore[attr-defined]
+        model = Mock(id="claude-haiku-4-5", max_input_tokens=200_000, max_tokens=8_192)
+        page = _LaterPageFailurePaginator(data=[model], has_more=True)
+        page._failure = failure
+        client = Mock()
+        client.models.list = AsyncMock(return_value=page)
+        mock_anthropic_class.return_value = client
+
+        with caplog.at_level(logging.WARNING):
+            assert await ClaudeProvider().get_max_prompt_tokens(model.id) == 200_000
+        assert sentinel not in caplog.text
+        records = [
+            record for record in caplog.records if "model listing incomplete" in record.message
+        ]
+        assert len(records) == 1
+        assert "RuntimeError" in records[0].message and "1 model(s)" in records[0].message
+        assert ("503" in records[0].message) is (status_code is not None)
+        assert records[0].exc_info is None
 
     @pytest.mark.asyncio
     async def test_validate_connection_caches_model_metadata_from_later_page(

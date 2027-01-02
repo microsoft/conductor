@@ -592,3 +592,4 @@ class AgentResult:
     continuation_state: object | None = None
     continuation_handle: str | None = field(default=None, repr=False)
     """Private runner reference, never a workflow output or provider state."""
+    cache_write_1h_tokens: int | None = None

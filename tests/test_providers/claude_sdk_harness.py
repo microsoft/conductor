@@ -74,6 +74,9 @@ class ShimClient:
     iterator). Closing here as well would finalize one generator twice.
     """
 
+    _fake_query: Callable[..., Any]
+    _trace: list[str]
+
     def __init__(self, options: Any = None, transport: Any = None) -> None:
         self.options = options
         self.transport = transport
@@ -188,10 +191,14 @@ class FakeTransport(Transport):
         *,
         fail_initialize: bool = False,
         close_failures: Iterable[BaseException | None] = (),
+        models: list[dict[str, Any]] | None = None,
+        silent_initialize: bool = False,
     ) -> None:
         self._queue: asyncio.Queue[Any] = asyncio.Queue()
         self._fail_initialize = fail_initialize
         self._close_failures = list(close_failures)
+        self._models = models
+        self._silent_initialize = silent_initialize
 
         # Gates start open; a test closes only the one it wants to park on.
         self.connect_gate = asyncio.Event()
@@ -229,6 +236,7 @@ class FakeTransport(Transport):
 
         self.trace: list[str] = []
         self.control_requests: list[str | None] = []
+        self.initialize_request_id: str | None = None
         self.user_messages: list[dict[str, Any]] = []
         #: Frames emitted once the prompt has been written, the way a real CLI
         #: only answers a request it has actually received.
@@ -262,6 +270,8 @@ class FakeTransport(Transport):
         except asyncio.CancelledError:
             self.write_cancelled += 1
             raise
+        if self.close_completed:
+            raise BrokenPipeError("transport closed during write")
         for frame in frames:
             self._handle_outbound(frame)
 
@@ -295,6 +305,7 @@ class FakeTransport(Transport):
             self._queue.put_nowait(_EOF)
         self.close_completed += 1
         self.alive = False
+        self._ready = False
         self.trace.append("close_completed")
 
     def is_ready(self) -> bool:
@@ -334,6 +345,10 @@ class FakeTransport(Transport):
         request_id = message["request_id"]
         subtype = message.get("request", {}).get("subtype")
         self.control_requests.append(subtype)
+        if subtype == "initialize":
+            self.initialize_request_id = request_id
+        if subtype == "initialize" and self._silent_initialize:
+            return
         if subtype == "initialize" and self._fail_initialize:
             self.emit(
                 {
@@ -352,7 +367,7 @@ class FakeTransport(Transport):
                 "response": {
                     "request_id": request_id,
                     "subtype": "success",
-                    "response": {},
+                    "response": {"models": self._models} if self._models is not None else {},
                 },
             }
         )

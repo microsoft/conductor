@@ -358,6 +358,9 @@ class RunnerAgentResult(BaseModel):
     """Tokens written to cache (Claude-style prompt caching), when the inner
     provider reports it."""
 
+    cache_write_1h_tokens: int | None = None
+    """One-hour writes within ``cache_write_tokens``; omitted when unknown."""
+
     last_call_input_tokens: int | None = None
     """Prompt tokens of the most recent single API call (issue #412), when
     the inner provider reports it. Together with ``ConfigDict(extra="ignore")``
@@ -379,6 +382,8 @@ class RunnerAgentResult(BaseModel):
         data = encode(self)
         if self.continuation_handle is None:
             data.pop("continuation_handle", None)
+        if self.cache_write_1h_tokens is None:
+            data.pop("cache_write_1h_tokens", None)
         return data
 
 
