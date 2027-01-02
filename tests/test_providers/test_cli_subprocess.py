@@ -271,6 +271,14 @@ def test_approval_prompts_exclude_similar_ordinary_log_lines() -> None:
         "the previous action requires approval from a reviewer",
         "workspace trust was checked earlier",
         "the tool does not require approval",
+        "the output said Workspace Trust Required before continuing",
+        "the model explained why a workspace trust is required",
+        "the response mentioned Do you trust the contents of this directory? in passing",
+        "the model asked, 'Do you trust the contents of this directory?' as an example",
+        "the output says: Do you trust the contents of this directory?",
+        "Do you trust the contents of this directory? Here is a follow-up.",
+        "⚠ the output quotes Workspace Trust Required as an example",
+        "⚠ the model asked: Do you trust the contents of this directory?",
     ):
         assert not approval_prompt(log)
 

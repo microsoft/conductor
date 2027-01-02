@@ -60,18 +60,19 @@ _CREDENTIAL_ENV = (
     "COPILOT_PROVIDER_RUNTIME_TOKEN",
 )
 _APPROVAL_PATTERN = re.compile(
-    r"(?im)(?:"
-    r"^\s*(?:approval|permission) (?:is )?required\b(?:[.!:]|$)|"
-    r"^\s*(?:waiting|awaiting) for (?:your )?(?:approval|permission)\b(?:[.!:]|$)|"
-    r"^\s*(?:this (?:action|operation|command) )?requires (?:your )?(?:approval|permission)"
+    r"(?im)^[ \t]*(?:⚠\ufe0f?[ \t]*)?(?:"
+    r"(?:approval|permission) (?:is )?required\b(?:[.!:]|$)|"
+    r"(?:waiting|awaiting) for (?:your )?(?:approval|permission)\b(?:[.!:]|$)|"
+    r"(?:this (?:action|operation|command) )?requires (?:your )?(?:approval|permission)"
     r"\b(?:[.!:]|$)|"
-    r"^\s*do you want to proceed\s*\?|"
-    r"^\s*do you trust this (?:workspace|directory|folder)\s*\?|"
-    r"^\s*(?:trust this workspace|workspace trust(?: is)? required)\s*(?:[?!:]|$)|"
-    r"^\s*(?:this )?workspace is not trusted\b(?:[.!:]|$)|"
-    r"^\s*press enter to approve\b(?:[.!:]|$)|"
-    r"^\s*approve this (?:action|operation|command|workspace|request)\s*[?!.:]|"
-    r"^\s*(?:warning|error|notice):\s*(?:approval|permission) (?:is )?required\b(?:[.!:]|$)"
+    r"do you want to proceed\s*\?|"
+    r"do you trust this (?:workspace|directory|folder)\s*\?|"
+    r"do you trust the contents of this (?:directory|folder|workspace)[ \t]*\?[ \t]*$|"
+    r"(?:trust this workspace|workspace trust(?: is)? required)\s*(?:[?!:]|$)|"
+    r"(?:this )?workspace is not trusted\b(?:[.!:]|$)|"
+    r"press enter to approve\b(?:[.!:]|$)|"
+    r"approve this (?:action|operation|command|workspace|request)\s*[?!.:]|"
+    r"(?:warning|error|notice):\s*(?:approval|permission) (?:is )?required\b(?:[.!:]|$)"
     r")"
 )
 
@@ -678,6 +679,9 @@ async def run_streaming_subprocess(
     stderr_text = sanitize_cli_stderr(
         b"".join(stderr_chunks).decode("utf-8", errors="replace"), environment=env
     )
+    if not interrupted and not timed_out and approval_prompt(stderr_text):
+        await stop_subprocess(proc)
+        raise approval_refusal(provider_name)
     return SubprocessStreamResult(
         returncode=proc.returncode,
         stderr=stderr_text,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -15,11 +16,23 @@ from conductor.config.schema import AgentDef, OutputField, ProviderSettings, Ret
 from conductor.exceptions import ProviderError, ValidationError, failure_kind_of
 from conductor.execution.types import ManagedWorkspaceContext
 from conductor.executor.agent import AgentExecutor
-from conductor.providers._cli_subprocess import SubprocessStreamResult
+from conductor.providers._cli_subprocess import SubprocessStreamResult, approval_prompt
 from conductor.providers.capabilities import get_capabilities
 from conductor.providers.cursor import CursorProvider
 from conductor.providers.factory import create_provider
 from conductor.session_resume import InvocationIdentity, invocation_scope
+
+_WORKSPACE_TRUST_STDERR = """⚠ Workspace Trust Required
+
+  Cursor Agent can execute code and access files in this directory.
+  Do you trust the contents of this directory?
+
+    /some/path
+
+  To proceed, you can either:
+    • Run 'agent' interactively to decide
+    • Pass --trust, --yolo, or -f if you trust this directory
+"""
 
 
 def _make_ndjson(events: list[dict[str, Any]]) -> list[str]:
@@ -584,6 +597,56 @@ async def test_cursor_terminal_empty_and_stderr_redaction(
     assert "ambient-secret" not in str(caught.value)
     assert "explicit-secret" not in str(caught.value)
     assert "prefix " * 900 not in str(caught.value)
+
+
+def test_cursor_workspace_trust_warning_is_an_approval_prompt() -> None:
+    assert approval_prompt(_WORKSPACE_TRUST_STDERR)
+    assert approval_prompt("Workspace Trust Required")
+    assert approval_prompt("⚠ Workspace Trust Required")
+    assert approval_prompt("⚠️ Workspace Trust Required")
+    assert approval_prompt("  Do you trust the contents of this directory?")
+
+
+@pytest.mark.parametrize("detect_at_exit", [False, True])
+async def test_cursor_workspace_trust_stderr_refuses_approval_not_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, detect_at_exit: bool
+) -> None:
+    cli = tmp_path / "fake_cursor.py"
+    cli.write_text(
+        f"import sys\nsys.stderr.buffer.write({_WORKSPACE_TRUST_STDERR!r}.encode())\nsys.exit(1)\n",
+        encoding="utf-8",
+    )
+    build_command = CursorProvider._build_command
+    commands: list[list[str]] = []
+
+    if detect_at_exit:
+
+        def miss_stream_chunk(text: str) -> bool:
+            return not text.endswith("\n") and approval_prompt(text)
+
+        monkeypatch.setattr(
+            "conductor.providers._cli_subprocess.approval_prompt", miss_stream_chunk
+        )
+
+    def fake_command(self: CursorProvider, **kwargs: Any) -> list[str]:
+        cmd = build_command(self, **kwargs)
+        commands.append(cmd)
+        return [sys.executable, str(cli), *cmd[1:]]
+
+    monkeypatch.setattr(CursorProvider, "_build_command", fake_command)
+    provider = CursorProvider(cli_path=sys.executable)
+    agent = AgentDef(name="a", prompt="hi", working_dir=str(tmp_path))
+    with pytest.raises(ProviderError) as caught:
+        await provider.execute(agent, {}, "hi")
+    error = caught.value
+    assert "interactive approval" in str(error)
+    assert "cursor_trust: true" in str(error)
+    assert "login" not in str(error).lower()
+    assert "agent status" not in str(error).lower()
+    assert error.provider_name == "cursor"
+    assert error.is_retryable is False
+    assert len(commands) == 1
+    assert not {"--trust", "--yolo", "-f", "--force"}.intersection(commands[0])
 
 
 async def test_cursor_custom_endpoint_removes_ambient_auth(
