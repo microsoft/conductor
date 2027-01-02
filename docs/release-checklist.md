@@ -3,8 +3,7 @@
 This is the step-by-step process for cutting a Conductor release. Releases are
 automated once a `v*` tag is pushed: the
 [`release.yml`](../.github/workflows/release.yml) workflow runs the quality
-gates (lint, typecheck, tests on Python 3.12 + 3.13), requires the
-[Apple distribution gate](#apple-distribution-gate-r), builds the package, and
+gates (lint, typecheck, tests on Python 3.12 + 3.13), builds the package, and
 creates a GitHub Release with build artifacts and curated release notes
 extracted from `CHANGELOG.md` (the historical `--generate-notes` flag is removed).
 
@@ -25,14 +24,12 @@ uv lock                  # 4. Re-lock so uv.lock records the new version
 make check && make test  # 5. Quality gates locally
 
 # 6. Open + merge the release-prep PR:  chore(release): cut X.Y.Z
-# 7. After merge, stage and verify the Apple candidate (gate R below).
-#    Then tag the merge commit on main and push:
+# 7. Tag the merge commit on main and push:
 git checkout main && git pull
 git tag vX.Y.Z
 git push origin vX.Y.Z   # triggers release.yml
 
-# 8. Verify the tag run's exact candidate offline before approving publication.
-#    Verify the Release workflow is green and the GitHub Release exists.
+# 8. Verify the Release workflow is green and the GitHub Release exists.
 ```
 
 ## Versioning
@@ -54,88 +51,17 @@ The version lives in exactly one source of truth: the `version` field in
 `importlib.metadata.version("conductor-cli")` (see `src/conductor/__init__.py`),
 so there is **no** separate `__version__` string to edit.
 
-## Apple distribution gate R
+## Apple provider packaging
 
-**Not provisioned by this change.** Only the `copilot` environment existed at
-implementation time. A release must stop before publication if any prerequisite
-or verification fails. Never replace the helper with an unsigned build, skip
-the checks, or upload a Python-only release.
+Ship the Swift sources in the Python package, **not a native binary**.
+The release job checks that the wheel built from the sdist contains the same
+Swift sources as the tagged commit. No signing runner, notarization credentials
+or Apple release assets are required. Manual dispatch only runs quality gates.
 
-### One-time setup (release engineering and signing administrators)
-
-- Confirm distribution rights, the approved Microsoft Corporation Developer ID
-  Application team (`UBF8T346G9`), certificate and notarization access with the
-  signing owner. This public team ID is pinned in
-  `src/conductor/providers/_apple/installation.py`. If it is not the approved
-  team, stop for review; switching an environment variable cannot change trust.
-- Protect `main` and `v*` tags. Create **apple-signing** (protected `main` and
-  protected release tags only) and **apple-publication** (protected release tags
-  only) with required independent reviewers, no self-approval or bypass. Review
-  the exact commit, dependency lock and workflow before authorizing signing.
-- Restrict runner group `conductor-apple-signing` to this repository's protected
-  Release workflow refs only. Use an isolated, ephemeral self-hosted Apple
-  Silicon runner with labels `macOS`, `ARM64`, `conductor-apple`, macOS 27+,
-  Xcode with SDK 27+, `uv`, Python 3.12, and the approved signing service or
-  keychain already configured for `codesign` and `notarytool` keychain profile
-  `conductor-apple`. Never expose this runner to PRs, other workflows or
-  untrusted refs. Do not share build caches or persist the workspace.
-- In **apple-signing**, set `APPLE_TEAM_ID` and `APPLE_SIGNING_IDENTITY` (the
-  exact 40-hex public certificate fingerprint, not a display-name substring).
-  Set `APPLE_PUBLICATION_ENABLED=true` only in **apple-publication**. After
-  reviewing all protections set repository variable `APPLE_RELEASE_ENABLED=true`.
-  These are non-secret variables. No signing keys or credentials belong in
-  source, workflow arguments, artifacts or logs.
-- CI uses a GitHub-hosted `macos-latest` runner only. At implementation time
-  `macos-26` was listed but no hosted `macos-27` label was confirmed. A warning
-  that native fixtures were **not run** is not evidence of success. Until a
-  supported hosted image is available, independently run the unsigned checks on
-  an isolated unprivileged 27+ Mac:
-  `uv run --frozen --no-dev python .github/scripts/apple-release.py`. This builds
-  into a disposable directory and runs the native fake-model tests. Do not
-  install that binary into a user environment or relax the resolver for testing.
-
-### Staging and approval (maintainer, for every release)
-
-1. After the prep PR lands, manually dispatch **Release** on protected `main`.
-   It runs the quality gates and stages an Actions artifact without creating a
-   tag or GitHub Release. Confirm the exact commit. The mandatory signing job
-   builds and tests on arm64, signs with hardened runtime and timestamp, waits
-   for notarization, staples the **app bundle** (not the bare executable),
-   repackages it and checks the extracted final bytes, identity, architecture,
-   Gatekeeper, staple, protocol and normalized build via `describe`.
-2. Obtain `apple-candidate-<attempt>` from that run. Unpack the outer Actions
-   artifact only. Compare the SHA-256 against the signing job output **and**
-   `conductor-apple-darwin-arm64.zip.sha256`. Record the run, SHA, digest,
-   tag, signer team, SDK and build. Keep the inner ZIP intact.
-3. On a clean native Apple Silicon macOS 27+ machine with no developer tools,
-   prepare the matching CLI wheel, dependencies and Intelligence assets before
-   testing. Use a fresh snapshot with no cached ticket for the candidate. Take
-   the machine offline **before** first verification and launch. In the exact
-   Python environment containing the matching wheel (or editable source),
-   run the following from the asset directory, substituting the real tag:
-
-   ```bash
-   python -I -m conductor.providers._apple.installation conductor-apple-darwin-arm64.zip vX.Y.Z
-   conductor doctor --provider apple --check
-   ```
-
-   For a `uv tool` install use `"$(uv tool dir)/conductor-cli/bin/python"`
-   instead of `python`. The installer verifies the adjacent checksum, signed
-   version, Developer ID and Gatekeeper before atomically placing the bundle
-   under `<sys.prefix>/libexec/conductor-apple/<normalized-version>/`. This
-   is also the manual installation procedure for standalone installations.
-   Verify an offline no-MCP workflow, and record OS, architecture, Gatekeeper,
-   first-launch and workflow results. Rehearse rollback and same-version repair
-   with `sh install.sh --release vX.Y.Z` against existing releases. Confirm a
-   bad checksum or invalid signature leaves the CLI usable without activating
-   that candidate. Do not clear quarantine, disable Gatekeeper or use a cached
-   successful launch as evidence.
-4. The actual tag run builds a **new** candidate. Repeat steps 2–3 on those
-   exact bytes before approving **apple-publication**, including after reruns.
-   Attach evidence to the approval. The Linux job checks the immutable artifact
-   ID and compares both the bytes and checksum with the signing job's digest
-   before any release write. A missing, stale, rejected or expired artifact
-   blocks publication. Restage and reverify; do not substitute the dispatch build.
+For changes to the helper, run `native/conductor-apple/test.sh` and the
+[wheel installation and inference checks](providers/apple-evaluation.md#offline-first-use)
+on Apple Silicon with macOS 27+ and SDK 27+. A hosted CI warning that native
+fixtures were skipped is not evidence of a successful build.
 
 ## Step-by-step
 
@@ -251,12 +177,7 @@ commit.
       [Actions](https://github.com/microsoft/conductor/actions/workflows/release.yml).
 - [ ] The GitHub Release exists with title matching exactly `Conductor X.Y.Z`,
       curated release notes, and attached artifacts (`.whl`, `.tar.gz`,
-      `constraints.txt`, `constraints.txt.sha256`, `conductor-apple-darwin-arm64.zip`,
-      `conductor-apple-darwin-arm64.zip.sha256`): `gh release view vX.Y.Z`.
-- [ ] Confirm the published Apple ZIP digest matches the approved candidate.
-      On a clean supported Mac, test the release installer (which uses the
-      Python wheel to avoid requiring Git), same-version repair and offline
-      first use. Unsupported hosts and `--source` must not fetch a helper.
+      `constraints.txt`, `constraints.txt.sha256`): `gh release view vX.Y.Z`.
 - [ ] Smoke-test the published install (in a clean shell):
 
   ```bash
@@ -276,7 +197,7 @@ a **pre-release** automatically (`--prerelease`).
 - Set `pyproject.toml` to the matching version (`0.2.0-beta.1`) and re-lock.
 - The `conductor update` hint and install script track the latest **stable**
   release semantics; testers can opt in with `sh install.sh --release v0.2.0-beta.1`.
-  Use `-alpha.N`, `-beta.N` or `-rc.N`; the wheel and signed helper use the
+  Use `-alpha.N`, `-beta.N` or `-rc.N`; the wheel and local helper use the
   normalized Python version (e.g. `0.2.0b1`), not the raw tag spelling.
 
 ## Fragment Rules and CI Setup
@@ -366,9 +287,7 @@ Pull requests opened before the fragment workflow migration may still edit `CHAN
 |------|-------|
 | Bump version, compile changelog fragments (`make changelog-build`), re-lock | **You** (release-prep PR) |
 | Lint, typecheck, test (3.12 + 3.13) | `release.yml` |
-| Build, sign, notarize, staple and stage Apple ZIP | `release.yml` (protected signing runner) |
-| Verify exact candidate on a clean offline Mac | **You** (required publication approval) |
-| Build `.whl` / `.tar.gz`, generate constraints | `release.yml` |
+| Build `.whl` / `.tar.gz`, verify Swift sources, generate constraints | `release.yml` |
 | Extract release notes from `CHANGELOG.md` | `release.yml` (`extract-release-notes.sh`) |
 | Create GitHub Release + upload artifacts | `release.yml` (`--notes-file`, `--generate-notes` removed) |
 | Publish to PyPI | _Not configured_ (distribution is via GitHub + the install script) |

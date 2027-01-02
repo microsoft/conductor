@@ -11,45 +11,37 @@ run does not test MCP, and a developer build does not verify distribution.
 | Workflow examples | Offline validation and fake-provider runs cover the four flag combinations, category-only cloud prompt and clock allowlist/opt-out. |
 | Evaluation harness | Synthetic inference with controlled stdio, loopback HTTP and SSE peers exercises the test harness, not the native model. |
 | Native development probe | On one Apple Silicon Mac (macOS 27.3.1, SDK 27.3, Swift 6.4.4), the native probe reported AFM 3 Core Advanced and an 8,192-token window. It exercised two pending callbacks in one round, a guided answer, tool-disabled repair, cancellation and rejection of oversized results and excess rounds. This is not a default window or a transport test. |
-| Release install, repair, rollback and disconnected first run | Unverified until tested with the signed release on a clean Mac without developer tools. |
-| Development helper with Python supervisor | One provisional run passed all 12 cases, including guided callbacks and cancellation on stdio, HTTP and SSE. At 1/2/4/8 callers the short queue tests completed about 3.6–3.8 requests/second. There were no generation failures, one incorrect flag pair and no misroutes in that pass. An earlier pass had a misroute. The local build was injected for testing, not installed from a signed release. |
+| Local build from a wheel | On macOS 27.3.1 with Command Line Tools and SDK 27.3, the installed wheel compiled, passed `doctor --check`, classified a crash as `bugs`, rebuilt in place and classified a feature request as `features`. Rollback and disconnected first use remain unverified. |
+| Development helper with Python supervisor | One provisional run passed all 12 cases, including guided callbacks and cancellation on stdio, HTTP and SSE. At 1/2/4/8 callers the short queue tests completed about 3.6–3.8 requests/second. There were no generation failures, one incorrect flag pair and no misroutes in that pass. An earlier pass had a misroute. That development build was injected for testing. |
 | Noninteractive, locked screen, `launchd` | Unverified. Do not rely on unattended monitoring based on an interactive result. |
 
 ## Prepare for everyday evaluation
 
-Use these steps for a development or installed build, not as evidence for
-[release gate R](#release-gate-r-offline-first-use).
-
 1. Use a dedicated account and synthetic inputs. Record hardware and memory,
-   OS build, locale, power mode, CLI version and whether the helper is a
-   signed release or a development build. Don't record credentials, prompts,
+   OS build, locale, power mode, CLI version, SDK and installation method.
+   Don't record credentials, prompts,
    responses, headers, run logs or tool payloads.
 2. Follow [installation and readiness](apple.md#install-and-check-readiness).
    Run `conductor doctor --provider apple --models` and record the reported
    variant and window. Disabled Apple Intelligence or unfinished assets are
    readiness failures, not classification errors.
 
-## Release gate R: offline first use
-
-Follow the [Apple distribution checklist](../release-checklist.md#apple-distribution-gate-r)
-for each exact candidate, including tag builds and reruns. An online
-readiness check can cache a successful assessment and invalidate the test.
+## Offline first use
 
 1. Provision the matching CLI wheel, dependencies, classifier example and
    Apple Intelligence assets on a clean native Apple Silicon Mac running
-   macOS 27+ without developer tools. Stage the intact candidate ZIP and
-   adjacent checksum. Use a fresh snapshot with no cached candidate ticket.
-2. **Disconnect external networking before installing, verifying or probing
-   the candidate.** Stay offline. Run the checklist's manual helper installer
-   in the matching CLI environment, then `conductor doctor --provider apple --check`.
-   Record Gatekeeper and first-launch results.
+   macOS 27+ with Command Line Tools and SDK 27+.
+2. **Disconnect external networking before building the helper.** Stay
+   offline. Run `conductor-apple-build` in the matching CLI environment,
+   then `conductor doctor --provider apple --check`. Record build and
+   first-launch results.
 3. Run the no-MCP classifier with
    `conductor run examples/apple-classifier.yaml --input message="Export crashes."`.
    Record the result. Repeat with unrelated model environment settings pointing
    to an inert endpoint. Verify separately that a missing helper fails explicitly
    instead of using a cloud model.
 
-Test the release installer, same-tag repair, upgrade and rollback separately.
+Test the release installer, same-version rebuild, upgrade and rollback separately.
 Do not reuse a previously verified installation as offline first-use evidence.
 
 ## Run the synthetic evaluation

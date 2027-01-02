@@ -11,11 +11,11 @@
 #      and re-registers it with the new environment afterwards (restoring
 #      it if anything fails); see "conductor service across the upgrade"
 #   6. On native Apple Silicon macOS 27+, uses the release wheel (no git
-#      required) and stages the optional notarized Apple helper before restart.
+#      required). Apple inference needs a separate local build.
 #
 #   --release vX.Y.Z     Install an exact GitHub release, including a rollback
 #                       or prerelease (e.g. v0.2.0-beta.1). Reinstalls even
-#                       when current, to repair a missing or damaged helper.
+#                       when current.
 #
 # Private / mirrored package index:
 #   uv resolves Conductor's dependencies from https://pypi.org/simple by
@@ -454,20 +454,9 @@ apple_eligible() {
     [ "${_os_version%%.*}" -ge 27 ] 2>/dev/null
 }
 
-# Bound optional downloads while supervision is stopped. curl ships with macOS.
-install_apple_helper() (
-    _exe=$(fresh_conductor_exe) || exit 1
-    case "$_exe" in /*) ;; *) exit 1 ;; esac
-    _python="${_exe%/*}/python"
-    [ -x "$_python" ] || exit 1
-    _asset="conductor-apple-darwin-arm64.zip"
-    for _file in "$_asset.sha256" "$_asset"; do
-        curl -q -sSfL --proto '=https' --max-time 60 --max-filesize 67108864 \
-            -o "${tmpdir}/${_file}" "${GITHUB_DL}/${tag_name}/${_file}" || exit 1
-    done
-    # Only the freshly installed package knows the trusted signing identity.
-    "$_python" -I -m conductor.providers._apple.installation "$tmpdir/$_asset" "$tag_name"
-)
+apple_build_hint() {
+    info "For Apple Foundation Models, run conductor-apple-build after installing or updating Conductor."
+}
 
 # Path to the existing install's uv tool receipt, or empty if there isn't one.
 # Probes both directory names verify_install knows about, so the two functions
@@ -1225,7 +1214,7 @@ main() {
     display_version=""
     skip_constraints=0
     tag_name=""
-    install_apple=0
+    apple_wheel=0
 
     if [ -n "$SOURCE" ]; then
         install_source="$SOURCE"
@@ -1243,13 +1232,13 @@ main() {
             fi
             success "Latest release: ${tag_name}"
         fi
-        if apple_eligible; then install_apple=1; fi
-        if [ -n "$RELEASE" ] || [ "$install_apple" = 1 ]; then
+        if apple_eligible; then apple_wheel=1; fi
+        if [ -n "$RELEASE" ] || [ "$apple_wheel" = 1 ]; then
             case "$tag_name" in *[!a-z0-9.-]*) error "Invalid release tag." ;; esac
             printf '%s\n' "$tag_name" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+|(a|b|rc)[0-9]+)?$' \
                 || error "Expected a release tag such as v0.2.0 or v0.2.0-beta.1."
         fi
-        if [ "$install_apple" = 1 ]; then
+        if [ "$apple_wheel" = 1 ]; then
             # Hatch normalizes prerelease tags to PEP 440 wheel versions.
             wheel_version=$(printf '%s' "${tag_name#v}" | sed 's/-alpha\./a/;s/-beta\./b/;s/-rc\./rc/')
             install_source="${GITHUB_DL}/${tag_name}/conductor_cli-${wheel_version}-py3-none-any.whl"
@@ -1302,9 +1291,7 @@ main() {
                 && [ "$resolved_extras" = "$receipt_now" ] \
                 && [ "$receipt_readable" = "1" ]; then
                 success "Conductor v${current_version} is already installed and up to date."
-                if [ "$install_apple" = 1 ]; then
-                    info "To repair the Apple helper, rerun install.sh --release ${tag_name}."
-                fi
+                if [ "$apple_wheel" = 1 ]; then apple_build_hint; fi
                 printf '\n  Run \033[1mconductor --help\033[0m to get started.\n\n'
                 return 0
             fi
@@ -1435,19 +1422,10 @@ main() {
         warn "Could not run conductor --version after install (PATH may need a fresh shell)."
     fi
 
-    if [ "$install_apple" = 1 ]; then
-        info "Installing the Apple helper for ${tag_name}…"
-        if install_apple_helper; then
-            success "Verified and installed the Apple helper"
-        else
-            warn "Could not install the Apple helper for ${tag_name}. The base CLI remains usable."
-            warn "To repair the Apple provider, rerun install.sh --release ${tag_name}."
-        fi
-    fi
-
     # --- conductor service: re-register through the new environment ---
     service_finalize
 
+    if [ "$apple_wheel" = 1 ]; then apple_build_hint; fi
     printf '\n  Run \033[1mconductor --help\033[0m to get started.\n'
     printf '  Run \033[1mconductor update\033[0m to check for future updates.\n\n'
 }

@@ -150,7 +150,7 @@ workflow:
 ```
 
 Requires native Apple Silicon, macOS 27+, Apple Intelligence and the
-[matching verified helper](providers/apple.md#install-and-check-readiness).
+[locally built helper](providers/apple.md#install-and-check-readiness).
 Omit `default_model` or use `system`. On an Apple agent overriding a cloud
 default, set `model: system` explicitly. Leave `default_reasoning_effort`
 unset and apply reasoning only to other agents. Inference is local, but

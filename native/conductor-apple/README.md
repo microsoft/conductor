@@ -1,6 +1,8 @@
 # On-device Foundation Models helper
 
-On an arm64 Mac with the macOS 27 SDK, from the repository root:
+For provider use, [build the installed helper](../../docs/providers/apple.md#install-and-check-readiness).
+The Swift sources live in `src/conductor/providers/_apple/swift/`.
+For development on an arm64 Mac with the macOS 27 SDK, from the repository root:
 
 ```sh
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml)
