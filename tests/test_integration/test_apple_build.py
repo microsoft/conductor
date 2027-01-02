@@ -7,9 +7,12 @@ import os
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
+from typer.testing import CliRunner
 
+from conductor.cli.app import app
 from conductor.exceptions import ProviderError
 from conductor.providers._apple import build
 
@@ -45,6 +48,15 @@ if mode == "duplicate":
     sys.stdout.buffer.write(line + b"\\n")
 sys.exit(1 if mode == "bad-exit" else 0)
 """
+
+
+@pytest.mark.parametrize("args", [[], ["claude"], ["unknown"]])
+def test_setup_requires_a_supported_provider(args: list[str]) -> None:
+    with patch.object(build, "install") as install:
+        result = CliRunner().invoke(app, ["provider", "setup", *args])
+    assert result.exit_code == 2
+    assert "apple" in result.output
+    install.assert_not_called()
 
 
 @pytest.fixture

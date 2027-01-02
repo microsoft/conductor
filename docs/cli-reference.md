@@ -20,7 +20,7 @@ Complete command-line reference for Conductor.
 - [`conductor bundle build`](#conductor-bundle-build)
 - [`conductor bundle push`](#conductor-bundle-push)
 - [`conductor bundle pull`](#conductor-bundle-pull)
-- [`conductor apple build`](#conductor-apple-build)
+- [`conductor provider setup`](#conductor-provider-setup)
 - [`conductor doctor`](#conductor-doctor)
 - [`conductor registry`](#conductor-registry)
 - [`conductor mcp serve`](#conductor-mcp-serve)
@@ -1885,14 +1885,15 @@ into memory for upload, including the compressed layer. These are not
 process-wide memory limits and do not bound token, error or redirect
 responses handled internally by ORAS.
 
-## `conductor apple build`
+## `conductor provider setup`
 
-Compile and install the Swift helper for the experimental [Apple provider](providers/apple.md)
-in the current Conductor environment. Requires Apple Silicon, macOS 27+ and
+Set up a provider in the current Conductor environment. Only `apple` supports
+this command. It compiles and installs the Swift helper for the experimental
+[Apple provider](providers/apple.md). Requires Apple Silicon, macOS 27+ and
 Command Line Tools with the macOS 27+ SDK. Full Xcode is not required.
 
 ```bash
-conductor apple build
+conductor provider setup apple
 conductor doctor --provider apple --check
 ```
 

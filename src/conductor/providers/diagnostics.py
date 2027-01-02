@@ -844,7 +844,7 @@ async def gather_provider(
             host = "unknown"
         presence = "present (not verified)" if installed else "not detected"
         if not installed:
-            presence += ". On a supported Mac, run conductor apple build"
+            presence += ". On a supported Mac, run conductor provider setup apple"
         diag.note = (
             f"{note} Host: {host}. Helper {presence}. "
             "Run conductor doctor --provider apple --check to verify readiness."

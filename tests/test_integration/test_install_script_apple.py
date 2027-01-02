@@ -66,7 +66,7 @@ def test_exact_release_wheel_without_helper_download(
         "conductor service install --no-start"
     )
     assert not world.running and not world.enabled
-    assert "conductor apple build" in result.out
+    assert "conductor provider setup apple" in result.out
 
 
 def test_failed_wheel_upgrade_restores_service(tmp_path: Path) -> None:
@@ -96,14 +96,14 @@ def test_unrelated_installs_never_request_the_helper(
     assert result.returncode == 0, result.out
     assert not result.has("asset")
     assert not any("conductor_cli-" in op for op in result.ops)
-    assert "conductor apple build" not in result.out
+    assert "conductor provider setup apple" not in result.out
 
 
 def test_same_version_explicit_repair_avoids_already_current_shortcut(tmp_path: Path) -> None:
     world = _sandbox(tmp_path, installed="2.0.0")
     current = world.run(source=False)
     assert not current.has("uv tool install")
-    assert "conductor apple build" in current.out
+    assert "conductor provider setup apple" in current.out
     repair = world.run("--release", "v2.0.0", source=False)
     assert repair.returncode == 0, repair.out
     assert repair.has("uv tool install")

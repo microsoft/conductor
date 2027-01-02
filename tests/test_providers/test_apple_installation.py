@@ -114,7 +114,7 @@ def test_only_matching_prefix_is_used(
     assert not installation.helper_installed()
     with pytest.raises(ProviderError, match="1.2.4 is missing") as exc:
         installation.resolve_helper()
-    assert "conductor apple build" in str(exc.value)
+    assert "conductor provider setup apple" in str(exc.value)
     mac.assert_not_called()
 
 
