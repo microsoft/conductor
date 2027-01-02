@@ -213,6 +213,115 @@ class TestClaudeAgentSdkModelHandshake:
                 assert transport.close_completed == 1
                 assert transport.alive is False
 
+    @pytest.mark.parametrize("fails", [False, True], ids=["close-succeeds", "close-fails"])
+    async def test_real_sdk_second_callers_wait_for_cleanup_before_publication(
+        self, monkeypatch: pytest.MonkeyPatch, fails: bool
+    ) -> None:
+        from tests.test_providers.claude_sdk_harness import (
+            FakeTransport,
+            gated_scope,
+            patch_sdk_entry,
+        )
+
+        transport = FakeTransport(
+            models=[{"value": "claude-sonnet-5-6", "supportedEffortLevels": ["low", "high"]}],
+            close_failures=[RuntimeError("first"), RuntimeError("second")] if fails else [],
+        )
+        transport.close_gate.clear()
+        with patch_sdk_entry(transport):
+            async with gated_scope() as scope:
+                scope.watch(transport)
+                provider = ClaudeAgentSdkProvider()
+                first = scope.track(asyncio.create_task(provider.list_models()))
+                await transport.close_started.wait()
+                second = scope.track(asyncio.create_task(provider.list_models()))
+                capabilities = scope.track(
+                    asyncio.create_task(provider.get_model_capabilities("claude-sonnet-5-6"))
+                )
+                await asyncio.sleep(0.02)
+                assert not second.done()
+                assert not capabilities.done()
+                assert provider._model_info is None
+                transport.close_gate.set()
+                models = await first
+                assert await second == models
+                caps = await capabilities
+                if fails:
+                    assert models is None and caps is None
+                    assert provider._model_info is None
+                    assert "cleanup failed" in (provider.model_listing_error_hint or "")
+                    assert transport.close_calls == 2
+                    assert transport.close_completed == 0
+                    await transport.close()
+                else:
+                    assert models == ["claude-sonnet-5-6"]
+                    assert caps is not None and caps.supported_reasoning_efforts == ["low", "high"]
+                    assert provider._model_info is not None
+                    assert transport.close_calls == 1
+                assert transport.alive is False
+                assert transport.close_completed == 1
+
+    async def test_real_sdk_cancellation_during_fallback_close_is_retryable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tests.test_providers.claude_sdk_harness import (
+            FakeTransport,
+            gated_scope,
+            patch_sdk_entry,
+        )
+
+        transport = FakeTransport()
+        transport.close_gate.clear()
+        process = Mock(pid=123, returncode=None)
+        monkeypatch.setattr(transport, "_process", process, raising=False)
+        failure = asyncio.Event()
+        spawned = asyncio.Event()
+        original_connect = transport.connect
+        original_close = transport.close
+
+        async def fail_before_query() -> None:
+            await original_connect()
+            spawned.set()
+            await failure.wait()
+            raise RuntimeError("failed before publishing Query")
+
+        async def close_and_reap() -> None:
+            await original_close()
+            process.returncode = 0
+
+        monkeypatch.setattr(transport, "connect", fail_before_query)
+        monkeypatch.setattr(transport, "close", close_and_reap)
+        provider = ClaudeAgentSdkProvider()
+        with patch_sdk_entry(transport):
+            async with gated_scope() as scope:
+                scope.watch(transport)
+                scope.gate(failure)
+                task = scope.track(asyncio.create_task(provider.list_models()))
+                await spawned.wait()
+                await asyncio.sleep(0.02)
+                failure.set()
+                await transport.close_started.wait()
+                task.cancel("first")
+                await asyncio.sleep(0)
+                assert not task.done()
+                assert transport.close_cancelled == 0
+                task.cancel("second")
+                transport.close_gate.set()
+                with pytest.raises(asyncio.CancelledError) as exc:
+                    await task
+                assert exc.value.args == ("first",)
+                assert process.returncode == 0
+                assert transport.connect_cancelled == 0
+                assert transport.close_completed == 1
+                assert transport.alive is False
+                assert provider.model_listing_error_hint is None
+        retry_transport = FakeTransport(models=[{"value": "claude-sonnet-5-6"}])
+        with patch_sdk_entry(retry_transport):
+            assert await provider.list_models() == ["claude-sonnet-5-6"]
+            assert retry_transport.connect_calls == 1
+            assert retry_transport.close_completed == 1
+            assert retry_transport.alive is False
+
     @pytest.mark.parametrize("cancel", [False, True], ids=["timeout", "cancel"])
     async def test_real_sdk_silent_initialize_finishes_promptly(
         self, monkeypatch: pytest.MonkeyPatch, cancel: bool

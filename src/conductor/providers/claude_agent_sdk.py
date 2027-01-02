@@ -1310,21 +1310,23 @@ async def _listing_connect(
     return loop.time() < deadline, transport, cancellation
 
 
-async def _close_listing_transport(transport: Any) -> bool:
+async def _close_listing_transport(
+    transport: Any,
+) -> tuple[bool, asyncio.CancelledError | None]:
     """Close a spawned transport if SDK disconnect had no Query to own it."""
     if transport is None:
-        return True
+        return True, None
     process = getattr(transport, "_process", None)
     if (
         not isinstance(getattr(process, "pid", None), int)
         or getattr(process, "returncode", None) is not None
     ):
-        return True
+        return True, None
     close = asyncio.create_task(transport.close())
-    await _await_uncancellable(close)
+    cancellation = await _await_uncancellable(close)
     if _task_failure(close) is not None:
-        return False
-    return getattr(process, "returncode", None) is not None
+        return False, cancellation
+    return getattr(process, "returncode", None) is not None, cancellation
 
 
 def _listing_transport_closed(transport: Any) -> bool:
@@ -2084,6 +2086,7 @@ class ClaudeAgentSdkProvider(AgentProvider):
         connect = asyncio.create_task(client.connect())
         transport = None
         caller_cancelled = None
+        models: dict[str, dict[str, Any]] | None = None
         try:
             deadline = asyncio.get_running_loop().time() + _MODEL_LISTING_TIMEOUT
             ready, transport, caller_cancelled = await _listing_connect(client, connect, deadline)
@@ -2099,7 +2102,7 @@ class ClaudeAgentSdkProvider(AgentProvider):
             if not isinstance(info, Mapping) or not isinstance(info.get("models"), list):
                 self._model_listing_error = "Claude CLI handshake returned no model information"
                 return None
-            models: dict[str, dict[str, Any]] = {}
+            models = {}
             for row in info["models"]:
                 if not isinstance(row, Mapping):
                     continue
@@ -2113,7 +2116,6 @@ class ClaudeAgentSdkProvider(AgentProvider):
             if not models:
                 self._model_listing_error = "Claude CLI handshake returned no usable model IDs"
                 return None
-            self._model_info = models
         except TimeoutError:
             self._model_listing_error = "Claude CLI model listing timed out during the handshake"
             return None
@@ -2127,6 +2129,8 @@ class ClaudeAgentSdkProvider(AgentProvider):
             query = vars(client).get("_query")
             if transport is None:
                 transport = vars(client).get("_transport")
+            if transport is None:
+                transport = vars(client).get("_custom_transport")
             if transport is None and query is not None:
                 transport = getattr(query, "transport", None)
             cleanup, cleanup_cancelled = await _shutdown_sdk_client(
@@ -2154,15 +2158,20 @@ class ClaudeAgentSdkProvider(AgentProvider):
                         caller_cancelled = connect_cancelled
             if not connect.cancelled():
                 connect.exception()
-            if not await _close_listing_transport(transport):
+            reaped, close_cancelled = await _close_listing_transport(transport)
+            if caller_cancelled is None:
+                caller_cancelled = close_cancelled
+            if not reaped:
                 cleanup = RuntimeError("Claude CLI model listing could not reap its transport")
                 logger.warning("Claude CLI model listing cleanup could not reap its transport")
             if cleanup is not None:
-                self._model_info = None
                 self._model_listing_error = "Claude CLI model listing cleanup failed"
             if caller_cancelled is not None:
                 raise caller_cancelled
-        return list(self._model_info) if self._model_info is not None else None
+        if cleanup is not None or models is None:
+            return None
+        self._model_info = models
+        return list(models)
 
     async def get_model_capabilities(self, model: str) -> ModelCapabilityInfo | None:
         """Read the effort levels and any explicit token limits from the handshake."""
