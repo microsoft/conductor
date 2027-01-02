@@ -15,8 +15,7 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX installer
 def _sandbox(root: Path, kind: str = "launchd", *, installed: str = "1.0.0") -> World:
     world = World(root, kind).setup()
     _fake_release(world, installed=installed, latest="2.0.0")
-    # Keep the manager and release fakes, adding just the Apple platform and
-    # asset responses. Record the exact URL uv sees, including prerelease names.
+    # Record the exact URL uv sees, including prerelease names.
     (world.bin / "uname").write_text(
         '#!/bin/sh\ncase "$1" in -m) echo "${ARCH:-arm64}";; *) echo "$FAKE_UNAME";; esac\n'
     )
@@ -30,10 +29,7 @@ def _sandbox(root: Path, kind: str = "launchd", *, installed: str = "1.0.0") -> 
 case "$*" in
   *conductor-apple-*)
     echo "asset $*" >> "$FAKE_STATE/ops.log"
-    [ "${NO_DOWNLOAD:-}" != 1 ] || exit 22
-    while [ "$1" != -o ]; do shift; done
-    printf 'fixture' > "$2"
-    exit 0 ;;
+    exit 22 ;;
 esac
 """,
         ),
@@ -54,7 +50,7 @@ esac
         ("2.0.0", "v1.2.3-beta.4", "1.2.3b4"),
     ],
 )
-def test_exact_release_helper_before_service_refresh(
+def test_exact_release_wheel_without_helper_download(
     tmp_path: Path, installed: str, tag: str, wheel: str
 ) -> None:
     world = _sandbox(tmp_path, installed=installed)
@@ -65,40 +61,21 @@ def test_exact_release_helper_before_service_refresh(
     base = f"https://github.com/microsoft/conductor/releases/download/{tag or 'v2.0.0'}"
     ops = "\n".join(result.ops)
     assert f"conductor-cli[service] @ {base}/conductor_cli-{wheel}-py3-none-any.whl" in ops
-    assert f"{base}/conductor-apple-darwin-arm64.zip.sha256" in ops
-    assert f"{base}/conductor-apple-darwin-arm64.zip\n" in ops
-    helper = f"python {world.new_interpreter} -I -m conductor.providers._apple.installation"
-    assert result.index("uv tool install end") < result.index("asset") < result.index(helper)
-    assert result.ops[result.index(helper)].endswith(f".zip {tag or 'v2.0.0'}")
-    assert result.index(helper) < result.index("conductor service install --no-start")
+    assert not result.has("asset")
+    assert result.index("uv tool install end") < result.index(
+        "conductor service install --no-start"
+    )
     assert not world.running and not world.enabled
-    assert "Verified and installed the Apple helper" in result.out
+    assert "conductor provider apple setup" in result.out
 
 
-@pytest.mark.parametrize("failure", ["download", "verification", "base"])
-def test_optional_failure_does_not_mask_base_upgrade_or_break_recovery(
-    tmp_path: Path, failure: str
-) -> None:
+def test_failed_wheel_upgrade_restores_service(tmp_path: Path) -> None:
     world = _sandbox(tmp_path)
     world.seed()
-    if failure == "verification":
-        (world.root / "templates/python").write_text(
-            '#!/bin/sh\ncase "$*" in *installation*) exit 1;; esac\n'
-        )
-    result = world.run(
-        source=False,
-        NO_DOWNLOAD=str(int(failure == "download")),
-        FAKE_UV_INSTALL="network" if failure == "base" else "ok",
-    )
-    if failure == "base":
-        assert result.returncode == 1, result.out
-        assert "uv tool install failed" in result.out
-        assert not result.has("asset")
-    else:
-        assert result.returncode == 0, result.out
-        assert "The base CLI remains usable" in result.out
-        assert "install.sh --release v2.0.0" in result.out
-        assert "Verified and installed" not in result.out
+    result = world.run(source=False, FAKE_UV_INSTALL="network")
+    assert result.returncode == 1, result.out
+    assert "uv tool install failed" in result.out
+    assert not result.has("asset")
     assert world.running and world.enabled, result.out
 
 
@@ -118,14 +95,16 @@ def test_unrelated_installs_never_request_the_helper(
     result = world.run(source=custom, ARCH=arch, OS_VERSION=os_version)
     assert result.returncode == 0, result.out
     assert not result.has("asset")
-    assert not any("conductor_cli-" in op or "_apple.installation" in op for op in result.ops)
+    assert not any("conductor_cli-" in op for op in result.ops)
+    assert "conductor provider apple setup" not in result.out
 
 
 def test_same_version_explicit_repair_avoids_already_current_shortcut(tmp_path: Path) -> None:
     world = _sandbox(tmp_path, installed="2.0.0")
     current = world.run(source=False)
     assert not current.has("uv tool install")
-    assert "install.sh --release v2.0.0" in current.out
+    assert "conductor provider apple setup" in current.out
     repair = world.run("--release", "v2.0.0", source=False)
     assert repair.returncode == 0, repair.out
-    assert repair.has("asset")
+    assert repair.has("uv tool install")
+    assert not repair.has("asset")

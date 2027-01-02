@@ -1618,12 +1618,12 @@ class TestDoctorEncodingFallback:
 
         buffer, stream = self._bind_console(monkeypatch, "cp1252")
         monkeypatch.setattr(installation, "helper_installed", lambda: False)
-        error = ProviderError("Helper missing.", suggestion="Reinstall the signed helper.")
+        error = ProviderError("Helper missing.", suggestion="Run conductor provider apple setup.")
         monkeypatch.setattr(installation, "resolve_helper", MagicMock(side_effect=error))
         result = runner.invoke(app, ["doctor", "providers", "--provider", "apple", "--check"])
         stream.flush()
         assert result.exit_code == 1
-        assert "Reinstall the signed helper" in buffer.getvalue().decode("cp1252")
+        assert "Run conductor provider apple setup" in buffer.getvalue().decode("cp1252")
 
     def test_utf8_console_keeps_unicode_glyphs(self, monkeypatch: pytest.MonkeyPatch) -> None:
         buffer, stream = self._bind_console(monkeypatch, "utf-8")

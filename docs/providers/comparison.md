@@ -9,7 +9,7 @@ This guide compares GitHub Copilot, OpenAI, Anthropic Claude, Claude Agent SDK, 
 | **Tier** | Stable | Stable | Stable | Experimental | Experimental | Experimental |
 | **Context Window** | per-model (SDK-reported) | not reported | per-model (SDK-reported) | 200K | per-model | Reported by macOS |
 | **Pricing Model** | Subscription ($10-39/mo) | Pay-per-token | Pay-per-token | Via Claude Code CLI | Pay-per-token (via hermes) | No model API charge |
-| **Setup** | GitHub auth | API key | API key | `claude` CLI auth | API key (model-provider's key) | Apple Silicon, macOS 27+, Apple Intelligence, signed helper |
+| **Setup** | GitHub auth | API key | API key | `claude` CLI auth | API key (model-provider's key) | Apple Silicon, macOS 27+, Apple Intelligence, [locally built helper](apple.md#install-and-check-readiness) |
 | **Model Selection** | GPT-5.2, o1 | GPT-4o, GPT-5-mini, o1, o3-mini | Haiku, Sonnet, Opus | Haiku, Sonnet, Opus | Any OpenRouter-style model | `system` only |
 | **Streaming** | Yes | Yes | Yes | Yes | Yes | No |
 | **Tool Support** | Yes (MCP, all types) | Yes (MCP, stdio only) | Yes (MCP, stdio only) | Yes (MCP + built-in preset) | Yes (hermes toolsets) | Declared MCP only |

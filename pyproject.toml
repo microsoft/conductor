@@ -140,6 +140,9 @@ conductor-local-scope = "conductor.execution.local_scope_launcher:main"
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[tool.hatch.build.targets.sdist]
+exclude = ["native/conductor-apple/.build"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/conductor"]
 exclude = [

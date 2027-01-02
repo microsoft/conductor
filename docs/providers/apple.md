@@ -7,62 +7,63 @@ model assets. Availability, context size and results can change with an OS updat
 
 ## Install and check readiness
 
-Use a **native arm64** environment on Apple Silicon with **macOS 27 or later**.
-Enable Apple Intelligence in System Settings and let the model assets finish
-downloading. On a supported Mac, the [release installer](../../README.md#quick-install-recommended)
-installs a matching signed, notarized helper. No Xcode, compiler or extra Python
-SDK is required for that installation.
+Use **Apple Silicon** with **macOS 27 or later** and a native arm64 Python
+environment. Enable Apple Intelligence in System Settings and wait for the
+model assets to download.
+
+[Install Conductor](../../README.md#quick-install-recommended), then install
+Apple's Command Line Tools if needed (`xcode-select --install`). Check that
+the selected macOS SDK is **27 or later**. You don't need full Xcode, an
+Apple Developer account or a source checkout.
 
 ```bash
-conductor doctor --provider apple
+xcrun --sdk macosx --show-sdk-version
+conductor provider apple setup
 conductor doctor --provider apple --check
-conductor doctor --provider apple --models
-conductor validate examples/apple-classifier.yaml
-conductor run examples/apple-classifier.yaml --input message="Export crashes when I open a file."
 ```
 
-The first command checks local installation state. The live check probes
-readiness, not a completion or an MCP server. Check the reported model,
-variant and window before sizing a workflow. `validate` works on other
+`conductor provider apple setup` compiles the Swift sources shipped with your
+installed CLI. Run it once per environment and again after upgrading. For a
+development checkout use `uv run conductor provider apple setup` and
+`uv run conductor ...`.
+Neither the installer nor a workflow compiles or downloads an executable.
+
+The live check probes readiness without generating text or contacting MCP
+servers. To try inference, save [apple-classifier.yaml](../../examples/apple-classifier.yaml)
+in your current directory and run:
+
+```bash
+conductor validate apple-classifier.yaml
+conductor run apple-classifier.yaml --input message="Export crashes when I open a file."
+```
+
+`conductor doctor --provider apple` checks file presence only. Use `--models`
+to see the model, variant and context window. `validate` works on other
 platforms too; it cannot prove readiness, discover tool schemas or guarantee
 that a rendered prompt fits.
 
 ### Repair, upgrade or roll back
 
-If helper installation fails, the installer warns and the base CLI remains
-usable. An unsupported platform, wrong version, invalid signature or missing
-helper blocks Apple inference, not other providers. Check `conductor --version`
-and rerun the installer for the **exact release tag**, even for a same-version
-repair. Use the desired earlier tag for rollback. Replace `vX.Y.Z` below,
-including any prerelease suffix.
+If the helper is missing, stale or damaged, rerun `conductor provider apple setup`.
+The command installs the helper for the copy of `conductor` you invoke.
+If the SDK is too old, update Command Line Tools through Software Update.
+A failed build leaves an existing working helper in place. Other providers
+don't need a helper or compiler.
+
+To roll back, replace `vX.Y.Z` with the desired release tag:
 
 ```bash
 curl -sSfL https://aka.ms/conductor/install.sh | sh -s -- --release vX.Y.Z
+conductor provider apple setup
 conductor doctor --provider apple --check
 ```
 
-For a **wheel, standalone uv tool or source install**, download
-`conductor-apple-darwin-arm64.zip` and its adjacent
-`conductor-apple-darwin-arm64.zip.sha256` from the
-[matching release](https://github.com/microsoft/conductor/releases). Run the
-following with the Python interpreter **in that Conductor environment** (for
-`uv tool`, use `"$(uv tool dir)/conductor-cli/bin/python"`):
-
-```bash
-python -I -m conductor.providers._apple.installation conductor-apple-darwin-arm64.zip vX.Y.Z
-```
-
-This verifies the checksum, bundle, version, architecture, signing identity
-and Gatekeeper assessment before activation. The executable stays inside
-`<sys.prefix>/libexec/conductor-apple/<normalized-version>/ConductorApple.app/Contents/MacOS/conductor-apple`.
-Do not unpack just the binary, move it onto `PATH` or disable Gatekeeper.
-The provider does not search the workflow directory, compile or fetch a helper
-on demand. Without a matching verified artifact, the normal provider cannot run.
-
-For native development only, build into an isolated checkout using a macOS 27
-SDK: `native/conductor-apple/build.sh VERSION OUTPUT_PATH`. Use the installed
-`conductor-cli` package version. A local build is for native tests, not a
-replacement for the release bundle.
+The helper lives under `<sys.prefix>/libexec/conductor-apple/<version>/local/`.
+The provider never searches `PATH` or the workflow directory. It checks the
+local build receipt against the packaged sources and executable, then checks
+the protocol and CLI version before sending workflow data. This detects stale
+or changed files, not publisher identity. Use a trusted installation and
+build on the target Mac rather than copying a binary from another machine.
 
 ## Choose the model and data boundary
 

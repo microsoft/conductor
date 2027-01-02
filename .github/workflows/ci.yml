@@ -39,7 +39,7 @@ env:
 
 jobs:
   apple-native:
-    name: Apple helper (unsigned, offline fixtures)
+    name: Apple helper (local build, offline fixtures)
     runs-on: macos-latest
     permissions:
       contents: read
@@ -53,7 +53,7 @@ jobs:
           if [[ "$(uname -m)" == arm64 && "${os%%.*}" -ge 27 && "${sdk%%.*}" -ge 27 ]]; then
             echo "available=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::warning::Native fixtures NOT RUN: need arm64 macOS 27+ with SDK 27+; hosted runner has $(uname -m) macOS $os, SDK ${sdk:-unavailable}. Release builds remain mandatory."
+            echo "::warning::Native fixtures NOT RUN: need arm64 macOS 27+ with SDK 27+; hosted runner has $(uname -m) macOS $os, SDK ${sdk:-unavailable}."
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.sdk.outputs.available == 'true'
@@ -63,7 +63,14 @@ jobs:
         if: steps.sdk.outputs.available == 'true'
         with:
           enable-cache: false
-      - run: uv run --frozen --no-dev --python "$PYTHON_VERSION" python .github/scripts/apple-release.py
+      - name: Exercise native fixtures and the installed wheel
+        run: |
+          bash native/conductor-apple/test.sh
+          uv build
+          uv venv --python "$PYTHON_VERSION" "$RUNNER_TEMP/apple"
+          uv export --frozen --no-dev --no-hashes --no-emit-project > "$RUNNER_TEMP/constraints.txt"
+          uv pip install --python "$RUNNER_TEMP/apple/bin/python" -c "$RUNNER_TEMP/constraints.txt" dist/*.whl
+          "$RUNNER_TEMP/apple/bin/conductor" provider apple setup
         if: steps.sdk.outputs.available == 'true'
 
   lint:

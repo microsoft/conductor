@@ -1,6 +1,6 @@
 # Apple helper protocol
 
-This is the private boundary between the Python provider and the signed Swift
+This is the private boundary between the Python provider and the locally built Swift
 helper. It is not an endpoint or a workflow configuration surface.
 
 ## When to read
@@ -8,6 +8,12 @@ helper. It is not an endpoint or a workflow configuration surface.
 Read this before changing either peer, the helper build, or the callback fixtures.
 
 ## Required invariants
+
+Only the explicit [local build command](../providers/apple.md#install-and-check-readiness)
+compiles packaged Swift sources. Never take a helper path from a workflow or
+search `PATH`. Verify the versioned installation before launching, then check
+the build and protocol before sending workflow data. See
+`tests/test_providers/test_apple_installation.py`.
 
 Use UTF-8 NDJSON on stdio. One flat JSON object per line, at most 4 MiB
 excluding the newline. Every frame has `v: 1`, a nonempty string `id` chosen

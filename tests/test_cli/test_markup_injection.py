@@ -76,6 +76,21 @@ def _write_workflow(path: Path, name: str) -> Path:
     return path
 
 
+def test_apple_setup_renders_install_path_and_failure() -> None:
+    path = Path(f"helper{DELETED}")
+    with patch("conductor.providers._apple.build.install", return_value=path):
+        result = runner.invoke(app, ["provider", "apple", "setup"])
+    assert result.exit_code == 0
+    assert str(path) in result.output
+    assert "conductor doctor --provider apple --check" in result.output
+
+    with patch("conductor.providers._apple.build.install", side_effect=OSError(CRASHING)):
+        result = runner.invoke(app, ["provider", "apple", "setup"])
+    assert result.exit_code == 1
+    assert CRASHING in result.output
+    assert "Installed" not in result.output
+
+
 class TestValidateRendersWorkflowNames:
     """The lead repro: ``conductor validate`` died on a bracketed name."""
 

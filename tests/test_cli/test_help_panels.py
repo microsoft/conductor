@@ -55,7 +55,7 @@ class TestHelpPanels:
     def test_noun_groups_listed(self) -> None:
         result = runner.invoke(app, ["--help"], env=_WIDE)
         assert result.exit_code == 0
-        for group in ("gate", "checkpoint", "registry", "fleet", "mcp", "service"):
+        for group in ("gate", "checkpoint", "registry", "fleet", "mcp", "service", "provider"):
             assert group in result.output
 
     def test_commands_mapped_to_correct_panels(self) -> None:
@@ -83,6 +83,7 @@ class TestHelpPanels:
             "registry": "Environment",
             "plugin": "Environment",
             "mcp": "Environment",
+            "provider": "Environment",
             "update": "Environment",
             "doctor": "Environment",
         }
@@ -94,6 +95,14 @@ class TestHelpPanels:
 
 class TestNounGroupBareInvocation:
     """Invoking a noun group with no subcommand shows usage, not a crash."""
+
+    @pytest.mark.parametrize(
+        "args, child", [(["provider"], "apple"), (["provider", "apple"], "setup")]
+    )
+    def test_provider_groups_show_usage(self, args: list[str], child: str) -> None:
+        result = runner.invoke(app, args, env=_WIDE)
+        assert result.exit_code == 2
+        assert "Usage" in result.output and child in result.output
 
     def test_gate_bare_invocation_shows_usage(self) -> None:
         result = runner.invoke(app, ["gate"], env=_WIDE)

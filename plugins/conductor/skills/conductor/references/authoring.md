@@ -1050,7 +1050,8 @@ agents:
 ### Apple Foundation Models (experimental)
 
 `provider: apple` requires native Apple Silicon on macOS 27+, Apple Intelligence
-and the matching release helper. Check `conductor doctor --provider apple --check`.
+and a local helper. Run `conductor provider apple setup` (macOS 27+ SDK) after
+installation or upgrade, then `conductor doctor --provider apple --check`.
 Omit the model or use `system`; explicitly override an inherited cloud model.
 No reasoning effort, endpoint, plugins, skill discovery, dialog or persistent
 sessions. Use small typed outputs and short prompts. Apple calls queue.

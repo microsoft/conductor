@@ -13,4 +13,4 @@ export TMPDIR="$work"
 printf 'let buildVersion = "%s"\n' "$1" > "$work/Version.swift"
 xcrun --sdk macosx swiftc -swift-version 6 -target arm64-apple-macosx27.0 \
     -module-cache-path "$root/.build/cache" -O -parse-as-library \
-    "$root"/Sources/*.swift "$work/Version.swift" -o "$2"
+    "$root"/../../src/conductor/providers/_apple/swift/*.swift "$work/Version.swift" -o "$2"

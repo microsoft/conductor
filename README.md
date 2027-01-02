@@ -468,10 +468,12 @@ Conductor supports multiple AI providers. Choose based on your needs:
 On Apple Silicon with macOS 27+ and Apple Intelligence ready, use
 `workflow.runtime.provider: apple`. The system model runs on-device with no
 cloud fallback. MCP tools and other agents can still send data elsewhere.
-See [setup and repair](docs/providers/apple.md) and the
+Build the bundled Swift helper with Command Line Tools (macOS 27+ SDK)
+after installing or updating Conductor. See [setup and repair](docs/providers/apple.md) and the
 [tool-free classifier](examples/apple-classifier.yaml).
 
 ```bash
+conductor provider apple setup
 conductor doctor --provider apple --check
 conductor run examples/apple-classifier.yaml --input message="Export crashes."
 ```
