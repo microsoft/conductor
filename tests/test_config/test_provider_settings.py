@@ -87,9 +87,23 @@ class TestProviderSettingsValidation:
         with pytest.raises(ValidationError, match="only supported when name='copilot'"):
             ProviderSettings(name="openai", bearer_token="tok")
 
-    def test_openai_headers_rejected(self) -> None:
-        with pytest.raises(ValidationError, match="only supported when name='copilot'"):
+    def test_openai_headers_accepted_with_anchor(self) -> None:
+        s = ProviderSettings(
+            name="openai", base_url="http://x/v1", api_key="k", headers={"X-Foo": "1"}
+        )
+        assert s.headers == {"X-Foo": "1"}
+
+    def test_openai_anchorless_headers_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="cannot stand alone"):
             ProviderSettings(name="openai", headers={"X-Foo": "1"})
+
+    def test_openai_empty_headers_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="at least one entry"):
+            ProviderSettings(name="openai", base_url="http://x/v1", api_key="k", headers={})
+
+    def test_claude_headers_still_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="only supported when name='copilot'"):
+            ProviderSettings(name="claude", api_key="k", headers={"X-Foo": "1"})
 
     def test_openai_wire_api_rejected(self) -> None:
         with pytest.raises(

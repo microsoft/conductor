@@ -438,3 +438,58 @@ async def test_openai_pipeline_shared_interrupt_stops_all_retry_waiters() -> Non
     assert retry_waits == [3600.0, 3600.0]
     assert [len(capture["urls"]) for capture in (first_capture, second_capture)] == [1, 1]
     assert all(output.partial and output.content == {} for output in outputs)
+
+
+@pytest.mark.asyncio
+async def test_openai_build_agent_sends_configured_headers() -> None:
+    """Requirement: configured headers reach every Chat Completions request on the wire."""
+    seen: list[httpx2.Headers] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        seen.append(request.headers)
+        return httpx2.Response(
+            200,
+            text=_make_openai_success_sse("hello"),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    agent = AgentDef(name="greeter", model="gpt-5-mini", prompt="say hi")
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+
+    def build_agent_fn(
+        toolsets: list[Any], *, max_parse_recovery_attempts: int, compaction: Any | None = None
+    ) -> Any:
+        return build_agent(
+            agent=agent,
+            system_prompt="",
+            rendered_prompt="",
+            backend="openai",
+            http_client=http_client,
+            api_key="sk-test",
+            default_model="gpt-5-mini",
+            headers={"X-Run-Id": "run-42"},
+            toolsets=toolsets,
+            max_parse_recovery_attempts=max_parse_recovery_attempts,
+            compaction=compaction,
+        )
+
+    output = await run_agent_pipeline(
+        agent=agent,
+        rendered_prompt="say hello",
+        mcp_manager=None,
+        tools=[],
+        tool_output_config=ToolOutputConfig(),
+        retry_config=RetryConfig(max_attempts=1, base_delay=0.0, max_delay=0.0, jitter=0.0),
+        interrupt_signal=None,
+        event_callback=None,
+        max_agent_iterations=10,
+        max_session_seconds=None,
+        default_model="gpt-5-mini",
+        retry_history=[],
+        build_agent_fn=build_agent_fn,
+    )
+
+    assert output.content == {"result": "hello"}
+    assert len(seen) == 1
+    assert seen[0]["x-run-id"] == "run-42"
+    assert seen[0]["authorization"] == "Bearer sk-test"

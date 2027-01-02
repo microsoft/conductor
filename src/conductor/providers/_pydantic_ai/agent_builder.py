@@ -95,6 +95,7 @@ def _resolve_openai_model(
     base_url: str | None = None,
     http_client: httpx2.AsyncClient | None = None,
     timeout: float | None = None,
+    headers: dict[str, str] | None = None,
     *,
     resolve_environment: bool = True,
 ) -> OpenAIChatModel:
@@ -115,6 +116,8 @@ def _resolve_openai_model(
         http_client: Optional ``httpx2.AsyncClient`` to share across requests.
         timeout: Request timeout in seconds. ``None`` lets the OpenAI SDK apply
             its own default.
+        headers: Extra HTTP headers sent with every request, as the client's
+            ``default_headers``.
         resolve_environment: Allow ambient credentials and endpoint fallback.
 
     Returns:
@@ -148,6 +151,7 @@ def _resolve_openai_model(
         timeout=timeout,
         max_retries=0,
         http_client=http_client,
+        default_headers=dict(headers) if headers else None,
     )
     provider = OpenAIProvider(openai_client=openai_client)
     return OpenAIChatModel(model_name=model_name, provider=provider)
@@ -622,6 +626,7 @@ def build_agent(
     backend: Literal["anthropic", "openai"] = "anthropic",
     http_client: httpx2.AsyncClient | None = None,
     compaction: CompactionConfig | None = None,
+    headers: dict[str, str] | None = None,
     *,
     resolve_environment: bool = True,
 ) -> Agent[Any, Any]:
@@ -651,6 +656,8 @@ def build_agent(
             (openai backend only).
         compaction: Optional resolved compaction config. When provided, a
             tiered compaction capability is attached to the agent.
+        headers: Extra HTTP headers sent with every request (openai backend
+            only).
         resolve_environment: Allow ambient credentials and endpoint fallback.
 
     Returns:
@@ -664,6 +671,7 @@ def build_agent(
             base_url,
             http_client=http_client,
             timeout=timeout,
+            headers=headers,
             resolve_environment=resolve_environment,
         )
         model_settings = _build_openai_model_settings(
