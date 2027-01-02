@@ -4105,11 +4105,20 @@ class WorkflowEngine:
                     sub_inputs[key] = native_values[0]
                     continue
                 # Attempt JSON parse for type coercion (int, list, dict, bool, null).
+                # Also handle Python-style bool/None strings produced by Jinja2
+                # rendering (e.g. "{{ workflow.input.flag }}" -> "False" / "None").
                 # Falls back to raw string if the value isn't valid JSON.
-                try:
-                    sub_inputs[key] = json.loads(rendered)
-                except (json.JSONDecodeError, ValueError):
-                    sub_inputs[key] = rendered
+                if rendered == "True":
+                    sub_inputs[key] = True
+                elif rendered == "False":
+                    sub_inputs[key] = False
+                elif rendered == "None":
+                    sub_inputs[key] = None
+                else:
+                    try:
+                        sub_inputs[key] = json.loads(rendered)
+                    except (json.JSONDecodeError, ValueError):
+                        sub_inputs[key] = rendered
             return sub_inputs
         else:
             # Default: forward parent's workflow.input.* values
