@@ -11,6 +11,23 @@ Pending changes are collected as fragment files in [`changelog.d/`](changelog.d/
 and compiled into this file at release time.
 
 <!-- towncrier release notes start -->
+## [0.1.63] - 2027-01-01
+
+### Fixed
+
+- **Release installer on Apple Silicon**: installing or updating Conductor on
+  macOS 27+ no longer requires a separate Apple helper download. The installer
+  uses the release wheel and leaves helper setup optional, so other providers
+  can be used without installing Apple’s Command Line Tools. (#793)
+
+### Changed
+
+- The experimental [Apple provider](docs/providers/apple.md) now ships Swift
+  source instead of a prebuilt helper. Run `conductor provider apple setup` after
+  installing or updating Conductor on Apple Silicon with macOS 27+ and the
+  macOS 27+ SDK. Command Line Tools are sufficient. (#783)
+
+
 ## [0.1.62] - 2027-01-01
 
 ### Added
