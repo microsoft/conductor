@@ -71,7 +71,7 @@ For an OCI source, see [Running workflows from OCI bundles](#running-workflows-f
 | `--metadata KEY=VALUE` | `-m` | Workflow metadata (repeatable). Merged on top of YAML `metadata:` and surfaced in the `workflow_started` event. |
 | `--workspace-instructions` | | Auto-discover convention files (`AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, and `.github/instructions/**/*.instructions.md`) by walking from CWD up to the git root. Concatenated and prepended to every agent's prompt. See [Workspace Instructions](#workspace-instructions) below for details on the `.github/instructions/` directory convention. |
 | `--instructions PATH` | | Explicit path to an instructions file (repeatable). Combines with auto-discovered files when both flags are used. |
-| `--provider PROVIDER` | `-p` | Override provider (copilot, openai, claude, claude-agent-sdk, hermes, aca, cursor, antigravity) |
+| `--provider PROVIDER` | `-p` | Override provider (copilot, openai, claude, claude-agent-sdk, hermes, aca, apple, cursor, antigravity) |
 | `--environment <name\|PATH>` | | Execution environment: a name resolved via `.conductor/environments/` (project then user level) or a path to an environment document. |
 | `--dry-run` | | Show execution plan without running |
 | `--skip-gates` | | Auto-select first option at human gates |
@@ -461,7 +461,7 @@ the environment configuration, start a fresh run with `conductor run`.
 |--------|-------|-------------|
 | `--from PATH` | | Explicit path to a checkpoint JSON file to resume from |
 | `--run-id ID` | | Restrict checkpoint selection to this run of `WORKFLOW`. Cannot be combined with `--from`. |
-| `--provider PROVIDER` | `-p` | Override provider (copilot, openai, claude, claude-agent-sdk, hermes, aca, cursor, antigravity) |
+| `--provider PROVIDER` | `-p` | Override provider (copilot, openai, claude, claude-agent-sdk, hermes, aca, apple, cursor, antigravity) |
 | `--metadata KEY=VALUE` | `-m` | Workflow metadata (repeatable). Merged on top of checkpoint metadata. |
 | `--environment <name\|PATH>` | | Execution environment: a name resolved via `.conductor/environments/` (project then user level) or a path to an environment document. |
 | `--guidance TEXT` | | Mid-run guidance to apply to the restored context before execution resumes (repeatable) |

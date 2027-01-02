@@ -148,6 +148,7 @@ agents:
                                  # Validation errors are never retried.
                                  # Applied by copilot/claude/openai and apple (before tool dispatch); hermes and
                                  # claude-agent-sdk make a single attempt.
+                                 # cursor and antigravity also make a single execution attempt.
 
     on_failure:                  # Optional: route a classified terminal failure
       to: fallback_agent         # (provider_error, timeout, parse_error, schema_error)

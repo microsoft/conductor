@@ -109,6 +109,8 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
 - `copilot`, `claude`, `openai` and `apple` run a Conductor transient-retry loop. `hermes` and
   `claude-agent-sdk` make one attempt per execution and do not apply `retry.max_attempts`; this is
   documented, not an oversight to "fix" in one provider alone.
+  `cursor` and `antigravity` also make a single execution attempt; their separate in-session
+  structured-output recovery still applies.
 
 ### Failure provenance for `on_failure` (#698)
 
@@ -323,7 +325,7 @@ accounting, recovery, and how a new provider is registered. Provider-specific de
   and reusable HTTP clients, never delete user or shared transcripts, and never release retained
   workspaces. The base implementation refuses with a non-retryable `ProviderError`.
 - `ProviderCapabilities.generation_reset` (default `False`) declares support: `copilot`, `claude`,
-  `openai`, `claude-agent-sdk`, `hermes`, `cursor`, `antigravity`. `aca` keeps the refusing default.
+  `openai`, `claude-agent-sdk`, `hermes`, `apple`, `cursor`, `antigravity`. `aca` keeps the refusing default.
 - Preflight, so a continue-as-new run is refused before its first step: the synchronous
   `AgentProvider.generation_reset_refusal()` returns `None` or a reason (default: derived from the
   capability; Copilot adds external-runtime and injected-client reasons), and

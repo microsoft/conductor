@@ -252,8 +252,28 @@ class TestResolver:
         assert "copilot" in names
         assert "claude" in names
         assert "claude-agent-sdk" in names
+        assert "apple" in names
         assert "cursor" in names
         assert "antigravity" in names
+
+    @pytest.mark.parametrize(
+        ("name", "module", "class_name"),
+        [
+            ("apple", "conductor.providers.apple", "AppleProvider"),
+            ("cursor", "conductor.providers.cursor", "CursorProvider"),
+            ("antigravity", "conductor.providers.antigravity", "AntigravityProvider"),
+        ],
+    )
+    def test_public_provider_exports(self, name: str, module: str, class_name: str) -> None:
+        import importlib
+
+        import conductor.providers as providers
+
+        assert name in known_provider_names()
+        assert class_name in providers.__all__
+        assert getattr(providers, class_name) is getattr(
+            importlib.import_module(module), class_name
+        )
 
     def test_unknown_provider_raises_keyerror(self) -> None:
         with pytest.raises(KeyError, match="Unknown provider"):
@@ -291,6 +311,8 @@ class TestResolver:
             ("claude", True),
             ("hermes", False),
             ("apple", True),
+            ("cursor", True),
+            ("antigravity", True),
             ("claude-agent-sdk", True),
         ],
     )
@@ -552,6 +574,8 @@ class TestDeclaredSkillsSupport:
             # own execute() docstring described eager injection working.
             ("hermes", True),
             ("apple", True),
+            ("cursor", True),
+            ("antigravity", True),
             # aca is the one honest False: skill directories are host paths
             # the in-sandbox runner cannot read.
             ("aca", False),
@@ -568,6 +592,8 @@ class TestDeclaredSkillsSupport:
             ("claude", False),
             ("hermes", False),
             ("apple", False),
+            ("cursor", False),
+            ("antigravity", False),
         ],
     )
     def test_native_skill_mechanism_resolves_without_instantiating(

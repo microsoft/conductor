@@ -271,6 +271,9 @@ Per-agent retry controls how an agent retries on transient failures. The `retry:
 
 `max_attempts` and `retry_on` apply to `copilot`, `claude` and `openai`. [Apple](providers/apple.md) defaults to one attempt and only retries transient inference failures **before** dispatching a tool. `hermes` and `claude-agent-sdk` make a single attempt per agent execution and do not apply `max_attempts` (their in-session structured-output recovery, `max_parse_recovery_attempts`, still applies to Hermes). Use [`on_failure`](#failure-routing-on_failure) to handle their terminal failures.
 
+`cursor` and `antigravity` also make a single execution attempt; their separate
+in-session structured-output recovery still applies.
+
 The `timeout` category means a provider **request** timed out. It is not the agent's `timeout_seconds` deadline: when `timeout_seconds` expires the whole agent execution is cancelled and fails with an agent timeout, which is never retried.
 
 ```yaml

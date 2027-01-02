@@ -861,6 +861,7 @@ class RetryPolicy(BaseModel):
     (``copilot``, ``claude``, ``openai``, ``apple``) apply ``max_attempts``;
     ``apple`` never retries after a tool dispatch. ``hermes`` and
     ``claude-agent-sdk`` make a single attempt.
+    ``cursor`` and ``antigravity`` also make a single execution attempt.
 
     Example YAML::
 
